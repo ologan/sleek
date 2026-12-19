@@ -31,25 +31,16 @@ pip install "ologan-sleek[compile]"   # + CuTe DSL compiler (CPU AOT compilation
 pip install "ologan-sleek[all]"       # + CuTe DSL + Modal SDK
 ```
 
-## From the GitHub Wheel Index (Rolling `dev` Wheels)
+## From GitHub Releases
 
-Tagged releases and rolling `dev` wheels from `main` are also published via GitHub Releases and indexed on a PEP 503
-Simple Repository at `https://ologan.github.io/sleek/simple/`:
-
-```bash
-# Latest tagged release (or add --pre for rolling dev wheels from main):
-pip install --extra-index-url https://ologan.github.io/sleek/simple/ ologan-sleek
-pip install --pre --extra-index-url https://ologan.github.io/sleek/simple/ ologan-sleek          # rolling dev wheels
-pip install --pre --extra-index-url https://ologan.github.io/sleek/simple/ "ologan-sleek[all]"   # + CuTe DSL + Modal SDK
-
-# Equivalent with uv:
-uv pip install --prerelease=allow --extra-index-url https://ologan.github.io/sleek/simple/ "ologan-sleek[all]"
-```
-
-You can also install directly from any GitHub Release asset page without using the index:
+Tagged releases and rolling `dev` wheels from `main` are also published as GitHub Release assets:
 
 ```bash
+# Tagged release:
 pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.1.0 ologan-sleek
+
+# Rolling dev wheels from main:
+pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded_assets/dev ologan-sleek
 ```
 
 ## From Local Wheels

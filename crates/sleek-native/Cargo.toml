@@ -4,7 +4,7 @@
 name = "sleek-native"
 description = "Sleek's native runtime: device memory, copies, fills, streams, events, CUDA graphs, DLPack, file reads"
 repository = "https://github.com/ologan/sleek"
-documentation = "https://ologan.github.io/sleek/"
+documentation = "https://ologan.com/docs/"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

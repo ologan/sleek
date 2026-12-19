@@ -75,6 +75,3 @@ via `scripts/stamp_dev_version.py`), and manual `workflow_dispatch`. It stages b
 `ubuntu-24.04-arm`), builds the `sdist` and `sleek-ptx` pure wheel, audits and installs them through a local PEP 503
 index on CPython 3.11 and 3.14 (`verify-wheels`), and publishes all verified assets plus `SHA256SUMS.txt` to GitHub
 Releases.
-
-`.github/workflows/pages.yml` then regenerates the PEP 503 Simple Repository index at `/simple/` (via
-`scripts/build_wheel_index.py`) alongside the MkDocs site at `/` and deploys both to GitHub Pages.

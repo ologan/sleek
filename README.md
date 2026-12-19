@@ -27,8 +27,6 @@ sleek explain bf16_gemm --target sm_100f
 sleek-ptx lint path/to/kernel.ptx
 ```
 
-For rolling `dev` wheels from `main`, pass `--pre --extra-index-url https://ologan.github.io/sleek/simple/ ologan-sleek`.
-
 ### 2. Scaffold, CPU preflight, autotune & run anywhere (Local GPU or Modal B200/B300)
 
 ```bash
