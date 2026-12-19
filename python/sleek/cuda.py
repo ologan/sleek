@@ -1,0 +1,326 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""`sleek.cuda`: streams, events, CUDA graphs, synchronisation, device and memory queries (one device, 0).
+
+Spelled as `torch.cuda` where the meaning is the same. Differences: allocation during graph capture raises
+`CaptureError` (torch would allocate from a private pool); memory statistics are Sleek's own live bytes and the
+driver pool's reserved bytes (Sleek allocates stream-ordered from the device's default pool).
+"""
+import contextlib
+import functools
+
+from . import _capture, _native
+
+__all__ = ["Stream", "Event", "CUDAGraph", "graph", "stream", "current_stream", "current_stream_handle", "default_stream", "current_device",
+           "set_device", "is_capturing", "synchronize", "is_available",
+           "is_initialized", "get_device_capability", "get_device_properties", "mem_get_info", "memory_stats",
+           "memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved",
+           "reset_peak_memory_stats", "empty_cache", "l2_persist_window", "max_active_clusters"]
+
+
+class Stream:
+    """A CUDA stream. `Stream()` creates a non-blocking stream; `Stream(handle=h)` wraps one Sleek does not own."""
+    __slots__ = ("_s",)
+
+    def __init__(self, device=None, priority=0, handle=None, _native_stream=None):
+        if _native_stream is not None:
+            self._s = _native_stream
+        elif handle is not None:
+            self._s = _native.Stream.external(int(handle))
+        else:
+            from . import memory_plan
+            plan = memory_plan.active()
+            self._s = _native.Stream(priority) if plan is None else plan._stream()   # planning: no CUDA
+
+    @property
+    def cuda_stream(self):
+        """The CUstream handle as an integer (0: the legacy default stream), as torch's."""
+        return self._s.handle
+
+    def wait_stream(self, other):
+        self._s.wait_stream(other._s)
+
+    def synchronize(self):
+        self._s.synchronize()
+
+    def __eq__(self, other):
+        return isinstance(other, Stream) and other._s.handle == self._s.handle
+
+    def __hash__(self):
+        return hash(self._s.handle)
+
+    def __repr__(self):
+        return f"sleek.cuda.Stream(handle={self._s.handle:#x})"
+
+
+def current_stream(device=None):
+    s = object.__new__(Stream)
+    s._s = _native.current_stream()
+    return s
+
+
+def current_stream_handle():
+    """The current stream's raw handle, as `current_stream().cuda_stream` without the object (0.08 against 0.3 us,
+    for callers that resolve `stream=None` on every call; torch's counterpart is private, `torch._C._cuda_getCurrentRawStream`)."""
+    return _native.current_stream_handle()
+
+
+def default_stream(device=None):
+    """The legacy default stream (handle 0), as torch's `default_stream`."""
+    return Stream(_native_stream=_native.Stream.external(0))
+
+
+def current_device():
+    """Sleek drives one device: 0 (as torch's `current_device`, for code that keys per-device state on it)."""
+    return 0
+
+
+def set_device(device):
+    """Only device 0 exists for Sleek; another index raises (as torch's `set_device`)."""
+    from ._dtype import device as _device
+    d = _device(device) if not isinstance(device, int) else _device("cuda", device)
+    if d.type != "cuda":
+        raise ValueError(f"set_device needs a CUDA device, not {device!r}")
+
+
+@contextlib.contextmanager
+def stream(s):
+    """Make `s` the current stream of this thread inside the block (None: leave it)."""
+    if s is None:
+        yield
+        return
+    prev = s._s.set_current()
+    try:
+        yield
+    finally:
+        prev.set_current()
+
+
+def is_capturing() -> bool:
+    """Return True if a CUDA Graph capture is currently active in this process."""
+    return _capture.depth > 0
+
+
+class Event:
+    """A CUDA event. As torch's, constructing one touches no CUDA: the driver event is created when it is first
+    recorded (waiting on or synchronising an event that was never recorded does nothing)."""
+    __slots__ = ("_e", "_timing")
+
+    def __init__(self, enable_timing=False, blocking=False, interprocess=False):
+        if interprocess:
+            raise NotImplementedError("interprocess events")
+        self._timing = enable_timing
+        self._e = None
+
+    def record(self, stream=None):
+        e = self._e
+        if e is None:
+            e = self._e = _native.Event(self._timing)
+        e.record(None if stream is None else stream._s)
+
+    def wait(self, stream=None):
+        if self._e is not None:
+            self._e.wait(None if stream is None else stream._s)
+
+    def synchronize(self):
+        if self._e is not None:
+            self._e.synchronize()
+
+    def query(self):
+        """True when the work recorded before the event has completed (an event never recorded: True), as torch's."""
+        return True if self._e is None else self._e.query()
+
+    def elapsed_time(self, end):
+        if self._e is None or end._e is None:
+            raise RuntimeError("elapsed_time needs two recorded events")
+        return self._e.elapsed_time(end._e)
+
+
+class CUDAGraph:
+    """A captured CUDA graph. Capture with `with sleek.cuda.graph(g, stream=s): ...`; `replay()` launches it on
+    the current stream.
+
+    The graph keeps alive everything its captured work touches: every Sleek tensor handed to a kernel during the
+    capture, the tensors of Sleek's own copies and fills, and every `PreparedCall` launched in it. Dropping the
+    last reference to the graph releases them (after waiting for the device if the graph was replayed)."""
+    __slots__ = ("_g", "_stream")
+
+    def __init__(self):
+        self._g = _native.Graph()
+        self._stream = None
+
+    def _capture_begin(self, stream, capture_error_mode="global"):
+        mode = {"global": 0, "thread_local": 1, "relaxed": 2}[capture_error_mode]
+        self._stream = stream
+        self._g.begin(stream._s, mode)
+        _capture.depth += 1
+
+    def _capture_end(self):
+        was = self._g.capturing
+        try:
+            return self._g.end()     # raises, leaving the capture as it is, on another thread than the one that began it
+        finally:
+            if was and not self._g.capturing:
+                _capture.depth -= 1
+
+    def upload(self, stream=None):
+        """Pre-upload the instantiated graph executable to the GPU (eliminates first-replay cold spike)."""
+        self._g.upload(None if stream is None else stream._s)
+
+    def replay(self):
+        self._g.replay(None)
+
+    def replay_n(self, count: int, stream=None):
+        """Launch the instantiated graph ``count`` times back-to-back in tight Rust (zero per-replay Python overhead)."""
+        self._g.replay_n(int(count), None if stream is None else stream._s)
+
+    @property
+    def nodes(self):
+        return self._g.nodes
+
+
+@contextlib.contextmanager
+def graph(cuda_graph, pool=None, stream=None, capture_error_mode="global"):
+    """Capture the block into `cuda_graph` on `stream` (a new side stream if None), which is the current stream
+    inside the block. As torch: the device is synchronised first. `pool` is not supported (Sleek allocates
+    nothing during capture)."""
+    if pool is not None:
+        raise NotImplementedError("graph memory pools: Sleek refuses allocation during capture instead")
+    synchronize()
+    s = stream if stream is not None else Stream()
+    prev = s._s.set_current()
+    try:
+        cuda_graph._capture_begin(s, capture_error_mode)
+        try:
+            yield cuda_graph
+        finally:
+            cuda_graph._capture_end()
+    finally:
+        prev.set_current()
+
+
+def synchronize(device=None):
+    _native.synchronize()
+
+
+def is_initialized():
+    return _native.is_initialized()
+
+
+@functools.cache
+def is_available():
+    return _native.device_count() > 0
+
+
+@functools.cache
+def get_device_capability(device=None):
+    from . import memory_plan
+    plan = memory_plan.active()
+    if plan is not None:                     # planning: the plan's device, no CUDA call
+        return (plan.device.major, plan.device.minor)
+    return (_native.device_attribute(75), _native.device_attribute(76))  # COMPUTE_CAPABILITY_MAJOR / _MINOR
+
+
+class _DeviceProperties:
+    def __init__(self):
+        a = _native.device_attribute
+        self.name = _native.device_name()
+        self.major, self.minor = get_device_capability()
+        self.total_memory = _native.total_memory()
+        self.multi_processor_count = a(16)
+        self.L2_cache_size = a(38)
+        self.max_threads_per_multi_processor = a(39)
+        self.shared_memory_per_block_optin = a(97)
+        self.warp_size = a(10)
+        self.clock_rate = a(13)
+
+    def __repr__(self):
+        return (f"_DeviceProperties(name='{self.name}', major={self.major}, minor={self.minor}, "
+                f"total_memory={self.total_memory >> 20}MB, multi_processor_count={self.multi_processor_count})")
+
+
+def get_device_properties(device=None):
+    from . import memory_plan
+    plan = memory_plan.active()
+    if plan is not None:                     # planning: the plan's device (never cached)
+        return plan.device
+    return _device_properties()
+
+
+@functools.cache
+def _device_properties():
+    return _DeviceProperties()
+
+
+def mem_get_info(device=None):
+    return _native.mem_get_info()
+
+
+def memory_stats(device=None):
+    return _native.memory_stats()
+
+
+def memory_allocated(device=None):
+    return _native.memory_stats()["allocated"]
+
+
+def max_memory_allocated(device=None):
+    return _native.memory_stats()["peak_allocated"]
+
+
+def memory_reserved(device=None):
+    return _native.memory_stats().get("reserved", 0)
+
+
+def max_memory_reserved(device=None):
+    return _native.memory_stats().get("peak_reserved", 0)
+
+
+def reset_peak_memory_stats(device=None):
+    """Reset peak allocated and pool-reserved memory counters (torch.cuda.reset_peak_memory_stats counterpart)."""
+    _native.reset_peak_memory()
+
+
+def empty_cache():
+    """Return the pool's unused memory to the device (torch.cuda.empty_cache's counterpart). Sleek's pool keeps what is freed
+    (its release threshold is the maximum), so `mem_get_info` counts it as used until this call: a device synchronize (the frees
+    that queued work orders complete), then the pool trimmed to nothing it does not hold."""
+    synchronize()
+    _native.trim_pool(0)
+
+
+def max_active_clusters(
+    cluster_m: int,
+    cluster_n: int,
+    *,
+    threads: int = 192,
+    smem_bytes: int | None = None,
+) -> int:
+    """Hardware GPC-aware maximum concurrent active clusters via ``cuOccupancyMaxActiveClusters``.
+
+    When ``smem_bytes`` is ``None`` (the default), probes at 1 CTA/SM dynamic shared memory so the
+    returned count reflects the exact GPC-binned persistent cluster capacity for warp-specialized
+    kernels (preventing Wave-2 tail serialization on ``(2, 2)`` / ``(2, 4)`` multicast clusters).
+    Results are cached per ``(cluster_m, cluster_n, threads, smem_bytes)`` in ``sleek._native``.
+    """
+    return int(_native.max_active_clusters(int(cluster_m), int(cluster_n), int(threads), smem_bytes))
+
+
+@contextlib.contextmanager
+def l2_persist_window(ptr: int, num_bytes: int, *, hit_ratio: float = 1.0, stream=None):
+    """Stream-scoped L2 persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
+
+    Pins up to ``num_bytes`` at device address ``ptr`` with ``CU_ACCESS_PROPERTY_PERSISTING`` on the
+    active stream for the duration of the block, then resets the stream's policy window to normal.
+    Implemented directly in ``sleek._native`` (zero ``cuda-python`` dependency) and graph-safe when
+    called outside or inside capture on the same stream.
+    """
+    if num_bytes <= 0 or hit_ratio <= 0.0:
+        yield
+        return
+    raw = None if stream is None else int(stream.cuda_stream)
+    _native.set_l2_persist_window(int(ptr), int(num_bytes), float(min(1.0, hit_ratio)), raw)
+    try:
+        yield
+    finally:
+        _native.reset_l2_persist_window(raw)

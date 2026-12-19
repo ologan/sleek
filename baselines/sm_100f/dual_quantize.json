@@ -1,0 +1,111 @@
+{
+ "bag": "10037ea79241bf70",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  {
+   "bag": "d2759d9ac23eb226",
+   "date": "2026-12-11 21:56 UTC",
+   "norm": "f8b1d3830c3b5165",
+   "numeric_hash": "49241128f14fd31f",
+   "plan": "85fd6acf80c01005",
+   "why": "verified release: re-written via unified write_production_record with inherited desk class"
+  }
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "1ce15113254d1325",
+ "numeric_hash": "49241128f14fd31f",
+ "plan": "85fd6acf80c01005",
+ "probes": [
+  {
+   "canary_ok": true,
+   "diffs": 0,
+   "digest_match": true,
+   "input_digest": "967c44ad59e0ef3f54021d3d",
+   "matched_nonfinite_by_output": {
+    "qc": 0,
+    "qc_sf": 0,
+    "qr": 0,
+    "qr_sf": 0
+   },
+   "output_digest": "a4fece7d486b1ac87d0a1d12",
+   "over": 0,
+   "seed": 159994594,
+   "shape_tag": "default",
+   "shapes": {
+    "C": 256,
+    "R": 64
+   },
+   "status": "ok",
+   "unbounded": 0
+  }
+ ],
+ "program": "dual_quantize",
+ "same_digest_as": [
+  "sm_120a",
+  "b200"
+ ],
+ "schema": 3,
+ "target": "sm_100f",
+ "toolchain": {
+  "cuda_driver": "620.70.10",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.70.10",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "Modal NVIDIA B200 verified-L1 bit-exact vs sm_120a (1/1 shapes, 0xA5 canary)",
+  "date": "2026-12-16 08:50 UTC",
+  "detail": {
+   "canary_ok": true,
+   "hardware": {
+    "clocks_max_sm": "1965",
+    "device_name": "NVIDIA B200",
+    "gpu_uuid": "GPU-8cfeb3aa-8867-12bc-a08d-cc2ba4678fb6",
+    "mem_total_mib": 183359,
+    "memory_total": "183359 MiB",
+    "numpy_version": "2.2.6",
+    "nvidia_driver": "620.70.10",
+    "power_limit": "1000.00"
+   },
+   "ptxas": {
+    "regs": 34,
+    "spill_ld": 0,
+    "spill_st": 0,
+    "stack": 0
+   },
+   "shapes_verified": 1,
+   "so_sha256": "d8d9cbe041402b43dc5ade88c7df6ac00c5d9059e39d6a48c92e61758f0851d7"
+  },
+  "device": "NVIDIA B200",
+  "matched_nonfinite_by_output": {
+   "qc": 0,
+   "qc_sf": 0,
+   "qr": 0,
+   "qr_sf": 0
+  },
+  "oracle": "Modal NVIDIA B200 verified-L1 bit-exact vs sm_120a (1/1 shapes, 0xA5 canary)",
+  "pass": true,
+  "source": "e95bab98008e59a89a45eda44eeb229bb4f60f5c",
+  "toolchain": {
+   "cuda_driver": "620.70.10",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.0"
+  }
+ },
+ "verified_on": [
+  "b200"
+ ],
+ "why": "verified Launch verified-L1 release/2A/2B: sm_100f verified on NVIDIA B200 (1/1 shapes; r37_l1_external_b200.json)"
+}

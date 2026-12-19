@@ -1,0 +1,42 @@
+{
+ "fields": {
+  "attn.head_dim": 64,
+  "attn.op": "prefill_tc",
+  "attn.softmax_order": {
+   "block": 64,
+   "exp": "hardware",
+   "finish": "rcp_rn_mul",
+   "fma_sites": [
+    "denom_update"
+   ],
+   "p_round": "bf16",
+   "rescale": "every_block",
+   "row_sum": "thread_chain+quad",
+   "scale": "scores"
+  },
+  "attn.tile_qkv": [
+   64,
+   64,
+   64
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any prompt length"
+   ]
+  ],
+  "family": "attention",
+  "grid": "(ceil(t_len / 64), h_q, 1)",
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "a00c2c0de7a915f5",
+ "kind": "schedule",
+ "numeric_hash": "f57552e00a08d00b",
+ "schema": 15,
+ "target": "sm_120a"
+}

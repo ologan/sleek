@@ -1,0 +1,96 @@
+{
+ "bag": "129f6f99d739ff9a",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-09 22:01: norm b8fd031634a82d02 bag 27557ef1f055f611, plan 2f6465afcb446dab: causal GQA attention oracle (decode_gqa_split): float64 softmax parity",
+  "2026-12-10 09:55: norm 41eb479ec1d2bd7f bag 3c73ee887fe45c45, plan 2f6465afcb446dab: causal GQA attention oracle (decode_gqa_split): float64 softmax parity",
+  "rebound: plan 204e7b7704bc016a -> f037eaeaf755a933, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan f037eaeaf755a933 -> d3f8beaaa8f5f2fd, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b725b0ce22249a54",
+ "numeric_hash": "218a387c955fe3be",
+ "plan": "3dad02f808aba26c",
+ "probes": [
+  {
+   "input_digest": "147a991877af37ccb93f4afb",
+   "output_digest": "3237f08ac6acf0d393f4cb20",
+   "seed": 274404947,
+   "shapes": {
+    "C2": 2,
+    "HD": 64,
+    "HKVD": 128,
+    "HQD": 256,
+    "HQS": 16,
+    "MS": 64,
+    "R1": 1
+   }
+  }
+ ],
+ "program": "attn_decode_gqa_split",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (decode_gqa_split): float64 softmax parity",
+  "date": "2026-12-10 17:04",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "split_combine": 0
+     }
+    },
+    "mnk": [
+     16,
+     9,
+     64
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "split_combine": 0
+     }
+    },
+    "mnk": [
+     12,
+     8,
+     128
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-170405.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (decode_gqa_split): float64 softmax parity",
+  "pass": true,
+  "source": "636ac3063f9447b1",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release (C4): adopt Blackwell PDL decode default after quiet-GPU A/B (+4.31% L=6, +2.28% L=1024, 0 logit bit diffs)"
+}

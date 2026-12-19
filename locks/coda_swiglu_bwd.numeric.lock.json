@@ -1,0 +1,15 @@
+{
+ "fields": {
+  "epilogue.0.contract": "left",
+  "epilogue.1.contract": "left",
+  "program.core": "083b4a5529167c82",
+  "sink.s_part.order": [
+   "warp_runs",
+   2,
+   8
+  ]
+ },
+ "hash": "79cb7d7de0547c6c",
+ "kind": "numeric",
+ "schema": 15
+}

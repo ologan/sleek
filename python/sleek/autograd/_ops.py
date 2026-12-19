@@ -1,0 +1,1004 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Built-in differentiable primitives for ``sleek.autograd`` (pure NumPy float64/float32 reference rules)."""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from ._tracer import Var, _active_trace, _broadcast_shape
+
+
+def _unbroadcast(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
+    """Reduce ``grad`` back to ``target_shape`` across any broadcasted leading/unit axes."""
+    g = grad
+    while g.ndim > len(target_shape):
+        g = g.sum(axis=0)
+    for ax, (gs, ts) in enumerate(zip(g.shape, target_shape, strict=True)):
+        if ts == 1 and gs != 1:
+            g = g.sum(axis=ax, keepdims=True)
+    return g
+
+
+def _promote_dtype(d1: str, d2: str) -> str:
+    if d1 == d2:
+        return d1
+    if "float32" in (d1, d2):
+        return "float32"
+    return d1
+
+
+def add(a: Var, b: Var) -> Var:
+    """Elementwise addition with broadcasting."""
+    builder = _active_trace()
+    out_shape = _broadcast_shape(a.shape, b.shape)
+    out_dt = _promote_dtype(a.dtype, b.dtype)
+    an, bn = a.name, b.name
+    ash, bsh = a.shape, b.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[an].astype(np.float64) + ctx[bn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        g = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = _unbroadcast(g, ash).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = _unbroadcast(g, bsh).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "add",
+        inputs=(a, b),
+        out_specs=(("add", out_shape, out_dt),),
+        saved=(),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def sub(a: Var, b: Var) -> Var:
+    """Elementwise subtraction with broadcasting."""
+    builder = _active_trace()
+    out_shape = _broadcast_shape(a.shape, b.shape)
+    out_dt = _promote_dtype(a.dtype, b.dtype)
+    an, bn = a.name, b.name
+    ash, bsh = a.shape, b.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[an].astype(np.float64) - ctx[bn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        g = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = _unbroadcast(g, ash).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = _unbroadcast(-g, bsh).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "sub",
+        inputs=(a, b),
+        out_specs=(("sub", out_shape, out_dt),),
+        saved=(),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def mul(a: Var, b: Var) -> Var:
+    """Elementwise multiplication with broadcasting."""
+    builder = _active_trace()
+    out_shape = _broadcast_shape(a.shape, b.shape)
+    out_dt = _promote_dtype(a.dtype, b.dtype)
+    an, bn = a.name, b.name
+    ash, bsh = a.shape, b.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[an].astype(np.float64) * ctx[bn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        g = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = _unbroadcast(g * ctx[bn].astype(np.float64), ash).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = _unbroadcast(g * ctx[an].astype(np.float64), bsh).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "mul",
+        inputs=(a, b),
+        out_specs=(("mul", out_shape, out_dt),),
+        saved=(an, bn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def div(a: Var, b: Var) -> Var:
+    """Elementwise division with broadcasting."""
+    builder = _active_trace()
+    out_shape = _broadcast_shape(a.shape, b.shape)
+    out_dt = _promote_dtype(a.dtype, b.dtype)
+    an, bn = a.name, b.name
+    ash, bsh = a.shape, b.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[an].astype(np.float64) / ctx[bn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        g = ctx[douts[0]].astype(np.float64)
+        bv = ctx[bn].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = _unbroadcast(g / bv, ash).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            av = ctx[an].astype(np.float64)
+            ctx[dins[1]][...] = _unbroadcast(-g * av / (bv * bv), bsh).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "div",
+        inputs=(a, b),
+        out_specs=(("div", out_shape, out_dt),),
+        saved=(an, bn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def reshape(x: Var, shape: tuple[int, ...]) -> Var:
+    """Reshape tensor preserving total element count (supports a single ``-1`` dimension)."""
+    if not shape:
+        raise ValueError("reshape: target shape must be non-empty")
+    total = int(math.prod(x.shape))
+    neg_idx = -1
+    known = 1
+    dims_list: list[int] = []
+    for i, d in enumerate(shape):
+        di = int(d)
+        if di == -1:
+            if neg_idx >= 0:
+                raise ValueError(f"reshape: multiple -1 dimensions in {shape}")
+            neg_idx = i
+            dims_list.append(-1)
+        elif di <= 0:
+            raise ValueError(f"reshape: invalid dimension {di} in {shape}")
+        else:
+            known *= di
+            dims_list.append(di)
+    if neg_idx >= 0:
+        if total % known != 0:
+            raise ValueError(f"reshape: cannot reshape {x.shape} ({total} elems) to {shape}")
+        dims_list[neg_idx] = total // known
+    out_shape = tuple(dims_list)
+    if int(math.prod(out_shape)) != total:
+        raise ValueError(f"reshape: element count mismatch {x.shape} ({total}) vs {out_shape}")
+
+    builder = _active_trace()
+    xn = x.name
+    xsh = x.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = ctx[xn].reshape(out_shape).astype(ctx[on].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]][...] = ctx[douts[0]].reshape(xsh).astype(ctx[dins[0]].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "reshape",
+        inputs=(x,),
+        out_specs=(("reshape", out_shape, x.dtype),),
+        saved=(),
+        attrs={"shape": out_shape},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def transpose(x: Var, dim0: int, dim1: int) -> Var:
+    """Swap two axes ``dim0`` and ``dim1`` (materialized contiguous copy on GPU)."""
+    ndim = len(x.shape)
+    d0 = int(dim0) if int(dim0) >= 0 else ndim + int(dim0)
+    d1 = int(dim1) if int(dim1) >= 0 else ndim + int(dim1)
+    if not (0 <= d0 < ndim and 0 <= d1 < ndim):
+        raise ValueError(f"transpose: dims ({dim0}, {dim1}) out of range for shape {x.shape}")
+    if d0 > d1:
+        d0, d1 = d1, d0
+    dims_list = list(x.shape)
+    dims_list[d0], dims_list[d1] = dims_list[d1], dims_list[d0]
+    out_shape = tuple(dims_list)
+
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = np.swapaxes(ctx[xn], d0, d1).astype(ctx[on].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]][...] = np.swapaxes(ctx[douts[0]], d0, d1).astype(ctx[dins[0]].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "transpose",
+        inputs=(x,),
+        out_specs=(("transpose", out_shape, x.dtype),),
+        saved=(),
+        attrs={"dim0": d0, "dim1": d1},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def neg(x: Var) -> Var:
+    return scale(x, -1.0)
+
+
+def scale(x: Var, factor: float) -> Var:
+    """Multiply tensor by a Python scalar constant."""
+    builder = _active_trace()
+    xn = x.name
+    c = float(factor)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[xn].astype(np.float64) * c).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]][...] = (ctx[douts[0]].astype(np.float64) * c).astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "scale",
+        inputs=(x,),
+        out_specs=(("scale", x.shape, x.dtype),),
+        saved=(),
+        attrs={"factor": c},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def _unary(kind: str, x: Var, fwd_fn, bwd_fn) -> Var:
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = fwd_fn(ctx[xn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            xv = ctx[xn].astype(np.float64)
+            gv = ctx[douts[0]].astype(np.float64)
+            ctx[dins[0]][...] = bwd_fn(xv, gv).astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        kind,
+        inputs=(x,),
+        out_specs=((kind, x.shape, x.dtype),),
+        saved=(xn,),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def _sig_np(x: np.ndarray) -> np.ndarray:
+    return np.where(x >= 0, 1.0 / (1.0 + np.exp(-x)), np.exp(x) / (1.0 + np.exp(x)))
+
+
+def relu(x: Var) -> Var:
+    return _unary("relu", x, lambda v: np.maximum(v, 0.0), lambda v, g: np.where(v > 0.0, g, 0.0))
+
+
+def relu2(x: Var) -> Var:
+    return _unary("relu2", x, lambda v: np.maximum(v, 0.0) ** 2, lambda v, g: np.where(v > 0.0, 2.0 * v * g, 0.0))
+
+
+def sigmoid(x: Var) -> Var:
+    def _bwd(v, g):
+        s = _sig_np(v)
+        return g * s * (1.0 - s)
+
+    return _unary("sigmoid", x, _sig_np, _bwd)
+
+
+def silu(x: Var) -> Var:
+    def _bwd(v, g):
+        s = _sig_np(v)
+        return g * s * (1.0 + v * (1.0 - s))
+
+    return _unary("silu", x, lambda v: v * _sig_np(v), _bwd)
+
+
+def tanh(x: Var) -> Var:
+    return _unary("tanh", x, np.tanh, lambda v, g: g * (1.0 - np.tanh(v) ** 2))
+
+
+def exp(x: Var) -> Var:
+    return _unary("exp", x, np.exp, lambda v, g: g * np.exp(v))
+
+
+def log(x: Var) -> Var:
+    return _unary("log", x, np.log, lambda v, g: g / v)
+
+
+def gelu(x: Var) -> Var:
+    """Exact tanh-approx GeLU matching ``sleek.dsl.stdlib.gelu``."""
+    c = math.sqrt(2.0 / math.pi)
+    k = 0.044715
+
+    def _fwd(v):
+        inner = c * (v + k * (v ** 3))
+        return 0.5 * v * (1.0 + np.tanh(inner))
+
+    def _bwd(v, g):
+        inner = c * (v + k * (v ** 3))
+        t = np.tanh(inner)
+        sech2 = 1.0 - t * t
+        d_inner = c * (1.0 + 3.0 * k * (v ** 2))
+        return g * (0.5 * (1.0 + t) + 0.5 * v * sech2 * d_inner)
+
+    return _unary("gelu", x, _fwd, _bwd)
+
+
+def swiglu(gate: Var, up: Var) -> Var:
+    """Fused SwiGLU ``silu(gate) * up`` with exact analytical ``(dgate, dup)`` backward."""
+    if gate.shape != up.shape:
+        raise ValueError(f"swiglu: gate shape {gate.shape} != up shape {up.shape}")
+    builder = _active_trace()
+    gn, un = gate.name, up.name
+    out_dt = _promote_dtype(gate.dtype, up.dtype)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        gv = ctx[gn].astype(np.float64)
+        uv = ctx[un].astype(np.float64)
+        ctx[on][...] = (gv * _sig_np(gv) * uv).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        gv = ctx[gn].astype(np.float64)
+        uv = ctx[un].astype(np.float64)
+        s = _sig_np(gv)
+        if dins[0] is not None:
+            dsilu = s * (1.0 + gv * (1.0 - s))
+            ctx[dins[0]][...] = (dy * uv * dsilu).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = (dy * gv * s).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "swiglu",
+        inputs=(gate, up),
+        out_specs=(("swiglu", gate.shape, out_dt),),
+        saved=(gn, un),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def matmul(a: Var, b: Var) -> Var:
+    """2-D matrix product ``a @ b`` (`[M, K] @ [K, N] -> [M, N]`)."""
+    if a.ndim != 2 or b.ndim != 2:
+        raise ValueError(f"matmul requires 2-D inputs, got {a.shape} and {b.shape}")
+    if a.shape[1] != b.shape[0]:
+        raise ValueError(f"matmul inner dim mismatch: {a.shape} @ {b.shape}")
+    builder = _active_trace()
+    m, n = a.shape[0], b.shape[1]
+    out_dt = _promote_dtype(a.dtype, b.dtype)
+    an, bn = a.name, b.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = (ctx[an].astype(np.float64) @ ctx[bn].astype(np.float64)).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = (dy @ ctx[bn].astype(np.float64).T).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = (ctx[an].astype(np.float64).T @ dy).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "matmul",
+        inputs=(a, b),
+        out_specs=(("mm", (m, n), out_dt),),
+        saved=(an, bn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def linear(x: Var, weight: Var, bias: Var | None = None) -> Var:
+    """Linear projection ``x @ weight.T (+ bias)`` where ``x: [M, K]``, ``weight: [N, K]``."""
+    if x.ndim != 2 or weight.ndim != 2:
+        raise ValueError(f"linear requires 2-D x and weight, got {x.shape} and {weight.shape}")
+    if x.shape[1] != weight.shape[1]:
+        raise ValueError(f"linear K mismatch: x={x.shape}, weight={weight.shape}")
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise ValueError(f"linear bias shape {bias.shape} != ({weight.shape[0]},)")
+    builder = _active_trace()
+    m, n = x.shape[0], weight.shape[0]
+    out_dt = _promote_dtype(x.dtype, weight.dtype)
+    xn, wn = x.name, weight.name
+    bn = bias.name if bias is not None else None
+    inputs = (x, weight) if bias is None else (x, weight, bias)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        y = ctx[xn].astype(np.float64) @ ctx[wn].astype(np.float64).T
+        if bn is not None:
+            y = y + ctx[bn].astype(np.float64)[None, :]
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        if dins[0] is not None:
+            ctx[dins[0]][...] = (dy @ ctx[wn].astype(np.float64)).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = (dy.T @ ctx[xn].astype(np.float64)).astype(ctx[dins[1]].dtype)
+        if bn is not None and len(dins) > 2 and dins[2] is not None:
+            ctx[dins[2]][...] = dy.sum(axis=0).astype(ctx[dins[2]].dtype)
+
+    (out,) = builder.emit(
+        "linear",
+        inputs=inputs,
+        out_specs=(("lin", (m, n), out_dt),),
+        saved=(xn, wn),
+        attrs={"has_bias": bias is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
+    """Row-wise RMSNorm ``x * rsqrt(mean(x^2, -1) + eps) * weight`` with exact ``(dx, dweight)`` backward."""
+    if x.ndim != 2 or weight.ndim != 1 or x.shape[1] != weight.shape[0]:
+        raise ValueError(f"rms_norm expects x:[M, D] and weight:[D], got {x.shape} and {weight.shape}")
+    builder = _active_trace()
+    xn, wn = x.name, weight.name
+    eps_f = float(eps)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        rstd = 1.0 / np.sqrt(np.mean(xv * xv, axis=-1, keepdims=True) + eps_f)
+        ctx[on][...] = (xv * rstd * wv[None, :]).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        d = float(xv.shape[-1])
+        rstd = 1.0 / np.sqrt(np.mean(xv * xv, axis=-1, keepdims=True) + eps_f)
+        x_hat = xv * rstd
+        if dins[1] is not None:
+            ctx[dins[1]][...] = np.sum(dy * x_hat, axis=0).astype(ctx[dins[1]].dtype)
+        if dins[0] is not None:
+            dy_w = dy * wv[None, :]
+            dot = np.sum(dy_w * x_hat, axis=-1, keepdims=True) / d
+            ctx[dins[0]][...] = (rstd * (dy_w - x_hat * dot)).astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "rms_norm",
+        inputs=(x, weight),
+        out_specs=(("rmsnorm", x.shape, x.dtype),),
+        saved=(xn, wn),
+        attrs={"eps": eps_f},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def layer_norm(x: Var, weight: Var, bias: Var | None = None, *, eps: float = 1e-5) -> Var:
+    """Row-wise LayerNorm ``(x - mean(x)) * rsqrt(var(x) + eps) * weight [+ bias]`` with exact backward."""
+    if x.ndim != 2 or weight.ndim != 1 or x.shape[1] != weight.shape[0]:
+        raise ValueError(f"layer_norm expects x:[M, D] and weight:[D], got {x.shape} and {weight.shape}")
+    if bias is not None and (bias.ndim != 1 or bias.shape[0] != x.shape[1]):
+        raise ValueError(f"layer_norm: bias shape {bias.shape} incompatible with D={x.shape[1]}")
+    builder = _active_trace()
+    xn, wn = x.name, weight.name
+    bn = bias.name if bias is not None else None
+    eps_f = float(eps)
+    inputs = (x, weight) if bias is None else (x, weight, bias)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        mu = np.mean(xv, axis=-1, keepdims=True)
+        xc = xv - mu
+        rstd = 1.0 / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + eps_f)
+        y = xc * rstd * wv[None, :]
+        if bn is not None:
+            y = y + ctx[bn].astype(np.float64)[None, :]
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64)
+        xv = ctx[xn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        mu = np.mean(xv, axis=-1, keepdims=True)
+        xc = xv - mu
+        rstd = 1.0 / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + eps_f)
+        xhat = xc * rstd
+        if dins[0] is not None:
+            g = dy * wv[None, :]
+            c1 = np.mean(g, axis=-1, keepdims=True)
+            c2 = np.mean(g * xhat, axis=-1, keepdims=True)
+            dx = rstd * (g - c1 - xhat * c2)
+            ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = np.sum(dy * xhat, axis=0).astype(ctx[dins[1]].dtype)
+        if bn is not None and len(dins) > 2 and dins[2] is not None:
+            ctx[dins[2]][...] = np.sum(dy, axis=0).astype(ctx[dins[2]].dtype)
+
+    (out,) = builder.emit(
+        "layer_norm",
+        inputs=inputs,
+        out_specs=(("layernorm", x.shape, x.dtype),),
+        saved=(xn, wn),
+        attrs={"eps": eps_f, "has_bias": bias is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def prepare_embedding_segments(indices: np.ndarray, vocab_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build deterministic CSR ``(offsets: int32[V+1], pos: int32[M])`` for ``embedding`` GPU backward."""
+    idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+    v = int(vocab_size)
+    if idx.size > 0 and (int(idx.min()) < 0 or int(idx.max()) >= v):
+        raise ValueError(f"embedding indices out of range [0, {v})")
+    counts = np.bincount(idx, minlength=v).astype(np.int32)
+    offsets = np.zeros(v + 1, dtype=np.int32)
+    np.cumsum(counts, out=offsets[1:])
+    # Stable argsort preserves ascending token position order within each vocab segment
+    pos = np.argsort(idx, kind="stable").astype(np.int32)
+    return offsets, pos
+
+
+def embedding(
+    table: Var,
+    indices: Var,
+    *,
+    offsets: Var | None = None,
+    pos: Var | None = None,
+) -> Var:
+    """Lookup ``table[indices]`` (``table: [V, D]``, ``indices: [M]``) with deterministic backward.
+
+    On GPU, pass CSR ``offsets: int32[V+1]`` and ``pos: int32[M]`` from ``prepare_embedding_segments``
+    for 100% deterministic, CUDA-Graph-capturable ``ex.segsum`` backward (zero ``atomicAdd`` races).
+    """
+    if table.ndim != 2 or indices.ndim != 1:
+        raise ValueError(f"embedding expects table:[V, D] and indices:[M], got {table.shape} and {indices.shape}")
+    if (offsets is None) != (pos is None):
+        raise ValueError("embedding: pass both offsets and pos, or neither")
+    v_dim, d_dim = int(table.shape[0]), int(table.shape[1])
+    m_dim = int(indices.shape[0])
+    if offsets is not None and pos is not None:
+        if offsets.shape != (v_dim + 1,) or pos.shape != (m_dim,):
+            raise ValueError(
+                f"embedding: expected offsets ({v_dim + 1},) and pos ({m_dim},), got {offsets.shape} and {pos.shape}"
+            )
+    builder = _active_trace()
+    tn, idn = table.name, indices.name
+    inputs: tuple[Var, ...] = (table, indices) if offsets is None else (table, indices, offsets, pos)
+    saved: tuple[str, ...] = (idn,) if offsets is None else (idn, offsets.name, pos.name)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        idx = ctx[idn].astype(np.int64)
+        ctx[on][...] = ctx[tn][idx].astype(ctx[on].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            dy = ctx[douts[0]].astype(np.float64)
+            idx = ctx[idn].astype(np.int64)
+            acc = np.zeros((v_dim, d_dim), dtype=np.float64)
+            np.add.at(acc, idx, dy)
+            ctx[dins[0]][...] = acc.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "embedding",
+        inputs=inputs,
+        out_specs=(("embed", (m_dim, d_dim), table.dtype),),
+        saved=saved,
+        attrs={"has_segments": offsets is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def cosine_lr(
+    step: int,
+    *,
+    max_lr: float,
+    min_lr: float = 0.0,
+    warmup_steps: int = 0,
+    total_steps: int,
+) -> float:
+    """Linear warmup + cosine decay learning-rate schedule (pairs cleanly with ``AdamW.set_lr``)."""
+    if total_steps <= 0:
+        raise ValueError(f"total_steps must be > 0, got {total_steps}")
+    s = max(0, int(step))
+    w = max(0, int(warmup_steps))
+    if w > 0 and s < w:
+        return float(max_lr) * float(s + 1) / float(w)
+    if s >= total_steps:
+        return float(min_lr)
+    denom = max(1, total_steps - w)
+    prog = float(s - w) / float(denom)
+    return float(min_lr) + 0.5 * (float(max_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * prog))
+
+
+def attention(
+    q: Var,
+    k: Var,
+    v: Var,
+    *,
+    causal: bool = True,
+    softcap: float = 0.0,
+    scale: float | None = None,
+) -> Var:
+    """4-D ``(B, H, T, D)`` scaled dot-product attention (GQA-capable) with exact analytical backward."""
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"attention expects 4-D (B, H, T, D) inputs, got {q.shape}, {k.shape}, {v.shape}")
+    b, h_q, t, d = q.shape
+    bk, h_kv, tkv, dk = k.shape
+    if (bk, tkv, dk) != (b, t, d) or v.shape != k.shape or (h_q % h_kv != 0):
+        raise ValueError(f"attention shape mismatch: q={q.shape}, k={k.shape}, v={v.shape}")
+    builder = _active_trace()
+    qn, kn, vn = q.name, k.name, v.name
+    eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(d)))
+    cap = float(softcap)
+    rep = h_q // h_kv
+    out_ref: list[str] = []
+
+    def _compute_p(qf: np.ndarray, kf: np.ndarray):
+        kf_exp = np.repeat(kf, rep, axis=1) if rep > 1 else kf
+        raw = np.einsum("bhtd,bhsd->bhts", qf, kf_exp) * eff_scale
+        if cap > 0.0:
+            scores = cap * np.tanh(raw / cap)
+        else:
+            scores = raw
+        if causal:
+            mask = np.triu(np.ones((t, tkv), dtype=bool), k=1)
+            scores = np.where(mask[None, None, :, :], -np.inf, scores)
+        m = np.max(scores, axis=-1, keepdims=True)
+        e = np.exp(scores - m)
+        p = e / np.sum(e, axis=-1, keepdims=True)
+        return raw, p
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        qf = ctx[qn].astype(np.float64)
+        kf = ctx[kn].astype(np.float64)
+        vf = ctx[vn].astype(np.float64)
+        _, p = _compute_p(qf, kf)
+        vf_exp = np.repeat(vf, rep, axis=1) if rep > 1 else vf
+        out_f = np.einsum("bhts,bhsd->bhtd", p, vf_exp)
+        ctx[on][...] = out_f.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        do = ctx[douts[0]].astype(np.float64)
+        qf = ctx[qn].astype(np.float64)
+        kf = ctx[kn].astype(np.float64)
+        vf = ctx[vn].astype(np.float64)
+        raw, p = _compute_p(qf, kf)
+        kf_exp = np.repeat(kf, rep, axis=1) if rep > 1 else kf
+        vf_exp = np.repeat(vf, rep, axis=1) if rep > 1 else vf
+
+        dp = np.einsum("bhtd,bhsd->bhts", do, vf_exp)
+        d_dot = np.sum(p * dp, axis=-1, keepdims=True)
+        ds = p * (dp - d_dot)
+        if cap > 0.0:
+            th = np.tanh(raw / cap)
+            ds = ds * (1.0 - th * th)
+        ds_scaled = ds * eff_scale
+
+        if dins[0] is not None:
+            dq = np.einsum("bhts,bhsd->bhtd", ds_scaled, kf_exp)
+            ctx[dins[0]][...] = dq.astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            dk_exp = np.einsum("bhts,bhtd->bhsd", ds_scaled, qf)
+            dk = dk_exp.reshape(b, h_kv, rep, tkv, d).sum(axis=2) if rep > 1 else dk_exp
+            ctx[dins[1]][...] = dk.astype(ctx[dins[1]].dtype)
+        if dins[2] is not None:
+            dv_exp = np.einsum("bhts,bhtd->bhsd", p, do)
+            dv = dv_exp.reshape(b, h_kv, rep, tkv, d).sum(axis=2) if rep > 1 else dv_exp
+            ctx[dins[2]][...] = dv.astype(ctx[dins[2]].dtype)
+
+    (out,) = builder.emit(
+        "attention",
+        inputs=(q, k, v),
+        out_specs=(("attn_o", q.shape, q.dtype),),
+        saved=(qn, kn, vn),
+        attrs={"causal": bool(causal), "softcap": cap, "scale": eff_scale},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def sum_all(x: Var) -> Var:
+    """Reduce all elements to a scalar `(1,)` FP32 tensor."""
+    builder = _active_trace()
+    xn = x.name
+    xsh = x.shape
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][0] = np.sum(ctx[xn].astype(np.float64), dtype=np.float64)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            val = float(ctx[douts[0]].reshape(-1)[0])
+            ctx[dins[0]][...] = np.full(xsh, val, dtype=ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "sum_all",
+        inputs=(x,),
+        out_specs=(("sum", (1,), "float32"),),
+        saved=(),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def mean_all(x: Var) -> Var:
+    """Mean of all elements to a scalar `(1,)` FP32 tensor."""
+    n = 1
+    for d in x.shape:
+        n *= d
+    return scale(sum_all(x), 1.0 / float(n))
+
+
+def mse_loss(pred: Var, target: Var) -> Var:
+    """Mean squared error ``mean((pred - target)^2)``."""
+    if pred.shape != target.shape:
+        raise ValueError(f"mse_loss: pred shape {pred.shape} != target shape {target.shape}")
+    builder = _active_trace()
+    pn, tn = pred.name, target.name
+    n = float(math.prod(pred.shape))
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        diff = ctx[pn].astype(np.float64) - ctx[tn].astype(np.float64)
+        ctx[on][0] = np.mean(diff * diff, dtype=np.float64)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        g = float(ctx[douts[0]].reshape(-1)[0])
+        diff = ctx[pn].astype(np.float64) - ctx[tn].astype(np.float64)
+        coeff = (2.0 * g) / n
+        if dins[0] is not None:
+            ctx[dins[0]][...] = (coeff * diff).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            ctx[dins[1]][...] = (-coeff * diff).astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "mse_loss",
+        inputs=(pred, target),
+        out_specs=(("mse", (1,), "float32"),),
+        saved=(pn, tn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def softmax(x: Var, *, axis: int = -1) -> Var:
+    """Numerically stable softmax along ``axis`` (default last axis ``-1``) with exact analytical backward."""
+    ndim = len(x.shape)
+    ax = int(axis) if int(axis) >= 0 else ndim + int(axis)
+    if not (0 <= ax < ndim):
+        raise ValueError(f"softmax: axis {axis} out of range for shape {x.shape}")
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xf = ctx[xn].astype(np.float64)
+        mx = np.max(xf, axis=ax, keepdims=True)
+        e = np.exp(xf - mx)
+        y = e / np.sum(e, axis=ax, keepdims=True)
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            xf = ctx[xn].astype(np.float64)
+            mx = np.max(xf, axis=ax, keepdims=True)
+            e = np.exp(xf - mx)
+            yf = e / np.sum(e, axis=ax, keepdims=True)
+            dyf = ctx[douts[0]].astype(np.float64)
+            dot = np.sum(dyf * yf, axis=ax, keepdims=True)
+            dx = yf * (dyf - dot)
+            ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "softmax",
+        inputs=(x,),
+        out_specs=(("softmax", x.shape, x.dtype),),
+        saved=(xn,),
+        attrs={"axis": ax},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def cross_entropy(logits: Var, targets: Var) -> Var:
+    """Numerically stable mean cross-entropy loss: ``logits: [M, V]``, ``targets: [M]`` (int32/int64)."""
+    if logits.ndim != 2 or targets.ndim != 1 or logits.shape[0] != targets.shape[0]:
+        raise ValueError(f"cross_entropy expects logits:[M, V] and targets:[M], got {logits.shape} and {targets.shape}")
+    builder = _active_trace()
+    ln, tn = logits.name, targets.name
+    m = logits.shape[0]
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        lg = ctx[ln].astype(np.float64)
+        tg = ctx[tn].astype(np.int64)
+        mx = np.max(lg, axis=-1, keepdims=True)
+        lse = mx + np.log(np.sum(np.exp(lg - mx), axis=-1, keepdims=True))
+        nll = lse[:, 0] - lg[np.arange(m), tg]
+        ctx[on][0] = np.mean(nll, dtype=np.float64)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        g = float(ctx[douts[0]].reshape(-1)[0]) / float(m)
+        lg = ctx[ln].astype(np.float64)
+        tg = ctx[tn].astype(np.int64)
+        mx = np.max(lg, axis=-1, keepdims=True)
+        ex = np.exp(lg - mx)
+        probs = ex / np.sum(ex, axis=-1, keepdims=True)
+        probs[np.arange(m), tg] -= 1.0
+        ctx[dins[0]][...] = (probs * g).astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "cross_entropy",
+        inputs=(logits, targets),
+        out_specs=(("xent", (1,), "float32"),),
+        saved=(ln, tn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def rope_cos_sin(seq_len: int, head_dim: int, *, theta: float = 10000.0) -> tuple[np.ndarray, np.ndarray]:
+    """Generate standard FP32 RoPE ``(cos, sin)`` tables of shape ``(seq_len, head_dim // 2)``."""
+    t = int(seq_len)
+    d = int(head_dim)
+    if t <= 0 or d <= 0 or (d % 2) != 0:
+        raise ValueError(f"rope_cos_sin requires seq_len > 0 and even head_dim > 0, got {(t, d)}")
+    half = d // 2
+    inv_freq = 1.0 / (float(theta) ** (np.arange(0, half, dtype=np.float64) * 2.0 / float(d)))
+    pos = np.arange(t, dtype=np.float64)
+    angles = np.outer(pos, inv_freq)
+    return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
+
+
+def rope(x: Var, cos: Var, sin: Var) -> Var:
+    """Rotary positional embedding on interleaved pairs ``(2p, 2p + 1)``.
+
+    Accepts ``x`` of shape ``[M, C]``, ``[B, T, C]``, or ``[B, H_heads, T, D]`` with FP32
+    ``cos, sin`` tables of shape ``[T, H]`` (``D = 2 * H``, ``C % D == 0``, ``prod(x.shape[:-1]) % T == 0``).
+    Forward: ``ye = c * xe - s * xo``, ``yo = s * xe + c * xo``.
+    """
+    if x.ndim < 2 or cos.ndim != 2 or sin.ndim != 2 or cos.shape != sin.shape:
+        raise ValueError(f"rope expects x.ndim>=2 and matching 2D cos/sin [T, H], got {x.shape}, {cos.shape}, {sin.shape}")
+    t_len, h_len = int(cos.shape[0]), int(cos.shape[1])
+    d_head = 2 * h_len
+    m_rows = int(math.prod(x.shape[:-1]))
+    c_cols = int(x.shape[-1])
+    if (m_rows % t_len) != 0 or (c_cols % d_head) != 0:
+        raise ValueError(
+            f"rope shape mismatch: prod(x.shape[:-1])={m_rows} must be a multiple of T={t_len} "
+            f"and x.shape[-1]={c_cols} must be a multiple of 2*H={d_head}"
+        )
+    builder = _active_trace()
+    xn, cn, sn = x.name, cos.name, sin.name
+    x_shape = x.shape
+    n_heads_in_c = c_cols // d_head
+    n_rep = m_rows // t_len
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
+        cv = ctx[cn].astype(np.float64).reshape(1, t_len, 1, h_len)
+        sv = ctx[sn].astype(np.float64).reshape(1, t_len, 1, h_len)
+        xe, xo = xv[..., 0], xv[..., 1]
+        y = np.empty_like(xv)
+        y[..., 0] = cv * xe - sv * xo
+        y[..., 1] = sv * xe + cv * xo
+        ctx[on][...] = y.reshape(x_shape).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy = ctx[douts[0]].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
+        dye, dyo = dy[..., 0], dy[..., 1]
+        if dins[0] is not None:
+            cv = ctx[cn].astype(np.float64).reshape(1, t_len, 1, h_len)
+            sv = ctx[sn].astype(np.float64).reshape(1, t_len, 1, h_len)
+            dx = np.empty_like(dy)
+            dx[..., 0] = cv * dye + sv * dyo
+            dx[..., 1] = -sv * dye + cv * dyo
+            ctx[dins[0]][...] = dx.reshape(x_shape).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None or dins[2] is not None:
+            xv = ctx[xn].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
+            xe, xo = xv[..., 0], xv[..., 1]
+            if dins[1] is not None:
+                dc = np.sum(dye * xe + dyo * xo, axis=(0, 2))
+                ctx[dins[1]][...] = dc.astype(ctx[dins[1]].dtype)
+            if dins[2] is not None:
+                ds = np.sum(-dye * xo + dyo * xe, axis=(0, 2))
+                ctx[dins[2]][...] = ds.astype(ctx[dins[2]].dtype)
+
+    (out,) = builder.emit(
+        "rope",
+        inputs=(x, cos, sin),
+        out_specs=(("rope", x.shape, x.dtype),),
+        saved=(xn, cn, sn),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out

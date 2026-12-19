@@ -1,0 +1,157 @@
+{
+ "bag": "e9cd5ae5418dad7d",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-06 20:20: norm e33546477d085429 bag 85d65f9832a75013, plan 1c471fa6654b9524: interpreter, exact mode not applicable (a sum over the rows (the plan's order of the lane, warp and CTA partials is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "2026-12-07 15:46: norm da96ea38c1e5df25 bag 056d8ff976e37283, plan 1c471fa6654b9524: interpreter, exact mode not applicable (a sum over the rows (the plan's order of the lane, warp and CTA partials is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "2026-12-11 14:01: norm 9a48bcba0755c248 bag fc5aaa63b25a1de0, plan 1c471fa6654b9524: interpreter, exact mode not applicable (a sum over the rows (the plan's order of the lane, warp and CTA partials is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "2026-12-11 16:26: norm f53c2d79ff592333 bag bca9ca3ba873d790, plan 0c53d749f8aeed60: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "rebound: plan 0c53d749f8aeed60 -> 0c53d749f8aeed60, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 16:57: norm b02fd8e73c7c4879 bag 14ae77ea0af53188, plan 0c53d749f8aeed60: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "2026-12-12 01:51: norm ce5c174c447e470b bag 66ef52962f759684, plan 0c53d749f8aeed60: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "row",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "2d8baf4cce84a212",
+ "numeric_hash": "46ba33dfd46d2a8b",
+ "plan": "0c53d749f8aeed60",
+ "probes": [
+  {
+   "input_digest": "171398da64ab1cad408fde9e",
+   "output_digest": "afb2a0511ce77ca666faac27",
+   "seed": 1485023007,
+   "shapes": {
+    "C": 128,
+    "R": 64
+   }
+  }
+ ],
+ "program": "copy_merge",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "date": "2026-12-16 10:34",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 129,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dgain": 0,
+      "dsum": 0
+     },
+     "sparse_shares": {
+      "dgain": 0.0,
+      "dsum": 0.015625
+     },
+     "total": 129,
+     "total_by_output": {
+      "dgain": 1,
+      "dsum": 128
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dgain": 0,
+      "dsum": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dgain": 0,
+      "dsum": 0
+     },
+     "exact: differ": {
+      "dgain": 0,
+      "dsum": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     128
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 129,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dgain": 0,
+      "dsum": 0
+     },
+     "sparse_shares": {
+      "dgain": 0.0,
+      "dsum": 0.015625
+     },
+     "total": 129,
+     "total_by_output": {
+      "dgain": 1,
+      "dsum": 128
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dgain": 0,
+      "dsum": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dgain": 0,
+      "dsum": 0
+     },
+     "exact: differ": {
+      "dgain": 0,
+      "dsum": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     128
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261216-103432.log",
+  "matched_nonfinite_by_output": {
+   "dgain": 0,
+   "dsum": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x128, 4096x128)",
+  "pass": true,
+  "source": "462f1184a19c56b7",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "dgain": 0,
+   "dsum": 0
+  }
+ },
+ "why": "verified release cross-target bit-exact dual_quantize + rows sm_120a update"
+}

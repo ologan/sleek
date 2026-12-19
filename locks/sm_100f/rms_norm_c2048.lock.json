@@ -1,0 +1,33 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "M",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "C",
+    "C",
+    2048,
+    "row.cols: the row length is compiled in (2048): equal to it",
+    2048
+   ]
+  ],
+  "family": "row",
+  "grid": "ceil(R / 8)",
+  "row.cols": 2048,
+  "row.kept": true,
+  "rows_per_cta": 8,
+  "target": "sm_100f",
+  "threads": 256
+ },
+ "hash": "e476e9c7008383e0",
+ "kind": "schedule",
+ "numeric_hash": "a83f2c0f9f917095",
+ "schema": 15,
+ "target": "sm_100f"
+}

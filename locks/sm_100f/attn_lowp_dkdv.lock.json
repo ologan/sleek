@@ -1,0 +1,33 @@
+{
+ "fields": {
+  "attn.head_dim": 64,
+  "attn.op": "lowp_dkdv",
+  "attn.tile_qkv": [
+   128,
+   64,
+   64
+  ],
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "BT",
+    "BT",
+    1,
+    "B*T token rows"
+   ]
+  ],
+  "family": "attention",
+  "grid": "(ceil(t_len / 128), batch_size, h_q)",
+  "mma_op": "tcgen05.mma.cta_group::1.kind::f16",
+  "target": "sm_100f",
+  "tcgen05.kv_stages": 4,
+  "tcgen05.tmem_cols": 256,
+  "threads": 288
+ },
+ "hash": "1ba7f1ea79e658a0",
+ "kind": "schedule",
+ "numeric_hash": "0f422f5901aa1e88",
+ "schema": 15,
+ "target": "sm_100f"
+}

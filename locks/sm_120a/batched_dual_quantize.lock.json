@@ -1,0 +1,50 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "dual.tile_c": 128,
+  "dual.tile_r": 32,
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "flat arena viewed as 1 x N",
+    1
+   ],
+   [
+    "C",
+    "N",
+    16,
+    "flat BF16/E4M3 arena length (16-element aligned)"
+   ],
+   [
+    "D",
+    "D",
+    8,
+    "flattened region descriptors: 8 int32 words per region (off, r, c, sr0, sc0, col_kmajor, tile_start, col_tiles)"
+   ],
+   [
+    "T",
+    "T",
+    1,
+    "tile-to-region lookup table: one int32 region index per 32x128 tile"
+   ],
+   [
+    "S",
+    "S",
+    16,
+    "flat E8M0 scale arena length in bytes (16-byte aligned)"
+   ]
+  ],
+  "family": "batched_dual_quantize",
+  "grid": "T",
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "80cd0d4247027b45",
+ "kind": "schedule",
+ "numeric_hash": "7628a8264d6ada74",
+ "schema": 15,
+ "target": "sm_120a"
+}

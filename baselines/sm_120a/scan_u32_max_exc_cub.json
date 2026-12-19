@@ -1,0 +1,116 @@
+{
+ "bag": "8a02f80b2cad66de",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-07 02:24: norm 5509fe2e8409700b bag 0408d12e0723013e, plan af32eec9bcaed5f7: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 08:52: norm 5509fe2e8409700b bag 0408d12e0723013e, plan af32eec9bcaed5f7: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 08:53: norm 9b23173f7fdfd931 bag 9fdf4f4ffc81ce2e, plan 4f7858a297b88b06: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-07 08:55: norm cd90effcf8c2f856 bag eced8eb507b9756a, plan 1549ace2eeca8b0d: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-07 08:57: norm 9b23173f7fdfd931 bag 9fdf4f4ffc81ce2e, plan 4f7858a297b88b06: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-08 13:18: norm 6770492bcdc1a76c bag 8cb3fdd2568df760, plan 318a3c375ef403d5: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-08 18:35: norm 6770492bcdc1a76c bag 8cb3fdd2568df760, plan 318a3c375ef403d5: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "rebound: plan 318a3c375ef403d5 -> 7767c5149835fa34, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "scan",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "48908ae5bc3805d4",
+ "numeric_hash": "5e0bef6a33c12102",
+ "plan": "7767c5149835fa34",
+ "probes": [
+  {
+   "input_digest": "54769df02d8ce75126d5d6b0",
+   "output_digest": "54a4d4dd2fec59e2b98dfd5b",
+   "seed": 1481434515,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "scan_u32_max_exc_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "date": "2026-12-09 06:36",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     2048
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     69635
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-063603.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "pass": true,
+  "source": "363e188b42a80394",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "r13 track 4: lookback non-wrap store(tag) + batched_topk coalesced/match_bits/overlapped/barrier cleanup"
+}

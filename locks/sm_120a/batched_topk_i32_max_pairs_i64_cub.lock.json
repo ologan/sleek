@@ -1,0 +1,37 @@
+{
+ "fields": {
+  "batched_topk.max_reg_segment": 8192,
+  "batched_topk.threads": 256,
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "number of equal-sized segments (0..2^31-1)"
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "segment length L (register tiers <= 8192, streaming fallback above)"
+   ],
+   [
+    "K",
+    "K",
+    1,
+    "output top-k width (>= min(k, L))"
+   ]
+  ],
+  "family": "batched_topk",
+  "grid": "R",
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "c251e5d51d02e823",
+ "kind": "schedule",
+ "numeric_hash": "263a8f128431ea63",
+ "schema": 15,
+ "target": "sm_120a"
+}

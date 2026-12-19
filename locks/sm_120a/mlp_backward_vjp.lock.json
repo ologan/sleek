@@ -1,0 +1,162 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "6877416083a74541",
+ "numeric_hash": "1f1ed3cf8bf76aec",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaMXF8Op",
+  "shape": "pingpong",
+  "tile_order": [
+   "raster",
+   "M",
+   8
+  ],
+  "tile_schedule": "static",
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "warps.groups": 2,
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "sf_vec": 32,
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 128,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "gemm_first",
+  "recipe.release_fence": true,
+  "values.pre.load": "tma",
+  "values.pre.read": "ldmatrix",
+  "values.pre.tma": [
+   32,
+   2,
+   "next"
+  ],
+  "sink.main.blocks": "32 along M (columns)",
+  "sink.main.via": "smem",
+  "sink.main.v_pitch": 136,
+  "sink.main.v_rows": 32,
+  "sink.main.smem": 8704,
+  "sink.side.blocks": "32 along N (rows)",
+  "sink.side.via": "smem",
+  "sink.side.v_pitch": 136,
+  "sink.side.v_rows": 32,
+  "sink.side.smem": 8704,
+  "sink.act.blocks": "32 along N (rows)",
+  "sink.act.via": "smem",
+  "sink.act.v_pitch": 136,
+  "sink.act.v_rows": 32,
+  "sink.act.smem": 8704,
+  "stages.SmemAB": 2,
+  "tma_bytes.SmemAB": 33792,
+  "smem_map": [
+   [
+    "smem_w",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_dy",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_w_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_dy_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_in_pre",
+    16384,
+    1024,
+    68608
+   ],
+   [
+    "smem_v",
+    8704,
+    128,
+    84992
+   ]
+  ],
+  "smem_bytes": [
+   93600,
+   96
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];lit:float32:0x1.0000000000000p-1:[];in:bfloat16:(1, 'pre'):[];cast:float32:Float32:[2];abs:float32:None:[3];add:float32:None:[3, 4];mul:float32:None:[1, 5];mul:float32:None:[0, 6];mul:float32:None:[0, 3];mul:float32:None:[8, 1];add:float32:None:[7, 9];lit:float32:0x0.0p+0:[];lt:bool:None:[11, 3];lit:float32:0x0.0p+0:[];lt:bool:None:[3, 13];neg:float32:None:[9];lit:float32:0x0.0p+0:[];where:float32:None:[14, 15, 16];where:float32:None:[12, 9, 17];add:float32:None:[10, 18];round:bfloat16:BFloat16:[19]",
+  "epilogue.0.inputs": [
+   "pre:bfloat16"
+  ],
+  "epilogue.0.held": "bfloat16",
+  "epilogue.1.expr": "lit:float32:0x1.0000000000000p-1:[];in:bfloat16:(1, 'pre'):[];cast:float32:Float32:[1];abs:float32:None:[2];add:float32:None:[2, 3];mul:float32:None:[0, 4];mul:float32:None:[5, 2];round:bfloat16:BFloat16:[6]",
+  "epilogue.1.inputs": [
+   "pre:bfloat16"
+  ],
+  "epilogue.1.held": "bfloat16",
+  "taps": [],
+  "pdl": true,
+  "pdl.release": "load",
+  "extents": [
+   [
+    "M",
+    "F",
+    32,
+    "whole blocks of the quantised output main (its scales hold floor(extent / 32) blocks; a partial block's scale is written past them)"
+   ],
+   [
+    "N",
+    "T",
+    32,
+    "whole blocks of the quantised output side (its scales hold floor(extent / 32) blocks; a partial block's scale is written past them); whole blocks of the quantised output act (its scales hold floor(extent / 32) blocks; a partial block's scale is written past them)"
+   ],
+   [
+    "K",
+    "C",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ]
+ }
+}

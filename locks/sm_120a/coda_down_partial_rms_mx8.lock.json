@@ -1,0 +1,176 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];in:bfloat16:(1, 'r_in'):[];cast:float32:Float32:[1];add:float32:None:[0, 2]",
+  "epilogue.0.held": "bfloat16",
+  "epilogue.0.inputs": [
+   "r_in:bfloat16"
+  ],
+  "epilogue.1.expr": "in:float32:(0, 'acc'):[];in:bfloat16:(1, 'r_in'):[];cast:float32:Float32:[1];add:float32:None:[0, 2];col:float32:(2, 'gamma'):[];mul:float32:None:[3, 4];round:bfloat16:BFloat16:[5]",
+  "epilogue.1.held": "f32:bfloat16",
+  "epilogue.1.inputs": [
+   "r_in:bfloat16",
+   "gamma:float32"
+  ],
+  "epilogue.2.expr": "in:float32:(0, 'acc'):[];in:bfloat16:(1, 'r_in'):[];cast:float32:Float32:[1];add:float32:None:[0, 2];mul:float32:None:[3, 3]",
+  "epilogue.2.held": "f32",
+  "epilogue.2.inputs": [
+   "r_in:bfloat16"
+  ],
+  "extents": [
+   [
+    "M",
+    "M",
+    128,
+    "whole tiles: the maxima of quantiser q_h2 would take the padding (the value of a zero accumulator is not zero, or it reads an input)"
+   ],
+   [
+    "N",
+    "N",
+    128,
+    "whole blocks of the block reduction r_part (N / 128 values per row; a partial block is not built); whole tiles: the maxima of quantiser q_h2 would take the padding (the value of a zero accumulator is not zero, or it reads an input)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "mma_op": "MmaMXF8Op",
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "sf_vec": 32,
+  "shape": "pingpong",
+  "sink.h1.epi_stage": 1,
+  "sink.h1.epi_tile": [
+   64,
+   32
+  ],
+  "sink.h1.store_atom": [
+   "sm120",
+   2
+  ],
+  "sink.q_h2.blocks": "32 along N (rows)",
+  "sink.q_h2.smem": 16384,
+  "sink.q_h2.via": "shuffle",
+  "sink.q_h2.xch_floats": 1024,
+  "smem_bytes": [
+   98224,
+   80
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_blk_r_part",
+    512,
+    16,
+    68608
+   ],
+   [
+    "smem_in_r_in",
+    8192,
+    1024,
+    69632
+   ],
+   [
+    "smem_h1",
+    4096,
+    1024,
+    77824
+   ],
+   [
+    "smem_q",
+    16384,
+    1024,
+    81920
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 128,
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 33792,
+  "values.gamma.load": "direct",
+  "values.r_in.load": "tma",
+  "values.r_in.read": "ldmatrix",
+  "values.r_in.tma": [
+   32,
+   1,
+   "next"
+  ],
+  "warps.compute": 8,
+  "warps.groups": 2,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "792dd756271ad792",
+ "kind": "schedule",
+ "numeric_hash": "70f8a525903457b1",
+ "schema": 15,
+ "target": "sm_120a"
+}

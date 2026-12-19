@@ -1,0 +1,99 @@
+{
+ "bag": "dbf9ea4e96b75b52",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 16f139cbef2fda77 -> decee5862a05e7f4, PTX equal: verified Step 5a (check-check): data-flow causal GQA prefill attention (0 PTX diffs)",
+  "2026-12-12 13:26: norm a721ddfadf1b5b98 bag dbf9ea4e96b75b52, plan decee5862a05e7f4: causal GQA attention oracle (prefill_tc_gqa_b128_d64): float64 softmax parity",
+  "2026-12-13 21:41: norm a721ddfadf1b5b98 bag dbf9ea4e96b75b52, plan 3976635f73564962: causal GQA attention oracle (prefill_tc): float64 softmax parity"
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0
+ },
+ "norm": "a721ddfadf1b5b98",
+ "numeric_hash": "659c53c5c33e36a9",
+ "plan": "3976635f73564962",
+ "probes": [
+  {
+   "input_digest": "1d0920ce2c53b7bde3a78590",
+   "output_digest": "28191dadea7c007be6400305",
+   "seed": 510669733,
+   "shapes": {
+    "HKVD": 128,
+    "HQ": 4,
+    "HQD": 256,
+    "R": 64,
+    "TKV": 64
+   }
+  }
+ ],
+ "program": "attn_prefill_tc_gqa_b128_d64",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (prefill_tc): float64 softmax parity",
+  "date": "2026-12-13 21:42",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "lse": 0,
+      "o": 0
+     }
+    },
+    "mnk": [
+     16,
+     9,
+     64
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "lse": 0,
+      "o": 0
+     }
+    },
+    "mnk": [
+     129,
+     9,
+     64
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261213-214244.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (prefill_tc): float64 softmax parity",
+  "pass": true,
+  "source": "bc0382dd79ce98b0",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "step 5a-e check/check(d): real desk verify on b128_d64, tight allowance check, prefill_tc check text; PTX identical"
+}

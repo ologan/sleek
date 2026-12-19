@@ -1,0 +1,30 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "elems_per_thread": 32,
+  "extents": [
+   [
+    "R",
+    "M",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "C",
+    "K",
+    32,
+    "the MX8 block: each thread quantises one 32-element block of a row"
+   ]
+  ],
+  "family": "map",
+  "grid": "ceil(R * C / (32 * 128))",
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "c1e8d448ed6f83c6",
+ "kind": "schedule",
+ "numeric_hash": "8b6d0be8fb1e219e",
+ "schema": 15,
+ "target": "sm_120a"
+}

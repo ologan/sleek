@@ -1,0 +1,9 @@
+{
+ "fields": {
+  "program.core": "31def52669369474",
+  "scan.threads": 128
+ },
+ "hash": "dbea06eaea710985",
+ "kind": "numeric",
+ "schema": 15
+}

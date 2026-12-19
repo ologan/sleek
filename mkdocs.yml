@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+site_name: Sleek
+site_description: Verified GPU kernels for NVIDIA Blackwell
+docs_dir: docs
+strict: true
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+markdown_extensions:
+  - admonition
+  - tables
+  - pymdownx.superfences
+nav:
+  - Home: index.md
+  - Start:
+      - Install: start/install.md
+  - Guides:
+      - First verified kernel: guides/first-kernel.md
+      - Compiler architecture: guides/architecture.md
+      - Static autograd & training: guides/autograd.md
+      - Custom attention research: guides/custom-attention.md
+      - Local & Modal .so iteration: guides/remote-modal.md
+      - Verification records: guides/verification-records.md
+      - The runtime: runtime/index.md
+      - PTX checks: ptx/index.md
+      - Building wheels: guides/building-wheels.md
+  - Reference:
+      - CLI & environment: reference/cli.md
+      - Plan field classes: dsl/FIELD_CLASSES.md

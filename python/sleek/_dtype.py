@@ -1,0 +1,130 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Element types and devices.
+
+A `dtype` has torch's name and element size. On the host, types NumPy lacks (bfloat16, the FP8 and FP4 types)
+are stored as raw unsigned integers of the same width: `Tensor.numpy()` returns those bits, never converted
+values. `str(dtype)` is `sleek.<name>`; a dtype pickles as a reference to this module's global.
+"""
+import numpy as np
+
+__all__ = ["dtype", "device", "ALL_DTYPES", "from_numpy_dtype", "from_dl", "parse_device", "CUDA", "CPU", "META"]
+
+
+class dtype:
+    __slots__ = ("name", "itemsize", "is_floating_point", "is_signed", "np", "dl", "native")
+
+    def __init__(self, name, itemsize, kind, np_dtype, dl, native=True, signed=True):
+        self.name = name
+        self.itemsize = itemsize
+        self.is_floating_point = kind == "f"
+        self.is_signed = signed
+        self.np = np.dtype(np_dtype)   # the host storage type (raw bits when `native` is False)
+        self.dl = dl                   # DLPack (code, bits, lanes)
+        self.native = native           # NumPy holds the values themselves (not raw bits)
+
+    def __repr__(self):
+        return "sleek." + self.name
+
+    def __reduce__(self):
+        return self.name
+
+
+bool = dtype("bool", 1, "b", np.bool_, (6, 8, 1), signed=False)  # noqa: A001 (torch's spelling)
+uint8 = dtype("uint8", 1, "u", np.uint8, (1, 8, 1), signed=False)
+uint16 = dtype("uint16", 2, "u", np.uint16, (1, 16, 1), signed=False)
+uint32 = dtype("uint32", 4, "u", np.uint32, (1, 32, 1), signed=False)
+uint64 = dtype("uint64", 8, "u", np.uint64, (1, 64, 1), signed=False)
+int8 = dtype("int8", 1, "i", np.int8, (0, 8, 1))
+int16 = dtype("int16", 2, "i", np.int16, (0, 16, 1))
+int32 = dtype("int32", 4, "i", np.int32, (0, 32, 1))
+int64 = dtype("int64", 8, "i", np.int64, (0, 64, 1))
+float16 = dtype("float16", 2, "f", np.float16, (2, 16, 1))
+bfloat16 = dtype("bfloat16", 2, "f", np.uint16, (4, 16, 1), native=False)
+float32 = dtype("float32", 4, "f", np.float32, (2, 32, 1))
+float64 = dtype("float64", 8, "f", np.float64, (2, 64, 1))
+float8_e4m3fn = dtype("float8_e4m3fn", 1, "f", np.uint8, (10, 8, 1), native=False)
+float8_e5m2 = dtype("float8_e5m2", 1, "f", np.uint8, (12, 8, 1), native=False)
+float8_e8m0fnu = dtype("float8_e8m0fnu", 1, "f", np.uint8, (14, 8, 1), native=False)
+float8_e4m3fnuz = dtype("float8_e4m3fnuz", 1, "f", np.uint8, (11, 8, 1), native=False)
+float8_e5m2fnuz = dtype("float8_e5m2fnuz", 1, "f", np.uint8, (13, 8, 1), native=False)
+# Two FP4 values per byte, as torch's float4_e2m1fn_x2 (DLPack: 2 lanes of 4 bits).
+float4_e2m1fn_x2 = dtype("float4_e2m1fn_x2", 1, "f", np.uint8, (17, 4, 2), native=False)
+
+ALL_DTYPES = (bool, uint8, uint16, uint32, uint64, int8, int16, int32, int64, float16, bfloat16, float32, float64,
+              float8_e4m3fn, float8_e5m2, float8_e8m0fnu, float8_e4m3fnuz, float8_e5m2fnuz, float4_e2m1fn_x2)
+_BY_NP = {d.np: d for d in ALL_DTYPES if d.native}
+_BY_DL = {d.dl: d for d in ALL_DTYPES}
+
+
+def from_numpy_dtype(npd):
+    d = _BY_NP.get(np.dtype(npd))
+    if d is None:
+        raise TypeError(f"no sleek dtype for NumPy dtype {np.dtype(npd)}")
+    return d
+
+
+def from_dl(dl):
+    d = _BY_DL.get(tuple(dl))
+    if d is None:
+        raise TypeError(f"no sleek dtype for DLPack type (code, bits, lanes) = {tuple(dl)}")
+    return d
+
+
+class device:
+    """`device("cuda")`, `device("cuda:0")`, `device("cpu")`. One CUDA device: index 0."""
+    __slots__ = ("type", "index")
+
+    def __new__(cls, spec="cuda", index=None):
+        if isinstance(spec, device):
+            return spec
+        if isinstance(spec, int) and not isinstance(spec, type(True)):
+            spec, index = "cuda", spec
+        t, _, i = str(spec).partition(":")
+        if i:
+            index = int(i)
+        if t == "cuda":
+            if index not in (None, 0):
+                raise ValueError(f"sleek drives one CUDA device (0), not {index}")
+            return CUDA
+        if t == "cpu":
+            return CPU
+        if t == "meta":
+            return META
+        raise ValueError(f"unknown device {spec!r}")
+
+    def __repr__(self):
+        return f"device(type='{self.type}'" + (f", index={self.index})" if self.index is not None else ")")
+
+    def __str__(self):
+        return self.type if self.index is None else f"{self.type}:{self.index}"
+
+    def __eq__(self, other):
+        if isinstance(other, str):
+            try:
+                other = device(other)
+            except ValueError:
+                return False
+        return self is other
+
+    def __hash__(self):
+        return hash(self.type)
+
+
+def _make(t, i):
+    d = object.__new__(device)
+    d.type, d.index = t, i
+    return d
+
+
+CUDA = _make("cuda", 0)
+CPU = _make("cpu", None)
+META = _make("meta", None)  # shapes, dtypes and strides only: no memory (layout checks before allocating)
+
+
+def parse_device(spec):
+    if spec is None:
+        return CPU
+    if spec is CUDA or spec is CPU or spec is META:
+        return spec
+    return device(spec)

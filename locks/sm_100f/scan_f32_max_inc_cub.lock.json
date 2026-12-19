@@ -1,0 +1,49 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's device scan (a row of any length)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by 128-bit vectors, the tail one element at a time"
+   ],
+   [
+    "H",
+    "H",
+    1,
+    "the epoch header: 4 int32 words {counter, done, layout_id, reserved}",
+    4
+   ],
+   [
+    "W",
+    "W",
+    1,
+    "the tile-state workspace: at least ceil(C / 2048) 8-byte words"
+   ]
+  ],
+  "family": "scan",
+  "grid": "ceil(C / 2048)",
+  "scan.delay_grid": 512,
+  "scan.first_ns": 70,
+  "scan.items": 16,
+  "scan.spin_ns": 64,
+  "scan.tile": 2048,
+  "scan.vec": 4,
+  "target": "sm_100f",
+  "threads": 128
+ },
+ "hash": "f0a6fbcb049a0957",
+ "kind": "schedule",
+ "numeric_hash": "26812f219d59524d",
+ "schema": 15,
+ "target": "sm_100f"
+}

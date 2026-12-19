@@ -1,0 +1,31 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "dual.tile_c": 128,
+  "dual.tile_r": 32,
+  "extents": [
+   [
+    "R",
+    "M",
+    32,
+    "dual MX8 producer: a 32-row block per column scale, whole blocks only"
+   ],
+   [
+    "C",
+    "K",
+    32,
+    "dual MX8 producer: a 32-column block per row scale, whole blocks only"
+   ]
+  ],
+  "family": "map",
+  "grid": "R / 32 * ceil(C / 128)",
+  "target": "sm_100f",
+  "threads": 128
+ },
+ "hash": "85fd6acf80c01005",
+ "kind": "schedule",
+ "numeric_hash": "49241128f14fd31f",
+ "schema": 15,
+ "target": "sm_100f"
+}

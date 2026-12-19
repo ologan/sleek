@@ -1,0 +1,139 @@
+{
+ "bag": "f2fa6f27108689da",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-08 21:11: norm 0c2802dca1c0b412 bag bc8de527c2fb37b7, plan de08393897b18f0e: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x256, 1x4096, 1x20000, 1x131072)",
+  "rebound: plan de08393897b18f0e -> 3ed058ea1fd24c1e, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-09 01:30: norm 79b356070826213d bag 3f49b1a2f7121d88, plan 3ed058ea1fd24c1e: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x256, 1x4096, 1x20000, 1x131072)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "segmented_radix_sort",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b0febc0a0dba38f5",
+ "numeric_hash": "699479f7c1de1808",
+ "plan": "3ed058ea1fd24c1e",
+ "probes": [
+  {
+   "input_digest": "bded6875a4a9de3a0aba13e6",
+   "output_digest": "99f0369d798dcebe1a7b7659",
+   "seed": 1692700922,
+   "shapes": {
+    "C": 256,
+    "R": 1
+   }
+  }
+ ],
+ "program": "segmented_radix_sort_i32_desc_pairs_i64_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x256, 1x4096, 1x20000, 1x131072)",
+  "date": "2026-12-12 01:51",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     256
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     20000
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     131072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261212-015128.log",
+  "matched_nonfinite_by_output": {
+   "vy": 0,
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x256, 1x4096, 1x20000, 1x131072)",
+  "pass": true,
+  "source": "cda58c9e30cdb2aa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Stage 0.1: multi-entry PTX fingerprint covers all kernels in module (with probes)"
+}

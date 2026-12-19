@@ -1,0 +1,103 @@
+{
+ "bag": "dfd12e72ad74fa25",
+ "class": "bound",
+ "deterministic": false,
+ "history": [
+  "2026-12-06 23:03: norm d0b96cfcb2aa6682 bag 57be6a0f854b0b63, plan 566c02e452704b96: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 23:05: norm 1d6352e34e6cd498 bag 3b33c9682c7427c4, plan 17b50b6c4e8f33d2: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "2026-12-07 01:52: norm 712caa4929416472 bag e975c59150a7e723, plan 17b50b6c4e8f33d2: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "rebound: plan 17b50b6c4e8f33d2 -> 40070bb3fca7323e, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "c4a411450cb19405",
+ "numeric_hash": "ff775356d510112e",
+ "plan": "6cbe5c81682b7dd3",
+ "probes": [
+  {
+   "input_digest": "a160420af2199dcab8848e7d",
+   "output_digest": "81f7247b2900abdc97eae36d",
+   "seed": 1631792201,
+   "shapes": {
+    "C": 256,
+    "R": 1
+   }
+  }
+ ],
+ "program": "reduce_f32_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "date": "2026-12-07 15:46",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     3072
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     30001
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261207-154639.log",
+  "matched_nonfinite_by_output": {
+   "out": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "pass": true,
+  "source": "bd854cfff9ca0234",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: single-slice merge0, small-n reduce fast path, warp-transpose bykey + delay tuning"
+}

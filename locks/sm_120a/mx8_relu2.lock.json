@@ -1,0 +1,133 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "lit:float32:0x1.0000000000000p-1:[];in:float32:(0, 'acc'):[];abs:float32:None:[1];add:float32:None:[1, 2];mul:float32:None:[0, 3];mul:float32:None:[4, 1]",
+  "epilogue.0.held": "bfloat16",
+  "epilogue.0.inputs": [],
+  "extents": [
+   [
+    "M",
+    "M",
+    1,
+    "any extent"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "TMA: c's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "mma_op": "MmaMXF8Op",
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "sf_vec": 32,
+  "shape": "pingpong",
+  "sink.c.epi_stage": 7,
+  "sink.c.epi_tile": [
+   64,
+   32
+  ],
+  "sink.c.store_atom": [
+   "sm120",
+   2
+  ],
+  "smem_bytes": [
+   97216,
+   64
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_c",
+    28672,
+    1024,
+    68608
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 128,
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 33792,
+  "warps.compute": 8,
+  "warps.groups": 2,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "bdfc1340017a766f",
+ "kind": "schedule",
+ "numeric_hash": "41513b70259d802c",
+ "schema": 15,
+ "target": "sm_120a"
+}

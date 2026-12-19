@@ -1,0 +1,102 @@
+{
+ "bag": "6e445c16e369180e",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 3dcec6e576c41ac4 -> 723c021324bd2a30, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "rope",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "e88505aeae21a959",
+ "numeric_hash": "a4225a5db0e37b74",
+ "plan": "723c021324bd2a30",
+ "probes": [
+  {
+   "input_digest": "15568f287230a6bb8bb589d1",
+   "output_digest": "d9711e80ce0b451258e441a2",
+   "seed": 1353125869,
+   "shapes": {
+    "C": 128,
+    "H": 32,
+    "R": 32,
+    "T": 32
+   }
+  }
+ ],
+ "program": "rope_eval",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (rope rotation (product feeding sum/difference may contract into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 16x128, 256x320, 8x24)",
+  "date": "2026-12-09 12:07",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     16,
+     128
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     256,
+     320
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     8,
+     24
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-120720.log",
+  "matched_nonfinite_by_output": {
+   "out": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (rope rotation (product feeding sum/difference may contract into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 16x128, 256x320, 8x24)",
+  "pass": true,
+  "source": "cab8cdaa9e871fc5",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: standalone RoPE family (rope_eval)"
+}

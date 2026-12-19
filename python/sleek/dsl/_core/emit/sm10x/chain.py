@@ -1,0 +1,535 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Model-driven SM100/SM103 two-product TMEM-operand (FA4 pathfinder) emitter.
+
+Emits ``O = BF16(mid(Q @ K.T) @ V)`` (for ``Q: BF16[M, D]``, ``K: BF16[S, D]``, ``V: BF16[S, D]``,
+``D = 128``) driven directly from a verified ``Tcgen05Spec`` (``build_tcgen05_chain_spec``):
+  - Step 1 (``q_tiles_per_cta = 1``, 256 TMEM cols): 1 score/P stage (S FP32 cols [0..128), P BF16
+    reusing upper half [64..128) after ``tcgen05.wait::ld``) + 1 output stage O FP32 cols [128..256).
+  - Step 2 (``q_tiles_per_cta = 2``, 512 TMEM cols): 2 query tiles per CTA (S0/P0 [0..128),
+    S1/P1 [128..256), O0 [256..384), O1 [384..512)), overlapping elementwise S->P TMEM store on
+    query tile 0 with MMA1/MMA2 on query tile 1.
+
+Strict bypass guard: ``allow_racy=True`` is reachable ONLY through ``_control_allow_racy=True``
+from ``compile --control`` (drops ``tcgen05.wait::st`` + ``tcgen05.wait::ld`` + epilogue proxy fence
+to verify the fence lint rejects the control).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from ...base import EmitError, dt
+from ..sm12x.gemm import _W as W
+from ...graph.nodes import GraphValue, MapOp, StoreOp, _restore_spans
+from ...graph.program import ProgramGraph
+from ..sinks._base import EpiL
+from ...ws import build_tcgen05_chain_spec
+
+GEN = "sleek.dsl.tcgen05_chain v1"
+
+
+@dataclass(frozen=True)
+class _EpiNode:
+    """Graph-backed epilogue view for ``EpiL``."""
+
+    root: Any
+    extra_inputs: dict[str, GraphValue]
+    where: Any
+    name: str = ""
+
+
+def _as_graph(prog) -> ProgramGraph:
+    if isinstance(prog, ProgramGraph):
+        return prog
+    if hasattr(prog, "graph"):
+        return prog.graph
+    return prog.core
+
+
+def emit_tcgen05_chain(prog, plan, *, _control_allow_racy: bool = False) -> str:
+    """Emit a self-contained CuTe DSL module for a chained two-product TMEM-operand kernel."""
+    g = _as_graph(prog)
+    pop = g.product_op()
+    if pop is None or pop.chain_v is None or pop.chain_mid is None:
+        raise EmitError("E-TARGET", "tcgen05_chain requires a chained two-product program", g.where, "use tcgen05")
+
+    racy_plan = (plan.get("recipe.release_fence") is False)
+    if racy_plan and not _control_allow_racy:
+        raise EmitError(
+            "E-WS",
+            f"{g.name}: recipe.release_fence=False (allow_racy) is forbidden on product builds; "
+            "only compile --control may emit an unfenced control",
+            g.pin_where.get("recipe.release_fence", g.where),
+            "remove the recipe.release_fence=False pin for product builds",
+        )
+    allow_racy = bool(_control_allow_racy and racy_plan)
+
+    spec = build_tcgen05_chain_spec(g, plan)
+    spec.verify(allow_racy=allow_racy)
+
+    q_tiles = int(plan.get("tcgen05.q_tiles_per_cta", 1))
+    kv_stages = int(plan.get("tcgen05.kv_stages", 2))
+    epi_stages = int(plan.get("tcgen05.epi_stages", 2))
+    tmem_cols = int(plan.get("tcgen05.tmem_cols", 256 * q_tiles))
+    threads = int(plan.get("threads", 192))
+    release_fence = not allow_racy
+
+    # Restore expression spans in graph op order (chain_mid first, then epilogue MapOps)
+    span_built: dict[int, Any] = {}
+    ck = f"chain:{pop.op_id}"
+    mid_root = _restore_spans(pop.chain_mid, g.expr_spans[ck], span_built) if ck in g.expr_spans else pop.chain_mid
+    enodes: dict[str, _EpiNode] = {}
+    for op in g.ops:
+        if isinstance(op, MapOp) and op.is_epilogue:
+            for vid in op.outputs:
+                ek = f"epi:{op.op_id}:{vid}"
+                root = _restore_spans(op.bodies[vid], g.expr_spans[ek], span_built) if ek in g.expr_spans else op.bodies[vid]
+                extra = {nm: g.values[nm] for nm in op.inputs if nm != op.acc_name}
+                enodes[vid] = _EpiNode(
+                    root=root,
+                    extra_inputs=extra,
+                    where=g.node_where.get(f"op:{op.op_id}", g.where),
+                    name=vid,
+                )
+
+    # Compile intermediate expression (over S accumulator -> FP32 before BF16 cast)
+    if mid_root.op == "round" and mid_root.dtype == dt.bf16:
+        mid_f32 = mid_root.args[0]
+    else:
+        mid_f32 = mid_root
+    mid_ep = _EpiNode(
+        root=mid_f32,
+        extra_inputs={},
+        where=g.node_where.get(f"chain:{pop.op_id}", g.where),
+        name="mid",
+    )
+    mid_l = EpiL(0, mid_ep)
+
+    # Compile final epilogue expression (over O accumulator)
+    out_store = next(op for op in g.ops if isinstance(op, StoreOp))
+    out_ep = enodes[out_store.source]
+    out_l = EpiL(1, out_ep)
+
+    q_name = pop.a
+    k_name = pop.b
+    v_name = pop.chain_v
+    o_name = out_store.dest
+
+    w = W()
+    w("# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.")
+    w("# SPDX-License-Identifier: BSD-3-Clause")
+    w(f"# GENERATED by {GEN} from program {g.name!r} (plan hash {plan.hash()}, numeric hash {plan.numeric_hash()}).  Do not edit.")
+    w('"""Self-contained CuTe DSL module for SM100/SM103 tcgen05 two-product TMEM-operand fusion (FA4 pathfinder)."""')
+    w("from __future__ import annotations")
+    w("")
+    w("import cuda.bindings.driver as cuda")
+    w("import cutlass")
+    w("import cutlass.cute as cute")
+    w("import cutlass.pipeline as pipeline")
+    w("import cutlass.tensor_utils as tensor_utils")
+    w("import cutlass.utils as utils")
+    w("import cutlass.utils.blackwell_helpers as sm100_utils")
+    w("from cutlass.cute.nvgpu import cpasync, tcgen05")
+    w("")
+    w(f"PROGRAM = {g.name!r}")
+    w(f"TARGET = {plan['target']!r}")
+    w(f'SCHEDULE = "tcgen05_chain"')
+    w(f"Q_TILES = {q_tiles}")
+    w(f"KV_STAGES = {kv_stages}")
+    w(f"EPI_STAGES = {epi_stages}")
+    w(f"TMEM_COLS = {tmem_cols}")
+    w(f"THREADS = {threads}")
+    w("BM = 128")
+    w("BS = 128")
+    w("BD = 128")
+    w("EPI_TILE_N = 32")
+    w("EPI_SUBTILES = 4")
+    w(f"RELEASE_FENCE = {release_fence!r}")
+    w(f"RACY = {allow_racy!r}")
+    w("MAX_ACTIVE_CLUSTERS = cutlass.Int32(0)")
+    w("EXTENTS = {")
+    for g, d, mult, why in plan["extents"]:
+        w(f"    {d!r}: ({g!r}, {mult}, {why!r}),")
+    w("}")
+    w("")
+
+    # Emit pure FP32 elementwise functions for mid(S) and out(O)
+    mid_l.module(w)
+    out_l.module(w)
+
+    w("def make_kernel(allow_racy: bool = False):")
+    with w.block():
+        w("@cute.kernel")
+        w("def kernel(")
+        with w.block():
+            w("tma_q: cute.CopyAtom, mQ: cute.Tensor,")
+            w("tma_k: cute.CopyAtom, mK: cute.Tensor,")
+            w("tma_v: cute.CopyAtom, mV: cute.Tensor,")
+            w("tma_o: cute.CopyAtom, mO: cute.Tensor,")
+            w("lay_q: cute.ComposedLayout,")
+            w("lay_k: cute.ComposedLayout,")
+            w("lay_v: cute.ComposedLayout,")
+            w("lay_o: cute.ComposedLayout,")
+            w("mma_qk: cute.TiledMma,")
+            w("mma_pv: cute.TiledMma,")
+            w("m_tiles_total: cutlass.Int32,")
+            w("s_tiles_total: cutlass.Int32,")
+        w("):")
+        with w.block():
+            w("tidx, _, _ = cute.arch.thread_idx()")
+            w("bidx, _, _ = cute.arch.block_idx()")
+            w("grid_x, _, _ = cute.arch.grid_dim()")
+            w("warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())")
+            w("")
+            w("if warp_idx == 5:")
+            with w.block():
+                w("cpasync.prefetch_descriptor(tma_q)")
+                w("cpasync.prefetch_descriptor(tma_k)")
+                w("cpasync.prefetch_descriptor(tma_v)")
+                w("cpasync.prefetch_descriptor(tma_o)")
+            w("")
+            w("@cute.struct")
+            w("class SharedStorage:")
+            with w.block():
+                w("q_bars: cute.struct.MemRange[cutlass.Int64, Q_TILES * 2]")
+                w("k_bars: cute.struct.MemRange[cutlass.Int64, KV_STAGES * 2]")
+                w("v_bars: cute.struct.MemRange[cutlass.Int64, KV_STAGES * 2]")
+                w("s_bars: cute.struct.MemRange[cutlass.Int64, Q_TILES * 2]")
+                w("p_bars: cute.struct.MemRange[cutlass.Int64, Q_TILES * 2]")
+                w("o_bars: cute.struct.MemRange[cutlass.Int64, Q_TILES * 2]")
+                w("tmem_buf: cutlass.Int32")
+            w("")
+            w("smem = utils.SmemAllocator()")
+            w("storage = smem.allocate(SharedStorage)")
+            w("sQ = smem.allocate_tensor(cutlass.BFloat16, lay_q.outer, 128, swizzle=lay_q.inner)")
+            w("sK = smem.allocate_tensor(cutlass.BFloat16, lay_k.outer, 128, swizzle=lay_k.inner)")
+            w("sV = smem.allocate_tensor(cutlass.BFloat16, lay_v.outer, 128, swizzle=lay_v.inner)")
+            w("sO = smem.allocate_tensor(cutlass.BFloat16, lay_o.outer, 128, swizzle=lay_o.inner)")
+            w("")
+            w("cta_layout = cute.make_layout((1, 1, 1, 1))")
+            w("tx_q = cute.size_in_bytes(cutlass.BFloat16, cute.slice_(lay_q, (None, None, None, 0)))")
+            w("tx_k = cute.size_in_bytes(cutlass.BFloat16, cute.slice_(lay_k, (None, None, None, 0)))")
+            w("tx_v = cute.size_in_bytes(cutlass.BFloat16, cute.slice_(lay_v, (None, None, None, 0)))")
+            w("q_pipe = pipeline.PipelineTmaUmma.create(")
+            w("    barrier_storage=storage.q_bars.data_ptr(), num_stages=Q_TILES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),")
+            w("    tx_count=tx_q, cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("k_pipe = pipeline.PipelineTmaUmma.create(")
+            w("    barrier_storage=storage.k_bars.data_ptr(), num_stages=KV_STAGES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),")
+            w("    tx_count=tx_k, cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("v_pipe = pipeline.PipelineTmaUmma.create(")
+            w("    barrier_storage=storage.v_bars.data_ptr(), num_stages=KV_STAGES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),")
+            w("    tx_count=tx_v, cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("s_pipe = pipeline.PipelineUmmaAsync.create(")
+            w("    barrier_storage=storage.s_bars.data_ptr(), num_stages=Q_TILES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128),")
+            w("    cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("p_pipe = pipeline.PipelineAsyncUmma.create(")
+            w("    barrier_storage=storage.p_bars.data_ptr(), num_stages=Q_TILES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),")
+            w("    cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("o_pipe = pipeline.PipelineUmmaAsync.create(")
+            w("    barrier_storage=storage.o_bars.data_ptr(), num_stages=Q_TILES,")
+            w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+            w("    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 128),")
+            w("    cta_layout_vmnk=cta_layout, defer_sync=True,")
+            w(")")
+            w("cute.arch.mbarrier_init_fence()")
+            w("cute.arch.barrier()")
+            w("")
+            w("epi_bar = pipeline.NamedBarrier(barrier_id=1, num_threads=128)")
+            w("tmem_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=THREADS)")
+            w("tmem = utils.TmemAllocator(")
+            w("    storage.tmem_buf, barrier_for_retrieve=tmem_bar, allocator_warp_id=4,")
+            w(")")
+            w("tmem.allocate(TMEM_COLS)")
+            w("tmem.relinquish_alloc_permit()")
+            w("tmem.wait_for_alloc()")
+            w("tmem_ptr = tmem.retrieve_ptr(cutlass.Float32)")
+            w("")
+            # TMEM views for S, P (reusing upper 64 cols of S), and O across Q_TILES stages
+            w("thr_mma_qk = mma_qk.get_slice(0)")
+            w("thr_mma_pv = mma_pv.get_slice(0)")
+            w("acc_s_shape = mma_qk.partition_shape_C((BM, BS))")
+            w("tStS_fake = mma_qk.make_fragment_C(cute.append(acc_s_shape, Q_TILES))")
+            w("tStS = cute.make_tensor(tmem_ptr, tStS_fake.layout)")
+            w("acc_o_shape = mma_pv.partition_shape_C((BM, BD))")
+            w("tOtO_fake = mma_pv.make_fragment_C(cute.append(acc_o_shape, Q_TILES))")
+            w("tOtO = cute.make_tensor(tmem_ptr + (Q_TILES * 128), tOtO_fake.layout)")
+            w("p_a_shape = mma_pv.partition_shape_A((BM, BS))")
+            w("tPtP_fake = mma_pv.make_fragment_A(p_a_shape)")
+            for qi in range(q_tiles):
+                w(f"tPtP_{qi} = cute.make_tensor(cute.recast_ptr(tmem_ptr + {qi * 128 + 64}, dtype=cutlass.BFloat16), tPtP_fake.layout)")
+            w("")
+            w("gQ_all = cute.local_tile(mQ, (BM, BD), (None, None, None))")
+            w("gK_all = cute.local_tile(mK, (BS, BD), (None, None, None))")
+            w("gV_all = cute.local_tile(mV, (BD, BS), (None, None, None))")
+            w("gO_all = cute.local_tile(mO, (BM, BD), (None, None, None))")
+            w("tCgQ = thr_mma_qk.partition_A(gQ_all)")
+            w("tCgK = thr_mma_qk.partition_B(gK_all)")
+            w("tCgV = thr_mma_pv.partition_B(gV_all)")
+            w("tQs, tQg_all = cpasync.tma_partition(tma_q, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sQ, 0, 3), cute.group_modes(tCgQ, 0, 3))")
+            w("tKs, tKg_all = cpasync.tma_partition(tma_k, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sK, 0, 3), cute.group_modes(tCgK, 0, 3))")
+            w("tVs, tVg_all = cpasync.tma_partition(tma_v, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sV, 0, 3), cute.group_modes(tCgV, 0, 3))")
+            w("")
+            w("# ---- Role: TMA loader (warp 5)")
+            w("if warp_idx == 5:")
+            with w.block():
+                w("q_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, Q_TILES)")
+                w("k_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, KV_STAGES)")
+                w("v_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, KV_STAGES)")
+                w("tile_id = bidx")
+                w("while tile_id < m_tiles_total:")
+                with w.block():
+                    w("q_base = tile_id * Q_TILES")
+                    w("for qi in cutlass.range_constexpr(Q_TILES):")
+                    with w.block():
+                        w("q_pipe.producer_acquire(q_prod)")
+                        w("cute.copy(tma_q, tQg_all[(None, q_base + qi, 0, 0)], tQs[(None, q_prod.index)], tma_bar_ptr=q_pipe.producer_get_barrier(q_prod))")
+                        w("q_pipe.producer_commit(q_prod)")
+                        w("q_prod.advance()")
+                    w("for s_idx in range(0, s_tiles_total, 1, unroll=1):")
+                    with w.block():
+                        w("k_pipe.producer_acquire(k_prod)")
+                        w("cute.copy(tma_k, tKg_all[(None, s_idx, 0, 0)], tKs[(None, k_prod.index)], tma_bar_ptr=k_pipe.producer_get_barrier(k_prod))")
+                        w("k_pipe.producer_commit(k_prod)")
+                        w("k_prod.advance()")
+                        w("v_pipe.producer_acquire(v_prod)")
+                        w("cute.copy(tma_v, tVg_all[(None, 0, s_idx, 0)], tVs[(None, v_prod.index)], tma_bar_ptr=v_pipe.producer_get_barrier(v_prod))")
+                        w("v_pipe.producer_commit(v_prod)")
+                        w("v_prod.advance()")
+                    w("tile_id += grid_x")
+                w("q_pipe.producer_tail(q_prod)")
+                w("k_pipe.producer_tail(k_prod)")
+                w("v_pipe.producer_tail(v_prod)")
+            w("")
+            w("# ---- Role: MMA / TMEM (warp 4)")
+            w("if warp_idx == 4:")
+            with w.block():
+                w("tSrQ = thr_mma_qk.make_fragment_A(sQ)")
+                w("tSrK = thr_mma_qk.make_fragment_B(sK)")
+                w("tOrV = thr_mma_pv.make_fragment_B(sV)")
+                w("q_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, Q_TILES)")
+                w("k_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, KV_STAGES)")
+                w("v_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, KV_STAGES)")
+                w("s_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, Q_TILES)")
+                w("p_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, Q_TILES)")
+                w("o_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, Q_TILES)")
+                w("tile_id = bidx")
+                w("while tile_id < m_tiles_total:")
+                with w.block():
+                    # Wait for Q0(, Q1) and acquire O0(, O1)
+                    for qi in range(q_tiles):
+                        w(f"q_c_{qi} = q_cons.clone()")
+                        w(f"q_pipe.consumer_wait(q_c_{qi})")
+                        w("q_cons.advance()")
+                        w(f"o_p_{qi} = o_prod.clone()")
+                        w(f"o_pipe.producer_acquire(o_p_{qi})")
+                        w("o_prod.advance()")
+                    w("for s_idx in range(0, s_tiles_total, 1, unroll=1):")
+                    with w.block():
+                        w("k_pipe.consumer_wait(k_cons)")
+                        w("k_st = k_cons.index")
+                        for qi in range(q_tiles):
+                            w("s_pipe.producer_acquire(s_prod)")
+                            w(f"tStS_q = tStS[(None, None, None, {qi})]")
+                            w("mma_qk.set(tcgen05.Field.ACCUMULATE, False)")
+                            w("for kb in cutlass.range_constexpr(cute.size(tSrQ, mode=[2])):")
+                            with w.block():
+                                w(f"cute.gemm(mma_qk, tStS_q, tSrQ[None, None, kb, q_c_{qi}.index], tSrK[None, None, kb, k_st], tStS_q)")
+                                w("mma_qk.set(tcgen05.Field.ACCUMULATE, True)")
+                            w("s_pipe.producer_commit(s_prod)")
+                            w("s_prod.advance()")
+                        w("k_pipe.consumer_release(k_cons)")
+                        w("k_cons.advance()")
+                        w("v_pipe.consumer_wait(v_cons)")
+                        w("v_st = v_cons.index")
+                        for qi in range(q_tiles):
+                            w("p_pipe.consumer_wait(p_cons)")
+                            w(f"tOtO_q = tOtO[(None, None, None, {qi})]")
+                            w("mma_pv.set(tcgen05.Field.ACCUMULATE, s_idx > 0)")
+                            w(f"for kb in cutlass.range_constexpr(cute.size(tPtP_{qi}, mode=[2])):")
+                            with w.block():
+                                w(f"cute.gemm(mma_pv, tOtO_q, tPtP_{qi}[None, None, kb], tOrV[None, None, kb, v_st], tOtO_q)")
+                                w("mma_pv.set(tcgen05.Field.ACCUMULATE, True)")
+                            w("p_pipe.consumer_release(p_cons)")
+                            w("p_cons.advance()")
+                        w("v_pipe.consumer_release(v_cons)")
+                        w("v_cons.advance()")
+                    for qi in range(q_tiles):
+                        w(f"q_pipe.consumer_release(q_c_{qi})")
+                        w(f"o_pipe.producer_commit(o_p_{qi})")
+                    w("tile_id += grid_x")
+                w("s_pipe.producer_tail(s_prod)")
+                w("o_pipe.producer_tail(o_prod)")
+            w("")
+            w("# ---- Role: Elementwise (S->P) + Epilogue (O->sO->TMA) (warps 0..3)")
+            w("if warp_idx < 4:")
+            with w.block():
+                # Prepare TMEM load for S (128x128 FP32) and TMEM store for P (128x128 BF16 in upper 64 cols)
+                w("ld_s_op = tcgen05.Ld32x32bOp(tcgen05.Repetition.x32, tcgen05.Pack.NONE)")
+                w("ld_s_atom = cute.make_copy_atom(ld_s_op, cutlass.Float32)")
+                w("st_p_op = tcgen05.St32x32bOp(tcgen05.Repetition.x16, tcgen05.Unpack.NONE)")
+                w("st_p_atom = cute.make_copy_atom(st_p_op, cutlass.BFloat16)")
+                w("tS_proto = tStS[(None, None), 0, 0, 0]")
+                w("tiled_ld_s = tcgen05.make_tmem_copy(ld_s_atom, tS_proto)")
+                w("thr_ld_s = tiled_ld_s.get_slice(tidx)")
+                w("tS_reg = cute.make_rmem_tensor(thr_ld_s.partition_D(cute.make_identity_tensor((BM, BS))).shape, cutlass.Float32)")
+                w("tP_proto = cute.recast_tensor(cute.local_tile(tS_proto, (BM, 64), (0, 1)), cutlass.BFloat16)")
+                w("tiled_st_p = tcgen05.make_tmem_copy(st_p_atom, tP_proto)")
+                w("thr_st_p = tiled_st_p.get_slice(tidx)")
+                w("tP_reg = cute.make_rmem_tensor(thr_st_p.partition_S(cute.make_identity_tensor((BM, BS))).shape, cutlass.BFloat16)")
+                w("")
+                # Prepare TMEM load for O subtiles (128x32 FP32) + SMEM store into sO
+                w("ld_o_op = tcgen05.Ld32x32bOp(tcgen05.Repetition.x32, tcgen05.Pack.NONE)")
+                w("ld_o_atom = cute.make_copy_atom(ld_o_op, cutlass.Float32)")
+                w("tO_proto = cute.flat_divide(tOtO[(None, None), 0, 0, 0], (BM, EPI_TILE_N))[None, None, 0, 0]")
+                w("tiled_ld_o = tcgen05.make_tmem_copy(ld_o_atom, tO_proto)")
+                w("thr_ld_o = tiled_ld_o.get_slice(tidx)")
+                w("tO_reg = cute.make_rmem_tensor(thr_ld_o.partition_D(cute.make_identity_tensor((BM, EPI_TILE_N))).shape, cutlass.Float32)")
+                w("tO_bf16 = cute.make_rmem_tensor(tO_reg.shape, cutlass.BFloat16)")
+                w("smem_st_atom = sm100_utils.get_smem_store_op(tensor_utils.LayoutEnum.ROW_MAJOR, cutlass.BFloat16, cutlass.Float32, tiled_ld_o)")
+                w("tiled_s2s = cute.make_tiled_copy_D(smem_st_atom, tiled_ld_o)")
+                w("thr_s2s = tiled_s2s.get_slice(tidx)")
+                w("tOsO_all = thr_s2s.partition_D(sO)")
+                w("gO_epi_all = cute.flat_divide(gO_all, (BM, EPI_TILE_N))")
+                w("tOs, tOg_all = cpasync.tma_partition(tma_o, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sO, 0, 2), cute.group_modes(gO_epi_all, 0, 2))")
+                w("")
+                w("s_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, Q_TILES)")
+                w("p_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, Q_TILES)")
+                w("o_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, Q_TILES)")
+                w("epi_buf = cutlass.Int32(0)")
+                w("tile_id = bidx")
+                w("while tile_id < m_tiles_total:")
+                with w.block():
+                    w("q_base = tile_id * Q_TILES")
+                    w("for s_idx in range(0, s_tiles_total, 1, unroll=1):")
+                    with w.block():
+                        for qi in range(q_tiles):
+                            w("s_pipe.consumer_wait(s_cons)")
+                            w(f"tS_q = tStS[(None, None), 0, 0, {qi}]")
+                            w("tS_ld = thr_ld_s.partition_S(tS_q)")
+                            w("cute.copy(tiled_ld_s, tS_ld, tS_reg)")
+                            if release_fence:
+                                w("cute.arch.fence_view_async_tmem_load()")
+                            w("s_pipe.consumer_release(s_cons)")
+                            w("s_cons.advance()")
+                            w(f"v_mid = {mid_l.fn}(tS_reg.load())")
+                            w("tP_reg.store(v_mid.to(cutlass.BFloat16))")
+                            w("p_pipe.producer_acquire(p_prod)")
+                            w("tP_q = cute.recast_tensor(cute.local_tile(tS_q, (BM, 64), (0, 1)), cutlass.BFloat16)")
+                            w("tP_st = thr_st_p.partition_D(tP_q)")
+                            w("cute.copy(tiled_st_p, tP_reg, tP_st)")
+                            if release_fence:
+                                w("cute.arch.fence_view_async_tmem_store()")
+                            w("p_pipe.producer_commit(p_prod)")
+                            w("p_prod.advance()")
+                    # Epilogue: drain O0(, O1) from TMEM -> sO -> TMA store
+                    for qi in range(q_tiles):
+                        w("o_pipe.consumer_wait(o_cons)")
+                        w(f"tO_sub_all = cute.flat_divide(tOtO[(None, None), 0, 0, {qi}], (BM, EPI_TILE_N))")
+                        w(f"tOg = tOg_all[(None, None, None, q_base + {qi}, 0, 0)]")
+                        w("for sub in cutlass.range_constexpr(EPI_SUBTILES):")
+                        with w.block():
+                            w("tO_ld = thr_ld_o.partition_S(tO_sub_all[None, None, 0, sub])")
+                            w("cute.copy(tiled_ld_o, tO_ld, tO_reg)")
+                            w("if cutlass.const_expr(sub == EPI_SUBTILES - 1):")
+                            with w.block():
+                                if release_fence:
+                                    w("cute.arch.fence_view_async_tmem_load()")
+                                w("o_pipe.consumer_release(o_cons)")
+                                w("o_cons.advance()")
+                            w(f"v_out = {out_l.fn}(tO_reg.load())")
+                            w("tO_bf16.store(v_out.to(cutlass.BFloat16))")
+                            w("if warp_idx == 0:")
+                            with w.block():
+                                w("cute.arch.cp_async_bulk_wait_group(EPI_STAGES - 1, read=True)")
+                            w("epi_bar.arrive_and_wait()")
+                            w("cute.copy(tiled_s2s, thr_s2s.retile(tO_bf16), tOsO_all[(None, None, None, epi_buf)])")
+                            if release_fence:
+                                w("cute.arch.fence_proxy('async.shared', space='cta')")
+                            w("epi_bar.arrive_and_wait()")
+                            w("if warp_idx == 0:")
+                            with w.block():
+                                w("with cute.arch.elect_one():")
+                                with w.block():
+                                    w("cute.copy(tma_o, tOs[(None, epi_buf)], tOg[(None, 0, sub)])")
+                                    w("cute.arch.cp_async_bulk_commit_group()")
+                            w("epi_buf = (epi_buf + 1) % EPI_STAGES")
+                    w("tile_id += grid_x")
+                w("p_pipe.producer_tail(p_prod)")
+                w("if warp_idx == 0:")
+                with w.block():
+                    w("cute.arch.cp_async_bulk_wait_group(0, read=True)")
+            w("")
+            w("cute.arch.barrier()")
+            w("tmem.free(tmem_ptr)")
+        w("")
+        w("@cute.jit")
+        w("def host(")
+        with w.block():
+            w(f"{q_name}: cute.Tensor,")
+            w(f"{k_name}: cute.Tensor,")
+            w(f"{v_name}: cute.Tensor,")
+            w(f"{o_name}: cute.Tensor,")
+            w("max_active_clusters: cutlass.Int32,")
+            w("stream: cuda.CUstream,")
+        w("):")
+        with w.block():
+            w("tiled_mma_qk = sm100_utils.make_trivial_tiled_mma(")
+            w("    cutlass.BFloat16, cutlass.BFloat16,")
+            w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K,")
+            w("    cutlass.Float32, tcgen05.CtaGroup.ONE, (BM, BS),")
+            w(")")
+            w("tiled_mma_pv = sm100_utils.make_trivial_tiled_mma(")
+            w("    cutlass.BFloat16, cutlass.BFloat16,")
+            w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN,")
+            w("    cutlass.Float32, tcgen05.CtaGroup.ONE, (BM, BD),")
+            w("    a_source=tcgen05.OperandSource.TMEM,")
+            w(")")
+            w("sQ_layout = sm100_utils.make_smem_layout_a(tiled_mma_qk, (BM, BS, BD), cutlass.BFloat16, Q_TILES)")
+            w("sK_layout = sm100_utils.make_smem_layout_b(tiled_mma_qk, (BM, BS, BD), cutlass.BFloat16, KV_STAGES)")
+            w("sV_layout = sm100_utils.make_smem_layout_b(tiled_mma_pv, (BM, BD, BS), cutlass.BFloat16, KV_STAGES)")
+            w("sO_layout = sm100_utils.make_smem_layout_epi(cutlass.BFloat16, tensor_utils.LayoutEnum.ROW_MAJOR, (BM, EPI_TILE_N), EPI_STAGES)")
+            # Zero-copy MN-major view of V[S, D, 1] as (D, S, 1) with stride (1, D, S*D)
+            w(f"mV_nk = cute.make_tensor({v_name}.iterator, cute.make_layout(({v_name}.shape[1], {v_name}.shape[0], {v_name}.shape[2]), stride=({v_name}.stride[1], {v_name}.stride[0], {v_name}.stride[2])))")
+            w("cl_1 = cute.make_layout((1, 1, 1))")
+            w(f"tma_q, gQ = cute.nvgpu.make_tiled_tma_atom_A(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), {q_name}, cute.slice_(sQ_layout, (None, None, None, 0)), (BM, BS, BD), tiled_mma_qk, cl_1)")
+            w(f"tma_k, gK = cute.nvgpu.make_tiled_tma_atom_B(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), {k_name}, cute.slice_(sK_layout, (None, None, None, 0)), (BM, BS, BD), tiled_mma_qk, cl_1)")
+            w("tma_v, gV = cute.nvgpu.make_tiled_tma_atom_B(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), mV_nk, cute.slice_(sV_layout, (None, None, None, 0)), (BM, BD, BS), tiled_mma_pv, cl_1)")
+            w(f"tma_o, gO = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), {o_name}, cute.slice_(sO_layout, (None, None, 0)), (BM, EPI_TILE_N))")
+            w(f"M_val = cute.size({q_name}, mode=[0])")
+            w(f"S_val = cute.size({k_name}, mode=[0])")
+            w("m_tiles_total = (M_val + (BM * Q_TILES) - 1) // (BM * Q_TILES)")
+            w("s_tiles_total = (S_val + BS - 1) // BS")
+            w("grid_x = m_tiles_total if m_tiles_total < max_active_clusters else max_active_clusters")
+            w("grid_x = grid_x if grid_x > 0 else 1")
+            w("kernel(tma_q, gQ, tma_k, gK, tma_v, gV, tma_o, gO, sQ_layout, sK_layout, sV_layout, sO_layout, tiled_mma_qk, tiled_mma_pv, m_tiles_total, s_tiles_total).launch(")
+            w("    grid=(grid_x, 1, 1), block=(THREADS, 1, 1), cluster=(1, 1, 1), stream=stream,")
+            w(")")
+        w("return host")
+    w("")
+    w("def example_args(m, n, k):")
+    with w.block():
+        w("import torch")
+        w("from cutlass.cute.runtime import from_dlpack")
+        w("def data(r, c):")
+        with w.block():
+            w("x = torch.zeros(r, c, 1, dtype=torch.bfloat16)")
+            w("return from_dlpack(x, assumed_align=16).mark_layout_dynamic(leading_dim=1)")
+        w("return [data(m, k), data(n, k), data(n, k), data(m, k)]")
+    w("")
+    return w.text()

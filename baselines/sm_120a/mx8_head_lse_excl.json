@@ -1,0 +1,151 @@
+{
+ "bag": "5467267c30aa89cf",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-05 08:48: norm 1300cf4a9a4dd493 bag b4bb878ec8640ab4, plan 7418e36bffa3cb49: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:05: norm 2ee7abc9610b732d bag 778fb105f5b09979, plan 23d91fa69cdc8e66: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:38: norm 2ee7abc9610b732d bag 778fb105f5b09979, plan 23d91fa69cdc8e66: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 23d91fa69cdc8e66 -> 76800f6ea52a0a09, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm fdda5bdd6767af29 bag 4ef99181e4753579, plan 76800f6ea52a0a09: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-14 16:41: norm 3bc447ffe6d2029f bag 8d71f36ea483fe96, plan 76800f6ea52a0a09: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "f176248b61094647",
+ "numeric_hash": "52cbfc091acc682d",
+ "plan": "76800f6ea52a0a09",
+ "probes": [
+  {
+   "input_digest": "ef6efba59f710d498f795c5d",
+   "output_digest": "c84fb9f59813c6a4b9a0e937",
+   "seed": 803363547,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "mx8_head_lse_excl",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "date": "2026-12-15 18:01",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 793600,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     },
+     "total": 793600,
+     "total_by_output": {
+      "d": 786432,
+      "lse": 6144,
+      "target_logit": 1024
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 12685312,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     },
+     "total": 12685312,
+     "total_by_output": {
+      "d": 12582912,
+      "lse": 98304,
+      "target_logit": 4096
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-175654.log",
+  "matched_nonfinite_by_output": {
+   "d": 0,
+   "lse": 0,
+   "target_logit": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "d": 0,
+   "lse": 0,
+   "target_logit": 0
+  }
+ },
+ "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+}

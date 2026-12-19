@@ -1,0 +1,32 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any row length: lane l reads elements l, l + 32, ..."
+   ]
+  ],
+  "family": "reduction",
+  "grid": "ceil(R / 1)",
+  "row.cols": null,
+  "row.stream": true,
+  "rows_per_cta": 1,
+  "target": "sm_100f",
+  "threads": 256
+ },
+ "hash": "0581eea3d8096c93",
+ "kind": "schedule",
+ "numeric_hash": "f9f9fe6519bdd158",
+ "schema": 15,
+ "target": "sm_100f"
+}

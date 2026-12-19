@@ -1,0 +1,141 @@
+{
+ "bag": "555d17c9ea4b8b32",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-08 16:32: norm 48c0146a4252f034 bag cb591c61d847f069, plan 42dccf3d7f454a45: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "2026-12-08 18:35: norm 30413b0357c792c9 bag 3df54cc882bda494, plan 42dccf3d7f454a45: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "2026-12-08 18:47: norm 8d64e8f69341d384 bag 93e7183dcda9c92c, plan 42dccf3d7f454a45: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "rebound: plan 42dccf3d7f454a45 -> db736852f5c24c09, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-09 01:39: norm 0b435d3deca8a924 bag 1c654e3824ff82e3, plan db736852f5c24c09: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "radix_sort",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "2dbeb478b8eac511",
+ "numeric_hash": "964bba96d4bfb527",
+ "plan": "db736852f5c24c09",
+ "probes": [
+  {
+   "input_digest": "f3bb9158b6c6a866087b89c2",
+   "output_digest": "20275faa5bcc3b5aa0d23d3e",
+   "seed": 429746297,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "radix_sort_u32_desc_pairs_i64_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "date": "2026-12-12 01:51",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     137
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     16385
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vy": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vy": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     300003
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261212-015128.log",
+  "matched_nonfinite_by_output": {
+   "vy": 0,
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "pass": true,
+  "source": "cda58c9e30cdb2aa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Stage 0.1: multi-entry PTX fingerprint covers all kernels in module (with probes)"
+}

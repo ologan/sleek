@@ -1,0 +1,92 @@
+{
+ "bag": "ee90e9f5633e9fa0",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-06 12:16: norm dba6ba37fdde924b bag 089be802a6e94bd9, plan 836a457b8a316d72: interpreter, exact mode not applicable (a row reduction of 8-element chunks (reduce.vec: the DSL's inner order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x384, 4096x384)",
+  "rebound: plan e435fed81469601b -> e435fed81469601b, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "row",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "7a98196a5bb08001",
+ "numeric_hash": "6b58774ef0bc5f71",
+ "plan": "e435fed81469601b",
+ "probes": [
+  {
+   "input_digest": "f2bf8708e8695a26cf25c322",
+   "output_digest": "4f78492e6d3b94ad1469e62f",
+   "seed": 236715213,
+   "shapes": {
+    "C": 384,
+    "R": 64
+   }
+  }
+ ],
+ "program": "rms_norm_c384",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x384, 4096x384)",
+  "date": "2026-12-11 16:26",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "rstd": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     384
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "rstd": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     384
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261211-162644.log",
+  "matched_nonfinite_by_output": {
+   "rstd": 0,
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x384, 4096x384)",
+  "pass": true,
+  "source": "db90c255168a2297",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified F3 canonical balanced binary-tree reduction order"
+}

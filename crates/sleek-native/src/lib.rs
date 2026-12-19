@@ -1,0 +1,413 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+//! `sleek._native`: Sleek's native runtime. It moves bytes and manages CUDA objects; shapes, strides and
+//! dtypes live in Python (`python/sleek`). Modules:
+//!
+//! - `driver`: the CUDA driver (FFI; the primary context, memory, copies, fills, streams, events, graphs);
+//! - `ffi`: DLPack capsules and the DLPack C exchange table (FFI);
+//! - `files`: file reads into device memory for the weight loader (FFI to the OS);
+//! - `memory`: `Storage` (device, pinned, foreign) and its counters;
+//! - `streams`: `Stream`, `Event`, `Graph`, each thread's current stream.
+//!
+//! `unsafe` appears only in `driver`, `ffi` and `files`. Errors from the driver raise `CudaError` (or its subclass
+//! `OutOfMemoryError`) with the driver's error name; no Rust panic crosses into Python (PyO3 turns a panic
+//! into `PanicException`) or into C (`ffi` catches unwinding).
+//!
+//! Every function here may be called from any thread; blocking waits release the GIL.
+
+mod centry;
+mod driver;
+mod ffi;
+mod files;
+mod memory;
+mod streams;
+
+use memory::{AllocError, Storage};
+use pyo3::create_exception;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use std::sync::atomic::Ordering;
+
+create_exception!(
+    _native,
+    CudaError,
+    PyRuntimeError,
+    "A CUDA driver call failed; args: (message, error name, code)."
+);
+create_exception!(
+    _native,
+    OutOfMemoryError,
+    CudaError,
+    "The device (or pinned host memory) is out of memory."
+);
+create_exception!(
+    _native,
+    CaptureError,
+    PyRuntimeError,
+    "Something not allowed while a CUDA graph is being captured."
+);
+
+pub(crate) fn err(e: driver::CuError) -> PyErr {
+    let msg = e.to_string();
+    if e.code == driver::ERROR_OUT_OF_MEMORY {
+        OutOfMemoryError::new_err((msg, e.name, e.code))
+    } else {
+        CudaError::new_err((msg, e.name, e.code))
+    }
+}
+
+fn alloc_err(e: AllocError) -> PyErr {
+    match e {
+        AllocError::Capture => {
+            CaptureError::new_err("device allocation during CUDA graph capture (allocate before capturing)")
+        }
+        AllocError::Cuda(e) => err(e),
+    }
+}
+
+fn stream_or_current(stream: Option<u64>) -> u64 {
+    stream.unwrap_or_else(streams::current_handle)
+}
+
+/// Device memory of `nbytes`, allocated on the current stream (freed on it when the last view goes).
+#[pyfunction]
+fn device_storage(nbytes: usize) -> PyResult<Storage> {
+    let (s, owner) = streams::current();
+    Storage::device(nbytes, s, owner).map_err(alloc_err)
+}
+
+/// Page-locked host memory of `nbytes` (portable).
+#[pyfunction]
+fn pinned_storage(nbytes: usize) -> PyResult<Storage> {
+    Storage::pinned(nbytes).map_err(err)
+}
+
+/// Copy `nbytes` between two unified addresses on `stream` (default: current); `sync` waits for it.
+#[pyfunction]
+#[pyo3(signature = (dst, src, nbytes, sync, stream = None))]
+fn memcpy(py: Python<'_>, dst: u64, src: u64, nbytes: usize, sync: bool, stream: Option<u64>) -> PyResult<()> {
+    let s = stream_or_current(stream);
+    driver::memcpy(dst, src, nbytes, s).map_err(err)?;
+    if sync {
+        py.detach(|| driver::stream_synchronize(s)).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// 2-D copy: `height` rows of `width` bytes; pitches in bytes; `*_host`: pageable host memory.
+#[pyfunction]
+#[pyo3(signature = (dst, dpitch, dst_host, src, spitch, src_host, width, height, sync, stream = None))]
+fn memcpy2d(
+    py: Python<'_>,
+    dst: u64,
+    dpitch: usize,
+    dst_host: bool,
+    src: u64,
+    spitch: usize,
+    src_host: bool,
+    width: usize,
+    height: usize,
+    sync: bool,
+    stream: Option<u64>,
+) -> PyResult<()> {
+    let s = stream_or_current(stream);
+    driver::memcpy2d(dst, dpitch, dst_host, src, spitch, src_host, width, height, s).map_err(err)?;
+    if sync {
+        py.detach(|| driver::stream_synchronize(s)).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Fill `count` elements of `elem` (1, 2, 4) bytes with the bit pattern `value`, on `stream` (default: current).
+#[pyfunction]
+#[pyo3(signature = (ptr, value, elem, count, stream = None))]
+fn memset(ptr: u64, value: u32, elem: u8, count: usize, stream: Option<u64>) -> PyResult<()> {
+    driver::memset(ptr, value, elem, count, stream_or_current(stream)).map_err(err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (ptr, pitch, value, elem, width, height, stream = None))]
+fn memset2d(
+    ptr: u64,
+    pitch: usize,
+    value: u32,
+    elem: u8,
+    width: usize,
+    height: usize,
+    stream: Option<u64>,
+) -> PyResult<()> {
+    driver::memset2d(ptr, pitch, value, elem, width, height, stream_or_current(stream)).map_err(err)
+}
+
+/// Set a stream-scoped L2 cache persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
+#[pyfunction]
+#[pyo3(signature = (ptr, num_bytes, hit_ratio = 1.0, stream = None))]
+fn set_l2_persist_window(ptr: u64, num_bytes: usize, hit_ratio: f32, stream: Option<u64>) -> PyResult<()> {
+    driver::stream_set_l2_window(stream_or_current(stream), ptr, num_bytes, hit_ratio).map_err(err)
+}
+
+/// Reset a stream's L2 cache persistence window back to normal.
+#[pyfunction]
+#[pyo3(signature = (stream = None))]
+fn reset_l2_persist_window(stream: Option<u64>) -> PyResult<()> {
+    driver::stream_reset_l2_window(stream_or_current(stream)).map_err(err)
+}
+
+/// The calling thread's current stream handle (an int; no object).
+#[pyfunction]
+fn current_stream_handle() -> u64 {
+    streams::current_handle()
+}
+
+#[pyfunction]
+fn synchronize(py: Python<'_>) -> PyResult<()> {
+    py.detach(driver::synchronize).map_err(err)
+}
+
+#[pyfunction]
+fn synchronize_current(py: Python<'_>) -> PyResult<()> {
+    let h = streams::current_handle();
+    py.detach(move || driver::stream_synchronize(h)).map_err(err)
+}
+
+#[pyfunction]
+fn init() -> PyResult<()> {
+    driver::bind().map_err(err)
+}
+
+#[pyfunction]
+fn is_initialized() -> bool {
+    driver::is_initialized()
+}
+
+#[pyfunction]
+fn device_count() -> i32 {
+    driver::device_count()
+}
+
+#[pyfunction]
+fn device_attribute(attr: i32) -> PyResult<i32> {
+    driver::attribute(attr).map_err(err)
+}
+
+#[pyfunction]
+#[pyo3(signature = (cluster_m, cluster_n, threads = 192, smem_bytes = None))]
+fn max_active_clusters(cluster_m: u32, cluster_n: u32, threads: u32, smem_bytes: Option<usize>) -> PyResult<u32> {
+    driver::max_active_clusters(cluster_m, cluster_n, threads, smem_bytes).map_err(err)
+}
+
+#[pyfunction]
+fn device_name() -> PyResult<String> {
+    driver::device_name().map_err(err)
+}
+
+#[pyfunction]
+fn total_memory() -> PyResult<usize> {
+    driver::total_memory().map_err(err)
+}
+
+#[pyfunction]
+fn mem_get_info() -> PyResult<(usize, usize)> {
+    driver::mem_get_info().map_err(err)
+}
+
+/// `CU_MEMORYTYPE_*` of a pointer (1 host, 2 device), or 0 if the driver does not know it (pageable).
+#[pyfunction]
+fn pointer_memory_type(ptr: u64) -> u32 {
+    driver::pointer_memory_type(ptr)
+}
+
+/// Sleek's memory counters and the driver pool's.
+#[pyfunction]
+fn memory_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("allocated", memory::LIVE_BYTES.load(Ordering::Relaxed))?;
+    d.set_item("peak_allocated", memory::PEAK_BYTES.load(Ordering::Relaxed))?;
+    d.set_item("allocations", memory::ALLOCS.load(Ordering::Relaxed))?;
+    d.set_item("frees", memory::FREES.load(Ordering::Relaxed))?;
+    d.set_item("pinned", memory::PINNED_BYTES.load(Ordering::Relaxed))?;
+    d.set_item("captures_active", memory::CAPTURES.load(Ordering::SeqCst))?;
+    d.set_item("deferred_frees", memory::deferred_count())?;
+    if driver::is_initialized() {
+        // CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT = 5, _HIGH = 6, USED_MEM_CURRENT = 7, _HIGH = 8
+        d.set_item("reserved", driver::pool_attribute(5).map_err(err)?)?;
+        d.set_item("peak_reserved", driver::pool_attribute(6).map_err(err)?)?;
+        d.set_item("pool_used", driver::pool_attribute(7).map_err(err)?)?;
+    }
+    Ok(d)
+}
+
+#[pyfunction]
+fn reset_peak_memory() -> PyResult<()> {
+    memory::PEAK_BYTES.store(memory::LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
+    if driver::is_initialized() {
+        driver::pool_reset_high(6).map_err(err)?;
+        driver::pool_reset_high(8).map_err(err)?;
+    }
+    Ok(())
+}
+
+/// Return the pool's unused memory to the device (keeping `keep` bytes).
+#[pyfunction]
+#[pyo3(signature = (keep = 0))]
+fn trim_pool(keep: usize) -> PyResult<()> {
+    driver::pool_trim(keep).map_err(err)
+}
+
+fn file_err(e: files::FileError) -> PyErr {
+    match e {
+        files::FileError::Cuda(c) => err(c),
+        files::FileError::Io(m) => pyo3::exceptions::PyOSError::new_err(m),
+    }
+}
+
+/// Copy byte ranges of a file to device memory, `segments` = [(file offset, nbytes, device pointer), ...], by
+/// `method` (read, mmap, pinned, direct); returns timings. The GIL is released throughout.
+#[pyfunction]
+#[pyo3(signature = (path, segments, method, chunk = 64 << 20, nbuf = 4, threads = 4, stream = None))]
+fn file_load<'py>(
+    py: Python<'py>,
+    path: String,
+    segments: Vec<(u64, usize, u64)>,
+    method: String,
+    chunk: usize,
+    nbuf: usize,
+    threads: usize,
+    stream: Option<u64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = stream_or_current(stream);
+    let segs: Vec<files::Segment> = segments
+        .into_iter()
+        .map(|(offset, nbytes, dst)| files::Segment { offset, nbytes, dst })
+        .collect();
+    let st = py
+        .detach(|| files::load(&path, &segs, &method, chunk, nbuf, threads, s))
+        .map_err(file_err)?;
+    let d = PyDict::new(py);
+    d.set_item("seconds", st.seconds)?;
+    d.set_item("read_seconds", st.read_seconds)?;
+    d.set_item("copy_seconds", st.copy_seconds)?;
+    d.set_item("bytes", st.bytes)?;
+    d.set_item("copies", st.copies)?;
+    Ok(d)
+}
+
+/// Copy pageable host memory to device memory through a small page-locked staging pool (CPU copies by `threads`
+/// workers overlapped with the DMA); returns timings. The GIL is released throughout.
+#[pyfunction]
+#[pyo3(signature = (src, dst, nbytes, chunk = 16 << 20, nbuf = 8, threads = 4, stream = None))]
+fn host_to_device<'py>(
+    py: Python<'py>,
+    src: u64,
+    dst: u64,
+    nbytes: usize,
+    chunk: usize,
+    nbuf: usize,
+    threads: usize,
+    stream: Option<u64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = stream_or_current(stream);
+    let st = py
+        .detach(|| files::host_to_device(src, dst, nbytes, chunk, nbuf, threads, s))
+        .map_err(file_err)?;
+    let d = PyDict::new(py);
+    d.set_item("seconds", st.seconds)?;
+    d.set_item("copy_seconds", st.read_seconds)?;
+    d.set_item("bytes", st.bytes)?;
+    d.set_item("copies", st.copies)?;
+    Ok(d)
+}
+
+/// Read a byte range of a file into host memory at `dst` (`nbytes` writable); returns the bytes read.
+#[pyfunction]
+fn file_read_into(py: Python<'_>, path: String, offset: u64, nbytes: usize, dst: u64) -> PyResult<usize> {
+    py.detach(|| files::read_into(&path, offset, nbytes, dst))
+        .map_err(file_err)
+}
+
+/// Drop the file's clean pages from the page cache (posix_fadvise DONTNEED).
+#[pyfunction]
+fn file_evict(path: String) -> PyResult<()> {
+    files::evict(&path).map_err(file_err)
+}
+
+/// Fraction of the file's pages in the page cache (mincore).
+#[pyfunction]
+fn file_residency(path: String) -> PyResult<f64> {
+    files::residency(&path).map_err(file_err)
+}
+
+#[pymethods]
+impl Storage {
+    #[getter]
+    fn is_pinned(&self) -> bool {
+        matches!(self.kind, memory::Kind::Pinned)
+    }
+
+    #[getter]
+    fn on_device(&self) -> bool {
+        self.is_device()
+    }
+
+    fn __repr__(&self) -> String {
+        let k = match self.kind {
+            memory::Kind::Empty => "empty",
+            memory::Kind::Device { .. } => "device",
+            memory::Kind::Pinned => "pinned",
+            memory::Kind::Foreign { .. } => "foreign",
+        };
+        format!("Storage({k}, ptr={:#x}, nbytes={})", self.ptr, self.nbytes)
+    }
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("CudaError", py.get_type::<CudaError>())?;
+    m.add("OutOfMemoryError", py.get_type::<OutOfMemoryError>())?;
+    m.add("CaptureError", py.get_type::<CaptureError>())?;
+    m.add_class::<Storage>()?;
+    m.add_class::<streams::Stream>()?;
+    m.add_class::<streams::Event>()?;
+    m.add_class::<streams::Graph>()?;
+    m.add_function(wrap_pyfunction!(streams::capture_keep, m)?)?;
+    m.add_class::<centry::CEntry>()?;
+    m.add_class::<centry::CEntryBatch>()?;
+    m.add_class::<ffi::DLMeta>()?;
+    m.add_function(wrap_pyfunction!(device_storage, m)?)?;
+    m.add_function(wrap_pyfunction!(pinned_storage, m)?)?;
+    m.add_function(wrap_pyfunction!(memcpy, m)?)?;
+    m.add_function(wrap_pyfunction!(memcpy2d, m)?)?;
+    m.add_function(wrap_pyfunction!(memset, m)?)?;
+    m.add_function(wrap_pyfunction!(memset2d, m)?)?;
+    m.add_function(wrap_pyfunction!(set_l2_persist_window, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_l2_persist_window, m)?)?;
+    m.add_function(wrap_pyfunction!(synchronize, m)?)?;
+    m.add_function(wrap_pyfunction!(synchronize_current, m)?)?;
+    m.add_function(wrap_pyfunction!(init, m)?)?;
+    m.add_function(wrap_pyfunction!(is_initialized, m)?)?;
+    m.add_function(wrap_pyfunction!(device_count, m)?)?;
+    m.add_function(wrap_pyfunction!(device_attribute, m)?)?;
+    m.add_function(wrap_pyfunction!(max_active_clusters, m)?)?;
+    m.add_function(wrap_pyfunction!(device_name, m)?)?;
+    m.add_function(wrap_pyfunction!(total_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(mem_get_info, m)?)?;
+    m.add_function(wrap_pyfunction!(pointer_memory_type, m)?)?;
+    m.add_function(wrap_pyfunction!(memory_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(reset_peak_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(trim_pool, m)?)?;
+    m.add_function(wrap_pyfunction!(streams::current_stream, m)?)?;
+    m.add_function(wrap_pyfunction!(current_stream_handle, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::export_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::import_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::exchange_api_capsule, m)?)?;
+    m.add_function(wrap_pyfunction!(ffi::set_tensor_factory, m)?)?;
+    m.add_function(wrap_pyfunction!(file_load, m)?)?;
+    m.add_function(wrap_pyfunction!(file_read_into, m)?)?;
+    m.add_function(wrap_pyfunction!(host_to_device, m)?)?;
+    m.add_function(wrap_pyfunction!(file_evict, m)?)?;
+    m.add_function(wrap_pyfunction!(file_residency, m)?)?;
+    Ok(())
+}

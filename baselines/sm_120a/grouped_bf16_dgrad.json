@@ -1,0 +1,96 @@
+{
+ "bag": "434471e332e60f82",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-09 11:36: norm 8027b45707a83a2a bag 326d5f98ef98fc4f, plan deb0076bc2a5c110: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 193x256, 512x256)",
+  "2026-12-09 14:08: norm e7e7188500a85af8 bag 37af28f8f4c7adaf, plan 0f41f1f57730e920: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 193x256, 512x256)",
+  "2026-12-09 17:39: norm 005b316274904330 bag 434471e332e60f82, plan ab7930aabce70f0b: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 193x256, 512x256)",
+  "rebound: plan 5d8e0a5f8f77c580 -> 5365b65d7b1a3b0d, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "grouped_gemm",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0
+ },
+ "norm": "005b316274904330",
+ "numeric_hash": "24e7c97dcb8023c4",
+ "plan": "5365b65d7b1a3b0d",
+ "probes": [
+  {
+   "input_digest": "5a4d718d6723e7ba90575c49",
+   "output_digest": "eac97d14d5add92d11489f9b",
+   "seed": 633477771,
+   "shapes": {
+    "C": 128,
+    "E1": 3,
+    "EN": 256,
+    "KS": 4,
+    "N": 128,
+    "R": 128,
+    "RS": 4
+   }
+  }
+ ],
+ "program": "grouped_bf16_dgrad",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 193x256, 512x256)",
+  "date": "2026-12-10 01:03",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     193,
+     256
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     512,
+     256
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-010345.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 193x256, 512x256)",
+  "pass": true,
+  "source": "8f2facc369beb3a6",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: launch-arg SM count for histogram/grouped_gemm + epilogue_vjp GEMM"
+}

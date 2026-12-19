@@ -1,0 +1,95 @@
+{
+ "bag": "1ce77c2685499463",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-06 15:11: norm 66ff241cbe584dc2 bag 1ce77c2685499463, plan 997d27c44464f169: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "rebound: plan 997d27c44464f169 -> d7b43cc0518ec29c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "66ff241cbe584dc2",
+ "numeric_hash": "c69fab45b179215c",
+ "plan": "d7b43cc0518ec29c",
+ "probes": [
+  {
+   "input_digest": "d33bab9190345b3f28732e99",
+   "output_digest": "b9d8e0d0a6295708580e4a10",
+   "seed": 165063710,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "embedding_publish",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-06 15:24",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "dst": 0
+     },
+     "exact: differ": {
+      "dst": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "dst": 0
+     },
+     "exact: differ": {
+      "dst": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261206-152453.log",
+  "matched_nonfinite_by_output": {
+   "dst": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "ea46c5891a2dc8bc",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "W2: embedding (embedding_publish); elems per thread ignores the index vector"
+}

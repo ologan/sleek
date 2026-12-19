@@ -1,0 +1,25 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "ec87e536da20d92c",
+ "numeric_hash": "43032b46f62fb2dc",
+ "fields": {
+  "target": "sm_120a",
+  "family": "model_ops",
+  "model.op": "embed_gather",
+  "threads": 256,
+  "grid": "(units, blocks_c, 1)",
+  "model.pdl": true,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any runtime token count"
+   ]
+  ]
+ }
+}

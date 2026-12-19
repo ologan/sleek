@@ -1,0 +1,191 @@
+{
+ "bag": "ab532012e1cce84a",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-08 21:11: norm 9560381671592ca4 bag b9341f0c3ea80a88, plan c9f1ea4e287364fe: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 16x64, 16x128, 8x256, 4x1024, 2x4096, 2x8191, 2x10000)",
+  "2026-12-09 06:36: norm 4c5cd2e4cd565525 bag fb5a82739c2004da, plan c9f1ea4e287364fe: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 16x64, 16x128, 8x256, 4x1024, 2x4096, 2x8191, 2x10000)",
+  "rebound: plan c9f1ea4e287364fe -> f0807f9a3f879957, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-09 06:44: norm 4c5cd2e4cd565525 bag fb5a82739c2004da, plan f0807f9a3f879957: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 16x64, 16x128, 8x256, 4x1024, 2x4096, 2x8191, 2x10000)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "batched_topk",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "c209f5660a1e9795",
+ "numeric_hash": "74b05cc1b8b74f2f",
+ "plan": "f0807f9a3f879957",
+ "probes": [
+  {
+   "input_digest": "afdd6290c5f50fd8e6436efa",
+   "output_digest": "7afab2aeaafb116e945cf0af",
+   "seed": 1451946986,
+   "shapes": {
+    "C": 256,
+    "R": 4
+   }
+  }
+ ],
+ "program": "batched_topk_u32_max_index_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 16x64, 16x128, 8x256, 4x1024, 2x4096, 2x8191, 2x10000)",
+  "date": "2026-12-12 01:51",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     16,
+     64
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     16,
+     128
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     8,
+     256
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4,
+     1024
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     2,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     2,
+     8191
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "vi": 0,
+      "y": 0
+     },
+     "exact: differ": {
+      "vi": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     2,
+     10000
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261212-015128.log",
+  "matched_nonfinite_by_output": {
+   "vi": 0,
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 16x64, 16x128, 8x256, 4x1024, 2x4096, 2x8191, 2x10000)",
+  "pass": true,
+  "source": "cda58c9e30cdb2aa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Stage 0.1: multi-entry PTX fingerprint covers all kernels in module (with probes)"
+}

@@ -1,0 +1,149 @@
+{
+ "bag": "834cdb8cd5b56598",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-15 10:10 UTC 36a823765ac16e36/35e7c1fba34543d0 same_digest_as=['sm_120a', 'b200'] (verified newly unlocked native tcgen05 MoE grouped GEMM verified bit-exact on NVIDIA B200 (4/4 shapes incl. ragged & empty-expert; r30_launch_l3_gemm_b200.json))",
+  "2026-12-15 12:48 UTC 928e2a14270e5730/cafb5235510fe341 same_digest_as=['sm_120a', 'b200'] (verified Launch L3 live B200 verification of MoE Grouped GEMM v2 (28/28 bit-exact vs sm_120a incl. ragged & empty-expert + 0xA5 canaries; r31_launch_l3_speed_b200.json))"
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "grouped_gemm",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0,
+  "tcgen05": {
+   "active": true,
+   "allocs": 1,
+   "commits": 4,
+   "deallocs": 1,
+   "expected_ptx_match": true,
+   "fence_proxy_async": 0,
+   "relinquish": 1,
+   "tma_stores": 0,
+   "tmem_load": 8,
+   "tmem_store": 0,
+   "violations": 0,
+   "wait_ld": 1,
+   "wait_st": 0
+  }
+ },
+ "norm": "05f7e3aadabe54f4",
+ "numeric_hash": "635625b27533d654",
+ "plan": "bc01257eca0365a6",
+ "probes": [
+  {
+   "input_digest": "08e6e1541e9121647a3478cb",
+   "output_digest": "c6fb28954e91ec16f650743a",
+   "seed": 986331516,
+   "shape_tag": "default",
+   "shapes": {
+    "C": 128,
+    "E1": 3,
+    "EN": 256,
+    "KS": 4,
+    "N": 128,
+    "R": 128
+   }
+  },
+  {
+   "input_digest": "52c42414cf9f043ef0d8a4d6",
+   "output_digest": "15b995b472d06398f0aa1097",
+   "seed": 32501,
+   "shape_tag": "ragged_empty",
+   "shapes": {
+    "C": 128,
+    "E1": 5,
+    "EN": 768,
+    "N": 192,
+    "R": 128
+   }
+  },
+  {
+   "input_digest": "0c97e71e62ec661b76c4b814",
+   "output_digest": "1100b3129e397b1cfbd15089",
+   "seed": 32502,
+   "shape_tag": "ragged_nontile",
+   "shapes": {
+    "C": 256,
+    "E1": 5,
+    "EN": 640,
+    "N": 160,
+    "R": 391
+   }
+  },
+  {
+   "input_digest": "167d053347bb2e53df88f598",
+   "output_digest": "84f29612a022cc6cf7c175a4",
+   "seed": 32503,
+   "shape_tag": "balanced_e8",
+   "shapes": {
+    "C": 256,
+    "E1": 9,
+    "EN": 2048,
+    "N": 256,
+    "R": 1024
+   }
+  }
+ ],
+ "program": "grouped_bf16_gemm",
+ "same_digest_as": [
+  "sm_120a",
+  "b200"
+ ],
+ "schema": 3,
+ "target": "sm_100f",
+ "toolchain": {
+  "cuda_driver": "620.70.10",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.70.10",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "Modal NVIDIA B200 bit-exact vs sm_120a (4/4 shapes, 0xA5 canary)",
+  "date": "2026-12-15 17:39 UTC",
+  "detail": {
+   "b300_portability_verified": false,
+   "canary_ok": true,
+   "expected_ptx_match": true,
+   "hardware": {
+    "blocked_mods": "tvm_ffi,torch,cutlass",
+    "compute_cap": "10.0",
+    "device_name": "NVIDIA B200",
+    "gpu_uuid": "GPU-616142bc-3486-f7eb-1c48-b3fcf74c64c5",
+    "max_sm_clk_mhz": 1965,
+    "mem_total_mib": 183359,
+    "nvidia_driver": "620.70.10",
+    "nvml_ok": true,
+    "nvml_sm_clk_mhz": 1965,
+    "sm_count": 148
+   },
+   "shapes_verified": 4
+  },
+  "device": "NVIDIA B200",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "Modal NVIDIA B200 bit-exact vs sm_120a (4/4 shapes, 0xA5 canary)",
+  "pass": true,
+  "source": "e1614bd020255248",
+  "toolchain": {
+   "cuda_driver": "620.70.10",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.70.10",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "verified_on": [
+  "b200"
+ ],
+ "why": "verified Launch L4 promoted default verified on NVIDIA B200 (4/4 shapes; r32_launch_l4_b300_and_records.json)"
+}

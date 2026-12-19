@@ -1,0 +1,92 @@
+{
+ "bag": "7ac21ae74dc491e2",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan e8220b396017660c -> 781efe56a1a51ccb, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 781efe56a1a51ccb -> 0515db0114f0b0fb, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "db2f6357a057e3b1",
+ "numeric_hash": "923bdc2309aba04c",
+ "plan": "0515db0114f0b0fb",
+ "probes": [
+  {
+   "input_digest": "a3fbf4206f7000923c09bc62",
+   "output_digest": "e678e83be0d12680c0731bba",
+   "seed": 130431723,
+   "shapes": {
+    "C2": 2,
+    "HD": 64,
+    "HQD": 256,
+    "HQS": 16,
+    "R1": 1
+   }
+  }
+ ],
+ "program": "attn_decode_gqa_merge_nopdl",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (decode_gqa_merge): float64 softmax parity",
+  "date": "2026-12-10 21:26",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "o": 0
+     }
+    },
+    "mnk": [
+     16,
+     9,
+     64
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "o": 0
+     }
+    },
+    "mnk": [
+     12,
+     8,
+     128
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-212637.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (decode_gqa_merge): float64 softmax parity",
+  "pass": true,
+  "source": "0e1be7dc77e6d18a",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: verified non-PDL decode switch-back baselines (SLEEK_DECODE_PDL=0, removes unverified=True)"
+}

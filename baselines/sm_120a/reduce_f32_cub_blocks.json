@@ -1,0 +1,101 @@
+{
+ "bag": "22d72d8280c2008e",
+ "class": "bound",
+ "deterministic": false,
+ "history": [
+  "2026-12-07 00:08: norm 349c309673e694c5 bag c377f418f42695fc, plan 1cbb8fd4bce9577a: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "rebound: plan 1cbb8fd4bce9577a -> 05e7ee6fe57fd182, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "657c495f3d0ae1b4",
+ "numeric_hash": "5d9bdb9c148d492f",
+ "plan": "bb9eda6d797ecae8",
+ "probes": [
+  {
+   "input_digest": "9b4a7704e91933892def6a53",
+   "output_digest": "eb7eca9cccedeb04b36b5b61",
+   "seed": 1164543759,
+   "shapes": {
+    "C": 256,
+    "R": 1
+   }
+  }
+ ],
+ "program": "reduce_f32_cub_blocks",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "date": "2026-12-07 01:52",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     3072
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     30001
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261207-015232.log",
+  "matched_nonfinite_by_output": {
+   "part": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "pass": true,
+  "source": "449de36c217b6ba4",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "CUB pilot 2c: f32/i32/u32 add/min/max with 1-D CuTe layout, tail guard, and warp_redux_sync"
+}

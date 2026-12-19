@@ -1,0 +1,9 @@
+{
+ "schema": 15,
+ "kind": "numeric",
+ "hash": "66b60831d0b3ae87",
+ "fields": {
+  "program.core": "9c5cb4831180908e",
+  "epilogue.0.contract": "left"
+ }
+}

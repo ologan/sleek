@@ -1,0 +1,72 @@
+{
+ "bag": "129f6f99d739ff9a",
+ "deterministic": true,
+ "history": [],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b725b0ce22249a54",
+ "plan": "6343aa51968bbf58",
+ "program": "attn_decode_gqa_split",
+ "schema": 2,
+ "target": "sm_103a",
+ "toolchain": {
+  "cutlass_dsl": "4.9.0.dev1",
+  "driver": "13.5",
+  "modal": "1.5.3",
+  "numpy": "2.5.3"
+ },
+ "verified": {
+  "check": "sleek.remote oracle PASS on NVIDIA B300 SXM6 AC (digest=d4eb2d85b343b7fc, max_abs_err=0.0, input_digest=da2f2b019e13cc5f59cf9d95)",
+  "date": "2026-12-11 08:08 UTC",
+  "detail": {
+   "hardware": {
+    "cc_major": 10,
+    "cc_minor": 3,
+    "container_id": "ta-01M9J23JQ8R22DVWPXBZQF576R",
+    "device_name": "NVIDIA B300 SXM6 AC",
+    "driver_version": "13.5",
+    "gpu_uuid": "GPU-b692869f-a72c-1b24-e612-d9a5bc33d020",
+    "l2_bytes": 132644864,
+    "modal_version": "",
+    "num_sms": 148,
+    "numpy_version": "2.5.3",
+    "nvidia_smi": "NVIDIA B300 SXM6 AC, 620.70.06, 275040 MiB"
+   },
+   "input_digest": "da2f2b019e13cc5f59cf9d95",
+   "max_abs_err": 0.0,
+   "median_us": 8.544,
+   "rel_l2_err": 0.0,
+   "remote_digest": "d4eb2d85b343b7fc"
+  },
+  "device": "NVIDIA B300 SXM6 AC",
+  "oracle": "sleek.remote oracle PASS on NVIDIA B300 SXM6 AC (digest=d4eb2d85b343b7fc, max_abs_err=0.0, input_digest=da2f2b019e13cc5f59cf9d95)",
+  "pass": true,
+  "seeds": [
+   23106
+  ],
+  "shapes": [
+   {
+    "C2": 2,
+    "HD": 64,
+    "HKVD": 192,
+    "HQD": 576,
+    "HQS": 72,
+    "MS": 64,
+    "P1": 1,
+    "R1": 1
+   }
+  ],
+  "toolchain": {
+   "cutlass_dsl": "4.9.0.dev1",
+   "driver": "13.5",
+   "modal": "1.5.3",
+   "numpy": "2.5.3"
+  }
+ },
+ "why": "verified Showcase 2A live sm_103a wheel-installed Modal oracle verification"
+}

@@ -1,0 +1,133 @@
+{
+ "bag": "db68d8a0af1b4660",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-08 16:32: norm 36f951693d32d35c bag 27abbba97de1c276, plan 5f278c9781302e71: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "2026-12-08 18:35: norm 185180744a40bb41 bag fbf7a1f3596a6dd9, plan 5f278c9781302e71: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "2026-12-08 18:39: norm 185180744a40bb41 bag fbf7a1f3596a6dd9, plan 5f278c9781302e71: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "2026-12-08 18:47: norm 9648a169f5b9ea14 bag 26992d996c10450e, plan 5f278c9781302e71: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "rebound: plan 5f278c9781302e71 -> 8c854aeee5a04f29, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-09 01:39: norm 6698d4b58fab9d62 bag 0434e29bb4e736b8, plan 8c854aeee5a04f29: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "radix_sort",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b63cf4040503b6df",
+ "numeric_hash": "d1a778530f47b57b",
+ "plan": "8c854aeee5a04f29",
+ "probes": [
+  {
+   "input_digest": "e022cfada8a885302131d011",
+   "output_digest": "61445fcc98964d9f730c19c3",
+   "seed": 1216161926,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "radix_sort_u32_desc_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "date": "2026-12-12 01:51",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     137
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     16385
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     },
+     "exact: differ": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     300003
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261212-015128.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x137, 1x4096, 1x16385, 1x300003)",
+  "pass": true,
+  "source": "cda58c9e30cdb2aa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Stage 0.1: multi-entry PTX fingerprint covers all kernels in module (with probes)"
+}

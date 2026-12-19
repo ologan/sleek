@@ -1,0 +1,25 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "1613aab66dd7bcc1",
+ "numeric_hash": "3a9be62e7d3f4e6e",
+ "fields": {
+  "target": "sm_100f",
+  "family": "model_ops",
+  "model.op": "argmax_step",
+  "threads": 256,
+  "grid": "(units, blocks_c, 1)",
+  "model.pdl": true,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "V",
+    "V",
+    1,
+    "any vocabulary size"
+   ]
+  ]
+ }
+}

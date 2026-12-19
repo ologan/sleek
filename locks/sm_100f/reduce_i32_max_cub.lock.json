@@ -1,0 +1,34 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "8c770ec29221f723",
+ "numeric_hash": "2fe58f997e0e90c6",
+ "fields": {
+  "target": "sm_100f",
+  "family": "reduction",
+  "rows_per_cta": 1,
+  "threads": 256,
+  "row.stream": true,
+  "reduce.tile": 16,
+  "row.cols": null,
+  "grid": "ceil(R / 1)",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's single reduction (one CTA, a row of any length)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by vectors, the tail one element at a time"
+   ]
+  ]
+ }
+}

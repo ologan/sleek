@@ -1,0 +1,156 @@
+{
+ "bag": "10037ea79241bf70",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "rebound: plan c10592b175873673 -> 91d8e58f416d7062, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-07 17:00: norm f8b1d3830c3b5165 bag d2759d9ac23eb226, plan 91d8e58f416d7062: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 992x768, 4096x3072)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "1ce15113254d1325",
+ "numeric_hash": "49241128f14fd31f",
+ "plan": "91d8e58f416d7062",
+ "probes": [
+  {
+   "input_digest": "967c44ad59e0ef3f54021d3d",
+   "output_digest": "a4fece7d486b1ac87d0a1d12",
+   "seed": 159994594,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "dual_quantize",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 992x768, 4096x3072)",
+  "date": "2026-12-16 10:34",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1523712,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "qc": 0,
+      "qr": 0
+     },
+     "sparse_shares": {
+      "qc": 0.0026041666666666665,
+      "qr": 0.0026041666666666665
+     },
+     "total": 1523712,
+     "total_by_output": {
+      "qc": 761856,
+      "qr": 761856
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "qc": 0,
+      "qr": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "qc": 0,
+      "qr": 0
+     },
+     "exact: differ": {
+      "qc": 0,
+      "qc_sf": 0,
+      "qr": 0,
+      "qr_sf": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     992,
+     768
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 25165824,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "qc": 0,
+      "qr": 0
+     },
+     "sparse_shares": {
+      "qc": 0.0006510416666666666,
+      "qr": 0.0006510416666666666
+     },
+     "total": 25165824,
+     "total_by_output": {
+      "qc": 12582912,
+      "qr": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "qc": 0,
+      "qr": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "qc": 0,
+      "qr": 0
+     },
+     "exact: differ": {
+      "qc": 0,
+      "qc_sf": 0,
+      "qr": 0,
+      "qr_sf": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261216-103432.log",
+  "matched_nonfinite_by_output": {
+   "qc": 0,
+   "qr": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 992x768, 4096x3072)",
+  "pass": true,
+  "source": "462f1184a19c56b7",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "qc": 0,
+   "qr": 0
+  }
+ },
+ "why": "verified release cross-target bit-exact dual_quantize + rows sm_120a update"
+}

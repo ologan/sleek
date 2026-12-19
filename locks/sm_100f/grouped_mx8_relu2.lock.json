@@ -1,0 +1,70 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "1ba381113dd2c2ae",
+ "numeric_hash": "09338b6c198f867b",
+ "fields": {
+  "target": "sm_100f",
+  "family": "grouped_gemm",
+  "mma_op": "tcgen05.MmaMXF8Op",
+  "grouped_gemm.mode": "var_m",
+  "grouped_gemm.precision": "mxfp8",
+  "grouped_gemm.cta_group": 1,
+  "grouped_gemm.tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "grouped_gemm.stages": 4,
+  "grouped_gemm.acc_stages": 2,
+  "grouped_gemm.tmem_cols": 512,
+  "grouped_gemm.swizzle": 4,
+  "grouped_gemm.pdl": false,
+  "grouped_gemm.threads": 288,
+  "grouped_gemm.max_groups": 256,
+  "grouped_gemm.max_ctas": "launch",
+  "threads": 288,
+  "grid": "min(max_tiles, max_active_clusters)",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "total packed tokens TK across all experts (any >= 0; partial tiles predicated)"
+   ],
+   [
+    "C",
+    "C",
+    32,
+    "contraction dim K (multiple of 32 for MXFP8 blocks, 8 for BF16 128-bit loads)"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "output dim N per expert (multiple of 8 for aligned 128-bit epilogue stores)"
+   ],
+   [
+    "EN",
+    "EN",
+    8,
+    "stacked expert weight rows E * N"
+   ],
+   [
+    "E1",
+    "E1",
+    1,
+    "device offsets vector length E + 1 (1 <= E <= 256)"
+   ],
+   [
+    "KS",
+    "KS",
+    1,
+    "MXFP8 scale blocks along K (K // 32)"
+   ]
+  ]
+ }
+}

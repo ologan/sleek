@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# Install the wheels of dist/ into clean environments of CPython 3.11 to 3.14 inside the manylinux_2_28 container
+# (glibc 2.28) and run the CPU tests + CLI checks against the installed packages, not the source tree.
+#
+#   scripts/test-wheels.sh        Settings as in build-wheels.sh: CONTAINER, CONTAINER_OPTS, ARCH, OUT, PYTHONS.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ARCH=${ARCH:-x86_64}
+OUT=${OUT:-dist}
+PYTHONS=${PYTHONS:-"cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314"}
+CONTAINER=${CONTAINER:-$(command -v docker || command -v podman || true)}
+[ -n "$CONTAINER" ] || { echo "test-wheels.sh: neither docker nor podman found" >&2; exit 2; }
+PY_HOST=${PY_HOST:-$(command -v python3)}
+"$PY_HOST" scripts/build_wheel_index.py --audit-dist "$OUT"
+# shellcheck disable=SC2086
+"$CONTAINER" ${CONTAINER_OPTS:-} run --rm --platform "linux/$ARCH" -v "$PWD:/io:ro,z" -e PYTHONDONTWRITEBYTECODE=1 -e OUT="$OUT" -e PYTHONS="$PYTHONS" \
+    "quay.io/pypa/manylinux_2_28_$ARCH" bash -euo pipefail -c '
+for py in $PYTHONS; do
+    /opt/python/$py/bin/python -m venv /tmp/$py
+    /tmp/$py/bin/python -m pip install -q pytest numpy
+    /tmp/$py/bin/python -m pip install -q --no-index --find-links "/io/$OUT" ologan-sleek sleek-ptx
+    /tmp/$py/bin/sleek doctor --no-gpu >/dev/null
+    /tmp/$py/bin/sleek-ptx --help >/dev/null
+    cd /tmp && /tmp/$py/bin/python -m pytest -q -p no:cacheprovider -m "not gpu and not compile" \
+        /io/tests /io/packages/sleek-ptx/tests | tail -1 | sed "s/^/$py: /"
+done
+'

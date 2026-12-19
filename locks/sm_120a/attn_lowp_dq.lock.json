@@ -1,0 +1,32 @@
+{
+ "fields": {
+  "attn.acc_o": true,
+  "attn.acc_s": true,
+  "attn.head_dim": 64,
+  "attn.op": "lowp_dq",
+  "attn.tile_qkv": [
+   64,
+   64,
+   64
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "BT",
+    "BT",
+    1,
+    "B*T token rows"
+   ]
+  ],
+  "family": "attention",
+  "grid": "(ceil(t_len / 64), batch_size, h_q)",
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "5efdd33a108df814",
+ "kind": "schedule",
+ "numeric_hash": "e69a8a5e0f46c561",
+ "schema": 15,
+ "target": "sm_120a"
+}

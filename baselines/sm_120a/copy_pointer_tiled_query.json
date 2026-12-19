@@ -1,0 +1,92 @@
+{
+ "bag": "b0fa4fe1fb67ecb3",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-10 11:11: norm 4df57fe0c738ce9a bag 097efd457884b717, plan e60e81e23a987a14: windowed causal segmented pointer oracle (tiled_query): exact parity across segments/EOS/lookback",
+  "2026-12-11 02:07: norm 3e736e2915cf691e bag 057689a13415cf0e, plan e60e81e23a987a14: windowed causal segmented pointer oracle (tiled_query): exact parity across segments/EOS/lookback",
+  "rebound: plan e60e81e23a987a14 -> 5b9ede6313b944a2, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "windowed_pointer",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "344263de62b85d2e",
+ "numeric_hash": "2c96f0c8e31b974c",
+ "plan": "5b9ede6313b944a2",
+ "probes": [
+  {
+   "input_digest": "50f58e0c6086996471dd9ae1",
+   "output_digest": "f4da126947c1e4e3eae27b4f",
+   "seed": 819427886,
+   "shapes": {
+    "R": 64,
+    "W": 32
+   }
+  }
+ ],
+ "program": "copy_pointer_tiled_query",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "windowed causal segmented pointer oracle (tiled_query): exact parity across segments/EOS/lookback",
+  "date": "2026-12-11 14:01",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "dq": 0,
+      "part": 0
+     }
+    },
+    "mnk": [
+     32,
+     16,
+     8
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "dq": 0,
+      "part": 0
+     }
+    },
+    "mnk": [
+     64,
+     32,
+     32
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261211-135631.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "windowed causal segmented pointer oracle (tiled_query): exact parity across segments/EOS/lookback",
+  "pass": true,
+  "source": "7ca326f556b9a9ff",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified F1: nvidia-cutlass-dsl 4.9.0 cutover (0/623 output bit diffs)"
+}

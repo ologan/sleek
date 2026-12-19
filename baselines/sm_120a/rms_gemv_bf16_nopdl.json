@@ -1,0 +1,186 @@
+{
+ "bag": "11a0fb8a4b40a9a5",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan cdc02b9d84795b53 -> 4f44f527c182d27c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 4f44f527c182d27c -> 24f306d4d763ff06, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "2026-12-10 21:26: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, plan 24f306d4d763ff06: sleek.models oracle (rms_gemv): exact/float64 parity",
+  "2026-12-14 10:52: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, plan 24f306d4d763ff06: sleek.models oracle (rms_gemv): derived bound parity on 1-row decode GEMV sweep (1x768x768, 1x3072x768; R1=1 fixed by decode GEMV contract)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "model_ops",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "7bc02f2ef51cfbd2",
+ "numeric_hash": "a9ccf527675df45e",
+ "plan": "24f306d4d763ff06",
+ "probes": [
+  {
+   "input_digest": "06feb2d21e1422276f1977b7",
+   "output_digest": "eaeeb13558d482c74771b5fc",
+   "seed": 217347226,
+   "shapes": {
+    "K": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "rms_gemv_bf16_nopdl",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
+  "date": "2026-12-14 13:36",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "y": 0
+     },
+     "total": 768,
+     "total_by_output": {
+      "y": 768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "y": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "mnk": [
+     1,
+     768,
+     768
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 3072,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "y": 0
+     },
+     "total": 3072,
+     "total_by_output": {
+      "y": 3072
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "y": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "mnk": [
+     1,
+     3072,
+     768
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 37,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "y": 0
+     },
+     "total": 37,
+     "total_by_output": {
+      "y": 37
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "y": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "mnk": [
+     1,
+     37,
+     192
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 19,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "y": 0
+     },
+     "total": 19,
+     "total_by_output": {
+      "y": 19
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "y": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "mnk": [
+     1,
+     19,
+     53
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261214-133638.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
+  "pass": true,
+  "source": "7ba759a54d28abd5",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "y": 0
+  }
+ },
+ "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+}

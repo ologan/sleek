@@ -1,0 +1,102 @@
+{
+ "bag": "732b2152df2b771a",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-10 01:37: norm 6dbb402443a09ee2 bag aeb46fe7f9ba2542, plan 8c27ab4ec748ae93: causal GQA attention oracle (prefill_tc_gqa_d128): float64 softmax parity",
+  "2026-12-10 16:15: norm 7bdc5e30f22d2f92 bag 7b2cbd43614de512, plan 8c27ab4ec748ae93: causal GQA attention oracle (prefill_tc_gqa_d128): float64 softmax parity",
+  "rebound: plan 8c27ab4ec748ae93 -> 3098c3a3fee12da1, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm 6f565cdf901d3f66 bag 4ada1afd435c8a4d, plan 3098c3a3fee12da1: causal GQA attention oracle (prefill_tc_gqa_d128): float64 softmax parity",
+  "rebound: plan 220d24d0f7bc59f1 -> 7b3b89a64464a079, PTX equal: verified Step 5a (check-check): data-flow causal GQA prefill attention (0 PTX diffs)",
+  "2026-12-12 13:37: norm bc8899f5bbd860bb bag 732b2152df2b771a, plan 7b3b89a64464a079: causal GQA attention oracle (prefill_tc_gqa_d128): float64 softmax parity"
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0
+ },
+ "norm": "bc8899f5bbd860bb",
+ "numeric_hash": "85fc03252c5ce1d4",
+ "plan": "05401a9d31b823da",
+ "probes": [
+  {
+   "input_digest": "677234a114bbf9192a735502",
+   "output_digest": "65dfbfdba2bb5f6894961b1d",
+   "seed": 1738411558,
+   "shapes": {
+    "HKVD": 256,
+    "HQ": 4,
+    "HQD": 512,
+    "R": 64,
+    "TKV": 64
+   }
+  }
+ ],
+ "program": "attn_prefill_tc_gqa_d128",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (prefill_tc): float64 softmax parity",
+  "date": "2026-12-13 21:42",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "lse": 0,
+      "o": 0
+     }
+    },
+    "mnk": [
+     16,
+     8,
+     128
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "lse": 0,
+      "o": 0
+     }
+    },
+    "mnk": [
+     129,
+     8,
+     128
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261213-214244.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (prefill_tc): float64 softmax parity",
+  "pass": true,
+  "source": "bc0382dd79ce98b0",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "step 5a-e check/check(d): real desk verify on b128_d64, tight allowance check, prefill_tc check text; PTX identical"
+}

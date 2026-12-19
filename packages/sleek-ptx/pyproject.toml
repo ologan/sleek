@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sleek-ptx"
+version = "0.1.0"
+description = "PTX checks for GPU kernels: fence and barrier order, and a structural fingerprint"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Compilers",
+]
+
+[project.urls]
+Homepage = "https://ologan.com/sleek/"
+Documentation = "https://ologan.com/docs/"
+Repository = "https://github.com/ologan/sleek"
+Issues = "https://github.com/ologan/sleek/issues"
+
+[project.scripts]
+sleek-ptx = "sleek_ptx.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sleek_ptx"]

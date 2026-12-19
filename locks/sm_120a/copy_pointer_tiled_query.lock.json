@@ -1,0 +1,56 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any token count M"
+   ],
+   [
+    "D256",
+    "D256",
+    1,
+    "concatenated Q||K width 256 (d=128)",
+    256
+   ],
+   [
+    "K4",
+    "K4",
+    1,
+    "4-column pointer statistics [lse, mlse, sink_score, eligible]",
+    4
+   ],
+   [
+    "D128",
+    "D128",
+    1,
+    "d=128 sink/partial width",
+    128
+   ],
+   [
+    "K2",
+    "K2",
+    1,
+    "2-column posterior [u, v]",
+    2
+   ]
+  ],
+  "family": "windowed_pointer",
+  "grid": "(ceil(seq_len / 32), M // seq_len, 1)",
+  "pointer.op": "tiled_query",
+  "pointer.tile": [
+   32,
+   32
+  ],
+  "target": "sm_120a",
+  "threads": 64
+ },
+ "hash": "5b9ede6313b944a2",
+ "kind": "schedule",
+ "numeric_hash": "2c96f0c8e31b974c",
+ "schema": 15,
+ "target": "sm_120a"
+}

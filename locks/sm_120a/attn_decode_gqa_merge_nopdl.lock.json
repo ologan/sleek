@@ -1,0 +1,26 @@
+{
+ "fields": {
+  "attn.op": "decode_gqa_merge",
+  "attn.pdl": false,
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "C2",
+    "C2",
+    1,
+    "2-element [m, l] softmax state per split",
+    2
+   ]
+  ],
+  "family": "attention",
+  "grid": "(units, heads, 1)",
+  "target": "sm_120a",
+  "threads": 32
+ },
+ "hash": "0515db0114f0b0fb",
+ "kind": "schedule",
+ "numeric_hash": "923bdc2309aba04c",
+ "schema": 15,
+ "target": "sm_120a"
+}

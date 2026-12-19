@@ -1,0 +1,9 @@
+{
+ "fields": {
+  "epilogue.0.contract": "left",
+  "program.core": "75b3ff642b731fd4"
+ },
+ "hash": "e644679fe7f23696",
+ "kind": "numeric",
+ "schema": 15
+}

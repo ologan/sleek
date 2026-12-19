@@ -1,0 +1,23 @@
+# Environments and build output
+.venv/
+target/
+dist/
+site/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Compiled artefacts never enter the repository
+*.so
+*.so.*
+*.o
+*.a
+*.cubin
+*.fatbin
+*.ptx
+# ...except PTX written by hand as test input: source, with a licence header
+!packages/sleek-ptx/tests/data/*.ptx
+*.whl
+*.tar.gz

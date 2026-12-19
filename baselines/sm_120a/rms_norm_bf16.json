@@ -1,0 +1,186 @@
+{
+ "bag": "c2c99f7aeb6b9d06",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan ccf08887e4bc138b -> 95b9d1047a2ff71e, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 95b9d1047a2ff71e -> 11f07d3f6d679a87, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "2026-12-09 22:01: norm ae26db661357a01f bag c2c99f7aeb6b9d06, plan 11f07d3f6d679a87: sleek.models oracle (rms_norm): exact/float64 parity",
+  "2026-12-14 10:52: norm ae26db661357a01f bag c2c99f7aeb6b9d06, plan 11f07d3f6d679a87: sleek.models oracle (rms_norm): derived bound parity on wide-magnitude sweep (1001x768, 4096x3072)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "model_ops",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "ae26db661357a01f",
+ "numeric_hash": "d21bd3310967220e",
+ "plan": "11f07d3f6d679a87",
+ "probes": [
+  {
+   "input_digest": "d47b03349ffbbd34a10d604f",
+   "output_digest": "8203e5aaaa6fc5d897a6c4c3",
+   "seed": 896483749,
+   "shapes": {
+    "C": 256,
+    "R": 32
+   }
+  }
+ ],
+ "program": "rms_norm_bf16",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter eval_graph (rms_norm): derived bound parity on wide-magnitude sweep and partial widths (1001x768, 4096x3072, 8x576, 17x192)",
+  "date": "2026-12-14 13:36",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 768768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "total": 768768,
+     "total_by_output": {
+      "out": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     1001,
+     768,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 12582912,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "total": 12582912,
+     "total_by_output": {
+      "out": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 4608,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "total": 4608,
+     "total_by_output": {
+      "out": 4608
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     8,
+     576,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 3264,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "total": 3264,
+     "total_by_output": {
+      "out": 3264
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     17,
+     192,
+     1
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261214-133638.log",
+  "matched_nonfinite_by_output": {
+   "out": 0
+  },
+  "oracle": "interpreter eval_graph (rms_norm): derived bound parity on wide-magnitude sweep and partial widths (1001x768, 4096x3072, 8x576, 17x192)",
+  "pass": true,
+  "source": "7ba759a54d28abd5",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "out": 0
+  }
+ },
+ "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+}

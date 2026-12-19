@@ -1,0 +1,130 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   8,
+   "one per MMA warp"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "atom_layout": [
+   4,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];round:bfloat16:BFloat16:[0]",
+  "epilogue.0.held": "f32:bfloat16",
+  "epilogue.0.inputs": [],
+  "extents": [
+   [
+    "M",
+    "M",
+    32,
+    "whole blocks of the quantised output q (its scales hold floor(extent / 32) blocks; a partial block's scale is written past them)"
+   ],
+   [
+    "N",
+    "N",
+    16,
+    "TMA: q's rows are 16-byte multiples (16 x 1 B)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "mma_op": "MmaMXF8Op",
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written MXFP8 GEMM on the Task Scheduling API, one 8-warp math group (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_cooperative.py)",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "sf_vec": 32,
+  "shape": "cooperative",
+  "sink.q.blocks": "32 along M (columns)",
+  "sink.q.smem": 20480,
+  "sink.q.via": "shuffle",
+  "sink.q.xch_floats": 1024,
+  "smem_bytes": [
+   89056,
+   32
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_q",
+    16384,
+    1024,
+    68608
+   ],
+   [
+    "smem_xch",
+    4096,
+    16,
+    84992
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 256,
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 33792,
+  "warps.compute": 8,
+  "warps.groups": 1,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "092fff2e1275954d",
+ "kind": "schedule",
+ "numeric_hash": "2e10d764e95d9038",
+ "schema": 15,
+ "target": "sm_120a"
+}

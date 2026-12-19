@@ -1,0 +1,13 @@
+{
+ "fields": {
+  "program.core": "cc248d3611d29821",
+  "sink.r_part.order": [
+   "warp_runs",
+   2,
+   8
+  ]
+ },
+ "hash": "0c444f0f264218ad",
+ "kind": "numeric",
+ "schema": 15
+}

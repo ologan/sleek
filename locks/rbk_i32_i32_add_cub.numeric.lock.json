@@ -1,0 +1,9 @@
+{
+ "fields": {
+  "program.core": "9466e7730edd661f",
+  "rbk.threads": 256
+ },
+ "hash": "793a7e818bae0613",
+ "kind": "numeric",
+ "schema": 15
+}

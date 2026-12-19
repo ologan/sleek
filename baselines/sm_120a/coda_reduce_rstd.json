@@ -1,0 +1,129 @@
+{
+ "bag": "bef248d7509b136d",
+ "class": "bound",
+ "deterministic": true,
+ "history": [],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "34e9c67f060a3eaa",
+ "numeric_hash": "e2cc62b58948241e",
+ "plan": "39473d913f511a81",
+ "probes": [
+  {
+   "input_digest": "4d77986b6e16c74f8cbbbf4b",
+   "output_digest": "8fc3959ea2fa87e49a37d4f8",
+   "seed": 1329563727,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "coda_reduce_rstd",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-15 13:19",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1001,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "r": 0
+     },
+     "sparse_shares": {
+      "r": 0.0
+     },
+     "total": 1001,
+     "total_by_output": {
+      "r": 1001
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "r": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "r": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 4096,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "r": 0
+     },
+     "sparse_shares": {
+      "r": 0.0
+     },
+     "total": 4096,
+     "total_by_output": {
+      "r": 4096
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "r": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "r": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-131820.log",
+  "matched_nonfinite_by_output": {
+   "r": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "4fbfc39dafe65bde",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "r": 0
+  }
+ },
+ "why": "verified Step 3a: 11 official CODA catalog kernels sm_120a desk baselines"
+}

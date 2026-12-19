@@ -1,0 +1,138 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "0f5fd32480f82110",
+ "numeric_hash": "9c72e80b092430c2",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaF16BF16Op",
+  "shape": "pingpong",
+  "tile_order": [
+   "raster",
+   "M"
+  ],
+  "tile_schedule": "clc",
+  "tile_schedule.ring": 4,
+  "recipe.ref": "a hand-written SM120 BF16 ping-pong GEMM (128x128, two 4-warp math groups alternating tiles), on the cooperative BF16 reference's operand path; selectable by a pin only",
+  "tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "warps.groups": 2,
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "permutation_mnk": [
+   32,
+   32,
+   16
+  ],
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 128,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.release_fence": true,
+  "sink.c.epi_tile": [
+   64,
+   32
+  ],
+  "sink.c.epi_stage": 4,
+  "sink.c.store_atom": [
+   "sm90",
+   4
+  ],
+  "stages.SmemAB": 2,
+  "tma_bytes.SmemAB": 32768,
+  "smem_map": [
+   [
+    "smem_clc_response",
+    16,
+    16,
+    144
+   ],
+   [
+    "smem_tile_ring",
+    64,
+    16,
+    160
+   ],
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_c",
+    16384,
+    1024,
+    66560
+   ]
+  ],
+  "smem_bytes": [
+   82808,
+   136
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[]",
+  "epilogue.0.inputs": [],
+  "epilogue.0.held": "acc",
+  "taps": [],
+  "pdl": true,
+  "extents": [
+   [
+    "M",
+    "M",
+    1,
+    "any extent"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "TMA: c's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "K",
+    "K",
+    8,
+    "TMA: a's rows are 16-byte multiples (8 x 2 B); TMA: b's rows are 16-byte multiples (8 x 2 B)"
+   ]
+  ]
+ }
+}

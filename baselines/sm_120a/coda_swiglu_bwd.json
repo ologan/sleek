@@ -1,0 +1,136 @@
+{
+ "bag": "6cb19130413c4c97",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-15 13:19: norm 56024cb5bd1930a4 bag 15ca00b09c649935, plan bd55b2f284c3e114: interpreter, exact mode not applicable (exp (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "26dc4fbce6273c0d",
+ "numeric_hash": "79cb7d7de0547c6c",
+ "plan": "bd55b2f284c3e114",
+ "probes": [
+  {
+   "input_digest": "e9d051e33173f03203dea321",
+   "output_digest": "0245ec768fa6f16250eccfc2",
+   "seed": 782870590,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "coda_swiglu_bwd",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (exp (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "date": "2026-12-15 18:01",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1579008,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dz": 0,
+      "s_part": 0
+     },
+     "total": 1579008,
+     "total_by_output": {
+      "dz": 1572864,
+      "s_part": 6144
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dz": 0,
+      "s_part": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dz": 0,
+      "s_part": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 25264128,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dz": 0,
+      "s_part": 0
+     },
+     "total": 25264128,
+     "total_by_output": {
+      "dz": 25165824,
+      "s_part": 98304
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dz": 0,
+      "s_part": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dz": 0,
+      "s_part": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-175654.log",
+  "matched_nonfinite_by_output": {
+   "dz": 0,
+   "s_part": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (exp (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "dz": 0,
+   "s_part": 0
+  }
+ },
+ "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+}

@@ -1,0 +1,41 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "87b237e8917e1a02",
+ "numeric_hash": "625a2e79944f6366",
+ "fields": {
+  "target": "sm_120a",
+  "family": "reduction",
+  "rows_per_cta": 1,
+  "threads": 256,
+  "row.stream": true,
+  "reduce.tile": 16,
+  "reduce.ctas": true,
+  "row.cols": null,
+  "grid": "ceil(R / 1)",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's single reduction (one CTA, a row of any length)",
+    1
+   ],
+   [
+    "G",
+    "G",
+    1,
+    "one partial per CTA: any count (the caller's grid: CUB's min(tiles, occupancy x SMs x 5))"
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by vectors, the tail one element at a time"
+   ]
+  ]
+ }
+}

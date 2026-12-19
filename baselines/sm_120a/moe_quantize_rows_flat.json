@@ -1,0 +1,96 @@
+{
+ "bag": "986a4e94c3d4a057",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 64680f69c42edf38 -> c1e8d448ed6f83c6, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "334aace49f52ce0b",
+ "numeric_hash": "8b6d0be8fb1e219e",
+ "plan": "c1e8d448ed6f83c6",
+ "probes": [
+  {
+   "input_digest": "c352d79d67ee341b33117c44",
+   "output_digest": "8e3526dbcec368a11906b28e",
+   "seed": 567422220,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "moe_quantize_rows_flat",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-09 14:17",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "q": 0
+     },
+     "exact: differ": {
+      "q": 0,
+      "q_sf": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "q": 0
+     },
+     "exact: differ": {
+      "q": 0,
+      "q_sf": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-141731.log",
+  "matched_nonfinite_by_output": {
+   "q": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "0d3809d4402c48a3",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: on-device flat-2D-scale MXFP8 row quantizer for single-graph MoE"
+}

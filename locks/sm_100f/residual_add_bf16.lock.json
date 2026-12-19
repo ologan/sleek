@@ -1,0 +1,24 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any runtime token count"
+   ]
+  ],
+  "family": "model_ops",
+  "grid": "(units, blocks_c, 1)",
+  "model.op": "residual_add",
+  "target": "sm_100f",
+  "threads": 256
+ },
+ "hash": "7bcd52fddd927a3b",
+ "kind": "schedule",
+ "numeric_hash": "cac0e8cc80b6fa69",
+ "schema": 15,
+ "target": "sm_100f"
+}

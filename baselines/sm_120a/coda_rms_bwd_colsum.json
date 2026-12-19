@@ -1,0 +1,136 @@
+{
+ "bag": "70a369dc450a58e4",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-15 13:19: norm fd0430a61cda0e0e bag e635034feccc7bb4, plan 441deb928ced6072: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "b59de3c2c3189b09",
+ "numeric_hash": "33289558217aa176",
+ "plan": "441deb928ced6072",
+ "probes": [
+  {
+   "input_digest": "e5d33686db31e8249cfe01ff",
+   "output_digest": "be2e779ea5ea5f87e6d61a3d",
+   "seed": 1424184970,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "coda_rms_bwd_colsum",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "date": "2026-12-15 18:01",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 792576,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "total": 792576,
+     "total_by_output": {
+      "dgamma_part": 6144,
+      "dx": 786432
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dgamma_part": 0,
+      "dx": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 12681216,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "total": 12681216,
+     "total_by_output": {
+      "dgamma_part": 98304,
+      "dx": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "dgamma_part": 0,
+      "dx": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-175654.log",
+  "matched_nonfinite_by_output": {
+   "dgamma_part": 0,
+   "dx": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "dgamma_part": 0,
+   "dx": 0
+  }
+ },
+ "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+}

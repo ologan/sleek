@@ -1,0 +1,98 @@
+{
+ "bag": "2dbc688487e9788a",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-09 11:29: norm ffa8bb5c994d4037 bag 43a864c3f98396ac, plan f6fcd1d11d573fa9: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "2026-12-09 14:04: norm 6c6359b800114957 bag 2dbc688487e9788a, plan 9c27303f83c61e53: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "2026-12-09 14:07: norm 6c6359b800114957 bag 2dbc688487e9788a, plan 9c27303f83c61e53: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "2026-12-09 14:08: norm 6c6359b800114957 bag 2dbc688487e9788a, plan 9c27303f83c61e53: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "2026-12-09 17:39: norm 6c6359b800114957 bag 2dbc688487e9788a, plan 9c27303f83c61e53: interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "rebound: plan 27bae49012120bfc -> 97f5848bfc592566, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "grouped_gemm",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "6c6359b800114957",
+ "numeric_hash": "a86051f6d859d152",
+ "plan": "97f5848bfc592566",
+ "probes": [
+  {
+   "input_digest": "0001e196f974ac4124c153b9",
+   "output_digest": "86de4db6440111b97e6ecd12",
+   "seed": 10805987,
+   "shapes": {
+    "C": 128,
+    "E1": 3,
+    "EN": 256,
+    "KS": 4,
+    "N": 128,
+    "R": 128,
+    "RS": 4
+   }
+  }
+ ],
+ "program": "grouped_mx8_wgrad",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "date": "2026-12-10 01:03",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     256,
+     256
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     512,
+     512
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-010345.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a grouped MMA product (tensor-core K-tile reduction order is checked in bound mode)); interpreter, bound mode: every output within the float64 bound (rows x columns at 256x256, 512x512)",
+  "pass": true,
+  "source": "8f2facc369beb3a6",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: launch-arg SM count for histogram/grouped_gemm + epilogue_vjp GEMM"
+}

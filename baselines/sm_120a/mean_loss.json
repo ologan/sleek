@@ -1,0 +1,98 @@
+{
+ "bag": "725ed4416e20c03b",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-06 20:23: norm 46f2c136b90e85e5 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:47: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:48: norm 2dc7ef552f084394 bag f87a079105d25e4c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:48: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:49: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:50: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:52: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 20:53: norm bb4b8113eb45b964 bag 17afd4179604017c, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 21:09: norm 9bcae1e79c709880 bag f866f9a7d71d148a, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 21:10: norm 5424b51bbd9d0c1a bag 725ed4416e20c03b, plan a055a30b0a5814ff: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "rebound: plan a055a30b0a5814ff -> 05551b2954069603, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "5424b51bbd9d0c1a",
+ "numeric_hash": "f9f9fe6519bdd158",
+ "plan": "05551b2954069603",
+ "probes": [
+  {
+   "input_digest": "61e1be5b9c40ed7fdf9d5c48",
+   "output_digest": "1700b79690a5448ffc655942",
+   "seed": 1040150141,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "mean_loss",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-06 21:11",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "mean": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "mean": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261206-211109.log",
+  "matched_nonfinite_by_output": {
+   "mean": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "dd9b4c669b1d7217",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "W3: a one-element streamed chunk is read through a flat unit-stride view (32-bit index)"
+}

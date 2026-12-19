@@ -1,0 +1,1092 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Compile and export an emitted module on the CPU (no GPU needed), keeping its PTX.
+
+The DSL reads its dump settings (CUTE_DSL_KEEP, CUTE_DSL_DUMP_DIR) once, when ``cutlass`` is imported,
+so each compile that must keep its PTX runs in a fresh process: ``python -m sleek.dsl._device.compile
+CATALOG NAME OUT [--control]`` (the baseline tool runs several in parallel).  ``build()`` is the
+in-process form for one program in a process that has not imported ``cutlass`` yet.
+
+Outputs in OUT (``build/`` by default):
+  <name>.py                 the emitted module
+  <name>.o, <name>.h        the exported object and its C header (``export_to_c``)
+  <name>.ptx/*.ptx          the kernel's PTX
+  <name>.meta.json          what the compile knew: plan hash, launch entries, extents, seconds
+  <name>.manifest.json      the manifest (docs/MANIFEST.md), written by ``manifest.write``
+  <name>.ctl.ptx/*.ptx      ``--control``: the same program with recipe.release_fence = False (PTX only;
+                            the fence lint must fail it)
+"""
+import ast
+import glob
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import sys
+import threading
+import time
+from typing import Any
+
+
+_TC_SIG: str | None = None
+_CUTLASS_VER: str | None = None
+_PTXAS_VER_RAW: str | None = None
+_CUBIN_CACHE_SCHEMA = 1
+
+
+def _cutlass_dsl_version() -> str:
+    global _CUTLASS_VER
+    if _CUTLASS_VER is not None:
+        return _CUTLASS_VER
+    import importlib.metadata
+    for pkg in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl", "cutlass"):
+        try:
+            _CUTLASS_VER = importlib.metadata.version(pkg)
+            return _CUTLASS_VER
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    _CUTLASS_VER = "unknown"
+    return _CUTLASS_VER
+
+
+def _ptxas_version_output() -> str:
+    global _PTXAS_VER_RAW
+    if _PTXAS_VER_RAW is not None:
+        return _PTXAS_VER_RAW
+    import subprocess
+    ptxas = shutil.which("ptxas")
+    if ptxas:
+        try:
+            _PTXAS_VER_RAW = subprocess.check_output(
+                [ptxas, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5
+            ).strip()
+            return _PTXAS_VER_RAW
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _PTXAS_VER_RAW = "unknown"
+    return _PTXAS_VER_RAW
+
+
+def toolchain_signature() -> str:
+    """Cached compiler toolchain signature (cutlass_dsl + ptxas) for incremental build freshness."""
+    global _TC_SIG
+    if _TC_SIG is not None:
+        return _TC_SIG
+    import re
+    parts = []
+    cver = _cutlass_dsl_version()
+    if cver != "unknown":
+        parts.append(f"cutlass={cver}")
+    raw_ptxas = _ptxas_version_output()
+    if raw_ptxas != "unknown":
+        m = re.search(r"release\s+([\d.]+),\s*V([\d.]+)", raw_ptxas)
+        parts.append("ptxas=" + (f"{m.group(1)}/{m.group(2)}" if m else raw_ptxas.splitlines()[-1]))
+    _TC_SIG = "|".join(parts) or "unknown"
+    return _TC_SIG
+
+
+def cubin_cache_disabled() -> bool:
+    """Return True when the global cubin/PTX cache is explicitly disabled by environment."""
+    return os.environ.get("SLEEK_DSL_NO_CUBIN_CACHE", "").strip().lower() in ("1", "true", "yes")
+
+
+def cubin_cache_dir() -> str | None:
+    """Return the active global content-addressed cubin/PTX cache directory, or None if disabled."""
+    if cubin_cache_disabled():
+        return None
+    override = os.environ.get("SLEEK_DSL_CUBIN_CACHE_DIR", "").strip()
+    if override:
+        return os.path.expanduser(override)
+    return os.path.expanduser("~/.cache/sleek/dsl/cubin_cache")
+
+
+def _module_racy_flag(module_py_text: str) -> bool:
+    """Extract top-level boolean ``RACY`` literal from emitted module source without importing cutlass."""
+    try:
+        tree = ast.parse(module_py_text)
+    except SyntaxError:
+        return False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "RACY":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+                        return node.value.value
+    return False
+
+
+def _fake_args_signature(prog, plan) -> list:
+    """Pure-Python canonical signature of the compile-time fake-tensor ABI passed to ``cute.compile``."""
+    from .manifest import program_abi
+    abi = program_abi(prog)
+    free = not abi.is_gemm
+    sb = None
+    static_cols = None
+    family = plan.get("family")
+    if free:
+        from .._core.emit.families import row_stride_bytes
+        sb = row_stride_bytes(plan)
+        static_cols = plan["row.cols"] if plan.get("compile.static_stride") else None
+    order = list(abi.args) if free else (
+        [g for g in abi.args if g.role != "scalar_in"]
+        + [g for g in abi.args if g.role == "scalar_in"]
+    )
+    sig = [
+        {"free": free, "family": family, "sb": sb, "static_cols": static_cols},
+        [
+            [g.name, g.role, g.kind, g.dtype.name, int(g.dtype.width), list(g.dims), g.major, bool(g.batch)]
+            for g in order
+        ],
+    ]
+    return sig
+
+
+def cubin_cache_key(
+    *,
+    module_py_text: str,
+    module_name: str,
+    target_arch: str,
+    allow_racy: bool,
+    control: bool = False,
+    nofma: bool = False,
+    fake_args_sig=None,
+    cutlass_version: str | None = None,
+    ptxas_version: str | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 cache key for compiled cubin/PTX/C-export artifacts.
+
+    Includes ``module_name`` (embedded in exported C header and object symbol names), exact emitted
+    Python source, target arch, ``allow_racy``, ``control``, ``fmad=false`` option, fake-arg ABI
+    signature, ``cutlass_dsl`` version, and ``ptxas --version`` output.
+    """
+    payload = {
+        "cache_schema": _CUBIN_CACHE_SCHEMA,
+        "module_sha256": hashlib.sha256(module_py_text.encode("utf-8")).hexdigest(),
+        "module_name": str(module_name),
+        "target_arch": str(target_arch or "sm_120a"),
+        "allow_racy": bool(allow_racy),
+        "control": bool(control),
+        "nofma": bool(nofma),
+        "fake_args_sig": fake_args_sig,
+        "cutlass_dsl": _cutlass_dsl_version() if cutlass_version is None else str(cutlass_version),
+        "ptxas_version": _ptxas_version_output() if ptxas_version is None else str(ptxas_version),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _atomic_copy_file(src: str, dst: str) -> None:
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent,
+        f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}",
+    )
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(dst: str, text: str) -> None:
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent,
+        f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}",
+    )
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, dst)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _try_restore_cubin_cache(
+    cache_dir: str,
+    key: str,
+    out: str,
+    name: str,
+    *,
+    control: bool,
+    target_arch: str,
+) -> dict | None:
+    """Restore cached compiled artifacts into ``out`` atomically on cache hit, else return None."""
+    entry_dir = os.path.join(cache_dir, key)
+    meta_path = os.path.join(entry_dir, "cache_meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, encoding="utf-8") as fh:
+            cmeta = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(cmeta, dict)
+        or cmeta.get("cache_schema") != _CUBIN_CACHE_SCHEMA
+        or cmeta.get("module_name") != name
+        or bool(cmeta.get("control")) != bool(control)
+        or str(cmeta.get("target") or "") != str(target_arch or "")
+    ):
+        return None
+    ptx_names = cmeta.get("ptx_files")
+    if not isinstance(ptx_names, list) or not ptx_names:
+        return None
+    cached_ptx = []
+    for bn in ptx_names:
+        if not isinstance(bn, str) or not bn or os.path.basename(bn) != bn or not bn.endswith(".ptx"):
+            return None
+        sp = os.path.join(entry_dir, "ptx", bn)
+        if not os.path.isfile(sp) or os.path.getsize(sp) <= 0:
+            return None
+        cached_ptx.append((bn, sp))
+    if not control:
+        if not isinstance(cmeta.get("mac_entry"), dict):
+            return None
+        cached_o = os.path.join(entry_dir, name + ".o")
+        cached_h = os.path.join(entry_dir, name + ".h")
+        if not (os.path.isfile(cached_o) and os.path.getsize(cached_o) > 0 and os.path.isfile(cached_h) and os.path.getsize(cached_h) > 0):
+            return None
+
+    ptx_dir = os.path.join(out, name + (".ctl.ptx" if control else ".ptx"))
+    os.makedirs(out, exist_ok=True)
+    os.makedirs(ptx_dir, exist_ok=True)
+    # Remove any stale PTX files from an earlier compile of this name in ``out``.
+    want_set = set(ptx_names)
+    for existing in glob.glob(os.path.join(ptx_dir, "*.ptx")):
+        if os.path.basename(existing) not in want_set:
+            try:
+                os.unlink(existing)
+            except OSError:
+                pass
+    restored_ptx = []
+    try:
+        for bn, sp in cached_ptx:
+            dst_p = os.path.join(ptx_dir, bn)
+            _atomic_copy_file(sp, dst_p)
+            restored_ptx.append(dst_p)
+        verify_ptx_target(restored_ptx, target_arch, name=name)
+        if not control:
+            _atomic_copy_file(cached_o, os.path.join(out, name + ".o"))
+            _atomic_copy_file(cached_h, os.path.join(out, name + ".h"))
+    except (OSError, RuntimeError):
+        return None
+    return cmeta
+
+
+def _populate_cubin_cache(
+    cache_dir: str,
+    key: str,
+    out: str,
+    name: str,
+    ptx_paths: list[str],
+    *,
+    control: bool,
+    target_arch: str,
+    mac_info: dict,
+) -> None:
+    """Atomically publish compiled artifacts into ``<cache_dir>/<key>/`` (safe under parallel races)."""
+    if not ptx_paths:
+        return
+    entry_dir = os.path.join(cache_dir, key)
+    if os.path.isfile(os.path.join(entry_dir, "cache_meta.json")):
+        return
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError:
+        return
+    tmp_dir = os.path.join(
+        cache_dir,
+        f".tmp.{key[:16]}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}",
+    )
+    try:
+        os.makedirs(os.path.join(tmp_dir, "ptx"), exist_ok=False)
+        ptx_names = []
+        for p in sorted(ptx_paths):
+            bn = os.path.basename(p)
+            shutil.copyfile(p, os.path.join(tmp_dir, "ptx", bn))
+            ptx_names.append(bn)
+        if not control:
+            shutil.copyfile(os.path.join(out, name + ".o"), os.path.join(tmp_dir, name + ".o"))
+            shutil.copyfile(os.path.join(out, name + ".h"), os.path.join(tmp_dir, name + ".h"))
+        cmeta = {
+            "cache_schema": _CUBIN_CACHE_SCHEMA,
+            "module_name": name,
+            "control": bool(control),
+            "target": str(target_arch or ""),
+            "ptx_files": ptx_names,
+            "mac_entry": dict(mac_info) if not control else {},
+        }
+        with open(os.path.join(tmp_dir, "cache_meta.json"), "w", encoding="utf-8") as fh:
+            json.dump(cmeta, fh, indent=1, sort_keys=True)
+        try:
+            os.replace(tmp_dir, entry_dir)
+        except OSError:
+            # Another concurrent worker populated entry_dir first (ENOTEMPTY/EEXIST on POSIX).
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except OSError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _build_compile_meta(prog, art, mac_info: dict, elapsed_s: float) -> dict:
+    from .._core.paths import source_hash
+    name = prog.name
+    meta = {
+        "obj": name + ".o",
+        "header": name + ".h",
+        "prefix": name,
+        "plan": art.plan.hash(),
+        "program_hash": art.plan["program.core"],
+        **mac_info,
+        "seconds": round(elapsed_s, 1),
+        "source": source_hash(),
+        "module_sha256": hashlib.sha256(art.module.encode("utf-8")).hexdigest(),
+        "target": getattr(prog, "target", "sm_120a"),
+        "toolchain": toolchain_signature(),
+    }
+    if str(art.plan.get("mma_op", "")).startswith("tcgen05.") and art.plan.get("shape") != "tcgen05_chain":
+        from .._core.ws import build_tcgen05_attn_spec, build_tcgen05_gemm_spec
+        if art.plan.get("family") == "attention":
+            from .._core.graph.program import opaque_lowp_spec
+            if opaque_lowp_spec(prog.graph if hasattr(prog, "graph") else prog) is not None:
+                from .._core.emit.sm10x.attn_lowp import build_tcgen05_attn_lowp_spec
+                meta["expected_ptx"] = build_tcgen05_attn_lowp_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
+            else:
+                meta["expected_ptx"] = build_tcgen05_attn_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
+        elif art.plan.get("family") == "grouped_gemm":
+            from .._core.ws.tcgen05_grouped import build_tcgen05_grouped_spec
+            meta["expected_ptx"] = build_tcgen05_grouped_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
+        elif art.plan.get("family") == "windowed_pointer":
+            from .._core.ws.tcgen05_windowed_pointer import build_tcgen05_windowed_pointer_spec
+            meta["expected_ptx"] = build_tcgen05_windowed_pointer_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
+        else:
+            meta["expected_ptx"] = build_tcgen05_gemm_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
+    return meta
+
+
+def _env(ptx_dir, target=None):
+    shutil.rmtree(ptx_dir, ignore_errors=True)
+    os.makedirs(ptx_dir)
+    os.environ.update(CUTE_DSL_KEEP="ptx", CUTE_DSL_DUMP_DIR=ptx_dir, CUTE_DSL_NO_CACHE="1")
+    if target:
+        os.environ["CUTE_DSL_ARCH"] = target
+
+
+def verify_ptx_target(ptx_paths, expected_target, name=""):
+    """Verify every dumped PTX file targets ``expected_target`` (catches silent arch drift on normal builds)."""
+    if not expected_target:
+        return
+    for p in ptx_paths:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            for ln in fh.read(2048).splitlines()[:40]:
+                s = ln.strip()
+                if s.startswith(".target "):
+                    got = s.split()[1]
+                    if got != expected_target:
+                        raise RuntimeError(
+                            f"{name or p}: compiled PTX .target {got!r} != requested {expected_target!r}"
+                        )
+                    break
+
+
+def _load(path, modname):
+    import importlib.util
+    sp = importlib.util.spec_from_file_location(modname, path)
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod
+
+
+def _import_cutlass():
+    try:
+        import cutlass
+        import cutlass.cute as cute
+    except ImportError as exc:
+        raise ImportError(
+            "Sleek kernel compilation requires the optional 'compile' extra. "
+            'Install it with `pip install "ologan-sleek[compile]"` (`nvidia-cutlass-dsl[cu13]==4.9.0`).'
+        ) from exc
+    return cutlass, cute
+
+
+def fake_args(prog):
+    """The compile's host arguments without memory: a fake tensor (``cute.runtime.make_fake_tensor``, generic
+    memspace) per argument, in order, with the element type and layout the emitted module's ``example_args``
+    gives its CPU tensors (data: every mode dynamic but the leading stride, FP4's column extent and strides
+    divisible by 2; scales: a dynamic flat buffer; a tap: one float32), so the build imports no torch (
+    M1). The kernels are the same: each one's PTX equals its baseline."""
+    cutlass, cute = _import_cutlass()
+    from cutlass.cute.runtime import make_fake_tensor
+    gen = cute.AddressSpace.generic
+    scale = {"float8_e8m0fnu": cutlass.Float8E8M0FNU, "float8_e4m3fn": cutlass.Float8E4M3FN}
+    out = []
+    static_cols = None
+    from .manifest import program_abi
+    abi = program_abi(prog)
+    free = not abi.is_gemm   # non-GEMM (map/row/reduce/model_ops/attention): 2-D rows x columns, 1-D vectors
+    if free:
+        from .._core.emit.families import row_stride_bytes
+        from .._core.plan.core import make_plan
+        _plan = make_plan(prog)
+        sb = row_stride_bytes(_plan)
+        static_cols = _plan["row.cols"] if _plan.get("compile.static_stride") else None
+    # a product's host takes its run-time scalars by value after the tensors; a program without a product,
+    # in declaration order
+    order = list(abi.args) if free else ([g for g in abi.args if g.role != "scalar_in"]
+                                         + [g for g in abi.args if g.role == "scalar_in"])
+    for g in order:
+        if g.role == "scalar_in" and g.kind == "dscalar":     # W1/W2: one float32 or int32 in device memory
+            dt_sc = cutlass.Int32 if g.dtype.name == "int32" else cutlass.Float32
+            out.append(make_fake_tensor(dt_sc, (1,), stride=(1,), assumed_align=4, memspace=gen))
+        elif g.role == "scalar_in":    # a run-time scalar by value
+            sc_map = {"float32": cutlass.Float32(0.0), "int32": cutlass.Int32(0), "uint32": cutlass.Uint32(0), "int64": cutlass.Int64(0)}
+            out.append(sc_map[g.dtype.name])
+        elif free and g.kind != "scale" and g.dtype.name in ("int32", "int64") and len(g.dims) == 1 and g.role == "input":  # W2: an index vector
+            out.append(make_fake_tensor(cutlass.Int32 if g.dtype.name == "int32" else cutlass.Int64, (cute.sym_int(),),
+                                        stride=(1,), assumed_align=8, memspace=gen))
+        elif free and g.kind != "scale" and g.batch:        # batched rows: the host tensor (L, rows[, cols]), strides of any kind (a unit one along the columns)
+            dt = {32: cutlass.Float32, 16: cutlass.BFloat16 if g.dtype.name == "bfloat16" else cutlass.Float16}[g.dtype.width]
+            div = sb * 8 // g.dtype.width if sb else 1
+            if len(g.dims) == 1:
+                out.append(make_fake_tensor(dt, (cute.sym_int(), cute.sym_int()), stride=(1, cute.sym_int64()),
+                                            assumed_align=4, memspace=gen))      # (L, rows): the batch entries of a row adjacent
+            else:
+                out.append(make_fake_tensor(dt, (cute.sym_int(), cute.sym_int(), cute.sym_int()),
+                                            stride=(cute.sym_int64(divisibility=div), cute.sym_int64(divisibility=div), 1),
+                                            assumed_align=16, memspace=gen))
+        elif free and g.kind != "scale":
+            dt = {"float32": cutlass.Float32, "int32": cutlass.Int32, "uint32": cutlass.Uint32, "uint16": cutlass.Uint16,
+                  "uint8": cutlass.Uint8, "int64": cutlass.Int64, "bfloat16": cutlass.BFloat16, "float16": cutlass.Float16,
+                  "float8_e4m3fn": cutlass.Float8E4M3FN, "float8_e5m2": cutlass.Float8E5M2,
+                  "float4_e2m1fn": cutlass.Float4E2M1FN}[g.dtype.name]
+            small_row = len(g.dims) == 2 and g.dims[-1].startswith(("Q", "K"))
+            align = (g.dtype.width // 8) if (_plan.get("family") == "histogram" and g.role == "input") else (
+                4 if small_row else 16)
+            if len(g.dims) == 1:
+                out.append(make_fake_tensor(dt, (cute.sym_int(),), stride=(1,), assumed_align=align, memspace=gen))
+            else:
+                div = sb * 8 // g.dtype.width if sb and not small_row else 1        # row strides of 16 bytes: the vector copies' proof (packed row tables are element-addressed)
+                if static_cols is not None and g.dims[-1] == "C":      # W3: the row stride compiled in: constant offsets between rows
+                    out.append(make_fake_tensor(dt, (cute.sym_int(), static_cols), stride=(static_cols, 1), assumed_align=align, memspace=gen))
+                    continue
+                out.append(make_fake_tensor(dt, (cute.sym_int(), cute.sym_int()),
+                                            stride=(cute.sym_int64(divisibility=div), 1), assumed_align=align,
+                                            memspace=gen))
+        elif g.role == "scalar_out":
+            out.append(make_fake_tensor(cutlass.Float32, (1,), stride=(1,), assumed_align=4, memspace=gen))
+        elif g.kind == "scale":
+            dt = scale[g.dtype.name] if g.role == "input" else cutlass.Uint8
+            out.append(make_fake_tensor(dt, (cute.sym_int(),), stride=(1,), assumed_align=16, memspace=gen))
+        elif len(g.dims) == 1:       # L2: a product's row / column vector, the kernel's (extent, L) view
+            dt = {"int32": cutlass.Int32, "int64": cutlass.Int64, "float32": cutlass.Float32, "bfloat16": cutlass.BFloat16,
+                  "float16": cutlass.Float16}[g.dtype.name]
+            out.append(make_fake_tensor(dt, (cute.sym_int(), cute.sym_int()), stride=(1, cute.sym_int64()),
+                                        assumed_align=16, memspace=gen))
+        else:
+            w = g.dtype.width
+            dt = {32: cutlass.Float32, 16: cutlass.BFloat16 if g.dtype.name == "bfloat16" else cutlass.Float16,
+                  8: cutlass.Float8E5M2 if g.dtype.name == "float8_e5m2" else cutlass.Float8E4M3FN,
+                  4: cutlass.Float4E2M1FN}[w]
+            div = 2 if w == 4 else 1
+            lead = 0 if g.major == g.dims[0] else 1
+            shape = (cute.sym_int(), cute.sym_int(divisibility=div), cute.sym_int())
+            stride = tuple(1 if i == lead else cute.sym_int64(divisibility=div) for i in range(3))
+            out.append(make_fake_tensor(dt, shape, stride=stride, assumed_align=16, memspace=gen))
+    return out
+
+
+def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, fresh=False):
+    """Emit ``prog``, compile it (FrontendNext, the extension compiler's defaults) with PTX kept and,
+    unless ``control``, export it.  Must run before ``cutlass`` is imported in this process on a cache miss."""
+    from .._core.artefacts import artefacts
+    from .._core.base import resolve_compile_target
+    from .._core.catalog import load_catalog
+    from .._core.paths import LOCKS, locks_of
+    from .launch import mac_entry
+    from .manifest import program_abi
+    name = prog.name
+    raw_tgt = getattr(prog, "target", None)
+    if raw_tgt:
+        eff_tgt = resolve_compile_target(prog, raw_tgt)
+        if eff_tgt != raw_tgt:
+            prog.target = eff_tgt
+    if control and program_abi(prog).is_gemm:
+        prog.pin({"recipe.release_fence": False}, "the unfenced control: the fence lint must fail it")
+    if catalog is None:
+        lock_dir = LOCKS
+    elif isinstance(catalog, (str, os.PathLike)) or hasattr(catalog, "_mod"):
+        lock_dir = locks_of(load_catalog(catalog))
+    else:
+        lock_dir = locks_of(catalog)
+    art = artefacts(prog, lock_dir=lock_dir, check_lock=check_lock and not control, control=control)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, name + ("_ctl.py" if control else ".py"))
+    _atomic_write_text(path, art.module)
+
+    target_arch = getattr(prog, "target", None) or "sm_120a"
+    nofma = art.plan.get("compile.fmad") is False             # W3: a program whose hand kernel rounds every product on its own
+    allow_racy = bool(_module_racy_flag(art.module) or control)
+    cache_dir = None if fresh else cubin_cache_dir()
+    ckey = None
+    if cache_dir is not None:
+        ckey = cubin_cache_key(
+            module_py_text=art.module,
+            module_name=name,
+            target_arch=target_arch,
+            allow_racy=allow_racy,
+            control=control,
+            nofma=nofma,
+            fake_args_sig=_fake_args_signature(prog, art.plan),
+        )
+        t0 = time.time()
+        hit = _try_restore_cubin_cache(
+            cache_dir, ckey, out, name, control=control, target_arch=target_arch
+        )
+        if hit is not None:
+            if control:
+                return None
+            meta = _build_compile_meta(prog, art, hit["mac_entry"], time.time() - t0)
+            _atomic_write_text(os.path.join(out, name + ".meta.json"), json.dumps(meta, indent=1))
+            return meta
+
+    ptx_dir = os.path.join(out, name + (".ctl.ptx" if control else ".ptx"))
+    if "cutlass" in sys.modules and os.environ.get("CUTE_DSL_DUMP_DIR") != ptx_dir:
+        raise RuntimeError("cutlass is already imported in this process: its dump directory is fixed; build "
+                           "in a fresh process (python -m sleek.dsl build NAME)")
+    _env(ptx_dir, target=getattr(prog, "target", None))
+    import cuda.bindings.driver as cuda_driver
+    import cutlass.cute as cute
+    mod = _load(path, ("ctl_" if control else "mod_") + name)
+    t0 = time.time()
+    mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()   # none: map, row, reduction
+    eff_racy = bool(mod.RACY or control)
+    fn = cute.compile[cute.FrontendNext](mod.make_kernel(allow_racy=eff_racy),
+                                         *fake_args(prog), *mac, cuda_driver.CUstream(0),
+                                         **({"options": "--ptxas-options=--fmad=false"} if nofma else {}))
+    dumped = sorted(glob.glob(os.path.join(ptx_dir, "*.ptx")))
+    verify_ptx_target(dumped, getattr(prog, "target", None), name=name)
+    if control:
+        if cache_dir is not None and ckey is not None:
+            _populate_cubin_cache(
+                cache_dir, ckey, out, name, dumped, control=True, target_arch=target_arch, mac_info={}
+            )
+        return None
+    fn.export_to_c(file_path=out, file_name=name, function_prefix=name)
+    mac_info = mac_entry(mod)
+    meta = _build_compile_meta(prog, art, mac_info, time.time() - t0)
+    _atomic_write_text(os.path.join(out, name + ".meta.json"), json.dumps(meta, indent=1))
+    if cache_dir is not None and ckey is not None:
+        _populate_cubin_cache(
+            cache_dir, ckey, out, name, dumped, control=False, target_arch=target_arch, mac_info=mac_info
+        )
+    return meta
+
+
+def ptx_files(out, name, control=False):
+    return sorted(glob.glob(os.path.join(out, name + (".ctl.ptx" if control else ".ptx"), "*.ptx")))
+
+
+def ptx_of(out, name, control=False):
+    files = ptx_files(out, name, control=control)
+    return files[0] if files else None
+
+
+def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tcgen05=None):
+    """Multi-entry PTX fingerprint (bag, norm) across every `.entry` in every `.ptx` file of the module,
+    and the fence lint of the kernel and of its unfenced control.  None if the kernel's PTX is missing.
+
+    Single-entry modules keep the exact entry `(hash_norm, hash_bag)` unchanged; multi-entry modules
+    hash the sorted list of all entry `(hash_norm, hash_bag)` values so every kernel in the module is
+    covered.
+    """
+    from .._tools import fence_lint as fl
+    from .._tools import ptx_fingerprint as pf
+    files = ptx_files(out, name)
+    if not files:
+        return None
+    entries = []
+    lint = []
+    is_async_free = True
+    for ptx in files:
+        fps = pf.fingerprint(ptx)
+        for ename, f in fps.items():
+            if f["kind"] == "entry":
+                entries.append((ptx, ename, f))
+        ptx_txt = open(ptx).read()
+        lint.extend(fl.lint_text(ptx_txt))
+        is_async_free = is_async_free and fl.async_free(ptx_txt)
+    if not entries:
+        return None
+    if len(entries) == 1:
+        norm = entries[0][2]["hash_norm"]
+        bag = entries[0][2]["hash_bag"]
+    else:
+        norm = hashlib.sha256("\n".join(sorted(f["hash_norm"] for _, _, f in entries)).encode()).hexdigest()[:16]
+        bag = hashlib.sha256("\n".join(sorted(f["hash_bag"] for _, _, f in entries)).encode()).hexdigest()[:16]
+    cfiles = ptx_files(out, name, control=True)
+    if cfiles:
+        clint = []
+        for cptx in cfiles:
+            clint.extend(fl.lint_text(open(cptx).read()))
+        ctl = fl.verdict(clint)
+    else:
+        ctl = "not built"
+    out_fp = {
+        "bag": bag, "norm": norm,
+        "entries": len(entries),
+        "lint": fl.verdict(lint, require_pdl_entry_wait=require_pdl_entry_wait), "control_lint": ctl,
+        "async_free": is_async_free,
+        "releases": sum(r["releases"] for r in lint), "fenced": sum(r["fenced"] for r in lint),
+        "fence_and_warp_sync": sum(r["warp_synced"] for r in lint),
+    }
+    tc5_reps = [r["tcgen05"] for r in lint if r.get("tcgen05", {}).get("active")]
+    if tc5_reps:
+        actual_10 = {
+            "alloc": sum(int(t.get("counts", {}).get("alloc", 0)) for t in tc5_reps),
+            "dealloc": sum(int(t.get("counts", {}).get("dealloc", 0)) for t in tc5_reps),
+            "relinquish": sum(int(t.get("counts", {}).get("relinquish", 0)) for t in tc5_reps),
+            "commit": sum(int(t.get("counts", {}).get("commit", t.get("commits", 0))) for t in tc5_reps),
+            "tmem_load": sum(int(t.get("counts", {}).get("ld", 0)) for t in tc5_reps),
+            "tmem_store": sum(int(t.get("counts", {}).get("st", 0)) for t in tc5_reps),
+            "wait_ld": sum(int(t.get("counts", {}).get("wait_ld", 0)) for t in tc5_reps),
+            "wait_st": sum(int(t.get("counts", {}).get("wait_st", 0)) for t in tc5_reps),
+            "tma_store": sum(int(t.get("counts", {}).get("tma_store", 0)) for t in tc5_reps),
+            "fence_proxy_async": sum(int(t.get("counts", {}).get("fence_proxy_async", 0)) for t in tc5_reps),
+        }
+        exp_map = expected_tcgen05
+        if exp_map is None:
+            meta_p = os.path.join(out, f"{name}.meta.json")
+            if os.path.isfile(meta_p):
+                try:
+                    exp_map = json.loads(open(meta_p).read()).get("expected_ptx")
+                except Exception:
+                    exp_map = None
+        tc5_summary = {
+            "active": True,
+            "commits": actual_10["commit"],
+            "allocs": actual_10["alloc"],
+            "deallocs": actual_10["dealloc"],
+            "relinquish": actual_10["relinquish"],
+            "tmem_load": actual_10["tmem_load"],
+            "tmem_store": actual_10["tmem_store"],
+            "wait_ld": actual_10["wait_ld"],
+            "wait_st": actual_10["wait_st"],
+            "tma_stores": actual_10["tma_store"],
+            "fence_proxy_async": actual_10["fence_proxy_async"],
+            "violations": sum(len(t.get("violations", ())) for t in tc5_reps),
+        }
+        if isinstance(exp_map, dict):
+            diffs = {
+                k: {"actual": actual_10.get(k), "expected": int(v)}
+                for k, v in exp_map.items()
+                if actual_10.get(k) != int(v)
+            }
+            tc5_summary["expected_ptx_match"] = (len(diffs) == 0)
+            if diffs:
+                tc5_summary["expected_ptx_diffs"] = diffs
+        out_fp["tcgen05"] = tc5_summary
+    return out_fp
+
+
+def build(prog, out_dir=None, *, catalog=None, check_lock=True, fresh=False):
+    """The public build of one program, in this process (which must not have imported ``cutlass``):
+    module, lock check, compile, export, PTX fingerprint, the fence lint of the kernel and of its
+    control (the control compiles in a child process), and the manifest.  Returns the manifest."""
+    import subprocess
+    from .._core.base import resolve_compile_target
+    from .._core.catalog import load_catalog
+    from .._core.paths import BUILD
+    from . import manifest
+    out = out_dir or BUILD
+    os.makedirs(out, exist_ok=True)
+    raw_tgt = getattr(prog, "target", None)
+    if raw_tgt:
+        eff_tgt = resolve_compile_target(prog, raw_tgt)
+        if eff_tgt != raw_tgt:
+            prog.target = eff_tgt
+    if catalog is None:
+        cat = load_catalog()
+    elif isinstance(catalog, (str, os.PathLike)) or hasattr(catalog, "_mod"):
+        cat = load_catalog(catalog)
+    else:
+        cat = catalog
+    meta = compile_module(prog, out, catalog=cat, check_lock=check_lock, fresh=fresh)
+    # the control needs a fresh process, which rebuilds the program from the catalog: a program outside
+    # the catalog gets no control (its lint verdict then says "control not built")
+    abi = manifest.program_abi(prog)
+    has_ctrl = abi.is_gemm or (abi.family == "grouped_gemm") or ("expected_ptx" in meta)
+    target = getattr(prog, "target", None)
+    if cat is not None and prog.name in getattr(cat, "PROGRAMS", {}) and has_ctrl:
+        cmd = [sys.executable, "-m", f"{__package__.rsplit('.', 1)[0]}._device.compile", cat.__file__,
+               prog.name, out, "--control"]
+        if fresh:
+            cmd.append("--fresh")
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+        if target:
+            cmd.extend(["--target", target])
+            env["CUTE_DSL_ARCH"] = target
+        subprocess.run(cmd, check=True, env=env)
+    fp = fingerprint_and_lint(out, prog.name)
+    return manifest.write(prog, meta, fp, out)
+
+
+def main(argv):
+    """(child process) python -m sleek.dsl._device.compile CATALOG NAME OUT [--control | --sibling] [--target ARCH] [--fresh]
+    or ``python -m sleek.dsl._device.compile --worker`` (persistent JSON-lines compile worker).
+    --sibling compiles the program's sibling kernel (sleek/dsl/_oracle/interp.py: the same operands and K loop,
+    the accumulator stored exactly), exported as sib_<name>, for the exact-mode check."""
+    if argv and argv[0] == "--worker":
+        _worker_loop()
+        return
+    from .._core.catalog import load_catalog
+    cat = load_catalog(argv[0])
+    name, out = argv[1], argv[2]
+    os.makedirs(out, exist_ok=True)
+    prog = cat.program(name)
+    if "--target" in argv:
+        idx = argv.index("--target")
+        prog.target = argv[idx + 1]
+    if "--sibling" in argv:
+        from .._oracle.interp import sibling
+        prog = sibling(prog)
+    compile_module(prog, out, catalog=cat, control="--control" in argv, fresh="--fresh" in argv)
+
+
+# ------------------------------------------------------------------------------ persistent compile pool
+_POOL_DUMP_DIR = None
+_POOL_CATS = {}
+_POOL_SEQ = 0
+
+
+def _pool_init():
+    """Initialize one persistent compile worker: hide GPU, claim a private CUTE_DSL_DUMP_DIR,
+    and import cutlass / MLIR once for the lifetime of the worker."""
+    import atexit
+    import tempfile
+    global _POOL_DUMP_DIR
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    _POOL_DUMP_DIR = tempfile.mkdtemp(prefix=f"sleek-w-{os.getpid()}-")
+    os.environ["CUTE_DSL_KEEP"] = "ptx"
+    os.environ["CUTE_DSL_DUMP_DIR"] = _POOL_DUMP_DIR
+    os.environ["CUTE_DSL_NO_CACHE"] = "1"
+    atexit.register(lambda d=_POOL_DUMP_DIR: shutil.rmtree(d, ignore_errors=True))
+    import cuda.bindings.driver  # noqa: F401
+    import cutlass.cute  # noqa: F401
+
+
+def _pool_compile_one(task):
+    """Compile one (tag, cat_path, name, out, control, sibling, check_lock[, target[, fresh]]) inside a warm worker."""
+    global _POOL_SEQ
+    tag, cat_path, name, out, control, is_sibling, check_lock = task[:7]
+    target_override = task[7] if len(task) > 7 else None
+    fresh = bool(task[8]) if len(task) > 8 else False
+    try:
+        from .._core.artefacts import artefacts
+        from .._core.catalog import load_catalog
+        from .._core.paths import locks_of
+        from .launch import mac_entry
+        from .manifest import program_abi
+        import cuda.bindings.driver as cuda_driver
+        import cutlass.cute as cute
+
+        cat = _POOL_CATS.get(cat_path)
+        if cat is None:
+            cat = load_catalog(cat_path)
+            _POOL_CATS[cat_path] = cat
+        prog = cat.program(name)
+        if target_override:
+            prog.target = target_override
+        if is_sibling:
+            from .._oracle.interp import sibling as _sibling
+            prog = _sibling(prog)
+        pname = prog.name
+        if control and program_abi(prog).is_gemm:
+            prog.pin({"recipe.release_fence": False}, "the unfenced control: the fence lint must fail it")
+        os.makedirs(out, exist_ok=True)
+        art = artefacts(prog, lock_dir=locks_of(cat), check_lock=check_lock and not control, control=control)
+        path = os.path.join(out, pname + ("_ctl.py" if control else ".py"))
+        _atomic_write_text(path, art.module)
+
+        target_arch = getattr(prog, "target", None) or "sm_120a"
+        nofma = art.plan.get("compile.fmad") is False
+        allow_racy = bool(_module_racy_flag(art.module) or control)
+        cache_dir = None if fresh else cubin_cache_dir()
+        ckey = None
+        if cache_dir is not None:
+            ckey = cubin_cache_key(
+                module_py_text=art.module,
+                module_name=pname,
+                target_arch=target_arch,
+                allow_racy=allow_racy,
+                control=control,
+                nofma=nofma,
+                fake_args_sig=_fake_args_signature(prog, art.plan),
+            )
+            t_hit = time.time()
+            hit = _try_restore_cubin_cache(
+                cache_dir, ckey, out, pname, control=control, target_arch=target_arch
+            )
+            if hit is not None:
+                if control:
+                    return tag, True, ""
+                meta = _build_compile_meta(prog, art, hit["mac_entry"], time.time() - t_hit)
+                _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
+                return tag, True, ""
+
+        ptx_dir = os.path.join(out, pname + (".ctl.ptx" if control else ".ptx"))
+        shutil.rmtree(ptx_dir, ignore_errors=True)
+        os.makedirs(ptx_dir, exist_ok=True)
+        for f in glob.glob(os.path.join(_POOL_DUMP_DIR, "*")):
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        _POOL_SEQ += 1
+        mod = _load(path, ("ctl_" if control else "mod_") + pname + f"_{_POOL_SEQ}")
+        t0 = time.time()
+        mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()
+        fn = cute.compile[cute.FrontendNext](
+            mod.make_kernel(allow_racy=mod.RACY or control),
+            *fake_args(prog), *mac, cuda_driver.CUstream(0),
+            **({"options": "--ptxas-options=--fmad=false"} if nofma else {}),
+        )
+        dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
+        if not dumped:
+            raise RuntimeError(f"compile_batch: no PTX dumped for {pname}")
+        verify_ptx_target(dumped, getattr(prog, "target", None), name=pname)
+        copied_ptx = []
+        for p in dumped:
+            dst_p = os.path.join(ptx_dir, os.path.basename(p))
+            _atomic_copy_file(p, dst_p)
+            copied_ptx.append(dst_p)
+        if control:
+            if cache_dir is not None and ckey is not None:
+                _populate_cubin_cache(
+                    cache_dir, ckey, out, pname, copied_ptx, control=True, target_arch=target_arch, mac_info={}
+                )
+            return tag, True, ""
+        fn.export_to_c(file_path=out, file_name=pname, function_prefix=pname)
+        mac_info = mac_entry(mod)
+        meta = _build_compile_meta(prog, art, mac_info, time.time() - t0)
+        _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
+        if cache_dir is not None and ckey is not None:
+            _populate_cubin_cache(
+                cache_dir, ckey, out, pname, copied_ptx, control=False, target_arch=target_arch, mac_info=mac_info
+            )
+        return tag, True, ""
+    except Exception as e:  # noqa: BLE001
+        return tag, False, f"{type(e).__name__}: {e}"
+
+
+def _worker_loop():
+    """Persistent JSON-lines compile worker: redirects stdout->stderr so DSL warnings never corrupt the
+    reply channel, imports cutlass once, then compiles tasks streamed on stdin."""
+    reply_fd = os.dup(1)
+    os.dup2(2, 1)
+    reply = os.fdopen(reply_fd, "w", buffering=1)
+    _pool_init()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        task = json.loads(line)
+        tag, ok, err = _pool_compile_one(task)
+        reply.write(json.dumps([tag, ok, err]) + "\n")
+        reply.flush()
+
+
+def compile_batch(tasks, jobs=1, *, target=None, fresh=False):
+    """Compile a batch of ``(tag, cat_path, name, out, control, sibling, check_lock[, target])`` tuples
+    using ``min(jobs, len(tasks))`` persistent worker subprocesses (importing cutlass once per worker,
+    immune to ``__main__``/<stdin>/CUDA parent state).  Returns ``[(tag, [err_lines])]`` for failures."""
+    if not tasks:
+        return []
+    import queue
+    import subprocess
+    from collections import OrderedDict
+    from .._core.catalog import load_catalog
+
+    # Group tasks by their effective CUDA target so every worker subprocess receives an explicit
+    # CUTE_DSL_ARCH before importing cutlass (required when CUDA_VISIBLE_DEVICES="" in a clean env,
+    # where cutlass 4.9.0 would otherwise default to sm_100a regardless of the program's target).
+    groups: OrderedDict[str, list[list]] = OrderedDict()
+    cat_cache: dict[str, object] = {}
+    for raw in tasks:
+        t = list(raw)
+        eff = str(target) if target else (str(t[7]) if len(t) > 7 and t[7] else None)
+        if not eff:
+            cp = t[1]
+            cat = cat_cache.get(cp)
+            if cat is None:
+                cat = load_catalog(cp)
+                cat_cache[cp] = cat
+            try:
+                eff = str(getattr(cat.program(t[2]), "target", None) or "sm_120a")
+            except Exception:
+                eff = "sm_120a"
+        groups.setdefault(eff, []).append(t)
+
+    fails = []
+    flk = threading.Lock()
+    pkg = __package__.rsplit(".", 1)[0]
+    cmd = [sys.executable, "-m", f"{pkg}._device.compile", "--worker"]
+    base_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    if fresh:
+        base_env["SLEEK_DSL_NO_CUBIN_CACHE"] = "1"
+    sp = [p for p in sys.path if p]
+    if base_env.get("PYTHONPATH"):
+        sp.append(base_env["PYTHONPATH"])
+    if sp:
+        base_env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(sp))
+
+    for eff_target, grp_tasks in groups.items():
+        n = max(1, min(int(jobs), len(grp_tasks)))
+        q = queue.Queue()
+        for t in grp_tasks:
+            q.put(t)
+        env = {**base_env, "CUTE_DSL_ARCH": eff_target}
+
+        def _run_worker(q=q, env=env):
+            import tempfile
+            err_fh = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_fh,
+                                 text=True, env=env)
+            try:
+                while True:
+                    try:
+                        task = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    p.stdin.write(json.dumps(task) + "\n")
+                    p.stdin.flush()
+                    line = p.stdout.readline()
+                    if not line:
+                        err_fh.flush()
+                        err_fh.seek(0)
+                        err = (err_fh.read() or "worker exited unexpectedly")[-400:]
+                        with flk:
+                            fails.append((task[0], [err]))
+                        break
+                    tag, ok, err = json.loads(line)
+                    if not ok:
+                        with flk:
+                            fails.append((tag, [err]))
+            finally:
+                try:
+                    p.stdin.close()
+                except Exception:
+                    pass
+                p.wait(timeout=30)
+                err_fh.close()
+
+        threads = [threading.Thread(target=_run_worker) for _ in range(n)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+    return fails
+
+
+def active_cutlass_arch() -> str | None:
+    """Return the arch cached by ``cutlass`` if already imported in this process, else None."""
+    if "cutlass" not in sys.modules:
+        return None
+    try:
+        from cutlass.cutlass_dsl import CuTeDSL
+        envar = getattr(CuTeDSL._get_dsl(), "envar", None)
+        if envar is not None and getattr(envar, "arch", None):
+            return str(envar.arch)
+    except Exception:
+        pass
+    try:
+        from cutlass.base_dsl.env_manager import EnvironmentVarManager
+        a = getattr(EnvironmentVarManager(), "arch", None)
+        if a:
+            return str(a)
+    except Exception:
+        pass
+    try:
+        from cutlass.base_dsl.env_manager import get_arch
+        a = get_arch()
+        return str(a) if a else None
+    except Exception:
+        pass
+    return os.environ.get("CUTE_DSL_ARCH") or "__imported_unknown__"
+
+
+def compile_external_cute_to_c(fn, fake_args, out_dir: str, *, name: str, target: str, options: str):
+    """Compile an external ``@cute.jit`` function on CPU and export its C-ABI object + header."""
+    import cutlass.cute as cute
+
+    prev_arch = os.environ.get("CUTE_DSL_ARCH")
+    os.environ["CUTE_DSL_ARCH"] = str(target)
+    try:
+        compiled = cute.compile(fn, *fake_args, options=options)
+        compiled.export_to_c(file_path=str(out_dir), file_name=name, function_prefix=name)
+        return compiled
+    finally:
+        if prev_arch is None:
+            os.environ.pop("CUTE_DSL_ARCH", None)
+        else:
+            os.environ["CUTE_DSL_ARCH"] = prev_arch
+
+
+def make_cute_fake_args(arg_specs: list[dict[str, Any]], default_scalars: dict[str, int | float] | None = None):
+    """Synthesize CuTe symbolic fake tensors, scalar dummies, and a fake CUstream from manifest arg specs."""
+    import cuda.bindings.driver as cuda_driver
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_compact_tensor
+
+    dt_map = {
+        "float32": cutlass.Float32,
+        "bfloat16": cutlass.BFloat16,
+        "float16": cutlass.Float16,
+        "int32": cutlass.Int32,
+        "uint32": cutlass.Uint32,
+        "int64": cutlass.Int64,
+        "uint16": cutlass.Uint16,
+        "uint8": cutlass.Uint8,
+        "float8_e4m3fn": cutlass.Float8E4M3FN,
+        "float8_e5m2": cutlass.Float8E5M2,
+    }
+    sc_defaults = dict(default_scalars or {})
+    sym_dims: dict[str, Any] = {}
+    out: list[Any] = []
+    for spec in arg_specs:
+        dt = dt_map[str(spec["dtype"])]
+        if spec["kind"] == "number":
+            val = sc_defaults.get(spec["name"], 1.0 if spec["dtype"] in ("float32", "float16") else 1)
+            out.append(dt(val))
+            continue
+        dims_list = list(spec.get("dims") or ())
+        shape = []
+        for idx, d in enumerate(dims_list):
+            if isinstance(d, int):
+                shape.append(d)
+            else:
+                if d not in sym_dims:
+                    div = 4 if (idx == len(dims_list) - 1 and spec["dtype"] in ("float32", "bfloat16", "float16")) else 1
+                    sym_dims[d] = cute.sym_int32(divisibility=div) if div > 1 else cute.sym_int32()
+                shape.append(sym_dims[d])
+        ndim = len(shape)
+        stride_order = tuple(reversed(range(ndim)))
+        out.append(make_fake_compact_tensor(dt, tuple(shape), stride_order=stride_order, assumed_align=16))
+    out.append(cuda_driver.CUstream(0))
+    return tuple(out)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

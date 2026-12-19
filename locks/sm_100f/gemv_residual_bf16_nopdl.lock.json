@@ -1,0 +1,25 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "N",
+    "N",
+    1,
+    "any output feature dimension"
+   ]
+  ],
+  "family": "model_ops",
+  "grid": "(units, blocks_c, 1)",
+  "model.op": "gemv_residual",
+  "model.pdl": false,
+  "target": "sm_100f",
+  "threads": 32
+ },
+ "hash": "4d6addd5d9a05097",
+ "kind": "schedule",
+ "numeric_hash": "f33344df366842f8",
+ "schema": 15,
+ "target": "sm_100f"
+}

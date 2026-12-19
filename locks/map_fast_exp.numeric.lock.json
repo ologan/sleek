@@ -1,0 +1,11 @@
+{
+ "fields": {
+  "contracts": [
+   "fast_exp"
+  ],
+  "program.core": "b6e0689f3bdd5d75"
+ },
+ "hash": "43ead2e488027a15",
+ "kind": "numeric",
+ "schema": 15
+}

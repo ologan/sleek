@@ -1,0 +1,212 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// A test kernel for the fence lint, written by hand: a two-stage ring of 1-D bulk copies between one producer warp
+// and four consumer warps, a full and an empty barrier per stage, in a persistent loop scheduled by cluster launch
+// control (a third barrier receives the scheduler's response; the producer asks for the next tile one step ahead).
+//
+// Producer: waits for the scheduler's response, acquires the stage (its empty barrier, a wait and a spin loop), and
+// its elected lane writes the tile number into the stage's slot, arms the full barrier with a constant byte count
+// and copies the tile (min() of the tile and what remains: the input is padded to whole tiles, so it never cuts)
+// and the tile's 16-byte descriptor. With no tile left it hands the consumers a stop mark.
+// Consumers: wait on the full barrier, read, fence the reads, lane 0 publishes the warp's partial sum, the warp
+// synchronises and lane 0 releases the stage.
+//
+.version 8.8
+.target sm_120a
+.address_size 64
+
+.extern .shared .align 128 .b8 smem[];
+
+.visible .entry bulk_ring(
+	.param .u64 bulk_ring_param_0,
+	.param .u64 bulk_ring_param_1,
+	.param .u64 bulk_ring_param_2,
+	.param .u64 bulk_ring_param_3,
+	.param .u32 bulk_ring_param_4
+)
+{
+	.reg .pred 	%p<24>;
+	.reg .b32 	%r<96>;
+	.reg .b64 	%rd<48>;
+	.reg .f32 	%f<24>;
+	.reg .b128 	%rq<2>;
+
+	ld.param.u64 	%rd1, [bulk_ring_param_0];
+	ld.param.u64 	%rd2, [bulk_ring_param_1];
+	ld.param.u64 	%rd3, [bulk_ring_param_2];
+	ld.param.u64 	%rd4, [bulk_ring_param_3];
+	ld.param.u32 	%r1, [bulk_ring_param_4];
+	cvta.to.global.u64 	%rd5, %rd1;
+	cvta.to.global.u64 	%rd6, %rd2;
+	cvta.to.global.u64 	%rd7, %rd3;
+	cvta.to.global.u64 	%rd8, %rd4;
+	mov.u32 	%r2, %tid.x;
+	shr.u32 	%r3, %r2, 5;
+	and.b32 	%r4, %r2, 31;
+	mov.u32 	%r5, smem;
+	add.s32 	%r6, %r5, 48;
+	setp.ne.s32 	%p1, %r2, 0;
+	@%p1 bra 	$L__init_done;
+	mov.b32 	%r7, 1;
+	mov.b32 	%r8, 4;
+	mbarrier.init.shared.b64 	[%r5], %r7;
+	mbarrier.init.shared.b64 	[%r5+8], %r7;
+	mbarrier.init.shared.b64 	[%r5+16], %r8;
+	mbarrier.init.shared.b64 	[%r5+24], %r8;
+	mbarrier.init.shared.b64 	[%r5+32], %r7;
+	fence.mbarrier_init.release.cluster;
+$L__init_done:
+	bar.sync 	0;
+	setp.ne.s32 	%p2, %r3, 0;
+	@%p2 bra 	$L__consumer;
+
+	elect.sync 	%r9|%p3, -1;
+	add.s32 	%r10, %r5, 32;
+	@!%p3 bra 	$L__first_request;
+	mbarrier.arrive.expect_tx.shared.b64 	%rd9, [%r10], 16;
+	clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 	[%r6], [%r10];
+$L__first_request:
+	mov.u32 	%r11, %ctaid.x;
+	mov.u32 	%r12, 0;
+$L__prod_loop:
+	and.b32 	%r13, %r12, 1;
+	mbarrier.try_wait.parity.shared::cta.b64 	%p4, [%r10], %r13;
+	@%p4 bra 	$L__response;
+$L__response_spin:
+	mbarrier.try_wait.parity.shared::cta.b64 	%p4, [%r10], %r13;
+	@!%p4 bra 	$L__response_spin;
+$L__response:
+	ld.shared.v2.b64 	{%rd10, %rd11}, [%r6];
+	mov.b128 	%rq0, {%rd10, %rd11};
+	clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 	%p5, %rq0;
+	mov.u32 	%r14, -1;
+	@!%p5 bra 	$L__no_next;
+	clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 	%r14, %rq0;
+	@!%p3 bra 	$L__no_next;
+	fence.proxy.async.shared::cta;
+	mbarrier.arrive.expect_tx.shared.b64 	%rd12, [%r10], 16;
+	clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 	[%r6], [%r10];
+$L__no_next:
+	and.b32 	%r15, %r12, 1;
+	shr.u32 	%r16, %r12, 1;
+	and.b32 	%r17, %r16, 1;
+	xor.b32 	%r18, %r17, 1;
+	shl.b32 	%r19, %r15, 3;
+	add.s32 	%r20, %r5, %r19;
+	add.s32 	%r21, %r20, 16;
+	mbarrier.try_wait.parity.shared::cta.b64 	%p6, [%r21], %r18;
+	@%p6 bra 	$L__acquired;
+$L__acquire_spin:
+	mbarrier.try_wait.parity.shared::cta.b64 	%p6, [%r21], %r18;
+	@!%p6 bra 	$L__acquire_spin;
+$L__acquired:
+	@!%p3 bra 	$L__issued;
+	shl.b32 	%r22, %r15, 2;
+	add.s32 	%r23, %r5, 96;
+	add.s32 	%r24, %r23, %r22;
+	st.shared.u32 	[%r24], %r11;
+	shl.b32 	%r25, %r15, 12;
+	add.s32 	%r26, %r5, 1024;
+	add.s32 	%r27, %r26, %r25;
+	shl.b32 	%r28, %r15, 4;
+	add.s32 	%r29, %r5, 64;
+	add.s32 	%r30, %r29, %r28;
+	shl.b32 	%r31, %r11, 12;
+	sub.s32 	%r32, %r1, %r31;
+	min.u32 	%r33, %r32, 4096;
+	cvt.u64.u32 	%rd13, %r31;
+	add.s64 	%rd14, %rd5, %rd13;
+	mul.wide.u32 	%rd15, %r11, 16;
+	add.s64 	%rd16, %rd6, %rd15;
+	mbarrier.arrive.expect_tx.shared.b64 	%rd17, [%r20], 4112;
+	cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes 	[%r27], [%rd14], %r33, [%r20];
+	cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes 	[%r30], [%rd16], 16, [%r20];
+$L__issued:
+	add.s32 	%r12, %r12, 1;
+	mov.u32 	%r11, %r14;
+	setp.ge.s32 	%p7, %r11, 0;
+	@%p7 bra 	$L__prod_loop;
+	and.b32 	%r34, %r12, 1;
+	shr.u32 	%r35, %r12, 1;
+	and.b32 	%r36, %r35, 1;
+	xor.b32 	%r37, %r36, 1;
+	shl.b32 	%r38, %r34, 3;
+	add.s32 	%r39, %r5, %r38;
+	add.s32 	%r40, %r39, 16;
+$L__stop_spin:
+	mbarrier.try_wait.parity.shared::cta.b64 	%p8, [%r40], %r37;
+	@!%p8 bra 	$L__stop_spin;
+	@!%p3 bra 	$L__prod_done;
+	shl.b32 	%r41, %r34, 2;
+	add.s32 	%r42, %r5, 96;
+	add.s32 	%r43, %r42, %r41;
+	mov.u32 	%r44, -1;
+	st.shared.u32 	[%r43], %r44;
+	mbarrier.arrive.shared.b64 	%rd18, [%r39];
+$L__prod_done:
+	ret;
+
+$L__consumer:
+	add.s32 	%r45, %r2, -32;
+	mov.u32 	%r46, 0;
+$L__cons_loop:
+	and.b32 	%r47, %r46, 1;
+	shr.u32 	%r48, %r46, 1;
+	and.b32 	%r49, %r48, 1;
+	shl.b32 	%r50, %r47, 3;
+	add.s32 	%r51, %r5, %r50;
+	add.s32 	%r52, %r51, 16;
+	mbarrier.try_wait.parity.shared::cta.b64 	%p9, [%r51], %r49;
+	@%p9 bra 	$L__full;
+$L__full_spin:
+	mbarrier.try_wait.parity.shared::cta.b64 	%p9, [%r51], %r49;
+	@!%p9 bra 	$L__full_spin;
+$L__full:
+	shl.b32 	%r53, %r47, 2;
+	add.s32 	%r54, %r5, 96;
+	add.s32 	%r55, %r54, %r53;
+	ld.shared.u32 	%r56, [%r55];
+	setp.lt.s32 	%p10, %r56, 0;
+	@%p10 bra 	$L__cons_done;
+	shl.b32 	%r57, %r47, 12;
+	add.s32 	%r58, %r5, 1024;
+	add.s32 	%r59, %r58, %r57;
+	mad.lo.s32 	%r60, %r45, 32, %r59;
+	ld.shared.v4.f32 	{%f1, %f2, %f3, %f4}, [%r60];
+	ld.shared.v4.f32 	{%f5, %f6, %f7, %f8}, [%r60+16];
+	shl.b32 	%r61, %r47, 4;
+	add.s32 	%r62, %r5, 64;
+	add.s32 	%r63, %r62, %r61;
+	ld.shared.f32 	%f9, [%r63];
+	add.f32 	%f10, %f1, %f2;
+	add.f32 	%f11, %f3, %f4;
+	add.f32 	%f12, %f5, %f6;
+	add.f32 	%f13, %f7, %f8;
+	add.f32 	%f14, %f10, %f11;
+	add.f32 	%f15, %f12, %f13;
+	add.f32 	%f16, %f14, %f15;
+	mul.f32 	%f17, %f16, %f9;
+	shl.b32 	%r64, %r56, 7;
+	add.s32 	%r65, %r64, %r45;
+	mul.wide.u32 	%rd19, %r65, 4;
+	add.s64 	%rd20, %rd7, %rd19;
+	st.global.f32 	[%rd20], %f17;
+	fence.proxy.async.shared::cta;
+	setp.ne.s32 	%p11, %r4, 0;
+	@%p11 bra 	$L__published;
+	shl.b32 	%r66, %r56, 2;
+	add.s32 	%r67, %r66, %r3;
+	mul.wide.u32 	%rd21, %r67, 4;
+	add.s64 	%rd22, %rd8, %rd21;
+	st.global.f32 	[%rd22], %f17;
+$L__published:
+	bar.warp.sync 	-1;
+	@%p11 bra 	$L__released;
+	mbarrier.arrive.shared.b64 	%rd23, [%r52];
+$L__released:
+	add.s32 	%r46, %r46, 1;
+	bra.uni 	$L__cons_loop;
+$L__cons_done:
+	ret;
+}

@@ -1,0 +1,25 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "c461479071e92d2f",
+ "numeric_hash": "8f94181b422419ac",
+ "fields": {
+  "target": "sm_100f",
+  "family": "model_ops",
+  "model.op": "rope_kv_write",
+  "threads": 256,
+  "grid": "(units, blocks_c, 1)",
+  "model.pdl": true,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any runtime token count"
+   ]
+  ]
+ }
+}

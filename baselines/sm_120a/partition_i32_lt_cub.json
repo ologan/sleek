@@ -1,0 +1,117 @@
+{
+ "bag": "cf72e6abf5418bf1",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-07 06:03: norm 8d9bba8fb02bb049 bag cf77146d1b2fadc5, plan 73f98331cbab152c: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "rebound: plan 73f98331cbab152c -> 35b2273f25f77cbf, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "select",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "f543b221c467bb43",
+ "numeric_hash": "7323fd06f2bbe8d1",
+ "plan": "35b2273f25f77cbf",
+ "probes": [
+  {
+   "input_digest": "17c8c5144ebeb236ed831354",
+   "output_digest": "6ebb4106b1e8de8efe7bd763",
+   "seed": 68330874,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "partition_i32_lt_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "date": "2026-12-09 06:36",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "num": 0,
+      "out": 0
+     },
+     "exact: differ": {
+      "num": 0,
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "num": 0,
+      "out": 0
+     },
+     "exact: differ": {
+      "num": 0,
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "num": 0,
+      "out": 0
+     },
+     "exact: differ": {
+      "num": 0,
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     139267
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-063603.log",
+  "matched_nonfinite_by_output": {
+   "num": 0,
+   "out": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "pass": true,
+  "source": "363e188b42a80394",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "r13 track 4: lookback non-wrap store(tag) + batched_topk coalesced/match_bits/overlapped/barrier cleanup"
+}

@@ -1,0 +1,171 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "972450eeefa5467b",
+ "numeric_hash": "c57ad47ecabc4468",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaMXF8Op",
+  "shape": "pingpong",
+  "tile_order": [
+   "raster",
+   "N",
+   4
+  ],
+  "tile_schedule": "clc",
+  "tile_schedule.ring": 4,
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "warps.groups": 2,
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "sf_vec": 32,
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 128,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.release_fence": true,
+  "values.pos.load": "direct",
+  "values.freq.load": "direct",
+  "values.qk_mask.load": "direct",
+  "values.v_mask.load": "direct",
+  "sink.d.epi_tile": [
+   64,
+   32
+  ],
+  "sink.d.epi_stage": 7,
+  "sink.d.store_atom": [
+   "sm120",
+   2
+  ],
+  "stages.SmemAB": 2,
+  "tma_bytes.SmemAB": 33792,
+  "smem_map": [
+   [
+    "smem_clc_response",
+    16,
+    16,
+    144
+   ],
+   [
+    "smem_tile_ring",
+    64,
+    16,
+    160
+   ],
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_pre_0",
+    2048,
+    16,
+    68608
+   ],
+   [
+    "smem_d",
+    28672,
+    1024,
+    70656
+   ]
+  ],
+  "smem_bytes": [
+   99192,
+   136
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];even:float32:None:[0];mul:float32:None:[0, 0];blocks:float32:64:[2];brstd:float32:(64, 1e-06):[3];spread:float32:(64, 1e-06):[4];even:float32:None:[5];col:float32:(3, 'qk_mask'):[];even:float32:None:[7];mul:float32:None:[6, 8];col:float32:(4, 'v_mask'):[];even:float32:None:[10];add:float32:None:[9, 11];mul:float32:None:[1, 12];row:float32:(1, 'pos'):[];col:float32:(2, 'freq'):[];even:float32:None:[15];mul:float32:None:[14, 16];lit:float32:0x1.0000000000000p+0:[];lit:float32:0x1.8000000000000p+23:[];fma:float32:None:[17, 18, 19];lit:float32:0x1.8000000000000p+23:[];sub:float32:None:[20, 21];sub:float32:None:[17, 22];odd:float32:None:[15];neg:float32:None:[17];fma:float32:None:[14, 16, 25];fma:float32:None:[14, 24, 26];add:float32:None:[23, 27];lit:float32:0x1.921fb60000000p+2:[];mul:float32:None:[28, 29];cos_approx:float32:None:[30];mul:float32:None:[13, 31];odd:float32:None:[0];odd:float32:None:[5];odd:float32:None:[7];mul:float32:None:[34, 35];odd:float32:None:[10];add:float32:None:[36, 37];mul:float32:None:[33, 38];sin_approx:float32:None:[30];mul:float32:None:[39, 40];sub:float32:None:[32, 41];mul:float32:None:[13, 40];mul:float32:None:[39, 31];add:float32:None:[43, 44];interleave:float32:None:[42, 45]",
+  "epilogue.0.inputs": [
+   "pos:float32",
+   "freq:float32",
+   "qk_mask:float32",
+   "v_mask:float32"
+  ],
+  "epilogue.0.held": "float16",
+  "epilogue.1.expr": "in:float32:(0, 'acc'):[];mul:float32:None:[0, 0]",
+  "epilogue.1.inputs": [],
+  "epilogue.1.held": "prepass",
+  "taps": [],
+  "sink.rstd_out.fold": [
+   "grouped_subtile",
+   32,
+   64
+  ],
+  "pdl": true,
+  "extents": [
+   [
+    "M",
+    "M",
+    1,
+    "any extent"
+   ],
+   [
+    "N",
+    "N",
+    64,
+    "whole blocks of prepass block_rstd (blocks of 64 columns); whole blocks of the block reduction rstd_out (N / 64 values per row; a partial block is not built)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ]
+ }
+}

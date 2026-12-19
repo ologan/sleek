@@ -1,0 +1,66 @@
+{
+ "fields": {
+  "card": "B200",
+  "extents": [
+   [
+    "M",
+    "M",
+    8,
+    "16-byte TMA alignment"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "16-byte TMA alignment"
+   ],
+   [
+    "K",
+    "K",
+    8,
+    "16-byte TMA alignment"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_op": "tcgen05.MmaF16BF16Op",
+  "recipe.release_fence": true,
+  "shape": "tcgen05",
+  "smem_capacity": 232448,
+  "target": "sm_100f",
+  "tcgen05.ab_stages": 5,
+  "tcgen05.acc_stages": 2,
+  "tcgen05.cluster_shape_mn": [
+   2,
+   1
+  ],
+  "tcgen05.cta_group": 2,
+  "tcgen05.early_acc_release": true,
+  "tcgen05.epi_1bar": true,
+  "tcgen05.epi_elect": true,
+  "tcgen05.epi_stages": 4,
+  "tcgen05.l2_group_size": 4,
+  "tcgen05.mma_tiler_mn": [
+   256,
+   256
+  ],
+  "tcgen05.tile_k": 64,
+  "tcgen05.tmem_cols": 512,
+  "tcgen05.use_tma_store": true,
+  "threads": 192,
+  "tile_mnk": [
+   256,
+   256,
+   64
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static"
+ },
+ "hash": "636edbd4361f921b",
+ "kind": "schedule",
+ "numeric_hash": "15f3511892252fa2",
+ "schema": 15,
+ "target": "sm_100f"
+}

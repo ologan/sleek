@@ -1,0 +1,64 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "da4481aa1362ad82",
+ "numeric_hash": "ed18702c9748b9e5",
+ "fields": {
+  "target": "sm_100f",
+  "family": "grouped_gemm",
+  "mma_op": "tcgen05.MmaF16BF16Op",
+  "grouped_gemm.mode": "var_k",
+  "grouped_gemm.precision": "bf16",
+  "grouped_gemm.cta_group": 1,
+  "grouped_gemm.tile_mnk": [
+   128,
+   256,
+   64
+  ],
+  "grouped_gemm.stages": 4,
+  "grouped_gemm.acc_stages": 1,
+  "grouped_gemm.tmem_cols": 256,
+  "grouped_gemm.swizzle": 4,
+  "grouped_gemm.pdl": false,
+  "grouped_gemm.threads": 288,
+  "grouped_gemm.max_groups": 256,
+  "grouped_gemm.max_ctas": "launch",
+  "threads": 288,
+  "grid": "min(max_tiles, max_active_clusters)",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "total packed tokens TK (multiple of 32 for MXFP8 var_k column blocks; any for BF16)"
+   ],
+   [
+    "C",
+    "C",
+    8,
+    "output dim M per expert"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "output dim N per expert"
+   ],
+   [
+    "EM",
+    "EM",
+    8,
+    "stacked expert output rows E * M"
+   ],
+   [
+    "E1",
+    "E1",
+    1,
+    "device offsets vector length E + 1 (1 <= E <= 256)"
+   ]
+  ]
+ }
+}

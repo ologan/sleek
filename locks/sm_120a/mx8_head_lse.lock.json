@@ -1,0 +1,164 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "815636e72e389ab8",
+ "numeric_hash": "8ca415d71e0d1e67",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaMXF8Op",
+  "shape": "pingpong",
+  "tile_order": [
+   "raster",
+   "M"
+  ],
+  "tile_schedule": "clc",
+  "tile_schedule.ring": 4,
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "warps.groups": 2,
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "sf_vec": 32,
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 128,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "gemm_first",
+  "recipe.release_fence": true,
+  "sink.d.epi_tile": [
+   64,
+   32
+  ],
+  "sink.d.epi_stage": 2,
+  "sink.d.store_atom": [
+   "sm120",
+   2
+  ],
+  "stages.SmemAB": 2,
+  "tma_bytes.SmemAB": 33792,
+  "smem_map": [
+   [
+    "smem_clc_response",
+    16,
+    16,
+    144
+   ],
+   [
+    "smem_tile_ring",
+    64,
+    16,
+    160
+   ],
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_blk_lse",
+    1024,
+    16,
+    68608
+   ],
+   [
+    "smem_d",
+    8192,
+    1024,
+    69632
+   ]
+  ],
+  "smem_bytes": [
+   77688,
+   136
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];round:bfloat16:BFloat16:[0];cast:float32:Float32:[1]",
+  "epilogue.0.inputs": [],
+  "epilogue.0.held": "f32",
+  "taps": [],
+  "sink.lse.fold": [
+   "two_pass",
+   32,
+   64
+  ],
+  "sink.lse.slots": [
+   1,
+   0,
+   3,
+   2
+  ],
+  "pdl": true,
+  "extents": [
+   [
+    "M",
+    "M",
+    1,
+    "any extent"
+   ],
+   [
+    "N",
+    "N",
+    128,
+    "whole blocks of the block reduction lse (N / 128 values per row; a partial block is not built); whole tiles along N for the pick target_logit (the padding of a partial tile would match an index at or past N)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ]
+ }
+}

@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""PTX checks for GPU kernels, in the Python standard library only.
+
+    fingerprint(path)            per function of a PTX file: instruction classes and three hashes (raw, norm, bag)
+    module_fingerprint(*paths)   one (norm, bag) for a compiled module: the key its verification record is found by
+    bag_diff(a, b)               which instructions two PTX files do not share (registers erased)
+    lint_text(text)              the fence lint's report per function; verdict() and reasons() read it
+    inspect_object(path)         registers, stack and SASS instruction counts of a compiled object (needs the CUDA tools)
+
+The command line is ``sleek-ptx`` (``python -m sleek_ptx``): ``lint``, ``fingerprint``, ``diff``, ``sass``.
+"""
+
+import hashlib
+
+from .fence_lint import async_free, lint_accepts, lint_text, reasons, verdict
+from .ptx_fingerprint import bag_diff, fingerprint
+from .sass_stats import inspect_object
+
+__version__ = "0.1.0"
+__all__ = ["__version__", "async_free", "bag_diff", "fingerprint", "inspect_object", "lint_accepts", "lint_text",
+           "module_fingerprint", "reasons", "verdict"]
+
+
+def module_fingerprint(*paths) -> tuple[str, str]:
+    """The (norm, bag) of a compiled module from its PTX files: a module with one kernel entry has that entry's own
+    hashes; with several entries (in one file or across files) each hash is the SHA-256 of the sorted entry hashes,
+    16 hex digits, so that every kernel of the module is covered. Raises ValueError when there is no kernel entry."""
+    entries = [f for p in paths for f in fingerprint(str(p)).values() if f["kind"] == "entry"]
+    if not entries:
+        raise ValueError(f"no kernel entry in {[str(p) for p in paths]}")
+    if len(entries) == 1:
+        return entries[0]["hash_norm"], entries[0]["hash_bag"]
+    norm = hashlib.sha256("\n".join(sorted(f["hash_norm"] for f in entries)).encode()).hexdigest()[:16]
+    bag = hashlib.sha256("\n".join(sorted(f["hash_bag"] for f in entries)).encode()).hexdigest()[:16]
+    return norm, bag

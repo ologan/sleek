@@ -1,0 +1,129 @@
+{
+ "bag": "836bbff0e1d2ac97",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-07 09:24: norm 87ea2feeee3f3eeb bag d03aef03d126d4fc, plan 243cc0f73e5fefab: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 10:34: norm b917f2be231c814f bag 3e7c35fdb0affcf6, plan e6f4fa6bbafe206e: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 16:21: norm 075d2ea20988bfa4 bag 3aa3149a5be32876, plan c07f687360343c40: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-08 13:18: norm 65e5def7b27ddc16 bag 436d337988ab7365, plan c4d158d55d4242a0: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-09 06:36: norm feb5afbac1a546c1 bag 3469d2ce5a581fd5, plan c4d158d55d4242a0: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-09 06:44: norm 787b10bf449266cc bag d5a5cafae6ddc844, plan c4d158d55d4242a0: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "rebound: plan c4d158d55d4242a0 -> 5ab8dd839fb890d1, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "ntr",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b75176e7a61ce23e",
+ "numeric_hash": "85af4ffcb9cb14e7",
+ "plan": "5ab8dd839fb890d1",
+ "probes": [
+  {
+   "input_digest": "39e8a8e5456363173792edf3",
+   "output_digest": "a1b7b9833b3892518b12cc8d",
+   "seed": 580550849,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "ntr_u32_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "date": "2026-12-09 11:58",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     },
+     "exact: differ": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     },
+     "exact: differ": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     2048
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     },
+     "exact: differ": {
+      "lengths": 0,
+      "num": 0,
+      "offsets": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     69635
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-115816.log",
+  "matched_nonfinite_by_output": {
+   "lengths": 0,
+   "num": 0,
+   "offsets": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "pass": true,
+  "source": "029075bcf7c0c8ea",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: NTR L2 evict_first streaming load above 32 MiB"
+}

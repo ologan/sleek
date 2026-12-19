@@ -1,0 +1,163 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "1d3f743eca13f8e7",
+ "numeric_hash": "02628bd5d413e53b",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaMXF8Op",
+  "shape": "pingpong",
+  "tile_order": [
+   "raster",
+   "N",
+   8
+  ],
+  "tile_schedule": "clc",
+  "tile_schedule.ring": 4,
+  "recipe.ref": "a hand-written MXFP8 ping-pong GEMM on cutlass.pipeline (after the CUTLASS SM120 example dense_blockscaled_gemm_persistent_pingpong.py)",
+  "tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   32
+  ],
+  "warps.groups": 2,
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "permutation_mnk": "sm120_utils.get_permutation_mnk(TILE_MNK, SF_VEC, True)",
+  "sf_vec": 32,
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 128,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.release_fence": true,
+  "values.c.load": "tma",
+  "values.c.read": "scalar",
+  "values.c.tma": [
+   32,
+   1,
+   "epilogue"
+  ],
+  "sink.d.epi_tile": [
+   32,
+   32
+  ],
+  "sink.d.epi_stage": 4,
+  "sink.d.store_atom": [
+   "sm120",
+   2
+  ],
+  "stages.SmemAB": 2,
+  "tma_bytes.SmemAB": 33792,
+  "smem_map": [
+   [
+    "smem_clc_response",
+    16,
+    16,
+    160
+   ],
+   [
+    "smem_tile_ring",
+    64,
+    16,
+    176
+   ],
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_a_sf",
+    1024,
+    1024,
+    66560
+   ],
+   [
+    "smem_b_sf",
+    1024,
+    1024,
+    67584
+   ],
+   [
+    "smem_in_c",
+    16384,
+    1024,
+    68608
+   ],
+   [
+    "smem_d",
+    16384,
+    1024,
+    84992
+   ]
+  ],
+  "smem_bytes": [
+   101224,
+   152
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];in:float32:(1, 'c'):[];add:float32:None:[0, 1]",
+  "epilogue.0.inputs": [
+   "c:float32"
+  ],
+  "epilogue.0.held": "f32",
+  "taps": [],
+  "pdl": true,
+  "extents": [
+   [
+    "M",
+    "M",
+    16,
+    "TMA: a's rows are 16-byte multiples (16 x 1 B)"
+   ],
+   [
+    "N",
+    "N",
+    16,
+    "TMA: b's rows are 16-byte multiples (16 x 1 B)"
+   ],
+   [
+    "K",
+    "K",
+    32,
+    "the block length of the block-scaled operands"
+   ]
+  ]
+ }
+}

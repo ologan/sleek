@@ -1,0 +1,81 @@
+{
+ "bag": "13840752cf391302",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-10 10:32: norm a0b34b05d2c04775 bag 852cacdc86016d8c, plan 464edec76567f666: causal GQA attention oracle (lowp_fwd): float64 softmax parity",
+  "2026-12-10 10:59: norm 17db1f0b80e0641b bag 13840752cf391302, plan 464edec76567f666: causal GQA attention oracle (lowp_fwd): float64 softmax parity",
+  "rebound: plan 464edec76567f666 -> 137b56b1f87b7529, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 137b56b1f87b7529 -> 40b090e4735db9fe, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)"
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0
+ },
+ "norm": "17db1f0b80e0641b",
+ "numeric_hash": "2ff29402578a6faa",
+ "plan": "40b090e4735db9fe",
+ "probes": [
+  {
+   "input_digest": "8cdb35bbcd1847be18716952",
+   "output_digest": "3d5566889e64ee947be696eb",
+   "seed": 1122722974,
+   "shapes": {
+    "B": 1,
+    "D": 64,
+    "H": 2,
+    "T": 64
+   }
+  }
+ ],
+ "program": "attn_lowp_fwd",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (lowp_fwd): float64 softmax parity",
+  "date": "2026-12-10 11:03",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "lse": 0,
+      "o": 0
+     }
+    },
+    "mnk": [
+     256,
+     4,
+     64
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-110336.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (lowp_fwd): float64 softmax parity",
+  "pass": true,
+  "source": "4e9b565359cbba65",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: CuTe 4-D tiled_copy helper in attention_lowp_emit"
+}

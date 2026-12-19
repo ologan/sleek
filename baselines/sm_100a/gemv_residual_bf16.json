@@ -1,0 +1,67 @@
+{
+ "bag": "2f7dd9a91590c2cd",
+ "deterministic": true,
+ "history": [],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "927faf904bfc9dd5",
+ "plan": "af73a6aad8a976ef",
+ "program": "gemv_residual_bf16",
+ "schema": 2,
+ "target": "sm_100a",
+ "toolchain": {
+  "cutlass_dsl": "4.9.0.dev1",
+  "driver": "13.5",
+  "modal": "1.5.3",
+  "numpy": "2.5.3"
+ },
+ "verified": {
+  "check": "sleek.remote oracle PASS on NVIDIA B200 (digest=34778930afd66b99, max_abs_err=0.029046, input_digest=53665d99c79e739103eaca3f)",
+  "date": "2026-12-11 08:08 UTC",
+  "detail": {
+   "hardware": {
+    "cc_major": 10,
+    "cc_minor": 0,
+    "container_id": "ta-01M9J22HEKFGBPXCY4QREKRRJR",
+    "device_name": "NVIDIA B200",
+    "driver_version": "13.5",
+    "gpu_uuid": "GPU-d53f38ad-faab-abdf-421d-2b5466e76b6a",
+    "l2_bytes": 132644864,
+    "modal_version": "",
+    "num_sms": 148,
+    "numpy_version": "2.5.3",
+    "nvidia_smi": "NVIDIA B200, 620.70.06, 183359 MiB"
+   },
+   "input_digest": "53665d99c79e739103eaca3f",
+   "max_abs_err": 0.029046,
+   "median_us": 8.336,
+   "rel_l2_err": 0.002355,
+   "remote_digest": "34778930afd66b99"
+  },
+  "device": "NVIDIA B200",
+  "oracle": "sleek.remote oracle PASS on NVIDIA B200 (digest=34778930afd66b99, max_abs_err=0.029046, input_digest=53665d99c79e739103eaca3f)",
+  "pass": true,
+  "seeds": [
+   23110
+  ],
+  "shapes": [
+   {
+    "K": 1536,
+    "N": 576,
+    "R1": 1
+   }
+  ],
+  "toolchain": {
+   "cutlass_dsl": "4.9.0.dev1",
+   "driver": "13.5",
+   "modal": "1.5.3",
+   "numpy": "2.5.3"
+  }
+ },
+ "why": "verified Showcase 2A live sm_100a wheel-installed Modal oracle verification"
+}

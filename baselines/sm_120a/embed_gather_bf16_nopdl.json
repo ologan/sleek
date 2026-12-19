@@ -1,0 +1,122 @@
+{
+ "bag": "028c1a7e15d2aae6",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 3212decc3de4f3b3 -> ded08a998f0e2a1c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan ded08a998f0e2a1c -> 58904ab897a61032, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "2026-12-10 21:26: norm 9f15a0563b4e6392 bag 028c1a7e15d2aae6, plan 58904ab897a61032: sleek.models oracle (embed_gather): exact/float64 parity",
+  "2026-12-14 10:52: norm 9f15a0563b4e6392 bag 028c1a7e15d2aae6, plan 58904ab897a61032: sleek.models oracle (embed_gather): exact bit-for-bit parity on wide-magnitude sweep (1001x768, 4096x3072)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "model_ops",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "9f15a0563b4e6392",
+ "numeric_hash": "1866cd8177dba325",
+ "plan": "58904ab897a61032",
+ "probes": [
+  {
+   "input_digest": "1ad52e213c62720052c0333b",
+   "output_digest": "1834ecd73e22ce05cb4db0c9",
+   "seed": 1107858722,
+   "shapes": {
+    "C": 128,
+    "R": 32,
+    "V": 256
+   }
+  }
+ ],
+ "program": "embed_gather_bf16_nopdl",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter eval_graph (embed_gather): exact bit-for-bit parity on wide-magnitude sweep and partial widths (1001x768, 4096x3072, 8x576, 17x192)",
+  "date": "2026-12-14 13:36",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     1001,
+     768,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     8,
+     576,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "mnk": [
+     17,
+     192,
+     1
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261214-133638.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "interpreter eval_graph (embed_gather): exact bit-for-bit parity on wide-magnitude sweep and partial widths (1001x768, 4096x3072, 8x576, 17x192)",
+  "pass": true,
+  "source": "7ba759a54d28abd5",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+}

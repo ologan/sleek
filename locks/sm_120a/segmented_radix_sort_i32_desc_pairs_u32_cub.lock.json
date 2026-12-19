@@ -1,0 +1,45 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one 1-D concatenated key buffer",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "total elements across segments (0..2^31-1)"
+   ],
+   [
+    "S",
+    "S",
+    1,
+    "number of segments (len(seg_beg) == len(seg_end))"
+   ],
+   [
+    "WS",
+    "WS",
+    1,
+    "scratch workspace (overflow list or Per-Segment Onesweep bins/look-back)"
+   ]
+  ],
+  "family": "segmented_radix_sort",
+  "grid": "adaptive(S)",
+  "seg_radix_sort.items": 8,
+  "seg_radix_sort.threads": 256,
+  "seg_radix_sort.tile": 2048,
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "04a09daa1a28adf4",
+ "kind": "schedule",
+ "numeric_hash": "79e62cd2f7e05d43",
+ "schema": 15,
+ "target": "sm_120a"
+}

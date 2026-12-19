@@ -1,0 +1,170 @@
+{
+ "bag": "173f329a04f64f4c",
+ "class": "exact-on-product",
+ "deterministic": true,
+ "history": [
+  "2026-12-01: norm eb1ae9c17a60bc79 bag c42e98b9d106b9cc (the same PTX as now): bit for bit against external up site (external quantiser for the operands), at 1152 x 896 x 384 and 32768 x 3072 x 768 (runnable with --external) -- the check before this package",
+  "2026-12-01 21:15: norm eb1ae9c17a60bc79 bag c42e98b9d106b9cc, plan hash 9887b32397be0ec4: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-01 21:58: norm eb1ae9c17a60bc79 bag c42e98b9d106b9cc, plan hash 9887b32397be0ec4: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-01 22:47: norm eb1ae9c17a60bc79 bag c42e98b9d106b9cc, plan 9887b32397be0ec4: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 9887b32397be0ec4 -> 99392013396f53ea, PTX equal: design t1: tile_schedule merged from design-clc (schema 12): the plan gains tile_schedule = static (arbitrary); the PTX is unchanged (norm and bag equal), so the verification is carried over",
+  "2026-12-02 19:02: norm d3b6b46756c1f838 bag ba419b26a98eb8eb, plan 99392013396f53ea: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:05: norm cc6a28e9a9c302de bag 9f5181263e57ca2d, plan 80bc1be924ead162: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:38: norm f7d7e4dbf8924bc4 bag 116c385610f7d17f, plan 198d0f2b90f0937c: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:47: norm cd149669ac04c104 bag f7464a566f78ea7b, plan d47598e7be91c959: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 20:05: norm 55b44522569435f3 bag 790e64fabf58724d, plan 198d0f2b90f0937c: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 198d0f2b90f0937c -> 13b0789bdbb49e9f, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm e59e48c4f069aac4 bag 117a09bdc96d8c71, plan 13b0789bdbb49e9f: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-14 16:41: norm 94115189c9a4bd20 bag c97639715d5d17be, plan 13b0789bdbb49e9f: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "bd5fed8722583363",
+ "numeric_hash": "e4aae64f8aae10be",
+ "plan": "13b0789bdbb49e9f",
+ "probes": [
+  {
+   "input_digest": "974d69bb9ae1dd9cef396f61",
+   "output_digest": "0b0042976fadbadd2e5700bc",
+   "seed": 617121062,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "mx8_up_tap",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "date": "2026-12-15 18:01",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1572865,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     },
+     "total": 1572865,
+     "total_by_output": {
+      "c": 786432,
+      "q": 786432,
+      "t": 1
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     },
+     "exact: differ": {
+      "c": 0,
+      "q": 0,
+      "q_sf": 0,
+      "t": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 25165825,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     },
+     "total": 25165825,
+     "total_by_output": {
+      "c": 12582912,
+      "q": 12582912,
+      "t": 1
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "c": 0,
+      "q": 0,
+      "t": 0
+     },
+     "exact: differ": {
+      "c": 0,
+      "q": 0,
+      "q_sf": 0,
+      "t": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-175654.log",
+  "matched_nonfinite_by_output": {
+   "c": 0,
+   "q": 0,
+   "t": 0
+  },
+  "oracle": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "c": 0,
+   "q": 0,
+   "t": 0
+  }
+ },
+ "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+}

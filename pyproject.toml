@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ologan-sleek"
+version = "0.1.0"
+description = "Verified GPU kernels for NVIDIA Blackwell (SM100/SM103/SM120): a typed kernel generator, PTX checks, a lean CUDA runtime, and cheap local/Modal .so execution"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "sleek-ptx"]
+keywords = ["cuda", "gpu", "blackwell", "ptx", "kernels", "verification", "cute"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://ologan.com/sleek/"
+Documentation = "https://ologan.com/docs/"
+Repository = "https://github.com/ologan/sleek"
+Issues = "https://github.com/ologan/sleek/issues"
+
+[project.scripts]
+sleek = "sleek.__main__:main"
+
+[project.optional-dependencies]
+# the CuTe DSL, pinned: verification records name the toolchain that compiled each kernel; TVM-FFI calls the kernels
+# compiled with --enable-tvm-ffi (the DSL does not depend on it)
+compile = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1"]
+dsl = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1"]
+remote = ["modal>=1.0,<2"]
+all = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1", "modal>=1.0,<2"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.16"]
+docs = ["mkdocs-material>=9.6", "mkdocstrings[python]>=0.30"]
+
+[tool.maturin]
+manifest-path = "crates/sleek-native/Cargo.toml"
+python-source = "python"
+module-name = "sleek._native"
+features = ["pyo3/extension-module"]
+
+[tool.uv]
+# rebuild the native module when its sources change
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "Cargo.lock" }, { file = "crates/**/*.rs" }, { file = "crates/**/Cargo.toml" }]
+
+[tool.uv.workspace]
+members = ["packages/sleek-ptx"]
+
+[tool.uv.sources]
+sleek-ptx = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "packages/sleek-ptx/tests"]
+markers = [
+    "compile: compiles kernels with CuTe DSL (CPU only, needs the 'compile' extra)",
+    "gpu: needs an NVIDIA GPU",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = ["E501", "E731", "E741"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["sleek", "sleek_ptx"]
+combine-as-imports = true
+known-local-folder = ["_kernels", "conftest"]
+
+[tool.ruff.lint.per-file-ignores]
+"packages/sleek-ptx/src/sleek_ptx/fence_lint.py" = ["B007", "B905"]
+"python/sleek/_tensor.py" = ["B905"]
+"python/sleek/_hosted_launch.py" = ["B905", "I001"]
+"python/sleek/_kernel_store.py" = ["I001"]
+"python/sleek/dsl/**" = ["B007", "B023", "B904", "B905", "E402", "E702", "E713", "F401", "F541", "F811", "F841", "I001"]
+"python/sleek/algorithms/**" = ["B007", "B023", "B905", "E402", "E702", "F401", "F541", "F841", "I001"]
+"python/sleek/models/**" = ["B007", "B023", "B905", "E402", "E702", "F401", "F541", "F841", "I001"]
+"python/sleek/fuse/**" = ["B905"]
+"python/sleek/hosted.py" = ["B905", "E402", "E702", "F401", "F811", "F841", "I001"]
+"python/sleek/graph.py" = ["B905", "E702", "F401", "F841", "I001"]
+"python/sleek/kernels.py" = ["B905", "F401", "I001"]
+"showcases/**" = ["B007", "B905", "E402", "F401", "F541", "F841", "I001"]
+"examples/**" = ["B007", "B905", "E402", "E702", "F401", "F541", "F841", "I001"]
+"tests/test_conformance.py" = ["B905"]
+"tests/test_tensor_contract.py" = ["B905"]

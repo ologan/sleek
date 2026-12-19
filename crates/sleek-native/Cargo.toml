@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+[package]
+name = "sleek-native"
+description = "Sleek's native runtime: device memory, copies, fills, streams, events, CUDA graphs, DLPack, file reads"
+repository = "https://github.com/ologan/sleek"
+documentation = "https://ologan.github.io/sleek/"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
+# dlopen/dlsym for the CUDA driver (driver.rs: no CUDA headers or bindings at build time); pread, O_DIRECT, mmap,
+# mincore and posix_fadvise for the weight loader (files.rs)
+libc = "0.2"
+
+[lints.clippy]
+# the Python-facing functions take the arguments of their Python signatures
+too_many_arguments = "allow"

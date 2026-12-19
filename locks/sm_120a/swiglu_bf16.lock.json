@@ -1,0 +1,24 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any runtime token count"
+   ]
+  ],
+  "family": "model_ops",
+  "grid": "(units, blocks_c, 1)",
+  "model.op": "swiglu",
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "54885f6c7b3b223c",
+ "kind": "schedule",
+ "numeric_hash": "129a6a170eadb2b3",
+ "schema": 15,
+ "target": "sm_120a"
+}

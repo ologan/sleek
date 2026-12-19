@@ -1,0 +1,128 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Package-wide one-way imports across ``python/sleek/``: no module imports a higher layer.
+
+  Layer 0 (pure leaves):          _dtype, dsl._core, dsl._tools
+  Layer 1 (runtime core):         _native, _errors, _capture, cuda, memory_plan, _tensor, arena, io, timing
+  Layer 2 (compile/DSL/host):     _kernel_store, _prepared, kernels, dsl, hosted, kernel_handle
+  Layer 3 (feature libraries):    algorithms, models, fuse  (mutually acyclic; may import Layers 0..2 only)
+  Layer 4 (tooling):              autotune, remote, testing (top-level leaves; never imported by Layers 0..3)
+"""
+from __future__ import annotations
+
+import ast
+import os
+from pathlib import Path
+
+import pytest
+
+PKG_ROOT = Path(__file__).resolve().parent.parent / "python" / "sleek"
+
+# Allowed intra-sleek top-level package dependencies per top-level module/subpackage.
+# Names that are re-exported symbols from sleek/__init__.py (like CaptureError, float32, int64)
+# are mapped to their defining modules (_errors / _dtype).
+SYMBOL_TO_PKG = {
+    "CaptureError": "_errors",
+    "float32": "_dtype",
+    "int64": "_dtype",
+}
+
+LAYER_OF = {
+    "__init__": 2,
+    "_dtype": 0,
+    "_native": 1,
+    "_errors": 1,
+    "_capture": 1,
+    "cuda": 1,
+    "memory_plan": 1,
+    "_tensor": 1,
+    "arena": 1,
+    "io": 1,
+    "timing": 1,
+    "compat": 1,
+    "_kernel_store": 2,
+    "_prepared": 2,
+    "kernels": 2,
+    "dsl": 2,
+    "graph": 2,
+    "hosted": 2,
+    "_hosted_launch": 2,
+    "kernel_handle": 2,
+    "algorithms": 3,
+    "models": 3,
+    "fuse": 3,
+    "autotune": 4,
+    "remote": 4,
+    "testing": 4,
+    "_compile": 5,
+    "autograd": 5,
+    "torch": 5,
+    "__main__": 5,
+}
+
+
+def _iter_sleek_files():
+    for d, dirs, files in os.walk(PKG_ROOT):
+        dirs[:] = [x for x in sorted(dirs) if x != "__pycache__"]
+        for fname in sorted(files):
+            if fname.endswith(".py"):
+                p = Path(d) / fname
+                rel = p.relative_to(PKG_ROOT)
+                mod = str(rel)[:-3].replace(os.sep, ".")
+                if mod.endswith(".__init__"):
+                    mod = mod[:-9]
+                top = mod.split(".")[0] if mod else "__init__"
+                yield top, str(rel), p
+
+
+def _sleek_imports(path: Path, mod_name: str):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    parts = mod_name.split(".") if mod_name and mod_name != "__init__" else []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.startswith("sleek."):
+                    yield a.name.split(".")[1], node.lineno
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                if node.module and node.module.startswith("sleek."):
+                    yield node.module.split(".")[1], node.lineno
+            else:
+                base = parts[:-node.level] if node.level <= len(parts) else []
+                if not base:
+                    if node.module:
+                        yield node.module.split(".")[0], node.lineno
+                    else:
+                        for a in node.names:
+                            yield SYMBOL_TO_PKG.get(a.name, a.name), node.lineno
+                else:
+                    yield base[0], node.lineno
+
+
+def test_every_top_level_sleek_module_is_classified():
+    seen = {top for top, _, _ in _iter_sleek_files()}
+    unknown = seen - set(LAYER_OF)
+    assert not unknown, f"Unclassified top-level sleek module(s): add them to LAYER_OF: {sorted(unknown)}"
+
+
+@pytest.mark.parametrize("top,rel,path", list(_iter_sleek_files()), ids=lambda x: str(x))
+def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
+    mod = rel[:-3].replace(os.sep, ".")
+    if mod.endswith(".__init__"):
+        mod = mod[:-9]
+    src_layer = LAYER_OF[top]
+    for target, lineno in _sleek_imports(path, mod):
+        target = SYMBOL_TO_PKG.get(target, target)
+        if target == top or target not in LAYER_OF:
+            continue
+        dst_layer = LAYER_OF[target]
+        # Layer 3 feature libraries (algorithms, models, fuse) must not cross-import each other.
+        if src_layer == 3 and dst_layer == 3:
+            pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 3 cross-import {top!r} -> {target!r} is forbidden")
+        # Layer 4 tooling leaves must not cross-import each other.
+        if src_layer == 4 and dst_layer == 4:
+            pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 4 cross-import {top!r} -> {target!r} is forbidden")
+        # Strict one-way layering: no module may import a higher layer.
+        assert dst_layer <= src_layer, (
+            f"python/sleek/{rel}:{lineno}: upward import {top!r} (L{src_layer}) -> {target!r} (L{dst_layer})"
+        )

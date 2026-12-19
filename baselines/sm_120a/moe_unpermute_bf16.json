@@ -1,0 +1,94 @@
+{
+ "bag": "c547d934f8aa2172",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "rebound: plan ff400c7bf02c26e6 -> 78ec32d08ba874dc, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "32a713cbe4bee255",
+ "numeric_hash": "e99593c5e7961b8e",
+ "plan": "78ec32d08ba874dc",
+ "probes": [
+  {
+   "input_digest": "66d0a6f8ce0d8c0e93390ad1",
+   "output_digest": "7524f959f81992f4f63d6749",
+   "seed": 140257475,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "moe_unpermute_bf16",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-09 11:36",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     },
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "out": 0
+     },
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-113545.log",
+  "matched_nonfinite_by_output": {
+   "out": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "07e85db3dc76daf8",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: grouped_bf16_dgrad and pure-Sleek zero-atomic MoE kernels"
+}

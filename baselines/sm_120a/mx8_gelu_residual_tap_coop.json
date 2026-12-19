@@ -1,0 +1,145 @@
+{
+ "bag": "36826795e058652d",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-01: norm 4b6a53f7c7100d51 bag 29d284d403f8c224 (the same PTX as now): the interpreter's float64 bound on the product and the epilogue, at 1024 x 768 x 512 and 4096 x 3072 x 768 -- the check before this package",
+  "2026-12-01 21:15: norm 4b6a53f7c7100d51 bag 29d284d403f8c224, plan hash 1b9aa482411b81a2: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-01 21:58: norm 4b6a53f7c7100d51 bag 29d284d403f8c224, plan hash 1b9aa482411b81a2: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 1b9aa482411b81a2 -> 937386bf5380c98b, PTX equal: design t1: tile_schedule merged from design-clc (schema 12): the plan gains tile_schedule = static (arbitrary); the PTX is unchanged (norm and bag equal), so the verification is carried over",
+  "2026-12-01 22:47: norm 4b6a53f7c7100d51 bag 29d284d403f8c224, plan 937386bf5380c98b: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-04 02:09: norm 0fe1e278b1a01aab bag 98042cd8c5cedf35, plan 80cecade57d36e65: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:05: norm 3151f32ef4053468 bag b5b75dd103f94c0a, plan 61010e3bc95576fa: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:38: norm 3151f32ef4053468 bag b5b75dd103f94c0a, plan 61010e3bc95576fa: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 61010e3bc95576fa -> 33611b48a1fb6a57, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm 74489907cc25a202 bag ffbbae889c118e17, plan 33611b48a1fb6a57: interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "33964c722f67df31",
+ "numeric_hash": "8d0776faee604049",
+ "plan": "33611b48a1fb6a57",
+ "probes": [
+  {
+   "input_digest": "f0a0c440bde6eef90cb853ec",
+   "output_digest": "19c06dd6c0bb9073df7090e3",
+   "seed": 1409338283,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "mx8_gelu_residual_tap_coop",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 25663/13369346 elements (13343683 compared with finite bound)",
+  "date": "2026-12-14 16:41",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 786287,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "c": 0,
+      "t": 0
+     },
+     "total": 786433,
+     "total_by_output": {
+      "c": 786432,
+      "t": 1
+     },
+     "unbounded": 146,
+     "unbounded_by_output": {
+      "c": 146,
+      "t": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "c": 0,
+      "t": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 12557396,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "c": 0,
+      "t": 0
+     },
+     "total": 12582913,
+     "total_by_output": {
+      "c": 12582912,
+      "t": 1
+     },
+     "unbounded": 25517,
+     "unbounded_by_output": {
+      "c": 25517,
+      "t": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "c": 0,
+      "t": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261214-163411.log",
+  "matched_nonfinite_by_output": {
+   "c": 0,
+   "t": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (erf (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 25663/13369346 elements (13343683 compared with finite bound)",
+  "pass": true,
+  "source": "1f7765b65726072e",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "c": 25663,
+   "t": 0
+  }
+ },
+ "why": "clean-room warp-MMA GEMM skeleton (gemm_skeleton.py 5423a681) and tile scheduler (tile_scheduler.py 68e2a3bf)"
+}

@@ -1,0 +1,12 @@
+{
+ "schema": 15,
+ "kind": "numeric",
+ "hash": "7cd1d3a405db0838",
+ "fields": {
+  "program.core": "72f1ca5a48a4b949",
+  "row.threads": 256,
+  "reduce.vec": 4,
+  "reduce.butterfly": "down",
+  "reduce.contract": "dsl"
+ }
+}

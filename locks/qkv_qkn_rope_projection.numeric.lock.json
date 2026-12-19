@@ -1,0 +1,14 @@
+{
+ "schema": 15,
+ "kind": "numeric",
+ "hash": "c57ad47ecabc4468",
+ "fields": {
+  "program.core": "d0af15f12f44a729",
+  "epilogue.0.contract": "left",
+  "sink.rstd_out.order": [
+   "warp_runs",
+   2,
+   16
+  ]
+ }
+}

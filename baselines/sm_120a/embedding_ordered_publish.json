@@ -1,0 +1,97 @@
+{
+ "bag": "30f10da8a3354b22",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-06 16:23: norm 5e865346b0982972 bag ead76e06b2bdc0e6, plan 3b15af9b7dec736f: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-06 16:28: norm 5e865346b0982972 bag ead76e06b2bdc0e6, plan 77fc3a8495f805dd: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-07 05:45: norm 6b091e9c60f4f2fb bag 30f10da8a3354b22, plan 31b511f37cc9033d: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x768)",
+  "rebound: plan 31b511f37cc9033d -> 13b95ffc3c2a5df5, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "map",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "6b091e9c60f4f2fb",
+ "numeric_hash": "d7a039ed3cd8fb10",
+ "plan": "13b95ffc3c2a5df5",
+ "probes": [
+  {
+   "input_digest": "207e0ebbcfc6b50c18327162",
+   "output_digest": "7b24586562299df85bcdc218",
+   "seed": 1668135601,
+   "shapes": {
+    "C": 768,
+    "R": 64
+   }
+  }
+ ],
+ "program": "embedding_ordered_publish",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x768)",
+  "date": "2026-12-07 05:48",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "dE": 0
+     },
+     "exact: differ": {
+      "dE": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "dE": 0
+     },
+     "exact: differ": {
+      "dE": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     768
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261207-054840.log",
+  "matched_nonfinite_by_output": {
+   "dE": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x768)",
+  "pass": true,
+  "source": "ac9b87f9f269d2e2",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified: scalar rmem accumulator init (no packed 64-bit unpack/repack) + fused segsum + map.cols + incremental quantize_cols amax"
+}

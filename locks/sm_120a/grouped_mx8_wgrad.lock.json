@@ -1,0 +1,66 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    32,
+    "total packed tokens TK (multiple of 32 for MXFP8 var_k column blocks; any for BF16)"
+   ],
+   [
+    "C",
+    "C",
+    16,
+    "output dim M per expert"
+   ],
+   [
+    "N",
+    "N",
+    16,
+    "output dim N per expert"
+   ],
+   [
+    "EM",
+    "EM",
+    16,
+    "stacked expert output rows E * M"
+   ],
+   [
+    "E1",
+    "E1",
+    1,
+    "device offsets vector length E + 1 (1 <= E <= 256)"
+   ],
+   [
+    "RS",
+    "RS",
+    1,
+    "MXFP8 scale blocks along TK (TK // 32)"
+   ]
+  ],
+  "family": "grouped_gemm",
+  "grid": "min(max_tiles, max_active_clusters)",
+  "grouped_gemm.max_ctas": "launch",
+  "grouped_gemm.max_groups": 256,
+  "grouped_gemm.mode": "var_k",
+  "grouped_gemm.pdl": false,
+  "grouped_gemm.precision": "mxfp8",
+  "grouped_gemm.stages": 1,
+  "grouped_gemm.swizzle": 4,
+  "grouped_gemm.threads": 128,
+  "grouped_gemm.tile_mnk": [
+   128,
+   128,
+   128
+  ],
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "97f5848bfc592566",
+ "kind": "schedule",
+ "numeric_hash": "a86051f6d859d152",
+ "schema": 15,
+ "target": "sm_120a"
+}

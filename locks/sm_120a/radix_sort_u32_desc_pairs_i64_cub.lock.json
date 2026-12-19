@@ -1,0 +1,46 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one 1-D vector to sort",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length (0..2^31-1): single-tile <= 4096, Onesweep PDL pipeline above"
+   ],
+   [
+    "WS",
+    "WS",
+    1,
+    "Onesweep histogram/handoff/ticket workspace (1664 int32 words)",
+    1664
+   ],
+   [
+    "LB",
+    "LB",
+    1,
+    "Onesweep look-back word buffer: at least ceil(min(C, 2^28) / tile) * 256 int32 words"
+   ]
+  ],
+  "family": "radix_sort",
+  "grid": "ceil(C / 5376)",
+  "radix_sort.items": 14,
+  "radix_sort.threads": 384,
+  "radix_sort.tile": 5376,
+  "target": "sm_120a",
+  "threads": 384
+ },
+ "hash": "db736852f5c24c09",
+ "kind": "schedule",
+ "numeric_hash": "964bba96d4bfb527",
+ "schema": 15,
+ "target": "sm_120a"
+}

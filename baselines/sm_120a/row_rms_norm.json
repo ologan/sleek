@@ -1,0 +1,93 @@
+{
+ "bag": "96a43ba0efeb7c2b",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-02 17:11: norm b7872543ef87b8dd bag 96a43ba0efeb7c2b, plan 627c109fb19071e9: interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-02 18:14: norm b7872543ef87b8dd bag 96a43ba0efeb7c2b, plan 627c109fb19071e9: interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "rebound: plan 627c109fb19071e9 -> 664b7d1aaa246235, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "row",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b7872543ef87b8dd",
+ "numeric_hash": "81f76226a73dc834",
+ "plan": "664b7d1aaa246235",
+ "probes": [
+  {
+   "input_digest": "ce1586ffaf3593525c723ff8",
+   "output_digest": "e1b9375bcbc32dd01e9349fa",
+   "seed": 251060556,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "row_rms_norm",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-02 19:02",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "rstd": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "rstd": 0,
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261202-185824.log",
+  "matched_nonfinite_by_output": {
+   "rstd": 0,
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (rsqrt (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "b610cc3dd0c932c1",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "design: the policys to NEEDS OWNER 7 (manifest schema 2; the lint's vacuous verdict keyed on asynchronous shared-memory traffic, not bar.sync) and 8 (an MX8 block whose maximum is Inf or NaN: scale byte 0xFF, every code the E4M3 NaN; docs/dsl/FORMATS.md 3): the families' baselines and every MX8-quantising program's"
+}

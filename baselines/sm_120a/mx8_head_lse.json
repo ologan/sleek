@@ -1,0 +1,157 @@
+{
+ "bag": "bfce0ba656f2c90d",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-05 08:48: norm a488bc077dabba0d bag 567e3c30365c9419, plan d086b42b906391ab: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-06 10:02: norm 130da5c6129374cc bag f61cf73a083b3d6d, plan 7c949e482ad3347f: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 13:52: norm bec9f75b372e0aa5 bag 088772d819eedb4b, plan e0969116cd839527: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 14:15: norm 68ab33b4bc7b6606 bag b707c3a75b8db65a, plan e0969116cd839527: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:05: norm 9cbf4b1fd38b82ff bag 131f26f0d9a82464, plan 2456c035eba58ba7: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-08 19:38: norm 9cbf4b1fd38b82ff bag 131f26f0d9a82464, plan 2456c035eba58ba7: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan d759a941ae27c0f5 -> a29e2f17b21a6125, PTX equal: Move CLC from pin to SCHEDULE_IN_CONTEXT (PTX identical)",
+  "2026-12-09 02:35: norm 4e48f4e5932821a7 bag 44e9e8cb29af948c, plan a29e2f17b21a6125: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-09 06:06: norm f20e5ba5dd9edc2a bag 08fbad25e891b0ce, plan 13d009c6cef938b0: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "rebound: plan 13d009c6cef938b0 -> d44f728d96dfcde5, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm 4e79c6df121dda0e bag eddeb062e5f7c574, plan d44f728d96dfcde5: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log, reference OnlineLSEReduce)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-14 16:41: norm f86d4497c12d873d bag 86574f0ab6c49c37, plan d44f728d96dfcde5: interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+ ],
+ "lint": {
+  "control_lint": "fail",
+  "fence_and_warp_sync": 2,
+  "fenced": 2,
+  "lint": "pass",
+  "releases": 2
+ },
+ "norm": "df5d550217e66a13",
+ "numeric_hash": "8ca415d71e0d1e67",
+ "plan": "815636e72e389ab8",
+ "probes": [
+  {
+   "input_digest": "ce05e993f2c785ea2e68bd0b",
+   "output_digest": "0056e86262ffbb3189c4b53f",
+   "seed": 1225985271,
+   "shapes": {
+    "K": 256,
+    "M": 256,
+    "N": 256
+   }
+  }
+ ],
+ "program": "mx8_head_lse",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "date": "2026-12-15 18:01",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 793600,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     },
+     "total": 793600,
+     "total_by_output": {
+      "d": 786432,
+      "lse": 6144,
+      "target_logit": 1024
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "mnk": [
+     1024,
+     768,
+     512
+    ],
+    "pass": true
+   },
+   {
+    "bound_stats": {
+     "compared": 12685312,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     },
+     "total": 12685312,
+     "total_by_output": {
+      "d": 12582912,
+      "lse": 98304,
+      "target_logit": 4096
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "diff": {
+     "bound: over": {
+      "d": 0,
+      "lse": 0,
+      "target_logit": 0
+     }
+    },
+    "mnk": [
+     4096,
+     3072,
+     768
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261215-175654.log",
+  "matched_nonfinite_by_output": {
+   "d": 0,
+   "lse": 0,
+   "target_logit": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a block logsumexp (the device's fast exp and log)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  },
+  "unbounded_by_output": {
+   "d": 0,
+   "lse": 0,
+   "target_logit": 0
+  }
+ },
+ "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+}

@@ -1,0 +1,420 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Stateless, explicit-kernel transformer layer primitives shared by ``sleek.models`` inference and training.
+
+Design rules:
+  - Never silently switch kernels based on input shape (no hidden ``if M == 1: gemv else: gemm``).
+    Prefill calls ``linear_gemm_bf16``; decode calls ``linear_gemv_bf16`` / fused ``rms_*_gemv_bf16``.
+  - Separate ``rms_norm_infer`` (inference BF16 weight, no ``rstd`` output) from ``rms_norm_train``
+    (training FP32 owner ``gamma``, saves ``rstd`` for backward).
+  - Zero PyTorch dependency; supports optional ``LaunchCache`` + ``kernel_fn`` injection so both
+    standalone ``sleek.models`` and ``external training``'s local lock catalog share the exact same dispatch.
+"""
+from __future__ import annotations
+
+from typing import Callable
+
+import sleek
+import sleek.hosted as hosted
+
+RMS_NORM_TRAIN_WIDTHS = (256, 320, 384, 512, 1024, 1536, 2048)
+
+
+def _run(
+    prog: str,
+    kwargs: dict,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    if cache is not None and tag is not None:
+        cache.run(tag, lambda: kernel_fn(prog).prepare(**kwargs))
+    else:
+        kernel_fn(prog)(**kwargs)
+
+
+# --------------------------------------------------------------------------- Inference BF16 Primitives
+def embed_gather_bf16(
+    tokens: sleek.Tensor,
+    table: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    t_len: int | None = None,
+    cols: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Gather BF16 embedding rows by int32 token IDs (inference)."""
+    _run(
+        "embed_gather_bf16",
+        dict(
+            tokens=tokens,
+            table=table,
+            out=out,
+            t_len=int(tokens.shape[0] if t_len is None else t_len),
+            cols=int(table.shape[1] if cols is None else cols),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def rms_norm_infer(
+    x: sleek.Tensor,
+    weight: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    eps: float,
+    t_len: int | None = None,
+    cols: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Inference RMSNorm: BF16 weight, no ``rstd`` output (Proposal 3.1: distinct from ``rms_norm_train``)."""
+    _run(
+        "rms_norm_bf16",
+        dict(
+            x=x,
+            weight=weight,
+            out=out,
+            t_len=int(x.shape[0] if t_len is None else t_len),
+            cols=int(x.shape[1] if cols is None else cols),
+            eps=float(eps),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def linear_gemm_bf16(
+    x: sleek.Tensor,
+    w: sleek.Tensor,
+    y: sleek.Tensor,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Explicit BF16 GEMM ``y = x @ w.T`` for prefill / batched rows (Proposal 3.1: never switches on M==1)."""
+    _run("bf16_gemm", dict(a=x, b=w, c=y), kernel_fn=kernel_fn, cache=cache, tag=tag)
+
+
+def linear_gemv_bf16(
+    x: sleek.Tensor,
+    w: sleek.Tensor,
+    y: sleek.Tensor,
+    *,
+    n_dim: int | None = None,
+    k_dim: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Explicit single-token BF16 GEMV ``y[1, N] = x[1, K] @ w[N, K].T`` (1 warp/CTA, direct L1)."""
+    _run(
+        "bf16_gemv",
+        dict(
+            x=x,
+            w=w,
+            y=y,
+            n_dim=int(w.shape[0] if n_dim is None else n_dim),
+            k_dim=int(w.shape[1] if k_dim is None else k_dim),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def rms_linear_gemv_bf16(
+    x: sleek.Tensor,
+    rms_w: sleek.Tensor,
+    w: sleek.Tensor,
+    y: sleek.Tensor,
+    *,
+    eps: float,
+    n_dim: int | None = None,
+    k_dim: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Fused RMSNorm + single-token BF16 GEMV (bit-identical to ``rms_norm_infer`` + ``linear_gemv_bf16``)."""
+    _run(
+        "rms_gemv_bf16",
+        dict(
+            x=x,
+            rms_w=rms_w,
+            w=w,
+            y=y,
+            n_dim=int(w.shape[0] if n_dim is None else n_dim),
+            k_dim=int(w.shape[1] if k_dim is None else k_dim),
+            eps=float(eps),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def rms_swiglu_gemv_bf16(
+    x: sleek.Tensor,
+    rms_w: sleek.Tensor,
+    w_gu: sleek.Tensor,
+    y: sleek.Tensor,
+    *,
+    eps: float,
+    inter_dim: int | None = None,
+    k_dim: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Fused RMSNorm + packed gate/up GEMV + SwiGLU (bit-identical to unfused 15-kernel MLP)."""
+    _run(
+        "rms_swiglu_gemv_bf16",
+        dict(
+            x=x,
+            rms_w=rms_w,
+            w_gu=w_gu,
+            y=y,
+            inter_dim=int(w_gu.shape[0] // 2 if inter_dim is None else inter_dim),
+            k_dim=int(w_gu.shape[1] if k_dim is None else k_dim),
+            eps=float(eps),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def linear_gemv_residual_bf16(
+    x: sleek.Tensor,
+    w: sleek.Tensor,
+    residual: sleek.Tensor,
+    y: sleek.Tensor,
+    *,
+    n_dim: int | None = None,
+    k_dim: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Fused single-token BF16 GEMV + residual add (bit-identical to ``linear_gemv_bf16`` + ``residual_add_bf16``)."""
+    _run(
+        "gemv_residual_bf16",
+        dict(
+            x=x,
+            w=w,
+            residual=residual,
+            y=y,
+            n_dim=int(w.shape[0] if n_dim is None else n_dim),
+            k_dim=int(w.shape[1] if k_dim is None else k_dim),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def rope_kv_write_bf16(
+    q_in: sleek.Tensor,
+    k_in: sleek.Tensor,
+    v_in: sleek.Tensor,
+    cos_sin: sleek.Tensor,
+    pos_dev: sleek.Tensor,
+    q_out: sleek.Tensor,
+    k_cache: sleek.Tensor,
+    v_cache: sleek.Tensor,
+    *,
+    h_q: int,
+    h_kv: int,
+    head_dim: int,
+    interleaved: bool = False,
+    t_len: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Apply rotary position embeddings to Q/K and write K/V into the static KV cache."""
+    _run(
+        "rope_kv_write_bf16",
+        dict(
+            q_in=q_in,
+            k_in=k_in,
+            v_in=v_in,
+            cos_sin=cos_sin,
+            pos_dev=pos_dev,
+            q_out=q_out,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            t_len=int(q_in.shape[0] if t_len is None else t_len),
+            h_q=int(h_q),
+            h_kv=int(h_kv),
+            head_dim=int(head_dim),
+            interleaved=1 if interleaved else 0,
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def swiglu_bf16(
+    gate: sleek.Tensor,
+    up: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    t_len: int | None = None,
+    cols: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Elementwise SwiGLU ``silu(gate) * up`` in FP32, rounded once to BF16."""
+    _run(
+        "swiglu_bf16",
+        dict(
+            gate=gate,
+            up=up,
+            out=out,
+            t_len=int(gate.shape[0] if t_len is None else t_len),
+            cols=int(gate.shape[1] if cols is None else cols),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def residual_add_bf16(
+    a: sleek.Tensor,
+    b: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    t_len: int | None = None,
+    cols: int | None = None,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Elementwise residual add ``BF16(F32(a) + F32(b))``."""
+    _run(
+        "residual_add_bf16",
+        dict(
+            a=a,
+            b=b,
+            out=out,
+            t_len=int(a.shape[0] if t_len is None else t_len),
+            cols=int(a.shape[1] if cols is None else cols),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def argmax_step_bf16(
+    logits: sleek.Tensor,
+    cur_tok: sleek.Tensor,
+    pos_dev: sleek.Tensor,
+    out_tokens: sleek.Tensor,
+    *,
+    vocab_size: int,
+    max_out: int,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Device-side argmax + pos_dev increment for CUDAGraph-capturable greedy decode."""
+    _run(
+        "argmax_step_bf16",
+        dict(
+            logits=logits,
+            cur_tok=cur_tok,
+            pos_dev=pos_dev,
+            out_tokens=out_tokens,
+            vocab_size=int(vocab_size),
+            max_out=int(max_out),
+        ),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+# --------------------------------------------------------------------------- Training Primitives (shared with external training)
+def rms_norm_train_site(c: int) -> str:
+    """Program name for training RMSNorm at feature width ``c``."""
+    return "rms_norm" if c == 768 else (f"rms_norm_c{c}" if c in RMS_NORM_TRAIN_WIDTHS else "rms_norm_any")
+
+
+def rms_norm_train(
+    x: sleek.Tensor,
+    gamma: sleek.Tensor,
+    out: sleek.Tensor,
+    rstd: sleek.Tensor,
+    *,
+    eps: float,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Training RMSNorm (Proposal 3.1: distinct from ``rms_norm_infer``): FP32 owner ``gamma``, writes ``rstd``."""
+    site = rms_norm_train_site(int(x.shape[1]))
+    _run(
+        site,
+        dict(x=x, gamma=gamma, y=out, rstd=rstd, eps=float(eps)),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def embedding_train_forward(
+    ids: sleek.Tensor,
+    table: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Training embedding gather ``out[i] = table[ids[i]]`` (int64 token IDs)."""
+    site = "embedding_gather" if int(table.shape[1]) == 768 else "embedding_gather_any"
+    _run(site, dict(ids=ids, E=table, out=out), kernel_fn=kernel_fn, cache=cache, tag=tag)
+
+
+def embedding_train_backward_ordered(
+    offsets: sleek.Tensor,
+    positions: sleek.Tensor,
+    dx: sleek.Tensor,
+    d_table: sleek.Tensor,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Deterministic atomic-free ordered embedding backward scatter into FP32 ``d_table``."""
+    site = "embedding_ordered_scatter" if int(dx.shape[1]) == 768 else "embedding_ordered_scatter_any"
+    _run(
+        site,
+        dict(offsets=offsets, pos=positions, dx=dx, dE=d_table, dE_out=d_table),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def embedding_train_backward_publish(
+    offsets: sleek.Tensor,
+    positions: sleek.Tensor,
+    dx: sleek.Tensor,
+    d_table: sleek.Tensor,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Deterministic atomic-free ordered embedding backward publish into BF16 ``d_table``."""
+    site = "embedding_ordered_publish" if int(dx.shape[1]) == 768 else "embedding_ordered_publish_any"
+    _run(
+        site,
+        dict(offsets=offsets, pos=positions, dx=dx, dE=d_table),
+        kernel_fn=kernel_fn, cache=cache, tag=tag,
+    )
+
+
+def embedding_publish_bf16(
+    src: sleek.Tensor,
+    dst: sleek.Tensor,
+    *,
+    kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Single-rounding FP32 -> BF16 weight/gradient table publish."""
+    site = "embedding_publish" if int(src.shape[1]) == 768 else "embedding_publish_any"
+    _run(site, dict(src=src, dst=dst), kernel_fn=kernel_fn, cache=cache, tag=tag)
+

@@ -1,0 +1,29 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "S",
+    1,
+    "any number of sequences: one CTA per sequence"
+   ],
+   [
+    "C",
+    "T",
+    1,
+    "any sequence length T: 128-token tiles with warp-up scan + 4-warp smem carry"
+   ]
+  ],
+  "family": "eos_segments",
+  "grid": "R",
+  "target": "sm_100f",
+  "threads": 128
+ },
+ "hash": "92feb1f87d4acb90",
+ "kind": "schedule",
+ "numeric_hash": "5b57cfcd5052b883",
+ "schema": 15,
+ "target": "sm_100f"
+}

@@ -1,0 +1,50 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's DevicePartition::If 3-way (a row of any length)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by 128-bit vectors, the tail one element at a time"
+   ],
+   [
+    "H",
+    "H",
+    1,
+    "the epoch header: 4 int32 words {counter, done, layout_id, reserved}",
+    4
+   ],
+   [
+    "W",
+    "W",
+    1,
+    "the tile-state workspace: at least 2 * ceil(C / 4096) 8-byte words"
+   ]
+  ],
+  "family": "three_way",
+  "grid": "ceil(C / 4096)",
+  "target": "sm_100f",
+  "threads": 256,
+  "three_way.delay_grid": 256,
+  "three_way.first_ns": 70,
+  "three_way.items": 16,
+  "three_way.spin_ns": 64,
+  "three_way.threads": 256,
+  "three_way.tile": 4096,
+  "three_way.vec": 4
+ },
+ "hash": "1bdba5fc95fd052f",
+ "kind": "schedule",
+ "numeric_hash": "3cbf56d6ff888ae5",
+ "schema": 15,
+ "target": "sm_100f"
+}

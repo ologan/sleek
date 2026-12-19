@@ -1,0 +1,50 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's device select / partition (a row of any length)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by 128-bit vectors, the tail one element at a time"
+   ],
+   [
+    "H",
+    "H",
+    1,
+    "the epoch header: 4 int32 words {counter, done, layout_id, reserved}",
+    4
+   ],
+   [
+    "W",
+    "W",
+    1,
+    "the tile-state workspace: at least ceil(C / 4096) 8-byte words"
+   ]
+  ],
+  "family": "select",
+  "grid": "ceil(C / 4096)",
+  "select.delay_grid": 128,
+  "select.first_ns": 450,
+  "select.items": 16,
+  "select.spin_ns": 128,
+  "select.threads": 256,
+  "select.tile": 4096,
+  "select.vec": 4,
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "cab3427057758d76",
+ "kind": "schedule",
+ "numeric_hash": "34e327c62fcfd397",
+ "schema": 15,
+ "target": "sm_120a"
+}

@@ -1,0 +1,30 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "doc_bounds.max_seq": 1024,
+  "extents": [
+   [
+    "R",
+    "S",
+    1,
+    "any number of sequences: one CTA per sequence"
+   ],
+   [
+    "C",
+    "T",
+    1,
+    "sequence length T (1..1024): block is ceil(T / 32) * 32"
+   ]
+  ],
+  "family": "doc_bounds",
+  "grid": "R",
+  "target": "sm_120a",
+  "threads": 1024
+ },
+ "hash": "73992aec65176bfa",
+ "kind": "schedule",
+ "numeric_hash": "e6f3b9ebf01024f7",
+ "schema": 15,
+ "target": "sm_120a"
+}

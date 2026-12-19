@@ -1,0 +1,120 @@
+{
+ "bag": "7ff8e83c4a095da5",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 586075e42d29dc0e -> 1bce787cbac7f52a, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-07 01:52: norm d75e74bf6d776aa8 bag 7ff8e83c4a095da5, plan 1bce787cbac7f52a: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "d75e74bf6d776aa8",
+ "numeric_hash": "ea4332719e0d4d4a",
+ "plan": "768a439ecc40e9f0",
+ "probes": [
+  {
+   "input_digest": "3d951a9234d435de6d896519",
+   "output_digest": "6073f6af254c0d3427291766",
+   "seed": 1517178148,
+   "shapes": {
+    "C": 256,
+    "R": 1
+   }
+  }
+ ],
+ "program": "reduce_f32_max_cub_blocks",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (a per-CTA store (checked in bound mode with ctas=(G, tile))); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "date": "2026-12-13 17:52",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1,
+     "total": 1,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 1,
+     "total": 1,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     3072
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 3,
+     "total": 3,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "part": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     30001
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261213-175247.log",
+  "matched_nonfinite_by_output": {
+   "part": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (a per-CTA store (checked in bound mode with ctas=(G, tile))); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "pass": true,
+  "source": "1d619fa76ca4c3b8",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Step 4e (check): update reduce_*_cub and reduce_*_cub_blocks verified.check (exact+bound on non-block, per-CTA store reason on blocks; 0 PTX/plan moves)"
+}

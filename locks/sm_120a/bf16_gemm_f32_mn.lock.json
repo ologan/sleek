@@ -1,0 +1,121 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "63c1ad9da60fa161",
+ "numeric_hash": "8881699b5f3c4904",
+ "fields": {
+  "target": "sm_120a",
+  "smem_capacity": 101376,
+  "mma_op": "MmaF16BF16Op",
+  "shape": "cooperative",
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "recipe.ref": "a hand-written BF16 GEMM on the Task Scheduling API, one 8-warp math group (after the CUTLASS SM120 example blackwell_geforce/kernel/dense_gemm/dense_gemm.py)",
+  "tile_mnk": [
+   64,
+   64,
+   64
+  ],
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "warps.groups": 1,
+  "atom_layout": [
+   4,
+   2,
+   1
+  ],
+  "permutation_mnk": [
+   64,
+   32,
+   16
+  ],
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3,
+  "threads": 384,
+  "threads.epilogue": 256,
+  "regs.launch": 168,
+  "regs.compute": 240,
+  "regs.load": 24,
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.release_fence": true,
+  "sink.c.epi_tile": [
+   64,
+   32
+  ],
+  "sink.c.epi_stage": 4,
+  "sink.c.store_atom": [
+   "sm90",
+   4
+  ],
+  "stages.SmemAB": 4,
+  "tma_bytes.SmemAB": 16384,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_c",
+    32768,
+    1024,
+    66560
+   ]
+  ],
+  "smem_bytes": [
+   99264,
+   64
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.SmemAB.consumer": [
+   8,
+   "one per MMA warp"
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "max_active_clusters": "launch",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[]",
+  "epilogue.0.inputs": [],
+  "epilogue.0.held": "acc",
+  "taps": [],
+  "pdl": true,
+  "extents": [
+   [
+    "M",
+    "M",
+    8,
+    "TMA: a's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "TMA: b's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "K",
+    "K",
+    1,
+    "any extent"
+   ]
+  ]
+ }
+}

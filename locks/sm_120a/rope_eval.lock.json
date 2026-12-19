@@ -1,0 +1,42 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "M",
+    1,
+    "number of rows M = B * T (any >= 0; M % T == 0)"
+   ],
+   [
+    "C",
+    "C",
+    2,
+    "rotated column width ncols (even; multiple of head width D = 2 * H)"
+   ],
+   [
+    "T",
+    "T",
+    1,
+    "sequence length T of cos/sin tables"
+   ],
+   [
+    "H",
+    "H",
+    1,
+    "half head width D / 2 of cos/sin tables"
+   ]
+  ],
+  "family": "rope",
+  "grid": "ceil(R * (C / 2) / 256)",
+  "rope.threads": 256,
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "723c021324bd2a30",
+ "kind": "schedule",
+ "numeric_hash": "a4225a5db0e37b74",
+ "schema": 15,
+ "target": "sm_120a"
+}

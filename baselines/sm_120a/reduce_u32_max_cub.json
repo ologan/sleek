@@ -1,0 +1,130 @@
+{
+ "bag": "ec1eac452969623c",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "2026-12-07 01:52: norm ad62a79c036bc094 bag b461ae348f59dc68, plan ca9798978db63e24: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "rebound: plan ca9798978db63e24 -> 678abdc625f29323, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-07 15:46: norm b95082114486547d bag ec1eac452969623c, plan 678abdc625f29323: interpreter, exact mode not applicable (a streamed row sum (the order of the threads' chunks, the butterfly and the warps is not modelled)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "reduction",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "b95082114486547d",
+ "numeric_hash": "bf2c3ef84bc74c86",
+ "plan": "b7b8818218a889d0",
+ "probes": [
+  {
+   "input_digest": "072e3d509d56b4c1422deec5",
+   "output_digest": "78590c26b179f1b9c0b73506",
+   "seed": 135807394,
+   "shapes": {
+    "C": 256,
+    "R": 1
+   }
+  }
+ ],
+ "program": "reduce_u32_max_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "date": "2026-12-13 17:52",
+  "detail": [
+   {
+    "bound_stats": {
+     "compared": 1,
+     "total": 1,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     },
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 1,
+     "total": 1,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     },
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     3072
+    ]
+   },
+   {
+    "bound_stats": {
+     "compared": 1,
+     "total": 1,
+     "unbounded": 0
+    },
+    "diff": {
+     "bound: over": {
+      "out": 0
+     },
+     "exact: differ": {
+      "out": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     30001
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261213-175247.log",
+  "matched_nonfinite_by_output": {
+   "out": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x30001)",
+  "pass": true,
+  "source": "1d619fa76ca4c3b8",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "verified Step 4e (check): update reduce_*_cub and reduce_*_cub_blocks verified.check (exact+bound on non-block, per-CTA store reason on blocks; 0 PTX/plan moves)"
+}

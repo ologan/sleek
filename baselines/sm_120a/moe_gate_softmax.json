@@ -1,0 +1,88 @@
+{
+ "bag": "71bf72bc2f946e20",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 68d305d62a8d73b9 -> 2bdb262092c8277a, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "row",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "4e1b8734263e8425",
+ "numeric_hash": "8b630352acdac401",
+ "plan": "2bdb262092c8277a",
+ "probes": [
+  {
+   "input_digest": "80b3c99b13b5b268250dcd69",
+   "output_digest": "414919ffa0bc044807a8ec49",
+   "seed": 1385773837,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "moe_gate_softmax",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (exp (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "date": "2026-12-09 11:36",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "gates": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1001,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "gates": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4096,
+     3072
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-113639.log",
+  "matched_nonfinite_by_output": {
+   "gates": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (exp (the device's own approximation)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+  "pass": true,
+  "source": "a767b8e2ad367bdd",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release: remaining 3 pure-Sleek MoE kernels"
+}

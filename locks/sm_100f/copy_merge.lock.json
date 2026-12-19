@@ -1,0 +1,49 @@
+{
+ "fields": {
+  "card": "b200",
+  "colred.merge_cols": 128,
+  "colred.merge_slices": 1,
+  "colred.partial": "cols",
+  "colred.rows_per_warp": 128,
+  "colred.unroll": 32,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "M",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "G",
+    "G",
+    1,
+    "the column sum's partials: one row per CTA of 128 rows: ceil(M / 128)",
+    null,
+    {
+     "by": 128,
+     "ceil_of": "M"
+    }
+   ],
+   [
+    "C",
+    "C",
+    128,
+    "row.cols: the row length is compiled in (128): equal to it",
+    128
+   ]
+  ],
+  "family": "row",
+  "grid": "ceil(R / 4)",
+  "row.cols": 128,
+  "row.kept": true,
+  "rows_per_cta": 4,
+  "target": "sm_100f",
+  "threads": 128
+ },
+ "hash": "ec9a07eb8af5d631",
+ "kind": "schedule",
+ "numeric_hash": "46ba33dfd46d2a8b",
+ "schema": 15,
+ "target": "sm_100f"
+}

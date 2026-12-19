@@ -1,0 +1,18 @@
+{
+ "fields": {
+  "program.core": "ff79e0c3e1bc76de",
+  "sink.rmax.order": [
+   "warp_runs",
+   2,
+   16
+  ],
+  "sink.rsum.order": [
+   "warp_runs",
+   2,
+   16
+  ]
+ },
+ "hash": "0060346f18ddf4c5",
+ "kind": "numeric",
+ "schema": 15
+}

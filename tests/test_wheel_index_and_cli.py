@@ -1,0 +1,302 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Unit tests for PEP 503 wheel index generation, dev-version stamping, user-file kernels, and CLI cache/spend."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+
+
+def _load_script(name: str):
+    path = SCRIPTS / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_test_{name}", str(path))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_build_wheel_index_from_dir_and_audit(tmp_path: Path):
+    bwi = _load_script("build_wheel_index")
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    # Build synthetic valid ologan-sleek + sleek-ptx wheels
+    sleek_whl = dist / "ologan_sleek-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl"
+    with zipfile.ZipFile(sleek_whl, "w") as zf:
+        zf.writestr("sleek/__init__.py", "__version__ = '0.1.0'\n")
+        zf.writestr("sleek/__main__.py", "def main(): return 0\n")
+        zf.writestr("sleek/_native.abi3.so", b"\x7fELF")
+        zf.writestr("sleek/_dsl_data/catalog.py", "PROGRAMS = {}\n")
+        for i in range(105):
+            zf.writestr(f"sleek/_dsl_data/baselines/sm_100f/p{i}.json", "{}\n")
+
+    ptx_whl = dist / "sleek_ptx-0.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(ptx_whl, "w") as zf:
+        zf.writestr("sleek_ptx/__init__.py", "")
+        zf.writestr("sleek_ptx/__main__.py", "def main(): return 0\n")
+
+    assert bwi.audit_dist_dir(dist) == []
+
+    # Plant a forbidden dev entry and verify audit rejects it
+    bad_whl = tmp_path / "bad" / "ologan_sleek-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl"
+    bad_whl.parent.mkdir()
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.writestr("sleek/remote/_dev/modal_harness.py", "# forbidden\n")
+    errs = bwi.audit_wheel(bad_whl)
+    assert any("remote/_dev/" in e for e in errs)
+    assert any("catalog.py" in e for e in errs)
+
+    # Generate PEP 503 index + SHA256SUMS.txt
+    out = tmp_path / "simple"
+    sums_path = tmp_path / "SHA256SUMS.txt"
+    rc = bwi.main(
+        [
+            "--from-dir",
+            str(dist),
+            "--base-url",
+            "https://example.invalid/files",
+            "--out",
+            str(out),
+            "--write-sha256sums",
+            str(sums_path),
+        ]
+    )
+    assert rc == 0
+    root_html = (out / "index.html").read_text(encoding="utf-8")
+    assert 'href="ologan-sleek/"' in root_html
+    assert 'href="sleek-ptx/"' in root_html
+    sleek_html = (out / "ologan-sleek" / "index.html").read_text(encoding="utf-8")
+    expected_sha = bwi.sha256_file(sleek_whl)
+    assert f"{sleek_whl.name}#sha256={expected_sha}" in sleek_html
+    assert 'data-requires-python="&gt;=3.11"' in sleek_html
+    parsed_sums = bwi.parse_sha256sums(sums_path.read_text(encoding="utf-8"))
+    assert parsed_sums[sleek_whl.name] == expected_sha
+    assert parsed_sums[ptx_whl.name] == bwi.sha256_file(ptx_whl)
+
+
+def test_build_wheel_index_from_releases_json(tmp_path: Path):
+    bwi = _load_script("build_wheel_index")
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    releases = [
+        {
+            "tag_name": "v0.1.0",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {
+                    "name": "ologan_sleek-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+                    "browser_download_url": "https://github.com/ologan/sleek/releases/download/v0.1.0/ologan_sleek-0.1.0-cp311-abi3-manylinux_2_28_x86_64.whl",
+                    "digest": f"sha256:{sha_a}",
+                },
+                {
+                    "name": "sleek_ptx-0.1.0-py3-none-any.whl",
+                    "browser_download_url": "https://github.com/ologan/sleek/releases/download/v0.1.0/sleek_ptx-0.1.0-py3-none-any.whl",
+                },
+            ],
+        },
+        {
+            "tag_name": "draft-ignored",
+            "draft": True,
+            "assets": [
+                {
+                    "name": "ologan_sleek-9.9.9-cp311-abi3-manylinux_2_28_x86_64.whl",
+                    "browser_download_url": "https://example.invalid/draft.whl",
+                }
+            ],
+        },
+    ]
+    rel_json = tmp_path / "releases.json"
+    rel_json.write_text(json.dumps(releases), encoding="utf-8")
+    sums = tmp_path / "SHA256SUMS.txt"
+    sums.write_text(f"{sha_b}  sleek_ptx-0.1.0-py3-none-any.whl\n", encoding="utf-8")
+
+    out = tmp_path / "simple"
+    rc = bwi.main(
+        [
+            "--from-releases-json",
+            str(rel_json),
+            "--checksums",
+            str(sums),
+            "--out",
+            str(out),
+        ]
+    )
+    assert rc == 0
+    sleek_html = (out / "ologan-sleek" / "index.html").read_text(encoding="utf-8")
+    assert f"#sha256={sha_a}" in sleek_html
+    assert "9.9.9" not in sleek_html
+    ptx_html = (out / "sleek-ptx" / "index.html").read_text(encoding="utf-8")
+    assert f"#sha256={sha_b}" in ptx_html
+
+
+def test_stamp_dev_version(tmp_path: Path):
+    sdv = _load_script("stamp_dev_version")
+    (tmp_path / "packages" / "sleek-ptx").mkdir(parents=True)
+    (tmp_path / "crates" / "sleek-native").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "ologan-sleek"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "packages" / "sleek-ptx" / "pyproject.toml").write_text(
+        '[project]\nname = "sleek-ptx"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (tmp_path / "crates" / "sleek-native" / "Cargo.toml").write_text(
+        '[package]\nname = "sleek-native"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+
+    pep, sem = sdv.stamp_workspace(tmp_path, stamp="202612162300")
+    assert pep == "0.1.0.dev202612162300"
+    assert sem == "0.1.0-dev.202612162300"
+    assert 'version = "0.1.0.dev202612162300"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.1.0.dev202612162300"' in (
+        tmp_path / "packages" / "sleek-ptx" / "pyproject.toml"
+    ).read_text(encoding="utf-8")
+    assert 'version = "0.1.0-dev.202612162300"' in (
+        tmp_path / "crates" / "sleek-native" / "Cargo.toml"
+    ).read_text(encoding="utf-8")
+
+    pep2, sem2 = sdv.stamp_workspace(tmp_path, stamp="202612170001", bump_patch=True)
+    assert pep2 == "0.1.1.dev202612170001"
+    assert sem2 == "0.1.1-dev.202612170001"
+
+
+def test_resolve_user_file_program_and_cli_explain(tmp_path: Path):
+    from sleek.remote.aot_cache import parse_program_spec, resolve_program
+
+    kfile = tmp_path / "affine_bf16.py"
+    kfile.write_text(
+        "from sleek.dsl import BF16, F32, dims, f32, kernel\n"
+        "R, C = dims(R=1, C=1)\n"
+        "@kernel(target='sm_120a')\n"
+        "def affine_bf16(x: BF16[R, C], scale: F32[C], bias: F32[C]):\n"
+        "    return {'y': BF16(f32(x) * scale + bias)}\n"
+        "def make_custom():\n"
+        "    return affine_bf16\n",
+        encoding="utf-8",
+    )
+
+    assert parse_program_spec("rms_norm_bf16") is None
+    assert parse_program_spec(str(kfile)) == (kfile.resolve(), None)
+    assert parse_program_spec(f"{kfile}:affine_bf16") == (kfile.resolve(), "affine_bf16")
+
+    p_auto, cat1 = resolve_program(str(kfile))
+    assert cat1 is None and p_auto.name == "affine_bf16"
+    p_sym, _ = resolve_program(f"{kfile}:affine_bf16")
+    assert p_sym.name == "affine_bf16"
+    p_fac, _ = resolve_program(f"{kfile}:make_custom")
+    assert p_fac.name == "affine_bf16"
+
+    # Ambiguous multi-program file should list candidates clearly
+    multi = tmp_path / "two.py"
+    multi.write_text(
+        "from sleek.dsl import BF16, dims, f32, kernel\n"
+        "R, C = dims(R=1, C=1)\n"
+        "@kernel(target='sm_120a')\n"
+        "def k1(x: BF16[R, C]):\n"
+        "    return {'y': BF16(f32(x))}\n"
+        "@kernel(target='sm_120a')\n"
+        "def k2(x: BF16[R, C]):\n"
+        "    return {'y': BF16(f32(x) + 1.0)}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Multiple Sleek Programs"):
+        resolve_program(str(multi))
+    p2, _ = resolve_program(f"{multi}:k2")
+    assert p2.name == "k2"
+
+    # Verify generic pure-NumPy oracle fallback works for custom user program
+    from sleek.remote.bundle import build_inputs_and_oracle
+
+    fake_manifest = {
+        "arguments": [
+            {"name": "x", "kind": "tensor", "role": "input", "dtype": "bfloat16", "dims": ["R", "C"]},
+            {"name": "scale", "kind": "tensor", "role": "input", "dtype": "float32", "dims": ["C"]},
+            {"name": "bias", "kind": "tensor", "role": "input", "dtype": "float32", "dims": ["C"]},
+            {"name": "y", "kind": "tensor", "role": "output", "dtype": "bfloat16", "dims": ["R", "C"]},
+        ]
+    }
+    ins, exp, checks, det = build_inputs_and_oracle(
+        "affine_bf16", fake_manifest, {"R": 16, "C": 32}, None, 42, program=p_auto
+    )
+    assert det is True
+    assert "x" in ins and "y" in exp and "y" in checks
+    assert exp["y"].shape == (16, 32)
+
+    # CLI `sleek explain <file.py> --target sm_100f`
+    proc = subprocess.run(
+        [sys.executable, "-m", "sleek", "explain", str(kfile), "--target", "sm_100f"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "affine_bf16" in proc.stdout
+
+
+def test_cli_cache_and_spend(tmp_path: Path):
+    from sleek.remote.budget import BudgetLedger
+
+    # Create synthetic AOT cache entry
+    cdir = tmp_path / "aot"
+    entry = cdir / "sm_100f" / "demo_0123456789abcdef"
+    entry.mkdir(parents=True)
+    (entry / "demo.so").write_bytes(b"ELF" * 100)
+    (entry / "aot_meta.json").write_text(
+        json.dumps(
+            {
+                "name": "demo",
+                "target": "sm_100f",
+                "cache_key": "0123456789abcdef",
+                "max_glibc": "2.2.5",
+                "ptx_norm": "deadbeef12345678",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    p_list = subprocess.run(
+        [sys.executable, "-m", "sleek", "cache", "list", "--cache-dir", str(cdir), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    j_list = json.loads(p_list.stdout)
+    assert j_list["count"] == 1 and j_list["entries"][0]["name"] == "demo"
+
+    p_prune = subprocess.run(
+        [sys.executable, "-m", "sleek", "cache", "prune", "--cache-dir", str(cdir), "--all", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    j_prune = json.loads(p_prune.stdout)
+    assert j_prune["removed"] == 1 and j_prune["remaining"] == 0
+
+    # Create synthetic spend ledger
+    ledger_path = tmp_path / "modal_ledger.md"
+    led = BudgetLedger(ledger_path, cap_usd=1.00)
+    led.record("test-b200", "B200", "abc123def456", 10.0, "ok")
+    led.record("test-b300", "B300", "fed456cba321", 8.0, "ok")
+
+    env = dict(os.environ)
+    p_spend = subprocess.run(
+        [sys.executable, "-m", "sleek", "spend", "--ledger", str(ledger_path), "--max-usd", "1.00", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    j_spend = json.loads(p_spend.stdout)
+    assert j_spend["runs"] == 2
+    assert j_spend["by_gpu"]["B200"]["runs"] == 1
+    assert j_spend["by_gpu"]["B300"]["runs"] == 1
+    assert abs(j_spend["spent_usd"] - 0.041) < 1e-6

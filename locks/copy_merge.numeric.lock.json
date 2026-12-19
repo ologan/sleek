@@ -1,0 +1,11 @@
+{
+ "fields": {
+  "program.core": "e81c9f9ce6797a66",
+  "reduce.butterfly": "down",
+  "reduce.contract": "fma",
+  "reduce.vec": 1
+ },
+ "hash": "46ba33dfd46d2a8b",
+ "kind": "numeric",
+ "schema": 15
+}

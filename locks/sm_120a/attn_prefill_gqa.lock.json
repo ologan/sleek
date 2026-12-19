@@ -1,0 +1,24 @@
+{
+ "fields": {
+  "attn.op": "prefill_gqa",
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any prompt length"
+   ]
+  ],
+  "family": "attention",
+  "grid": "(units, heads, 1)",
+  "target": "sm_120a",
+  "threads": 32
+ },
+ "hash": "4a9e1b25fac44a11",
+ "kind": "schedule",
+ "numeric_hash": "a29a99def6e26816",
+ "schema": 15,
+ "target": "sm_120a"
+}

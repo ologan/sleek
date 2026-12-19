@@ -1,0 +1,60 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "total packed tokens TK across all experts (any >= 0; partial tiles predicated)"
+   ],
+   [
+    "C",
+    "C",
+    8,
+    "contraction dim K (multiple of 32 for MXFP8 blocks, 8 for BF16 128-bit loads)"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "output dim N per expert (multiple of 8 for aligned 128-bit epilogue stores)"
+   ],
+   [
+    "EN",
+    "EN",
+    8,
+    "stacked expert weight rows E * N"
+   ],
+   [
+    "E1",
+    "E1",
+    1,
+    "device offsets vector length E + 1 (1 <= E <= 256)"
+   ]
+  ],
+  "family": "grouped_gemm",
+  "grid": "min(max_tiles, max_active_clusters)",
+  "grouped_gemm.max_ctas": "launch",
+  "grouped_gemm.max_groups": 256,
+  "grouped_gemm.mode": "var_m",
+  "grouped_gemm.pdl": false,
+  "grouped_gemm.precision": "bf16",
+  "grouped_gemm.stages": 3,
+  "grouped_gemm.swizzle": 4,
+  "grouped_gemm.threads": 256,
+  "grouped_gemm.tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "target": "sm_120a",
+  "threads": 256
+ },
+ "hash": "20f3e4a0df8eaccd",
+ "kind": "schedule",
+ "numeric_hash": "635625b27533d654",
+ "schema": 15,
+ "target": "sm_120a"
+}

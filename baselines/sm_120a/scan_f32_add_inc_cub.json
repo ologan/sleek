@@ -1,0 +1,106 @@
+{
+ "bag": "7ccd147647da68db",
+ "class": "bound",
+ "deterministic": false,
+ "history": [
+  "2026-12-07 02:24: norm d02d71556ce0dcad bag 9117e1f4b5bf2b83, plan 2f5cc716f226f43a: interpreter, exact mode not applicable (decoupled look-back float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-08 13:18: norm 239c7e5108070b22 bag df59b72418213ccf, plan c0dc1180bcf66819: interpreter, exact mode not applicable (decoupled look-back float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-08 18:35: norm 239c7e5108070b22 bag df59b72418213ccf, plan c0dc1180bcf66819: interpreter, exact mode not applicable (decoupled look-back float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "rebound: plan c0dc1180bcf66819 -> b122e1cba03f8745, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "scan",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "2f37c35054a4ab7b",
+ "numeric_hash": "05f2a9f903814e89",
+ "plan": "b122e1cba03f8745",
+ "probes": [
+  {
+   "input_digest": "40ca35efccfaeeeb4db061cb",
+   "output_digest": "4d144aa3c5fe1d7ff9931b97",
+   "seed": 1031901413,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "scan_f32_add_inc_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (decoupled look-back float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "date": "2026-12-09 06:36",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "y": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     139267
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-063603.log",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (decoupled look-back float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "pass": true,
+  "source": "363e188b42a80394",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  },
+  "unbounded_by_output": {
+   "y": 19221
+  }
+ },
+ "why": "r13 track 4: lookback non-wrap store(tag) + batched_topk coalesced/match_bits/overlapped/barrier cleanup"
+}

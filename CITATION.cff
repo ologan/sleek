@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use Sleek in your research or engineering work, please cite it as below."
+title: "Sleek: Verified GPU Kernels for NVIDIA Blackwell"
+type: software
+authors:
+  - name: "OLOGAN Inc."
+repository-code: "https://github.com/ologan/sleek"
+license: BSD-3-Clause
+version: "0.1.0"
+date-released: "2026-12-16"
+keywords:
+  - cuda
+  - blackwell
+  - ptx
+  - gpu-kernels
+  - formal-verification
+  - cute-dsl

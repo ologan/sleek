@@ -1,0 +1,138 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];in:bfloat16:(1, 'z'):[];cast:float32:Float32:[1];odd:float32:None:[2];mul:float32:None:[0, 3];lit:float32:0x1.0000000000000p+0:[];lit:float32:0x1.0000000000000p+0:[];even:float32:None:[2];neg:float32:None:[7];exp:float32:None:[8];add:float32:None:[6, 9];div:float32:None:[5, 10];mul:float32:None:[7, 11];lit:float32:0x1.0000000000000p+0:[];sub:float32:None:[13, 11];mul:float32:None:[12, 14];add:float32:None:[11, 15];mul:float32:None:[4, 16];mul:float32:None:[0, 12];pack_pairs:float32:None:[17, 18]",
+  "epilogue.0.held": "bfloat16",
+  "epilogue.0.inputs": [
+   "z:bfloat16"
+  ],
+  "epilogue.1.expr": "in:bfloat16:(1, 'z'):[];cast:float32:Float32:[0];even:float32:None:[1];in:float32:(0, 'acc'):[];odd:float32:None:[1];mul:float32:None:[3, 4];lit:float32:0x1.0000000000000p+0:[];lit:float32:0x1.0000000000000p+0:[];neg:float32:None:[2];exp:float32:None:[8];add:float32:None:[7, 9];div:float32:None:[6, 10];mul:float32:None:[2, 11];lit:float32:0x1.0000000000000p+0:[];sub:float32:None:[13, 11];mul:float32:None:[12, 14];add:float32:None:[11, 15];mul:float32:None:[5, 16];mul:float32:None:[2, 17];mul:float32:None:[3, 12];mul:float32:None:[4, 19];add:float32:None:[18, 20]",
+  "epilogue.1.held": "f32",
+  "epilogue.1.inputs": [
+   "z:bfloat16"
+  ],
+  "extents": [
+   [
+    "M",
+    "M",
+    128,
+    "whole tiles: the epilogue input z is read without TMA (the reads run past the tensor)"
+   ],
+   [
+    "N",
+    "N",
+    128,
+    "whole blocks of the block reduction s_part (N / 128 values per row; a partial block is not built); whole tiles: the epilogue input z is read without TMA (the reads run past the tensor)"
+   ],
+   [
+    "K",
+    "K",
+    8,
+    "TMA: a's rows are 16-byte multiples (8 x 2 B); TMA: b's rows are 16-byte multiples (8 x 2 B)"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "mma_op": "MmaF16BF16Op",
+  "permutation_mnk": [
+   32,
+   32,
+   16
+  ],
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written SM120 BF16 ping-pong GEMM (128x128, two 4-warp math groups alternating tiles), on the cooperative BF16 reference's operand path; selectable by a pin only",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "shape": "pingpong",
+  "sink.dz.epi_stage": 4,
+  "sink.dz.epi_tile": [
+   64,
+   32
+  ],
+  "sink.dz.store_atom": [
+   "sm90",
+   4
+  ],
+  "smem_bytes": [
+   71232,
+   64
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_blk_s_part",
+    512,
+    16,
+    66560
+   ],
+   [
+    "smem_ps_dz",
+    4224,
+    128,
+    67072
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 128,
+  "tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 32768,
+  "values.z.load": "direct",
+  "warps.compute": 8,
+  "warps.groups": 2,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "bd55b2f284c3e114",
+ "kind": "schedule",
+ "numeric_hash": "79cb7d7de0547c6c",
+ "schema": 15,
+ "target": "sm_120a"
+}

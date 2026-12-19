@@ -1,0 +1,48 @@
+{
+ "fields": {
+  "card": "b200",
+  "colred.col_tile": 128,
+  "colred.merge_cols": 32,
+  "colred.merge_slices": 8,
+  "colred.partial": "cols",
+  "colred.rows_per_warp": 32,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "Mb",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "G",
+    "G",
+    1,
+    "the column sum's partials: one row per CTA of 32 rows: ceil(Mb / 32)",
+    null,
+    {
+     "by": 32,
+     "ceil_of": "Mb"
+    }
+   ],
+   [
+    "C",
+    "N",
+    1,
+    "any row length: lane l reads elements l, l + 32, ..."
+   ]
+  ],
+  "family": "row",
+  "grid": "ceil(R / 4)",
+  "row.cols": null,
+  "row.kept": false,
+  "rows_per_cta": 4,
+  "target": "sm_100f",
+  "threads": 128
+ },
+ "hash": "b632a28bd442104f",
+ "kind": "schedule",
+ "numeric_hash": "a22b429e2f1ce69a",
+ "schema": 15,
+ "target": "sm_100f"
+}

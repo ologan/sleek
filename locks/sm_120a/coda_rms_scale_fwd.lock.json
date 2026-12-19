@@ -1,0 +1,127 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   4,
+   "one per MMA warp of the consuming math group"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "arrivals.order": [
+   128,
+   "thread: every thread of a math group"
+  ],
+  "atom_layout": [
+   2,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[];row:float32:(1, 'r'):[];mul:float32:None:[0, 1]",
+  "epilogue.0.held": "bfloat16",
+  "epilogue.0.inputs": [
+   "r:float32"
+  ],
+  "extents": [
+   [
+    "M",
+    "M",
+    1,
+    "any extent"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "TMA: o's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "K",
+    "K",
+    8,
+    "TMA: a's rows are 16-byte multiples (8 x 2 B); TMA: b's rows are 16-byte multiples (8 x 2 B)"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "mma_op": "MmaF16BF16Op",
+  "permutation_mnk": [
+   32,
+   32,
+   16
+  ],
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written SM120 BF16 ping-pong GEMM (128x128, two 4-warp math groups alternating tiles), on the cooperative BF16 reference's operand path; selectable by a pin only",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "shape": "pingpong",
+  "sink.o.epi_stage": 4,
+  "sink.o.epi_tile": [
+   64,
+   32
+  ],
+  "sink.o.store_atom": [
+   "sm90",
+   4
+  ],
+  "smem_bytes": [
+   82880,
+   64
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_o",
+    16384,
+    1024,
+    66560
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 128,
+  "tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 32768,
+  "values.r.load": "direct",
+  "warps.compute": 8,
+  "warps.groups": 2,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "6917c9c5e8080fcc",
+ "kind": "schedule",
+ "numeric_hash": "811e7dc93de2108f",
+ "schema": 15,
+ "target": "sm_120a"
+}

@@ -1,0 +1,56 @@
+{
+ "fields": {
+  "attn.head_dim": 64,
+  "attn.op": "prefill_tc",
+  "attn.softmax_order": {
+   "block": 64,
+   "exp": "hardware",
+   "finish": "rcp_rn_mul",
+   "fma_sites": [
+    "denom_update"
+   ],
+   "p_round": "bf16",
+   "rescale": "every_block",
+   "row_sum": "thread_chain+quad",
+   "scale": "scores"
+  },
+  "attn.tile_qkv": [
+   512,
+   64,
+   64
+  ],
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "M",
+    "R",
+    1,
+    "any prompt length"
+   ]
+  ],
+  "family": "attention",
+  "grid": "(h_q * 2, ceil(t_len / 512), 1)",
+  "mma_op": "tcgen05.MmaF16BF16Op",
+  "smem_capacity": 232448,
+  "target": "sm_100f",
+  "tcgen05.attn_cta_group": 2,
+  "tcgen05.attn_lpt": true,
+  "tcgen05.attn_opt": "v2",
+  "tcgen05.attn_ptx_softmax": true,
+  "tcgen05.attn_rescale_pipe": "prefetch",
+  "tcgen05.attn_sched": "clc",
+  "tcgen05.attn_so_stages": 2,
+  "tcgen05.correction_wg": true,
+  "tcgen05.kv_stages": 3,
+  "tcgen05.q_stage": 2,
+  "tcgen05.tmem_cols": 512,
+  "tcgen05.use_tma_o": true,
+  "threads": 512
+ },
+ "hash": "0de89530377d14af",
+ "kind": "schedule",
+ "numeric_hash": "f57552e00a08d00b",
+ "schema": 15,
+ "target": "sm_100f"
+}

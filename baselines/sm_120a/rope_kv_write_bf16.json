@@ -1,0 +1,102 @@
+{
+ "bag": "6e676b9eceaab965",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-09 22:01: norm 4524f4517ea342a7 bag 7540c5f1e49a105a, plan 47f4d8d2a6bc4e0a: sleek.models oracle (rope_kv_write): exact/float64 parity",
+  "rebound: plan 75364c1cfe342581 -> f6782e0edb4fb1cf, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan f6782e0edb4fb1cf -> 2f74563ef1408cbf, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "2026-12-10 17:04: norm 6ce78f01ee246f48 bag 6e676b9eceaab965, plan 2f74563ef1408cbf: sleek.models oracle (rope_kv_write): exact/float64 parity"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "model_ops",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "6ce78f01ee246f48",
+ "numeric_hash": "8f94181b422419ac",
+ "plan": "9833e19afccee013",
+ "probes": [
+  {
+   "input_digest": "ace6ad0a19c29d0944445462",
+   "output_digest": "08acef436b1bd6901afe6eb6",
+   "seed": 463673100,
+   "shapes": {
+    "CK": 128,
+    "CQ": 256,
+    "D": 64,
+    "MS": 64,
+    "R": 8
+   }
+  }
+ ],
+ "program": "rope_kv_write_bf16",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter eval_graph (rope_kv_write): float64/exact parity (8x576, 17x192)",
+  "date": "2026-12-14 13:36",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "k": 0,
+      "q": 0,
+      "v": 0
+     }
+    },
+    "mnk": [
+     8,
+     576,
+     1
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "k": 0,
+      "q": 0,
+      "v": 0
+     }
+    },
+    "mnk": [
+     17,
+     192,
+     1
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261214-133638.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "interpreter eval_graph (rope_kv_write): float64/exact parity (8x576, 17x192)",
+  "pass": true,
+  "source": "7ba759a54d28abd5",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+}

@@ -1,0 +1,93 @@
+{
+ "bag": "e7e37117fd8a31fe",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-09 22:01: norm db2f6357a057e3b1 bag 7ac21ae74dc491e2, plan a73b19be4465c8c1: causal GQA attention oracle (decode_gqa_merge): float64 softmax parity",
+  "rebound: plan 754c3587ddcaa384 -> 99350e70623109c9, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 99350e70623109c9 -> 1b59ddfed47b1702, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "38293268b05a484f",
+ "numeric_hash": "1b964bda5284408a",
+ "plan": "1e78ad667de46cc7",
+ "probes": [
+  {
+   "input_digest": "0f9d5062411431de2b314ad4",
+   "output_digest": "95c1e001a778965a57c79542",
+   "seed": 158914381,
+   "shapes": {
+    "C2": 2,
+    "HD": 64,
+    "HQD": 256,
+    "HQS": 16,
+    "R1": 1
+   }
+  }
+ ],
+ "program": "attn_decode_gqa_merge",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "causal GQA attention oracle (decode_gqa_merge): float64 softmax parity",
+  "date": "2026-12-10 17:04",
+  "detail": [
+   {
+    "diff": {
+     "exact: differ": {
+      "o": 0
+     }
+    },
+    "mnk": [
+     16,
+     9,
+     64
+    ],
+    "pass": true
+   },
+   {
+    "diff": {
+     "exact: differ": {
+      "o": 0
+     }
+    },
+    "mnk": [
+     12,
+     8,
+     128
+    ],
+    "pass": true
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261210-170405.log",
+  "matched_nonfinite_by_output": {},
+  "oracle": "causal GQA attention oracle (decode_gqa_merge): float64 softmax parity",
+  "pass": true,
+  "source": "636ac3063f9447b1",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "verified release (C4): adopt Blackwell PDL decode default after quiet-GPU A/B (+4.31% L=6, +2.28% L=1024, 0 logit bit diffs)"
+}

@@ -1,0 +1,25 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_120a",
+ "hash": "f8db2ec4da5a6a7d",
+ "numeric_hash": "3a9be62e7d3f4e6e",
+ "fields": {
+  "target": "sm_120a",
+  "family": "model_ops",
+  "model.op": "argmax_step",
+  "threads": 256,
+  "grid": "(units, blocks_c, 1)",
+  "model.pdl": true,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "rtx5070ti",
+  "extents": [
+   [
+    "V",
+    "V",
+    1,
+    "any vocabulary size"
+   ]
+  ]
+ }
+}

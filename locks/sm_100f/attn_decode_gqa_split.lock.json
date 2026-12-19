@@ -1,0 +1,26 @@
+{
+ "schema": 15,
+ "kind": "schedule",
+ "target": "sm_100f",
+ "hash": "e29ab41a5ffba1fa",
+ "numeric_hash": "218a387c955fe3be",
+ "fields": {
+  "target": "sm_100f",
+  "family": "attention",
+  "attn.op": "decode_gqa_split",
+  "threads": 32,
+  "grid": "(units, heads, 1)",
+  "attn.pdl": true,
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "card": "b200",
+  "extents": [
+   [
+    "C2",
+    "C2",
+    1,
+    "2-element [m, l] softmax state per split",
+    2
+   ]
+  ]
+ }
+}

@@ -1,0 +1,120 @@
+{
+ "fields": {
+  "arrivals.SmemAB.consumer": [
+   8,
+   "one per MMA warp"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "atom_layout": [
+   4,
+   2,
+   1
+  ],
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epilogue.0.expr": "in:float32:(0, 'acc'):[]",
+  "epilogue.0.held": "acc",
+  "epilogue.0.inputs": [],
+  "extents": [
+   [
+    "M",
+    "M",
+    8,
+    "TMA: a's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "N",
+    "N",
+    8,
+    "TMA: b's rows are 16-byte multiples (8 x 2 B); TMA: c's rows are 16-byte multiples (8 x 2 B)"
+   ],
+   [
+    "K",
+    "K",
+    1,
+    "any extent"
+   ]
+  ],
+  "max_active_clusters": "launch",
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "mma_op": "MmaF16BF16Op",
+  "permutation_mnk": [
+   64,
+   32,
+   16
+  ],
+  "recipe.mainloop": "ldmatrix_first",
+  "recipe.ref": "a hand-written BF16 GEMM on the Task Scheduling API, one 8-warp math group (after the CUTLASS SM120 example blackwell_geforce/kernel/dense_gemm/dense_gemm.py)",
+  "recipe.release_fence": true,
+  "regs.compute": 240,
+  "regs.launch": 168,
+  "regs.load": 24,
+  "shape": "cooperative",
+  "sink.c.epi_stage": 4,
+  "sink.c.epi_tile": [
+   64,
+   32
+  ],
+  "sink.c.store_atom": [
+   "sm90",
+   4
+  ],
+  "smem_bytes": [
+   82912,
+   32
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    1024
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    33792
+   ],
+   [
+    "smem_c",
+    16384,
+    1024,
+    66560
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "threads.epilogue": 256,
+  "tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "tile_order": [
+   "raster",
+   "N"
+  ],
+  "tile_schedule": "static",
+  "tma_bytes.SmemAB": 32768,
+  "warps.compute": 8,
+  "warps.groups": 1,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "be004a8d9234e35f",
+ "kind": "schedule",
+ "numeric_hash": "d324838002269e93",
+ "schema": 15,
+ "target": "sm_120a"
+}

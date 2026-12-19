@@ -1,0 +1,190 @@
+{
+ "bag": "892345aa3add3ccf",
+ "class": "bound",
+ "deterministic": true,
+ "history": [
+  "2026-12-15 12:33 UTC 4ad8e240a4607c54/08f740def13c3cfb same_digest_as=[] (verified Launch L4 live B200 verification of tcgen05 attn_lowp (r31_launch_l4_attn_lowp_b200.json))",
+  {
+   "bag": "cb31441911fa8841",
+   "date": "2026-12-15 16:52 UTC",
+   "norm": "27a49986a2c9b045",
+   "plan": "1ba7f1ea79e658a0",
+   "reason": "superseded by verified promotion (verified-L4a B200 4-probe verified)"
+  },
+  {
+   "bag": "d1b1a7c683ad55f3",
+   "date": "2026-12-15 20:59 UTC",
+   "norm": "cddfa469c701ffea",
+   "plan": "1ba7f1ea79e658a0",
+   "reason": "superseded by verified verified-L4 B200 verification"
+  },
+  {
+   "bag": "0b70e7f6babc2192",
+   "date": "2026-12-16 01:19 UTC",
+   "norm": "f5f57af3b6579641",
+   "plan": "1ba7f1ea79e658a0",
+   "reason": "superseded by verified verified-L2 B200 release sm_100f verified"
+  }
+ ],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "attention",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0,
+  "tcgen05": {
+   "active": true,
+   "allocs": 1,
+   "commits": 8,
+   "deallocs": 1,
+   "expected_ptx_match": true,
+   "fence_proxy_async": 3,
+   "relinquish": 1,
+   "tma_stores": 2,
+   "tmem_load": 8,
+   "tmem_store": 4,
+   "violations": 0,
+   "wait_ld": 5,
+   "wait_st": 2
+  }
+ },
+ "norm": "1f14fd2ba6db1d94",
+ "numeric_hash": "0f422f5901aa1e88",
+ "plan": "1ba7f1ea79e658a0",
+ "probes": [
+  {
+   "canary_ok": true,
+   "digest_match": true,
+   "input_digest": "e697670edcc2c30622c1b7a2",
+   "matched_nonfinite_by_output": {
+    "dk": 0,
+    "dv": 0
+   },
+   "output_digest": "0361e2ee38c64528cc1f9d10",
+   "seed": 1601601687,
+   "shape_tag": "partial_t64",
+   "shapes": {
+    "B": 1,
+    "D": 64,
+    "H": 2,
+    "T": 64
+   },
+   "status": "ok"
+  },
+  {
+   "canary_ok": true,
+   "digest_match": true,
+   "input_digest": "0ec1123e9c5aeb9ac86b54e1",
+   "matched_nonfinite_by_output": {
+    "dk": 0,
+    "dv": 0
+   },
+   "output_digest": "13f68e341c88ed05b25b2317",
+   "seed": 33701,
+   "shape_tag": "hardened_b2_t128",
+   "shapes": {
+    "B": 2,
+    "D": 64,
+    "H": 4,
+    "T": 128
+   },
+   "status": "ok"
+  },
+  {
+   "canary_ok": true,
+   "digest_match": true,
+   "input_digest": "b3ad8c0f1a895c1ab2219921",
+   "matched_nonfinite_by_output": {
+    "dk": 0,
+    "dv": 0
+   },
+   "output_digest": "7776e4e0d6bf804406c67eba",
+   "seed": 33702,
+   "shape_tag": "tail_b2_t192",
+   "shapes": {
+    "B": 2,
+    "D": 64,
+    "H": 2,
+    "T": 192
+   },
+   "status": "ok"
+  },
+  {
+   "canary_ok": true,
+   "digest_match": true,
+   "input_digest": "47451bbc46c632992a8ed989",
+   "matched_nonfinite_by_output": {
+    "dk": 0,
+    "dv": 0
+   },
+   "output_digest": "6593e0bc406ce24b4d6a5517",
+   "seed": 33703,
+   "shape_tag": "hardened_b1_t256",
+   "shapes": {
+    "B": 1,
+    "D": 64,
+    "H": 4,
+    "T": 256
+   },
+   "status": "ok"
+  }
+ ],
+ "program": "attn_lowp_dkdv",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_100f",
+ "toolchain": {
+  "cuda_driver": "620.70.10",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.70.10",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "Modal NVIDIA B200 verified-L2 4-probe verified (0xA5 canary, 2-run det)",
+  "date": "2026-12-16 06:01 UTC",
+  "detail": {
+   "canary_ok": true,
+   "hardware": {
+    "clocks_max_sm": "1965",
+    "device_name": "NVIDIA B200",
+    "gpu_uuid": "GPU-93a738dd-b02b-37d2-e79c-4d03b3b39e4e",
+    "mem_total_mib": 183359,
+    "memory_total": "183359 MiB",
+    "numpy_version": "2.2.6",
+    "nvidia_driver": "620.70.10",
+    "nvml_ok": true,
+    "power_limit": "1000.00"
+   },
+   "ptxas": {
+    "regs": 158,
+    "spill_ld": 0,
+    "spill_st": 0,
+    "stack": 0
+   },
+   "shapes_verified": 4,
+   "so_sha256": "41441e43dc45f6c073ef6f3e25d740d0c3b6ae322a680cd43e46e638e6cf7876"
+  },
+  "device": "NVIDIA B200",
+  "matched_nonfinite_by_output": {
+   "dk": 0,
+   "dv": 0
+  },
+  "oracle": "Modal NVIDIA B200 verified-L2 FP64 attention_lowp_oracle + bit-exact vs committed sm_100f (4/4 shapes, 0xA5 canary)",
+  "pass": true,
+  "source": "80badaab9cb368d6ffe6b37ccdfa125ce112feff",
+  "toolchain": {
+   "cuda_driver": "620.70.10",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.0"
+  }
+ },
+ "verified_on": [
+  "b200"
+ ],
+ "why": "verified Launch verified-L2 release sm_100f verified on NVIDIA B200 (4/4 shapes; r36_l2_external_b200.json)"
+}

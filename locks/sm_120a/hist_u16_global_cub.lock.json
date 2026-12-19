@@ -1,0 +1,47 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's DeviceHistogram::HistogramEven (a 1-D sample array)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: aligned body read by 128-bit vector loads, scalar head and tail"
+   ],
+   [
+    "B",
+    "B",
+    1,
+    "number of output bins (num_levels - 1)"
+   ],
+   [
+    "W",
+    "W",
+    1,
+    "private per-CTA workspace: at least nctas * B int32 counters"
+   ]
+  ],
+  "family": "histogram",
+  "grid": "min(max_active_clusters * 3, ceil(nvec / (512 * rounds)))",
+  "hist.ctas_per_sm": 3,
+  "hist.max_ctas": "launch",
+  "hist.mode": "global",
+  "hist.smem_bins": 0,
+  "hist.threads": 512,
+  "target": "sm_120a",
+  "threads": 512
+ },
+ "hash": "ea503d0045ce318e",
+ "kind": "schedule",
+ "numeric_hash": "2b48957bd111bb65",
+ "schema": 15,
+ "target": "sm_120a"
+}

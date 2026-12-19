@@ -1,0 +1,30 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "elems_per_thread": 4,
+  "extents": [
+   [
+    "R",
+    "V",
+    1,
+    "any number of rows: a thread or warp past the last row does nothing"
+   ],
+   [
+    "C",
+    "C",
+    4,
+    "each thread reads and writes 4 contiguous elements of one row (16-byte accesses)"
+   ]
+  ],
+  "family": "map",
+  "grid": "ceil(R * C / (4 * 256))",
+  "target": "sm_100f",
+  "threads": 256
+ },
+ "hash": "f79ae9a7aee314e8",
+ "kind": "schedule",
+ "numeric_hash": "e99593c5e7961b8e",
+ "schema": 15,
+ "target": "sm_100f"
+}

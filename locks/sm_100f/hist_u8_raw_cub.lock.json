@@ -1,0 +1,41 @@
+{
+ "fields": {
+  "card": "b200",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's DeviceHistogram::HistogramEven (a 1-D sample array)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: aligned body read by 128-bit vector loads, scalar head and tail"
+   ],
+   [
+    "B",
+    "B",
+    1,
+    "number of output bins (num_levels - 1)"
+   ]
+  ],
+  "family": "histogram",
+  "grid": "min(max_active_clusters * 1, ceil(nvec / (512 * rounds)))",
+  "hist.ctas_per_sm": 1,
+  "hist.max_ctas": "launch",
+  "hist.mode": "raw",
+  "hist.smem_bins": 256,
+  "hist.threads": 512,
+  "target": "sm_100f",
+  "threads": 512
+ },
+ "hash": "370163f765962251",
+ "kind": "schedule",
+ "numeric_hash": "02d03a6416011a3a",
+ "schema": 15,
+ "target": "sm_100f"
+}

@@ -1,0 +1,109 @@
+{
+ "bag": "3207333fa7f865c6",
+ "class": "exact",
+ "deterministic": true,
+ "history": [
+  "rebound: plan 18adb22d730819a9 -> 73992aec65176bfa, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "doc_bounds",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "56e54dd3b41dd89a",
+ "numeric_hash": "e6f3b9ebf01024f7",
+ "plan": "73992aec65176bfa",
+ "probes": [
+  {
+   "input_digest": "3c6a72d8cd8871b48b6c81bd",
+   "output_digest": "2e29d6ca06dddc1ceef9f2e2",
+   "seed": 1715045513,
+   "shapes": {
+    "C": 256,
+    "R": 64
+   }
+  }
+ ],
+ "program": "doc_bounds",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 3x137, 4x256, 4x1024)",
+  "date": "2026-12-07 06:17",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "bounds": 0
+     },
+     "exact: differ": {
+      "bounds": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     3,
+     137
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "bounds": 0
+     },
+     "exact: differ": {
+      "bounds": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4,
+     256
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "bounds": 0
+     },
+     "exact: differ": {
+      "bounds": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     4,
+     1024
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261207-061701.log",
+  "matched_nonfinite_by_output": {
+   "bounds": 0
+  },
+  "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 3x137, 4x256, 4x1024)",
+  "pass": true,
+  "source": "f3cd1d38e3cebc05",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "W2: port external DocBounds (2-barrier warp-shuffle prefix-max/suffix-min + window fold)"
+}

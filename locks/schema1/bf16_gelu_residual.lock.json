@@ -1,0 +1,88 @@
+{
+ "fields": {
+  "aliases": [],
+  "arrivals.SmemAB.consumer": [
+   8,
+   "one per MMA warp"
+  ],
+  "arrivals.SmemAB.producer": [
+   1,
+   "thread: one elected thread arms the transaction"
+  ],
+  "atom_layout": [
+   4,
+   2,
+   1
+  ],
+  "checker.static_k_tiles": [
+   1,
+   2,
+   3,
+   5
+  ],
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "epi_stage": 4,
+  "epi_tile": [
+   64,
+   32
+  ],
+  "epilogue.expr": "lit:float32:0x1.0000000000000p-1:[];in:float32:(0, 'acc'):[];mul:float32:None:[0, 1];lit:float32:0x1.0000000000000p+0:[];lit:float32:0x1.6a09e60000000p-1:[];mul:float32:None:[1, 4];erf:float32:None:[5];add:float32:None:[3, 6];mul:float32:None:[2, 7];in:bfloat16:(1, 'r'):[];cast:float32:Float32:[9];add:float32:None:[8, 10]",
+  "epilogue.inputs": [
+   "r:bfloat16"
+  ],
+  "max_active_clusters": 70,
+  "mma_inst_mnk": [
+   16,
+   8,
+   16
+  ],
+  "mma_op": "MmaF16BF16Op",
+  "permutation_mnk": [
+   64,
+   32,
+   16
+  ],
+  "persistent": true,
+  "regs.compute": 232,
+  "regs.load": 40,
+  "smem_bytes": [
+   81920,
+   32
+  ],
+  "smem_capacity": 101376,
+  "smem_map": [
+   [
+    "smem_a",
+    32768,
+    1024,
+    0
+   ],
+   [
+    "smem_b",
+    32768,
+    1024,
+    32768
+   ],
+   [
+    "smem_c",
+    16384,
+    1024,
+    65536
+   ]
+  ],
+  "stages.SmemAB": 2,
+  "taps": [],
+  "target": "sm_120a",
+  "threads": 384,
+  "tile_mnk": [
+   128,
+   128,
+   64
+  ],
+  "tma_bytes.SmemAB": 32768,
+  "warps.compute": 8,
+  "warps.load": 1,
+  "warps.padding": 3
+ },
+ "hash": "9ad4efbce332b442"
+}

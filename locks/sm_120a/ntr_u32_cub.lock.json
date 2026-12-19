@@ -1,0 +1,50 @@
+{
+ "fields": {
+  "card": "rtx5070ti",
+  "compile_route": "FrontendNext; extension compiler default; exported object",
+  "extents": [
+   [
+    "R",
+    "R",
+    1,
+    "one vector: the program is CUB's DeviceRunLengthEncode::NonTrivialRuns (a row of any length)",
+    1
+   ],
+   [
+    "C",
+    "C",
+    1,
+    "any length: whole tiles are read by 128-bit vectors, the tail one element at a time"
+   ],
+   [
+    "H",
+    "H",
+    1,
+    "the epoch header: 4 int32 words {counter, done, layout_id, reserved}",
+    4
+   ],
+   [
+    "W",
+    "W",
+    1,
+    "the tile-state workspace: at least 2 * ceil(C / 2048) 8-byte words"
+   ]
+  ],
+  "family": "ntr",
+  "grid": "ceil(C / 2048)",
+  "ntr.delay_grid": 256,
+  "ntr.first_ns": 70,
+  "ntr.items": 16,
+  "ntr.spin_ns": 64,
+  "ntr.threads": 128,
+  "ntr.tile": 2048,
+  "ntr.vec": 4,
+  "target": "sm_120a",
+  "threads": 128
+ },
+ "hash": "5ab8dd839fb890d1",
+ "kind": "schedule",
+ "numeric_hash": "85af4ffcb9cb14e7",
+ "schema": 15,
+ "target": "sm_120a"
+}

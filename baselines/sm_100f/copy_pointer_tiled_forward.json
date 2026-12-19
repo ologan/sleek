@@ -1,0 +1,128 @@
+{
+ "bag": "ee64c18a0a666b7c",
+ "class": "bound",
+ "deterministic": true,
+ "history": [],
+ "lint": {
+  "async_free": false,
+  "control_lint": "fail",
+  "family": "windowed_pointer",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "pass",
+  "releases": 0,
+  "tcgen05": {
+   "active": true,
+   "allocs": 1,
+   "commits": 2,
+   "deallocs": 1,
+   "expected_ptx_match": true,
+   "fence_proxy_async": 2,
+   "relinquish": 1,
+   "tma_stores": 0,
+   "tmem_load": 2,
+   "tmem_store": 0,
+   "violations": 0,
+   "wait_ld": 2,
+   "wait_st": 0
+  }
+ },
+ "norm": "1422eff2986f05b9",
+ "numeric_hash": "ca0c09ecdb069425",
+ "plan": "ac954d928e2c815c",
+ "probes": [
+  {
+   "input_digest": "317f481a45f944cfc4351e76",
+   "output_digest": "b128dd4b67d64dfbcd155bec",
+   "seed": 1754507371,
+   "shape_tag": "default_m64_s64_w32",
+   "shapes": {
+    "R": 64,
+    "S": 64,
+    "W": 32
+   }
+  },
+  {
+   "input_digest": "66375a49f373d86e6342aa73",
+   "output_digest": "e9c6f6cc5bd294557c06d105",
+   "seed": 32201,
+   "shape_tag": "causal_win_m128_s64_w16",
+   "shapes": {
+    "R": 128,
+    "S": 64,
+    "W": 16
+   }
+  },
+  {
+   "input_digest": "6ff88bcf9aa53b54eee61ee0",
+   "output_digest": "ab389d3cff68c9661e6cf73e",
+   "seed": 32202,
+   "shape_tag": "nontile_m197_s197_w48",
+   "shapes": {
+    "R": 197,
+    "S": 197,
+    "W": 48
+   }
+  },
+  {
+   "input_digest": "6f7e49ff1a557e1303e4875d",
+   "output_digest": "8927b7b1e295309f2980980f",
+   "seed": 32203,
+   "shape_tag": "l6_like_m512_s256_w128",
+   "shapes": {
+    "R": 512,
+    "S": 256,
+    "W": 128
+   }
+  }
+ ],
+ "program": "copy_pointer_tiled_forward",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_100f",
+ "toolchain": {
+  "cuda_driver": "620.70.10",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.70.10",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "Modal NVIDIA B200 FP64 windowed_pointer oracle (4/4 shapes + 0xA5 canary)",
+  "date": "2026-12-15 16:52 UTC",
+  "detail": {
+   "canary_ok": true,
+   "expected_ptx_match": true,
+   "hardware": {
+    "device_name": "NVIDIA B200",
+    "gpu_uuid": "GPU-cf649e16-cc6d-315b-bc12-90aa29fea90a",
+    "nvidia_driver": "620.70.10",
+    "nvml_ok": true,
+    "sm_count": 148
+   },
+   "shapes_verified": 4
+  },
+  "device": "NVIDIA B200",
+  "matched_nonfinite_by_output": {
+   "stats": 486
+  },
+  "oracle": "Modal NVIDIA B200 FP64 windowed_pointer oracle (4/4 shapes + 0xA5 canary)",
+  "pass": true,
+  "source": "cca615b060685dfa",
+  "toolchain": {
+   "cuda_driver": "620.70.10",
+   "cuda_version": "13.2",
+   "cutlass_dsl": "4.9.0",
+   "numpy": "2.5.3",
+   "nvidia_driver": "620.70.10",
+   "ptxas": "13.2/13.2.51",
+   "python": "3.14.10"
+  }
+ },
+ "verified_on": [
+  "b200"
+ ],
+ "why": "verified Launch L1 live B200 verification (r32_launch_l1_verify_b200.json)"
+}

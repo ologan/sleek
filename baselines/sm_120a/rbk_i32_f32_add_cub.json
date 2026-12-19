@@ -1,0 +1,123 @@
+{
+ "bag": "7df12425889abdbb",
+ "class": "bound",
+ "deterministic": false,
+ "history": [
+  "2026-12-07 09:22: norm d024b38a1dfc66ef bag 0286e617c057f56d, plan cf7bc2a386b07d07: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 09:24: norm d024b38a1dfc66ef bag 0286e617c057f56d, plan cf7bc2a386b07d07: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 10:20: norm f8a3cb5d2c3dc377 bag 864f930deac229fa, plan 435ff6106e61efd7: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 10:25: norm 6c1fedc372b81a22 bag 489fced7df1442d3, plan 30e2a15e3c86253a: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x104451)",
+  "2026-12-07 10:28: norm d789640385b73a7a bag 8769a912a24b7d69, plan 11c0ac03eceda3ec: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x104451)",
+  "2026-12-07 10:34: norm 12e30c3c8a01df2d bag b1e7f6a06ecd5b56, plan 757d3dc99b495b16: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 15:49: norm 41ffff8ba57d60e2 bag 2220ccc07f443c76, plan 9656cd967b3c9b82: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 15:52: norm cb83e205b0dd6096 bag 819b4989c853e7cc, plan 757d3dc99b495b16: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 15:55: norm 491fceb785f863b5 bag 21b0cc4d1e7ef80c, plan 9656cd967b3c9b82: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 16:00: norm 40b39e221105d60d bag 65cd6671b26612d3, plan a13c727e7386c282: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-07 16:04: norm 8a2ad9e9fc0f4e21 bag 30eb2a9fda6c2f77, plan d4dab603cf781d5b: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x2048, 1x69635)",
+  "2026-12-07 16:11: norm 259f858ede0667df bag 690fe6a61dea02e1, plan a56c7c6a93f0ee9d: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x3072, 1x104451)",
+  "2026-12-07 16:16: norm 75039498ca885c9c bag 7a8eb02c7c6138c0, plan 82df8382906b013e: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-07 16:21: norm 75039498ca885c9c bag 7a8eb02c7c6138c0, plan 82df8382906b013e: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "2026-12-09 06:36: norm 516ad1addc4937ab bag b7be11006b6dd43c, plan 82df8382906b013e: interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "rebound: plan 82df8382906b013e -> bbe049d3c74262d6, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+ ],
+ "lint": {
+  "async_free": true,
+  "control_lint": "not built",
+  "family": "rbk",
+  "fence_and_warp_sync": 0,
+  "fenced": 0,
+  "lint": "vacuous",
+  "releases": 0
+ },
+ "norm": "18d5a0a9be7b22e3",
+ "numeric_hash": "67ca6e9cf3fea7e8",
+ "plan": "bbe049d3c74262d6",
+ "probes": [
+  {
+   "input_digest": "7057746a0e9ecafc0e3876a8",
+   "output_digest": "65f564313a9589b8084d7d74",
+   "seed": 1299274917,
+   "shapes": {
+    "C": 2048,
+    "R": 1
+   }
+  }
+ ],
+ "program": "rbk_i32_f32_add_cub",
+ "same_digest_as": [],
+ "schema": 3,
+ "target": "sm_120a",
+ "toolchain": {
+  "cuda_driver": "620.85.02",
+  "cuda_version": "13.2",
+  "cutlass_dsl": "4.9.0.dev1",
+  "numpy": "2.5.3",
+  "nvidia_driver": "620.85.02",
+  "ptxas": "13.2/13.2.51",
+  "python": "3.14.10"
+ },
+ "verified": {
+  "check": "interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "date": "2026-12-09 06:44",
+  "detail": [
+   {
+    "diff": {
+     "bound: over": {
+      "aggs": 0,
+      "num": 0,
+      "unique": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     768
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "aggs": 0,
+      "num": 0,
+      "unique": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     4096
+    ]
+   },
+   {
+    "diff": {
+     "bound: over": {
+      "aggs": 0,
+      "num": 0,
+      "unique": 0
+     }
+    },
+    "pass": true,
+    "rc": [
+     1,
+     139267
+    ]
+   }
+  ],
+  "device": "NVIDIA GeForce RTX 5070 Ti",
+  "log": "baselines/runs/verify_20261209-064403.log",
+  "matched_nonfinite_by_output": {
+   "aggs": 0,
+   "num": 0,
+   "unique": 0
+  },
+  "oracle": "interpreter, exact mode not applicable (decoupled look-back reduce-by-key float add (cross-tile association depends on CTA arrival order)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1x768, 1x4096, 1x139267)",
+  "pass": true,
+  "source": "dc2329949cb9e489",
+  "toolchain": {
+   "cuda_driver": "620.85.02",
+   "cutlass_dsl": "4.9.0.dev1",
+   "ptxas": "13.2/13.2.51"
+  }
+ },
+ "why": "r13 track 4: btk I>=32 threshold + branchless pair_comb + hmask!=0 rle scatter skip"
+}
