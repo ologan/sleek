@@ -24,15 +24,13 @@ MUON_OPS = (
     "neuron_norm_last",
     "diagonal_add",
 )
+from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t, op_of as _op_of_kind
+
+
 def _op_of(prog) -> str:
-    for v, _, _, _ in getattr(prog, "free_stores", ()):
-        if v.node.op == "muon_arena":
-            return v.node.attr
-    for v in getattr(prog, "values", {}).values():
-        if v.node.op == "muon_arena":
-            return v.node.attr
-    raise AssertionError("muon_arena family without a muon_arena node")
-from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t
+    return _op_of_kind(prog, "muon_arena")
+
+
 def _lower_muon_arena(p, ir, gt):
     op = _op_of(p)
     if op not in MUON_OPS:

@@ -227,6 +227,14 @@ mod cu {
         cuStreamWaitEvent = "cuStreamWaitEvent" (s: CUstream, e: CUevent, flags: c_uint);
         cuStreamSetAttribute = "cuStreamSetAttribute" (s: CUstream, attr: c_uint, value: *const CUstreamAttrValue);
         cuStreamIsCapturing = "cuStreamIsCapturing" (s: CUstream, st: *mut CUstreamCaptureStatus);
+        cuStreamGetCaptureInfo_v2 = "cuStreamGetCaptureInfo_v2" (
+            s: CUstream,
+            st: *mut CUstreamCaptureStatus,
+            id: *mut u64,
+            g: *mut CUgraph,
+            deps: *mut *const CUgraphNode,
+            num_deps: *mut usize
+        );
         cuStreamBeginCapture_v2 = "cuStreamBeginCapture_v2" (s: CUstream, mode: CUstreamCaptureMode);
         cuStreamEndCapture = "cuStreamEndCapture" (s: CUstream, g: *mut CUgraph);
         cuEventCreate = "cuEventCreate" (e: *mut CUevent, flags: c_uint);
@@ -236,6 +244,7 @@ mod cu {
         cuEventQuery = "cuEventQuery" (e: CUevent);
         cuEventElapsedTime_v2 = "cuEventElapsedTime_v2" (ms: *mut f32, a: CUevent, b: CUevent);
         cuGraphGetNodes = "cuGraphGetNodes" (g: CUgraph, nodes: *mut CUgraphNode, n: *mut usize);
+        cuGraphDebugDotPrint = "cuGraphDebugDotPrint" (g: CUgraph, path: *const c_char, flags: c_uint);
         cuGraphInstantiateWithFlags = "cuGraphInstantiateWithFlags" (e: *mut CUgraphExec, g: CUgraph, flags: u64);
         cuGraphUpload = "cuGraphUpload" (e: CUgraphExec, s: CUstream);
         cuGraphLaunch = "cuGraphLaunch" (e: CUgraphExec, s: CUstream);
@@ -778,6 +787,40 @@ pub fn graph_node_count(g: u64) -> Res<usize> {
         "cuGraphGetNodes",
     )?;
     Ok(n)
+}
+
+/// Export a captured `CUgraph` topology to a Graphviz `.dot` file (`cuGraphDebugDotPrint`).
+pub fn graph_debug_dot_print(g: u64, path: &std::ffi::CStr, flags: u32) -> Res<()> {
+    bind()?;
+    check(
+        unsafe { cu::cuGraphDebugDotPrint(g as cu::CUgraph, path.as_ptr(), flags) },
+        "cuGraphDebugDotPrint",
+    )
+}
+
+/// If `s` is actively capturing a CUDA graph, return its current node count; otherwise `None`.
+pub fn stream_capturing_node_count(s: Stream) -> Res<Option<usize>> {
+    bind()?;
+    let mut status: cu::CUstreamCaptureStatus = 0;
+    let mut graph: cu::CUgraph = std::ptr::null_mut();
+    check(
+        unsafe {
+            cu::cuStreamGetCaptureInfo_v2(
+                s as cu::CUstream,
+                &mut status,
+                std::ptr::null_mut(),
+                &mut graph,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        "cuStreamGetCaptureInfo_v2",
+    )?;
+    if status == 1 && !graph.is_null() {
+        Ok(Some(graph_node_count(graph as u64)?))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn graph_instantiate(g: u64) -> Res<u64> {

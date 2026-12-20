@@ -37,7 +37,7 @@ Tagged releases and rolling `dev` wheels from `main` are also published as GitHu
 
 ```bash
 # Tagged release:
-pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.1.0 ologan-sleek
+pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.1.1 ologan-sleek
 
 # Rolling dev wheels from main:
 pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded_assets/dev ologan-sleek
@@ -68,8 +68,22 @@ print("GPU available:", sleek.cuda.is_available())
 Or run the CLI health check:
 
 ```bash
+sleek --version
 sleek doctor --no-gpu
 ```
+
+## Agent Skills
+
+`ologan-sleek` bundles two Agent Skills (`sleek-kernels` and `sleek-autograd-runtime`) matching the installed wheel version:
+
+```bash
+sleek skills install             # installs into .agents/skills/ (default)
+sleek skills install --claude    # installs into .claude/skills/
+sleek skills install --all       # installs into both .agents/skills/ and .claude/skills/
+sleek skills install --global    # installs into user home (~/.agents/skills/ or ~/.claude/skills/)
+```
+
+You can also install them directly from GitHub via `npx skills add ologan/sleek`.
 
 ## Building from Source
 

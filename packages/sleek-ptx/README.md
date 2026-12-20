@@ -3,6 +3,10 @@
 Checks of the PTX of compiled GPU kernels, in the Python standard library only. Part of Sleek; usable on its own,
 on the PTX of any kernel.
 
+```bash
+pip install sleek-ptx
+```
+
 - **`sleek-ptx lint`**: is the shared-memory synchronisation in order? Refilled stages released only after a
   `fence.proxy.async` on every path; `cp.async` groups committed, waited and ordered before they are read; 1-D bulk
   copies armed and waited; mbarrier byte and arrival counts, where they can be proven; the tensor-memory (`tcgen05`)
@@ -22,6 +26,6 @@ $ sleek-ptx lint kernel.ptx
 Exit status: 0 ok; 1 a lint verdict is `FAIL`; 2 a usage error, an unreadable file or a missing CUDA tool.
 
 The lint is a pattern check on PTX, not a proof: what it checks, what it cannot see and the Python API are described
-in the documentation, `docs/ptx/index.md` in the repository.
+in the documentation at [ologan.com/docs/ptx/](https://ologan.com/docs/ptx/) (and `docs/ptx/index.md` in the repository).
 
 Licence: BSD-3-Clause.

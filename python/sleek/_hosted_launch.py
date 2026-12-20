@@ -270,7 +270,7 @@ def check_arguments(manifest, tensors):
         elif not (len(shape) == 2 or (len(shape) == 3 and shape[2] == 1)):
             raise ArgumentError(f"{n}: dims {a['dims']} as (rows, cols) or (rows, cols, 1); got shape {shape}")
         pm = a.get("pair_mode", "")
-        for idx_d, (d, x) in enumerate(zip(a["dims"], shape[:2])):
+        for idx_d, (d, x) in enumerate(zip(a["dims"], shape[:2], strict=False)):
             eff = x
             if idx_d == 1 and pm == "compact":
                 eff = x * 2

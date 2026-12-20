@@ -855,15 +855,22 @@ class ProgramGraph:
         return hashlib.sha256(self.canonical_text().encode("utf-8")).hexdigest()[:16]
 
 
+def as_program_graph(obj: Any, *, optional: bool = False) -> ProgramGraph | None:
+    """Extract the underlying ``ProgramGraph`` from a ``ProgramGraph``, ``Program``, or wrapper."""
+    if isinstance(obj, ProgramGraph):
+        return obj
+    if hasattr(obj, "graph") and isinstance(obj.graph, ProgramGraph):
+        return obj.graph
+    if hasattr(obj, "core") and isinstance(obj.core, ProgramGraph):
+        return obj.core
+    if optional:
+        return None
+    raise TypeError(f"expected ProgramGraph or Program wrapper, got {type(obj).__name__}")
+
+
 def opaque_lowp_spec(obj: Any) -> dict[str, Any] | None:
     """Return the typed lowp spec dict if ``obj`` (Program or ProgramGraph) carries a lowp AttentionOp."""
-    from .. import lang as _lang
-    if isinstance(obj, _lang.Program):
-        g = obj.graph
-    elif isinstance(obj, ProgramGraph):
-        g = obj
-    else:
-        g = None
+    g = as_program_graph(obj, optional=True)
     if isinstance(g, ProgramGraph):
         for o in g.ops:
             if isinstance(o, AttentionOp) and o.is_lowp:

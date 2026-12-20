@@ -1,17 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Sleek: a lean CUDA runtime for CuTe DSL programs (API contract: `docs/api-v1.md`).
+"""Sleek: a lean CUDA runtime, typed Blackwell kernel compiler, and static-slab autograd stack.
 
-Tensors on the device (Sleek storage) and on the host (NumPy arrays, optionally pinned); views, copies, fills,
-streams, events and CUDA graphs. No autograd, no modules, no dispatcher and no device maths: an operation on a
-device tensor without a kernel raises `NoKernelError`. Importing does not touch CUDA.
+Core ``sleek.Tensor`` holds device memory (Sleek storage) and host memory (NumPy arrays, optionally pinned) with
+views, copies, fills, streams, events, CUDA graphs, and zero-copy DLPack. There is no hidden dynamic tape, no
+dispatcher, and no implicit device maths: an operation on a device tensor without a kernel raises ``NoKernelError``,
+while opt-in static-slab autograd lives in ``sleek.autograd``. Importing does not touch CUDA.
 
-Importing `sleek` loads nothing beyond the standard library: the names below are resolved on first use
-(PEP 562), so that `sleek.dsl`, whose core is pure Python, can be imported without NumPy.
+Importing ``sleek`` loads nothing beyond the standard library: the names below are resolved on first use
+(PEP 562), so that ``sleek.dsl``, whose core is pure Python, can be imported without NumPy.
 """
 import importlib
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["Tensor", "dtype", "device", "empty", "empty_like", "zeros", "full", "tensor",
            "from_numpy", "from_dlpack", "compile", "kernel", "autograd", "cuda", "io", "arena", "graph", "algorithms", "models", "autotune", "remote",
            "PreparedCall", "NoKernelError", "CudaError", "OutOfMemoryError", "CaptureError",

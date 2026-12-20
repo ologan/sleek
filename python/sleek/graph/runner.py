@@ -85,6 +85,11 @@ class StepGraphRunner:
         self._cuda_graph = None
 
     @property
+    def cuda_graph(self):
+        """The captured ``sleek.cuda.CUDAGraph`` (or ``None`` before ``capture()``)."""
+        return self._cuda_graph
+
+    @property
     def slab_bytes_allocated(self) -> int:
         """Actual byte size of materialized uint8 device slabs."""
         return sum(int(t.numel()) for t in self.slabs.values())
@@ -97,16 +102,27 @@ class StepGraphRunner:
                 slab[pl.slab_offset:pl.end_offset].fill_(255)
                 self.poisoned_count += 1
 
-    def run_eager(self) -> None:
+    def run_eager(self, *, region_hook=None, annotate_regions: bool = True) -> None:
         """Execute forward + backward blocks (and optional ``post_backward_fn``) eagerly on the current CUDA stream."""
+        hook = region_hook
+        if hook is None and annotate_regions:
+            import sleek
+
+            if sleek.cuda.is_capturing():
+                hook = sleek.cuda.graph_region
         self.graph.run(
             self.plan,
             self.ctx,
             strict_ctx=self.strict_ctx,
             poison_fn=self._poison_dead if self.poison_freed else None,
+            region_hook=hook,
         )
         if self.post_backward_fn is not None:
-            self.post_backward_fn(self.ctx)
+            if hook is not None:
+                with hook("post_backward"):
+                    self.post_backward_fn(self.ctx)
+            else:
+                self.post_backward_fn(self.ctx)
 
     def capture(self, *, warmup: int = 1, before_capture=None, after_capture=None) -> None:
         """Warm and capture the entire ``StepGraph`` into one ``sleek.cuda.CUDAGraph``."""

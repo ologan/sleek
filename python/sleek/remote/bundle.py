@@ -29,6 +29,7 @@ from typing import Any
 
 import numpy as np
 
+from sleek._dtype import bf16_u16_to_f32 as _bf16_u16_to_f32
 from sleek.dsl._core.base import default_card_for
 from sleek.dsl._core.paths import source_hash
 from sleek.dsl._core.plan.core import make_plan
@@ -137,10 +138,6 @@ def check_glibc_max(binary_path: str | Path, *, max_ver: tuple[int, int] = (2, 3
             f"{binary_path}: requires GLIBC_{hi[0]}.{hi[1]} > target GLIBC_{max_ver[0]}.{max_ver[1]} (Modal Ubuntu 24.04)"
         )
     return f"GLIBC_{hi[0]}.{hi[1]}"
-
-
-def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
 
 def _compute_input_digest(inputs: dict[str, np.ndarray], scalars: dict[str, int | float]) -> str:

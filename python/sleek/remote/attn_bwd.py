@@ -27,6 +27,7 @@ from typing import Any
 
 import numpy as np
 
+from sleek._dtype import bf16_u16_to_f32 as _bf16_u16_to_f32, f32_to_bf16_u16 as _f32_to_bf16_u16
 from sleek.dsl._core.base import default_card_for
 from sleek.dsl._core.paths import source_hash
 from sleek.dsl.attention import AttentionVariant
@@ -91,17 +92,6 @@ def resolve_attention_variant(variant_or_spec: Any) -> AttentionVariant:
         f"Expected an AttentionVariant, file.py[:symbol] exporting one, or attention catalog name, "
         f"got {variant_or_spec!r}"
     )
-
-
-def _f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
-    u32 = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    lsb = (u32 >> np.uint32(16)) & np.uint32(1)
-    u32 = u32 + np.uint32(0x7FFF) + lsb
-    return (u32 >> np.uint32(16)).astype(np.uint16)
-
-
-def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
 
 
 def _bwd_fake_calls(

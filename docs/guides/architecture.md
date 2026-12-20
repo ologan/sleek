@@ -150,21 +150,42 @@ When reading a specific emitter such as `emit/sm10x/attn/ring.py`:
 
 ---
 
-## 6. Static Autograd Layout (`python/sleek/autograd/`)
+## 6. Static Autograd, CLI & Remote Runner Layout
 
-The composable zero-PyTorch autograd engine (`sleek.autograd`) follows the same modular discipline, keeping every file focused and below 1,000 LOC:
+The composable zero-PyTorch autograd engine (`sleek.autograd`), CLI (`sleek._cli`), and standalone remote runner (`sleek.remote`) follow the same modular discipline, keeping every public orchestration module focused and below 1,000 LOC:
 
 ```text
 python/sleek/autograd/
 ├── __init__.py         # Public API exports (value_and_grad, Trainer, AdamW, ops, checkpoints)
 ├── _tracer.py          # Pure-CPU functional tracer, Var IR, custom_vjp, reverse-mode VJP lowering
 ├── _ops.py             # Differentiable ops + exact CPU reference & VJP (matmul, norms, rope, embedding, attention, xent)
-├── _compiled.py        # AutogradStep container, float64 check_grad, SlabPlan inspection
+├── _compiled.py        # AutogradStep container, float64 check_grad, SlabPlan inspection (.explain() / .to_dict())
 ├── _optim.py           # Zero-PyTorch AdamW (FP32 master, global grad-norm clip, cosine_lr) & zero-pickle .npz checkpoints
 ├── _trainer.py         # Ergonomic zero-alloc Trainer (CPU & single-CUDAGraph / micro-step GPU loops)
 ├── _gpu_kernels.py     # Cached Sleek @kernel builders for GPU forward/backward lowering
+├── _gpu_lower.py       # Per-op GPU dispatch table lowering traced ops into StepGraph blocks
 ├── _gpu_runner.py      # GpuAutogradRunner (static Arena slabs, CUDAGraph train/accum/apply capture & replay)
-└── _gpu.py             # compile_step_gpu graph-to-StepGraph lowering & compatibility re-exports
+└── _gpu.py             # compile_step_gpu entrypoint & public re-exports
+
+python/sleek/_cli/
+├── __init__.py         # Shared CLI formatting, JSON output & exit-code helpers
+├── local.py            # Offline/local subcommands (doctor, catalog, explain, build, inspect, audit, init, skills)
+└── remote.py           # Execution/remote subcommands (run, verify, bench, compare, batch, tune, cache, spend)
+
+python/sleek/remote/
+├── _cuda_driver.py     # Pure-stdlib ctypes libcuda driver wrapper & host/device helpers (zero sleek import)
+├── _worker.py          # External-watchdog subprocess manager & worker loop (zero sleek import)
+└── runner.py           # Standalone kernel & multi-stage pipeline execution engine (ships bare into Modal)
 ```
 
 See [Static Autograd & Zero-Allocation Training](autograd.md) for usage examples and benchmarks.
+
+---
+
+## 7. Memory Orthogonality & Multi-GPU Roadmap Contracts
+
+Sleek's IR preserves two architectural boundaries so future scale-out never forces invasive rewrites:
+
+- **Orthogonal quantization, slab pools & optimizer placement:** `TensorSpec.pool` separates logical memory classes (e.g., `"default"`, `"mx_codes"`, `"mx_scales"`), block-scaled `MXFP8` / `MXFP4` / `NVFP4` scales live as distinct aligned tensors rather than hidden flat-buffer assumptions, and `Arena` / `Layout` decouples optimizer state (`m`, `v`, FP32 `master`) from parameter storage.
+- **Explicit capability contracts:** Hardware-specific limits (warp size, SMEM/TMEM capacity, `tcgen05` / FP8 / MX8 instructions, CUDA graph capture rules) remain isolated behind `BlackwellArch` (`emit/arch.py`) and explicit `NoKernelError` / `CaptureError` refusals rather than silent precision downgrades or slow fallbacks.
+- **Planned SPMD type checking (post-single-GPU roadmap):** Sleek currently targets single-GPU Blackwell workloads. When multi-GPU collectives land on top of `StepGraph` and `Block.comm_collective`, `TensorSpec` will carry static SPMD placement semantics (`Varying`, `Partial`, `Replicate`) verified during CPU planning — failing loudly if an unreduced `Partial` tensor enters a non-linear op before reduction.

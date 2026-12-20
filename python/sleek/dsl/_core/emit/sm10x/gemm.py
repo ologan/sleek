@@ -56,11 +56,8 @@ GEN = "sleek.dsl.tcgen05 v2"
 
 
 def _as_graph(prog) -> ProgramGraph:
-    if isinstance(prog, ProgramGraph):
-        return prog
-    if hasattr(prog, "graph"):
-        return prog.graph
-    return prog.core
+    from ...graph.program import as_program_graph
+    return as_program_graph(prog)
 
 
 def _layout_enum(major_dim: str, row_dim: str, col_dim: str) -> str:

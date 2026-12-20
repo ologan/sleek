@@ -40,15 +40,13 @@ def encode_tiled_op(mode: str, bq: int, bk: int, delta: str) -> str:
     if (int(bq), int(bk)) == (32, 32) and delta == "bf16_pair":
         return f"tiled_{mode}"
     return f"tiled_{mode}:{int(bq)}x{int(bk)}:{delta}"
+from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t, op_of as _op_of_kind
+
+
 def _op_of(prog) -> str:
-    for v, _, _, _ in getattr(prog, "free_stores", ()):
-        if v.node.op == "windowed_pointer":
-            return v.node.attr
-    for v in getattr(prog, "values", {}).values():
-        if v.node.op == "windowed_pointer":
-            return v.node.attr
-    raise AssertionError("windowed_pointer family without a windowed_pointer node")
-from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t
+    return _op_of_kind(prog, "windowed_pointer")
+
+
 def _lower_windowed_pointer(p, ir, gt):
     op = _op_of(p)
     if op not in POINTER_OPS and not is_tiled_op(op):

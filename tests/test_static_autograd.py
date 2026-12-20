@@ -52,7 +52,7 @@ def test_residual_swiglu_mlp_gradcheck_and_slab_savings():
         "target": (rng.standard_normal((8, 12)) * 0.4).astype(np.float32),
     }
     rep = step.check_grad(inputs, eps=1e-5, rtol=1e-4, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
     loss_val, grads = step.run_numpy(inputs)
     assert np.isfinite(loss_val) and loss_val > 0.0
@@ -86,7 +86,7 @@ def test_activations_broadcast_and_cross_entropy_gradcheck():
         "targets": np.array([0, 3, 7, 2, 9, 1], dtype=np.int32),
     }
     rep = step.check_grad(inputs, eps=1e-5, rtol=1e-4, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_gqa_softcap_attention_and_custom_vjp_gradcheck():
@@ -132,7 +132,7 @@ def test_gqa_softcap_attention_and_custom_vjp_gradcheck():
         "v": (rng.standard_normal((2, 2, 6, 8)) * 0.4).astype(np.float32),
     }
     rep = step.check_grad(inputs, eps=1e-5, rtol=1e-4, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_unused_wrt_input_gets_zero_grad():

@@ -30,6 +30,7 @@ SYMBOL_TO_PKG = {
 LAYER_OF = {
     "__init__": 2,
     "_dtype": 0,
+    "_skills": 0,
     "_native": 1,
     "_errors": 1,
     "_capture": 1,
@@ -39,7 +40,6 @@ LAYER_OF = {
     "arena": 1,
     "io": 1,
     "timing": 1,
-    "compat": 1,
     "_kernel_store": 2,
     "_prepared": 2,
     "kernels": 2,
@@ -57,13 +57,14 @@ LAYER_OF = {
     "_compile": 5,
     "autograd": 5,
     "torch": 5,
+    "_cli": 5,
     "__main__": 5,
 }
 
 
 def _iter_sleek_files():
     for d, dirs, files in os.walk(PKG_ROOT):
-        dirs[:] = [x for x in sorted(dirs) if x != "__pycache__"]
+        dirs[:] = [x for x in sorted(dirs) if x not in ("__pycache__", "_dsl_data")]
         for fname in sorted(files):
             if fname.endswith(".py"):
                 p = Path(d) / fname
@@ -126,3 +127,13 @@ def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
         assert dst_layer <= src_layer, (
             f"python/sleek/{rel}:{lineno}: upward import {top!r} (L{src_layer}) -> {target!r} (L{dst_layer})"
         )
+
+
+def test_every_sleek_python_file_has_spdx_header():
+    missing = []
+    for _top, rel, path in _iter_sleek_files():
+        head = path.read_text(encoding="utf-8").splitlines()[:6]
+        if not any("SPDX-License-Identifier:" in line for line in head):
+            missing.append(rel)
+    assert not missing, f"Python files under python/sleek/ missing SPDX-License-Identifier header: {missing}"
+

@@ -27,7 +27,7 @@ python3 showcases/02-desk-to-b200/run.py --cpu-only
 
    Asserts `numeric_hash(sm_120a) == numeric_hash(sm_100f)` on all 6 programs and verifies each committed `sm_100f` Schema-3 baseline record (`verified.pass == True`, `0` lint violations, `0 B` stack).
 2. **100.0% Catalog Readiness on `sm_100f` and `sm_103f` (Step 2, CPU):**
-   Walks all **376** Sleek catalog programs (`0` refusals on `sm_100f` and `sm_103f`, **92** native `tcgen05` programs with `0` `warp_mma`, **159** committed `sm_100f` Schema-3 records) — see `docs/dsl/TARGET_SUPPORT.md`.
+   Walks all **376** Sleek catalog programs (`0` refusals on `sm_100f` and `sm_103f`, **92** native `tcgen05` programs with `0` `warp_mma`, **159** committed `sm_100f` Schema-3 records).
 3. **Deterministic Guarded Local Execution & Digest Proof (Step 3, GPU):**
    Launches `bf16_gemm`, `mx8_gemm`, `coda_down_partial_rms_mx8`, and `grouped_bf16_dgrad` via `sleek.kernel(...)` with zero PyTorch (`SLEEK_DSL_BLOCK=torch`), verifies guarded Schema-3 dispatch (`attested == 0`), confirms **`0` bit diffs** against the committed baseline digest on every kernel (including identical default-probe digests across `sm_120a` and B200 `sm_100f` for `mx8_gemm` and `grouped_bf16_dgrad`), and prints `SHOWCASE_02_DIGEST=<64-hex-sha256>`.
 

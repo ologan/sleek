@@ -409,15 +409,17 @@ class AdamW:
         self._s_total_sq.fill_(0.0)
         self._s_param_sq.fill_(0.0)
 
-        extra_bytes = 0
         self._row_sq_buf = None
         if self.max_grad_norm is not None:
             max_rows = max(int(_to_2d(v).shape[0]) for v in self.params.values())
             if max_rows > 1:
                 self._row_sq_buf = sleek.zeros(max_rows, dtype=sleek.float32, device="cuda")
-                extra_bytes = max_rows * 4
 
-        self.state_bytes = int(self.layout.total) * 4 * len(roles) + int(sc_layout.total) * 4 + extra_bytes
+        self.state_bytes = self.estimate_state_bytes(
+            {k: (tuple(int(d) for d in v.shape), str(v.dtype.name)) for k, v in self.params.items()},
+            master_weights=self.master_weights,
+            max_grad_norm=self.max_grad_norm,
+        )
 
         if need_master:
             for nm, p in self.params.items():
@@ -459,6 +461,44 @@ class AdamW:
             self._s_inv_bc2.fill_(1.0)
             self._s_grad_norm.fill_(0.0)
             self._s_clip_scale.fill_(1.0)
+
+    @staticmethod
+    def estimate_state_bytes(
+        param_specs: dict[str, tuple[tuple[int, ...], str]],
+        *,
+        master_weights: bool = True,
+        max_grad_norm: float | None = None,
+    ) -> int:
+        """Compute exact GPU optimizer state bytes (``m``, ``v``, optional FP32 ``master``, scalars, clip scratch)."""
+        layout_items = [(k, tuple(int(d) for d in sh)) for k, (sh, _dt) in param_specs.items()]
+        layout = Layout([("params", layout_items)], align=16)
+        need_master = bool(master_weights) and any(str(dt) != "float32" for _sh, dt in param_specs.values())
+        n_roles = 3 if need_master else 2
+        sc_items = [
+            ("lr", (1,)),
+            ("b1p", (1,)),
+            ("b2p", (1,)),
+            ("inv_bc1", (1,)),
+            ("inv_bc2", (1,)),
+            ("grad_norm", (1,)),
+            ("clip_scale", (1,)),
+            ("total_sq", (1,)),
+            ("param_sq", (1,)),
+        ]
+        sc_layout = Layout([("scalars", sc_items)], align=16)
+        extra_bytes = 0
+        if max_grad_norm is not None:
+            max_rows = 1
+            for sh, _dt in param_specs.values():
+                if len(sh) >= 2:
+                    rows = int(math.prod(sh[:-1]))
+                else:
+                    rows = 1
+                if rows > max_rows:
+                    max_rows = rows
+            if max_rows > 1:
+                extra_bytes = max_rows * 4
+        return int(layout.total) * 4 * n_roles + int(sc_layout.total) * 4 + extra_bytes
 
     def explain(self) -> str:
         """Pure-CPU summary of optimizer state memory, layout, and hyperparameters."""

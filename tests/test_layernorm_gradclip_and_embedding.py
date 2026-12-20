@@ -24,7 +24,7 @@ def test_cpu_layer_norm_with_and_without_bias_gradcheck():
         "b": (rng.standard_normal((16,)) * 0.2).astype(np.float32),
     }
     rep = step.check_grad(inp, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
     def ln_nobias_loss(x, w):
         y = ag.layer_norm(x, w, eps=1e-5)
@@ -39,7 +39,7 @@ def test_cpu_layer_norm_with_and_without_bias_gradcheck():
     rep2 = step2.check_grad(
         {"x": inp["x"], "w": inp["w"]}, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24
     )
-    assert rep2.passed, rep2.summary()
+    assert rep2.passed, rep2.explain()
 
 
 def test_cpu_embedding_gradcheck_and_csr_segments():
@@ -68,7 +68,7 @@ def test_cpu_embedding_gradcheck_and_csr_segments():
         "indices": ids,
     }
     rep = step.check_grad(inp, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=32)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_cpu_adamw_global_max_grad_norm_and_cosine_lr():

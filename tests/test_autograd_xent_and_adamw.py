@@ -32,7 +32,7 @@ def test_cpu_reshape_log_sum_xent_and_adamw_gradcheck():
         "targets": rng.integers(0, 12, size=(8,), dtype=np.int32),
     }
     rep = step.check_grad(inp, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
     params = {"w": inp["w"].copy(), "b": inp["b"].copy()}
     opt = ag.AdamW(params, lr=5e-2, weight_decay=0.01)
@@ -54,4 +54,4 @@ def test_cpu_sum_all_and_mean_all_gradcheck():
     rng = np.random.default_rng(56)
     inp = {"x": (rng.standard_normal((2, 2, 8)) * 0.4).astype(np.float32)}
     rep = step.check_grad(inp, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=16)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()

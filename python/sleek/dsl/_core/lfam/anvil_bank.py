@@ -7,18 +7,16 @@ from __future__ import annotations
 
 from ..base import EmitError, dt
 from ..lang import Dim
+from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t, op_of as _op_of_kind
 from .registry import FamilyDecl, declare
 
 ANVIL_OPS = ("gather_rails", "mirror", "trace", "normalize", "axpy", "lanes", "ratio", "apply")
+
+
 def _op_of(prog) -> str:
-    for v, _, _, _ in getattr(prog, "free_stores", ()):
-        if v.node.op == "anvil_bank":
-            return v.node.attr
-    for v in getattr(prog, "values", {}).values():
-        if v.node.op == "anvil_bank":
-            return v.node.attr
-    raise AssertionError("anvil_bank family without an anvil_bank node")
-from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t
+    return _op_of_kind(prog, "anvil_bank")
+
+
 def _lower_anvil_bank(p, ir, gt):
     op = _op_of(p)
     if op not in ANVIL_OPS:

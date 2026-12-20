@@ -5,6 +5,85 @@ All notable changes to Sleek will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-20
+
+### Added
+
+- **Bundled Agent Skills & `sleek skills` CLI:** Ships `sleek-kernels` and `sleek-autograd-runtime` both in
+  `.agents/skills/` (for `npx skills add ologan/sleek` and repository checkouts) and version-locked inside
+  `ologan-sleek` wheels (`sleek/_dsl_data/skills/`). Added `sleek skills [list|path|install]` supporting default
+  `.agents/skills/`, `--claude`, `--all`, `--global`, `--dest`, `--skill`, `--force`, `--dry-run`, and `--json`.
+- **Region-based checkpointing (`ag.region` / `ag.checkpoint`), replay safety & liveness introspection:**
+  - Upgraded `ag.checkpoint(fn, *args, name=None, recompute=True)` and added nestable `with ag.region(name, recompute=...)`
+    supporting explicit `recompute=False` save sub-regions inside `recompute=True` layers (e.g., save attention,
+    recompute MLP), automatic dead-recomputation pruning, and `~60%`–`81%` transient slab VRAM reductions inside the
+    same static `StepGraph` and `CUDAGraph`.
+  - Added replay-safety guards and stateless RNG helpers: `ag.custom_vjp(..., deterministic=False)` fails loudly at CPU
+    trace time inside `recompute=True` regions; added `ag.is_recomputing()`, `ag.in_checkpoint_region()`,
+    `ag.current_region()`, and stateless counter RNG keys (`ag.rng_key`, `ag.fold_in`, `ag.split_key`).
+  - Added `SlabPlan.liveness_report()` / `AutogradStep.liveness_report()` / `Trainer.liveness_report()` (and
+    `step.explain(liveness=True)`) answering "why is this tensor alive?" (`CHECKPOINT_INPUT`, `SAVED_FOR_BACKWARD`,
+    `RECOMPUTE_TEMP`, `BACKWARD_GRAD`, `FWD_TEMP`), peak-watermark breakdowns, early-stop pruned-op counts, and
+    automatic checkpoint-bloat warnings.
+- **CUDA Graph observability, parity self-check & `$0.00` CPU hero-run planning:**
+  - Added `cuGraphDebugDotPrint` (`CUDAGraph.debug_dot(path, verbose=False)`) and `cuStreamGetCaptureInfo_v2` live node
+    counting in `sleek._native` (zero build-time CUDA header dependency).
+  - Added `sleek.cuda.graph_region(name)` and zero-dependency optional `sleek.cuda.nvtx_range(name)` bridging to
+    `nvtx` / `libnvToolsExt.so.1`; `CUDAGraph.regions`, `CUDAGraph.explain()`, and `CUDAGraph.to_dict()` report exact
+    node ranges per named region (`fwd/layer_0`, `recompute/layer_0`, `bwd/layer_0`, `adamw_step`) with
+    `private_pool_bytes = 0`.
+  - Added zero-mutation, zero-fill-isolated `verify_graph_parity()` (`0`-bit diff check between eager `fwd+bwd` and
+    captured `CUDAGraph` replay), `GpuAutogradRunner.profile_regions()` CUDA-event timing breakdown vs. `replay_n`,
+    and `SLEEK_LINEINFO=1` → `CUTE_DSL_LINEINFO=1` forwarding for Nsight Compute (`ncu`) source correlation.
+  - Added 100% VRAM breakdown to `ag.Trainer.summary()` (and human-readable `ag.Trainer.explain()`), pure-CPU
+    `ag.Trainer.plan_memory(..., device="b200")`, and nominal Blackwell hardware presets in
+    `sleek.memory_plan.device_preset(...)` plus `Plan.by_region()`, `Plan.summary()`, and `Plan.explain()`.
+- **Fused row `sleek.autograd.softmax`:** Added numerically stable fused row softmax forward and backward kernels.
+- **Explicit PyTorch footgun guardrails:**
+  - `ag.Trainer` refuses disconnected/unused entries in `params` at CPU trace time (`ValueError`, opt-out via
+    `allow_unused_params=True`).
+  - `sleek.autograd` refuses implicit outer-product broadcasts (`(N, 1) + (N,) -> (N, N)`) at CPU trace time while
+    keeping standard bias/row broadcasts (`(M, N) + (N,) -> (M, N)`).
+  - `ag.cross_entropy` rejects inputs produced by `ag.softmax` or `ag.sigmoid` at CPU trace time (`ValueError`), and
+    exports the explicit alias `ag.cross_entropy_from_logits`.
+  - `sleek.Tensor.__bool__` refuses CUDA tensors (`TypeError`, preventing hidden device-to-host syncs) and
+    multi-element CPU/meta tensors (`RuntimeError`).
+  - Synchronous host/device transfers (`cpu()`, `item()`, `tolist()`, `numpy(force=True)`, synchronous `copy_()`, and
+    8-byte host-staged `fill_()`) and uncached kernel compilation (`sleek.compile`, `sleek.hosted` cache misses)
+    raise `CaptureError` during active `sleek.cuda.graph(...)` capture (async pinned `non_blocking=True` DMA remains
+    supported).
+  - `sleek.from_dlpack(obj, *, readonly=None)` automatically marks tensors with `requires_grad=True` read-only so
+    in-place writes cannot silently bypass PyTorch's autograd version counter, and refuses to drop producer-mandated
+    `DLPACK_FLAG_BITMASK_READ_ONLY` flags.
+- **CLI ergonomics:** Added `sleek --version` / `-V`, `sleek doctor --json` (with bundled Agent Skills summary),
+  and `sleek init autograd <path>` zero-PyTorch static-slab training starter.
+
+### Changed
+
+- **Unified inspection & reporting APIs:** Standardised human-readable reports on `.explain() -> str` (and `__str__`)
+  and structured dictionaries on `.to_dict() -> dict` / `.summary() -> dict` across `LivenessReport`, `GradCheckReport`,
+  `GraphParityReport`, `CUDAGraph`, `Trainer`, `AutogradStep`, and `memory_plan.Plan`.
+- **Codebase modularisation & hygiene:** Split oversized orchestration modules (`autograd/_gpu.py` + `_gpu_lower.py`,
+  `__main__.py` + `_cli/{local,remote}.py`, `remote/runner.py` + `_cuda_driver.py` + `_worker.py`) below 1,000 LOC,
+  consolidated BF16/graph/lfam helpers, enforced SPDX headers across `python/sleek/`, and cleared all Ruff lint errors
+  across `python/sleek`, `packages/sleek-ptx`, and `showcases`.
+
+### Fixed
+
+- Fixed `sleek doctor` GPU name lookup (`_native.device_name()` takes 0 arguments) and made `sleek doctor --no-gpu`
+  skip CUDA driver probing completely.
+- Improved `sleek explain` error output for unknown catalog names (actionable stderr message and exit status `2`
+  instead of a raw traceback).
+- Fixed `scripts/stamp_dev_version.py` for workspace-versioned `Cargo.toml`, `__version__` strings in
+  `python/sleek/__init__.py` and `packages/sleek-ptx/src/sleek_ptx/__init__.py`, and rolling `dev` `sleek-ptx>=` pins
+  (`--bump-patch` in `.github/workflows/wheels.yml`).
+- Added `sleek-ptx` source distribution (`.tar.gz`) builds alongside wheels and `Changelog` PyPI project URLs for both
+  `ologan-sleek` and `sleek-ptx`.
+- Added missing `@pytest.mark.gpu` marker to `test_live_gpu_max_active_clusters_and_runner_parity` so sequential
+  CPU-only pytest runs never initialize CUDA.
+- Fixed the FlexAttention `causal_block_mask` / `return_lse=True` quickstart snippet, PyPI-safe documentation URLs,
+  trailing Markdown table formatting in `docs/dsl/FIELD_CLASSES.md`, and `sleek-ptx` PyPI install instructions.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

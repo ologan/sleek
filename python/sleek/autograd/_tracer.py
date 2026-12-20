@@ -6,15 +6,71 @@ Zero hidden global tape, zero ``requires_grad`` flags on ``sleek.Tensor``, zero 
 """
 from __future__ import annotations
 
+import contextlib
 import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
 
-from ..dsl._core.graph.slabs import Block, StepGraph, TensorSpec
+from ..dsl._core.graph.slabs import (
+    Block,
+    CheckpointRegionSummary,
+    StepGraph,
+    TensorSpec,
+    is_recomputing as is_recomputing,
+)
 
 _TLS = threading.local()
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix64(x: int) -> int:
+    z = (int(x) + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def rng_key(seed: int, *coords: int) -> int:
+    """Derive a stateless 64-bit counter RNG key from ``seed`` and optional coordinates.
+
+    Counter-based keys never mutate global RNG state, so skipping a ``recompute=False`` region
+    or replaying a ``recompute=True`` checkpoint region never desynchronizes downstream randomness.
+    """
+    k = _splitmix64(int(seed) & _MASK64)
+    for c in coords:
+        k = fold_in(k, int(c))
+    return k
+
+
+def fold_in(key: int, value: int) -> int:
+    """Statelessly mix an integer coordinate (step, layer, micro-batch) into a 64-bit RNG key."""
+    return _splitmix64((int(key) ^ _splitmix64(int(value) & _MASK64)) & _MASK64)
+
+
+def split_key(key: int, n: int = 2) -> tuple[int, ...]:
+    """Split one stateless 64-bit RNG key into ``n`` independent child keys."""
+    cnt = int(n)
+    if cnt < 1:
+        raise ValueError(f"sleek.autograd.split_key: n must be >= 1, got {n}")
+    return tuple(fold_in(key, i) for i in range(cnt))
+
+
+def current_region() -> str | None:
+    """Return the active hierarchical ``ag.region`` / ``ag.checkpoint`` name during tracing, or ``None``."""
+    stack = getattr(_TLS, "stack", None)
+    if not stack:
+        return None
+    return stack[-1].current_region()
+
+
+def in_checkpoint_region() -> bool:
+    """Return ``True`` while tracing inside an active ``recompute=True`` checkpoint region."""
+    stack = getattr(_TLS, "stack", None)
+    if not stack:
+        return False
+    return stack[-1].in_recompute_region()
 
 
 def _active_trace() -> "_TraceBuilder":
@@ -45,7 +101,13 @@ def _broadcast_shape(s1: tuple[int, ...], s2: tuple[int, ...]) -> tuple[int, ...
         if d1 != d2 and d1 != 1 and d2 != 1:
             raise ValueError(f"sleek.autograd: incompatible broadcast shapes {s1} and {s2}")
         out.append(max(d1, d2))
-    return tuple(reversed(out))
+    out_t = tuple(reversed(out))
+    if out_t != s1 and out_t != s2:
+        raise ValueError(
+            f"sleek.autograd: refusing implicit outer-product broadcast of shapes {s1} and {s2} -> {out_t}; "
+            "call sleek.autograd.reshape(...) explicitly to match operand shapes"
+        )
+    return out_t
 
 
 @dataclass(frozen=True)
@@ -60,18 +122,28 @@ class _OpNode:
     attrs: dict[str, Any]
     fwd_numpy: Callable[[dict[str, np.ndarray]], None]
     bwd_numpy: Callable[[dict[str, np.ndarray], tuple[str, ...], tuple[str | None, ...]], None] | None
+    region: str | None = None
+    saved_override: bool = False
 
 
 class Var:
     """Traced tensor handle inside ``sleek.autograd`` (no storage, pure static shape/dtype)."""
 
-    __slots__ = ("name", "shape", "dtype", "_builder")
+    __slots__ = ("name", "shape", "dtype", "_builder", "_producer_op")
 
-    def __init__(self, name: str, shape: tuple[int, ...], dtype: str, builder: "_TraceBuilder") -> None:
+    def __init__(
+        self,
+        name: str,
+        shape: tuple[int, ...],
+        dtype: str,
+        builder: "_TraceBuilder",
+        producer_op: str | None = None,
+    ) -> None:
         self.name = name
         self.shape = tuple(int(d) for d in shape)
         self.dtype = _normalize_dtype(dtype)
         self._builder = builder
+        self._producer_op = producer_op
 
     @property
     def ndim(self) -> int:
@@ -160,9 +232,18 @@ class _TraceBuilder:
         self.specs: dict[str, tuple[tuple[int, ...], str]] = {}
         self.persistent_inputs: list[str] = []
         self.ops: list[_OpNode] = []
-        self.checkpoints: list[tuple[int, int]] = []
-        self._in_checkpoint = False
+        self.checkpoints: list[tuple[int, int, str]] = []
+        self.saved_regions: list[tuple[int, int, str]] = []
+        self._region_stack: list[str] = []
+        self._recompute_depth = 0
+        self._saved_subregion_depth = 0
         self._counter = 0
+
+    def current_region(self) -> str | None:
+        return "/".join(self._region_stack) if self._region_stack else None
+
+    def in_recompute_region(self) -> bool:
+        return self._recompute_depth > 0 and self._saved_subregion_depth == 0
 
     def _fresh(self, prefix: str) -> str:
         idx = self._counter
@@ -199,7 +280,7 @@ class _TraceBuilder:
             dt_s = _normalize_dtype(dt)
             self.specs[oname] = (sh_t, dt_s)
             out_names.append(oname)
-            out_vars.append(Var(oname, sh_t, dt_s, self))
+            out_vars.append(Var(oname, sh_t, dt_s, self, producer_op=kind))
         saved_names = in_names if saved is None else tuple(saved)
         self.ops.append(
             _OpNode(
@@ -211,6 +292,8 @@ class _TraceBuilder:
                 attrs=dict(attrs or {}),
                 fwd_numpy=fwd_numpy,
                 bwd_numpy=bwd_numpy,
+                region=self.current_region(),
+                saved_override=self._saved_subregion_depth > 0,
             )
         )
         return tuple(out_vars)
@@ -246,6 +329,8 @@ class _TraceBuilder:
                 attrs={"c": float(c)},
                 fwd_numpy=_fwd_bound,
                 bwd_numpy=_bwd,
+                region=self.current_region(),
+                saved_override=self._saved_subregion_depth > 0,
             )
         )
         return Var(out_name, x.shape, x.dtype, self)
@@ -261,9 +346,22 @@ def custom_vjp(
     saved_input_indices: tuple[int, ...] | None = None,
     saved_output_indices: tuple[int, ...] = (),
     attrs: dict[str, Any] | None = None,
+    deterministic: bool = True,
 ) -> tuple[Var, ...]:
-    """Register any custom differentiable kernel inside a traced ``sleek.autograd`` function."""
+    """Register any custom differentiable kernel inside a traced ``sleek.autograd`` function.
+
+    Pass ``deterministic=False`` for non-deterministic ops (e.g., stochastic routing / unseeded
+    sampling); Sleek will then refuse to place the op inside a ``recompute=True`` checkpoint
+    region at CPU trace time so forward and backward replay can never silently diverge.
+    """
     builder = _active_trace()
+    if not deterministic and builder.in_recompute_region():
+        reg = builder.current_region() or "<checkpoint>"
+        raise ValueError(
+            f"sleek.autograd.custom_vjp({name!r}): non-deterministic op (deterministic=False) "
+            f"cannot run inside recomputed region {reg!r} because replay can diverge from forward; "
+            "wrap it in ag.region(..., recompute=False), move it outside the checkpoint, or stash its discrete outputs"
+        )
     in_names = tuple(v.name for v in inputs)
     out_names: list[str] = []
     out_vars: list[Var] = []
@@ -283,6 +381,8 @@ def custom_vjp(
     def _fwd(ctx: dict[str, np.ndarray]) -> None:
         fwd_numpy(ctx, out_names_t)
 
+    op_attrs = dict(attrs or {})
+    op_attrs["deterministic"] = bool(deterministic)
     builder.ops.append(
         _OpNode(
             name=builder._fresh(name),
@@ -290,35 +390,82 @@ def custom_vjp(
             inputs=in_names,
             outputs=out_names_t,
             saved=saved,
-            attrs=dict(attrs or {}),
+            attrs=op_attrs,
             fwd_numpy=_fwd,
             bwd_numpy=bwd_numpy,
+            region=builder.current_region(),
+            saved_override=builder._saved_subregion_depth > 0,
         )
     )
     return tuple(out_vars)
 
 
-def checkpoint(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Static-graph activation checkpointing (rematerialization) for ``sleek.autograd``.
+@contextlib.contextmanager
+def region(name: str, *, recompute: bool | None = None):
+    """Label a source-aligned region inside ``sleek.autograd`` with optional static recomputation.
+
+    * ``recompute=None`` (default): purely names the region (inheriting any enclosing recompute policy).
+    * ``recompute=True``: drops internal activations after forward and rematerializes only the tensors
+      needed by backward (with automatic dead-recomputation pruning) inside the same static ``StepGraph``.
+    * ``recompute=False``: explicitly saves activations produced in this region — including as an
+      explicit save sub-region nested inside an enclosing ``recompute=True`` region (e.g. save
+      attention, recompute MLP).
+    """
+    builder = _active_trace()
+    clean = str(name).strip()
+    if not clean:
+        raise ValueError("sleek.autograd.region: name must be a non-empty string")
+    if recompute is True and builder._recompute_depth > 0:
+        raise ValueError("sleek.autograd.checkpoint: nested checkpoints (recompute=True) are not supported")
+
+    builder._region_stack.append(clean)
+    full_name = builder.current_region() or clean
+    start_idx = len(builder.ops)
+    pushed_recomp = recompute is True
+    pushed_saved_sub = recompute is False and builder._recompute_depth > 0
+    if pushed_recomp:
+        builder._recompute_depth += 1
+    if pushed_saved_sub:
+        builder._saved_subregion_depth += 1
+    try:
+        yield full_name
+    finally:
+        if pushed_saved_sub:
+            builder._saved_subregion_depth -= 1
+        if pushed_recomp:
+            builder._recompute_depth -= 1
+        builder._region_stack.pop()
+
+    end_idx = len(builder.ops)
+    if end_idx > start_idx:
+        if pushed_recomp:
+            builder.checkpoints.append((start_idx, end_idx, full_name))
+        elif recompute is False and builder._recompute_depth == 0:
+            builder.saved_regions.append((start_idx, end_idx, full_name))
+
+
+def checkpoint(
+    fn: Callable[..., Any],
+    *args: Any,
+    name: str | None = None,
+    recompute: bool = True,
+    **kwargs: Any,
+) -> Any:
+    """Static-graph region activation checkpointing for ``sleek.autograd``.
 
     Drops intermediate activations produced inside ``fn(*args, **kwargs)`` at the end of the
     region's forward pass (immediately releasing their transient slab bytes for subsequent layers)
     and rematerializes only the activations needed by backward right before the region's backward
     blocks execute — inside the exact same static ``StepGraph``, ``SlabPlan``, and ``CUDAGraph``.
+    Pass ``recompute=False`` to keep the region explicitly saved while still annotating it in
+    ``liveness_report()`` and captured ``CUDAGraph`` regions.
     """
     builder = _active_trace()
-    if builder._in_checkpoint:
-        raise ValueError("sleek.autograd.checkpoint: nested checkpoints are not supported")
-    start_idx = len(builder.ops)
-    builder._in_checkpoint = True
-    try:
-        result = fn(*args, **kwargs)
-    finally:
-        builder._in_checkpoint = False
-    end_idx = len(builder.ops)
-    if end_idx > start_idx:
-        builder.checkpoints.append((start_idx, end_idx))
-    return result
+    raw_name = name if name is not None else getattr(fn, "__name__", None)
+    if not raw_name or raw_name == "<lambda>":
+        raw_name = f"ckpt_{len(builder.checkpoints) + len(builder.saved_regions)}"
+    with region(raw_name, recompute=bool(recompute)):
+        return fn(*args, **kwargs)
 
 
 def _wrap_remapped_fn(
@@ -521,6 +668,7 @@ def build_autograd_step(
                     forward_fn=None,
                     backward_fn=_make_accum(p_in, g_out),
                     kind="grad_accum",
+                    region=builder.ops[op_idx].region,
                 )
             )
             block_meta.append(
@@ -533,6 +681,7 @@ def build_autograd_step(
                     "bwd_inputs": p_in,
                     "bwd_outputs": (g_out,),
                     "attrs": {},
+                    "region": builder.ops[op_idx].region,
                 }
             )
 
@@ -542,23 +691,35 @@ def build_autograd_step(
 
         return _b
 
-    ckpt_by_start: dict[int, tuple[int, int]] = {
-        start: (gid, end) for gid, (start, end) in enumerate(builder.checkpoints)
+    ckpt_by_start: dict[int, tuple[int, int, str]] = {
+        start: (gid, end, rname) for gid, (start, end, rname) in enumerate(builder.checkpoints)
     }
+    persistent_set: set[str] = {k for k, sp in sg.specs.items() if sp.persistent}
+    region_summaries: list[CheckpointRegionSummary] = []
+
+    def _nbytes_of(tname: str) -> int:
+        sp = sg.specs.get(tname)
+        return sp.nbytes if sp is not None else 0
 
     # Emit blocks in forward order (lowering checkpoint regions into fwd_only + bwd_only + recompute)
     idx = 0
     n_ops = len(builder.ops)
     while idx < n_ops:
         if idx in ckpt_by_start:
-            gid, end = ckpt_by_start[idx]
+            gid, end, ckpt_name = ckpt_by_start[idx]
             region_indices = range(idx, end)
-            internal_tensors: set[str] = {
-                o for r_idx in region_indices for o in builder.ops[r_idx].outputs
+            saved_sub_indices: set[int] = {
+                r_idx for r_idx in region_indices if builder.ops[r_idx].saved_override
+            }
+            droppable_tensors: set[str] = {
+                o
+                for r_idx in region_indices
+                if r_idx not in saved_sub_indices
+                for o in builder.ops[r_idx].outputs
             }
 
-            # Dead-recomputation pruning: seed with internal tensors needed by backward ops in this region.
-            # GPU attention & softmax backward read their own output (and attention's lse), so always seed those.
+            # Dead-recomputation pruning: seed with droppable internal tensors needed by backward ops in this region.
+            # Ops inside explicit recompute=False sub-regions keep their outputs saved directly from forward.
             needed_recomp: set[str] = set()
             for r_idx in region_indices:
                 r_op = builder.ops[r_idx]
@@ -567,21 +728,75 @@ def build_autograd_step(
                 if not r_has_bwd:
                     continue
                 for s in r_op.saved:
-                    if s in internal_tensors:
+                    if s in droppable_tensors:
                         needed_recomp.add(s)
-                if r_op.kind in ("attention", "softmax"):
+                if r_op.kind in ("attention", "softmax") and r_idx not in saved_sub_indices:
                     for o in r_op.outputs:
-                        if o in internal_tensors:
+                        if o in droppable_tensors:
                             needed_recomp.add(o)
 
             recomp_indices: set[int] = set()
             for r_idx in range(end - 1, idx - 1, -1):
+                if r_idx in saved_sub_indices:
+                    continue
                 r_op = builder.ops[r_idx]
                 if any(o in needed_recomp for o in r_op.outputs):
                     recomp_indices.add(r_idx)
                     for inp in r_op.inputs:
-                        if inp in internal_tensors:
+                        if inp in droppable_tensors:
                             needed_recomp.add(inp)
+
+            # Compute region stats & bloat warning (boundary transient inputs retained vs internal saved bytes freed)
+            freed_internal: set[str] = set()
+            for r_idx in region_indices:
+                if r_idx in saved_sub_indices:
+                    continue
+                r_op = builder.ops[r_idx]
+                r_dins = op_bwd_targets[r_idx]
+                if r_op.bwd_numpy is not None and any(d is not None for d in r_dins):
+                    for s in r_op.saved:
+                        if s in droppable_tensors:
+                            freed_internal.add(s)
+                    if r_op.kind in ("attention", "softmax"):
+                        for o in r_op.outputs:
+                            if o in droppable_tensors:
+                                freed_internal.add(o)
+            boundary_inputs: set[str] = set()
+            for r_idx in recomp_indices:
+                for inp in builder.ops[r_idx].inputs:
+                    if inp not in droppable_tensors and inp not in persistent_set:
+                        boundary_inputs.add(inp)
+            internal_freed_b = sum(_nbytes_of(t) for t in freed_internal)
+            boundary_in_b = sum(_nbytes_of(t) for t in boundary_inputs)
+            ops_total = end - idx
+            ops_recomp = len(recomp_indices)
+            ops_saved_sub = len(saved_sub_indices)
+            ops_pruned = ops_total - ops_saved_sub - ops_recomp
+            bloat_warn: str | None = None
+            if ops_recomp > 0 and boundary_in_b > internal_freed_b:
+                bloat_warn = (
+                    f"checkpoint region {ckpt_name!r} retains {boundary_in_b:,} B of boundary transient inputs "
+                    f"to free only {internal_freed_b:,} B of internal activations "
+                    "(consider recompute=False or widening the region)"
+                )
+            elif ops_recomp == 0 and ops_saved_sub == 0 and internal_freed_b == 0:
+                bloat_warn = (
+                    f"checkpoint region {ckpt_name!r} frees 0 B of internal activations "
+                    "(no internal intermediates needed by backward)"
+                )
+            region_summaries.append(
+                CheckpointRegionSummary(
+                    name=ckpt_name,
+                    recompute=True,
+                    ops_total=ops_total,
+                    ops_recomputed=ops_recomp,
+                    ops_pruned=ops_pruned,
+                    ops_saved_subregion=ops_saved_sub,
+                    boundary_input_bytes=boundary_in_b,
+                    internal_freed_bytes=internal_freed_b,
+                    bloat_warning=bloat_warn,
+                )
+            )
 
             # Declare fresh transient buffers for rematerialized internal tensors
             remap: dict[str, str] = {}
@@ -594,7 +809,7 @@ def build_autograd_step(
                     sg.declare(rc_name, sh_o, dt_o, persistent=False)
                     remap[o] = rc_name
 
-            # 1. Forward-only blocks: execute forward and immediately drop internal activations
+            # 1. Forward-only blocks: execute forward and immediately drop droppable internal activations
             for r_idx in region_indices:
                 r_op = builder.ops[r_idx]
                 sg.add_block(
@@ -608,6 +823,7 @@ def build_autograd_step(
                         forward_fn=r_op.fwd_numpy,
                         backward_fn=None,
                         kind=r_op.kind,
+                        region=r_op.region or ckpt_name,
                     )
                 )
                 block_meta.append(
@@ -622,6 +838,7 @@ def build_autograd_step(
                         "bwd_outputs": (),
                         "bwd_targets": (),
                         "attrs": r_op.attrs,
+                        "region": r_op.region or ckpt_name,
                     }
                 )
 
@@ -653,11 +870,13 @@ def build_autograd_step(
                         forward_fn=None,
                         backward_fn=wrapped_bwd,
                         kind=r_op.kind,
+                        region=r_op.region or ckpt_name,
                     )
                 )
                 block_meta.append(
                     {
                         "block_name": bwd_blk_name,
+                        "fwd_block_name": r_op.name,
                         "kind": r_op.kind,
                         "phase_mode": "bwd_only",
                         "recompute_block_name": recomp_blk_name,
@@ -668,6 +887,7 @@ def build_autograd_step(
                         "bwd_outputs": bwd_outputs,
                         "bwd_targets": r_dins,
                         "attrs": r_op.attrs,
+                        "region": r_op.region or ckpt_name,
                     }
                 )
 
@@ -691,6 +911,8 @@ def build_autograd_step(
                         forward_fn=None,
                         backward_fn=wrapped_fwd,
                         kind=r_op.kind,
+                        region=r_op.region or ckpt_name,
+                        is_recompute=True,
                     )
                 )
                 block_meta.append(
@@ -705,6 +927,7 @@ def build_autograd_step(
                         "bwd_outputs": (),
                         "bwd_targets": (),
                         "attrs": r_op.attrs,
+                        "region": r_op.region or ckpt_name,
                     }
                 )
 
@@ -731,6 +954,7 @@ def build_autograd_step(
                 forward_fn=op.fwd_numpy,
                 backward_fn=_make_bwd(op.bwd_numpy, bwd_inputs, dins) if has_bwd else None,
                 kind=op.kind,
+                region=op.region,
             )
         )
         block_meta.append(
@@ -744,11 +968,29 @@ def build_autograd_step(
                 "bwd_outputs": bwd_outputs,
                 "bwd_targets": dins,
                 "attrs": op.attrs,
+                "region": op.region,
             }
         )
         idx += 1
 
+    # Record summaries for explicit recompute=False saved regions (outside checkpoints)
+    for start, end, sname in builder.saved_regions:
+        region_summaries.append(
+            CheckpointRegionSummary(
+                name=sname,
+                recompute=False,
+                ops_total=end - start,
+                ops_recomputed=0,
+                ops_pruned=0,
+                ops_saved_subregion=0,
+                boundary_input_bytes=0,
+                internal_freed_bytes=0,
+                bloat_warning=None,
+            )
+        )
+
     # Final block: initializes upstream loss seed d_<loss> = 1.0 (and zeros any unused wrt grads)
+    unused_wrt_names = tuple(wn for wn in wrt_names if wn not in grad_writers and wn != loss_name)
     unused_wrt_grads = tuple(f"d_{wn}" for wn in wrt_names if wn not in grad_writers)
 
     def _seed_bwd(ctx: dict[str, np.ndarray]) -> None:
@@ -791,4 +1033,6 @@ def build_autograd_step(
         step_graph=sg,
         slab_plan=slab_plan,
         block_meta=tuple(block_meta),
+        unused_wrt_names=unused_wrt_names,
+        checkpoint_regions=tuple(region_summaries),
     )

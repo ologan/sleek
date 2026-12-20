@@ -68,10 +68,9 @@ def _to_gpu_tensor(arr: np.ndarray, dt_name: str):
     if dt_name == "float32":
         return sleek.from_numpy(np.ascontiguousarray(arr, dtype=np.float32)).to("cuda")
     if dt_name == "bfloat16":
-        u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
-        rounding_bias = ((u32 >> 16) & np.uint32(1)) + np.uint32(0x7FFF)
-        bf16_u16 = ((u32 + rounding_bias) >> 16).astype(np.uint16)
-        raw = sleek.from_numpy(bf16_u16).to("cuda")
+        from sleek._dtype import f32_to_bf16_u16
+
+        raw = sleek.from_numpy(f32_to_bf16_u16(arr)).to("cuda")
         return raw.view(sleek.bfloat16).view(*arr.shape)
     raise ValueError(dt_name)
 
@@ -141,6 +140,8 @@ def main() -> int:
     ap.add_argument("--micro-steps", type=int, default=2)
     ap.add_argument("--layers", type=int, default=1)
     ap.add_argument("--checkpoint", action="store_true", help="Enable static-graph ag.checkpoint per layer in trainer mode")
+    ap.add_argument("--export-dot", type=str, default=None, help="Optional path to export captured CUDAGraph .dot (local GPU)")
+    ap.add_argument("--dry-run-device", type=str, default=None, help="Pure-CPU hero-run VRAM plan preset (e.g. b200, b300)")
     ap.add_argument("--show-stats", action="store_true")
     args = ap.parse_args()
 
@@ -165,12 +166,14 @@ def main() -> int:
             return h + mlp
 
         def trainer_loss(token_ids, targets, emb_offsets, emb_pos, cos_t, sin_t, emb, **w):
-            h = ag.embedding(emb, token_ids, offsets=emb_offsets, pos=emb_pos)
+            with ag.region("embed"):
+                h = ag.embedding(emb, token_ids, offsets=emb_offsets, pos=emb_pos)
             for li in range(n_layers):
                 suf = "" if n_layers == 1 else f"_{li}"
                 args_l = (h, cos_t, sin_t, w[f"ln_w{suf}"], w[f"ln_b{suf}"], w[f"w_gate{suf}"], w[f"w_up{suf}"], w[f"w_down{suf}"])
-                h = ag.checkpoint(_layer_block, *args_l) if use_ckpt else _layer_block(*args_l)
-            return ag.cross_entropy(ag.linear(h, w["w_head"]), targets)
+                h = ag.checkpoint(_layer_block, *args_l, name=f"layer_{li}", recompute=use_ckpt)
+            with ag.region("lm_head"):
+                return ag.cross_entropy(ag.linear(h, w["w_head"]), targets)
 
         p_np: dict[str, np.ndarray] = {"emb": (rng.standard_normal((v, d)) * 0.25).astype(np.float32)}
         for li in range(n_layers):
@@ -210,6 +213,31 @@ def main() -> int:
             mb_gpu = [{bk: sleek.from_numpy(bv).to("cuda") for bk, bv in mb.items()} for mb in micro_batches_np]
             batches = mb_gpu if k_steps > 1 else mb_gpu[0]
 
+        if args.dry_run_device:
+            p_specs = {
+                k: (tuple(arr.shape), "bfloat16" if arr.ndim == 2 else "float32") for k, arr in p_np.items()
+            }
+            st_specs = {"cos_t": (tuple(cos_np.shape), "float32"), "sin_t": (tuple(sin_np.shape), "float32")}
+            plan_info = ag.Trainer.plan_memory(
+                trainer_loss,
+                param_specs=p_specs,
+                batch_specs=batch_specs,
+                static_specs=st_specs,
+                device=args.dry_run_device,
+                max_grad_norm=1.0,
+                micro_steps=k_steps,
+                name="showcase08_dry_run",
+            )
+            print(
+                f"[dry-run:{plan_info['device']}] fits={plan_info['fits']} "
+                f"total={plan_info['total_accounted_bytes']:,} B "
+                f"(params={plan_info['params_bytes']:,}, grads={plan_info['grads_bytes']:,}, "
+                f"slab={plan_info['slab_peak_bytes']:,}, opt={plan_info['optimizer_state_bytes']:,}, "
+                f"accum={plan_info['accum_arena_bytes']:,}, graph_pool={plan_info['cuda_graph_private_pool_bytes']})"
+            )
+            print(plan_info["liveness_report"].explain(top=8))
+            return 0
+
         tr = ag.Trainer(
             trainer_loss,
             params=params,
@@ -227,9 +255,24 @@ def main() -> int:
         info = tr.summary()
         print(
             f"[{info['backend']}] Trainer(layers={n_layers}, checkpoint={use_ckpt}, micro_steps={k_steps}, "
-            f"cuda_graph={info['cuda_graph']}, slab={info['slab_peak_bytes']:,} B vs "
-            f"{info['slab_naive_bytes']:,} B naive = {info['slab_savings_pct']}% saved)"
+            f"cuda_graph={info['cuda_graph']}, total={info['total_accounted_bytes']:,} B "
+            f"[params={info['params_bytes']:,}, grads={info['grads_bytes']:,}, "
+            f"slab={info['slab_peak_bytes']:,} vs {info['slab_naive_bytes']:,} naive ({info['slab_savings_pct']}% saved), "
+            f"opt={info['optimizer_state_bytes']:,}, accum={info['accum_arena_bytes']:,}, "
+            f"graph_pool={info['cuda_graph_private_pool_bytes']}])"
         )
+        print(tr.explain())
+        print(tr.liveness_report().explain(top=8))
+        if args.backend == "local":
+            first_mb = batches[0] if k_steps > 1 else batches
+            parity = tr.verify_graph_parity(first_mb)
+            print(parity.explain())
+            active_g = tr.runner.train_graph if k_steps == 1 else tr.runner.accum_graph
+            if active_g is not None:
+                print(active_g.explain())
+                if args.export_dot:
+                    dot_p = active_g.debug_dot(args.export_dot)
+                    print(f"[local] exported CUDA graph DOT to {dot_p} ({dot_p.stat().st_size:,} B)")
         l0 = tr.step(batches)
         if args.backend == "local":
             sleek.cuda.synchronize()
@@ -402,7 +445,7 @@ def main() -> int:
     small_step = build_residual_swiglu_step(m=8, d=16, f=32, dtype="float32")
     small_in = make_inputs(8, 16, 32, seed=7)
     gc_rep = small_step.check_grad(small_in, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    print("\n" + gc_rep.summary())
+    print("\n" + gc_rep.explain())
     if not gc_rep.passed:
         raise SystemExit(1)
 

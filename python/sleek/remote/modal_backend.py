@@ -155,8 +155,9 @@ class ModalBackend:
                 remote_whls.append(rw)
             img = img.run_commands("pip install --no-deps --force-reinstall " + " ".join(remote_whls))
         else:
-            runner_py = Path(__file__).resolve().parent / "runner.py"
-            img = img.add_local_file(str(runner_py), "/opt/sleek/runner.py", copy=True)
+            remote_dir = Path(__file__).resolve().parent
+            for fname in ("runner.py", "_cuda_driver.py", "_worker.py"):
+                img = img.add_local_file(str(remote_dir / fname), f"/opt/sleek/{fname}", copy=True)
         return img
 
     def dry_check(self) -> dict[str, Any]:

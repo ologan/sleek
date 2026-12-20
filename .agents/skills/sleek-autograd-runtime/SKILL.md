@@ -1,0 +1,104 @@
+---
+name: sleek-autograd-runtime
+description: >-
+  Build zero-PyTorch static-slab autograd training loops, single-CUDAGraph steps,
+  explicit memory arenas/workspaces, safetensors I/O, and device-wide parallel
+  algorithms (`sleek.algorithms`) with Sleek. Use when implementing training
+  steps, optimizing VRAM via static lifetime packing, capturing CUDA graphs,
+  cross-compiling offline training bundles, or using Sleek's runtime primitives.
+---
+
+# Sleek Static-Slab Autograd & Explicit CUDA Runtime
+
+Use this skill when building training steps with `sleek.autograd`, capturing
+`CUDAGraph`s, managing explicit memory/arenas, loading safetensors weights, or
+running device-wide algorithms (`sleek.algorithms`) without PyTorch.
+
+## 1. Static-Slab Autograd (`sleek.autograd`)
+
+Every training step is traced once on CPU into a static `StepGraph`, packed into
+a liveness-planned `SlabPlan` (reusing transient activation/gradient slots with
+optional `0xA5` poison verification), lowered to cached Blackwell `@kernel`s,
+and captured with `AdamW` into **one** zero-allocation `CUDAGraph`.
+
+### High-Level 5-Line Path: `ag.Trainer`
+- Pass `np.ndarray` params to debug on CPU, or CUDA `sleek.Tensor` params to run a single captured `CUDAGraph` on GPU.
+- Built-in support for `AdamW` (FP32 master weights, `max_grad_norm` global clipping, cosine LR `warmup_steps`/`total_steps`/`min_lr`), static-arena `micro_steps` gradient accumulation (`0` loop allocs), region-based checkpointing (`with ag.region(name, recompute=...):` / `ag.checkpoint(fn, *args, name=..., recompute=...)` including nested `recompute=False` save sub-regions), plan-time `liveness_report()` (`.explain()` / `.to_dict()`), 100%-accounted VRAM `summary()` / `explain()`, `$0.00` CPU `Trainer.plan_memory(..., device="b200")`, bit-exact `verify_graph_parity()` (`.explain()` / `.to_dict()`), and safe zero-pickle `.npz` checkpoints (`trainer.save(...)` / `trainer.load(...)` restores GPU buffers in-place with 0-bit `CUDAGraph` resume).
+- Available primitives include `linear`, `embedding` (deterministic `ex.segsum` backward), `rope` / `rope_cos_sin`, `transpose`, `layer_norm`, `rms_norm`, `swiglu`, `silu`, `softmax`, `attention` (2-CTA `tcgen05` FlashAttention fwd + deterministic 3-kernel bwd), `cross_entropy` (`cross_entropy_from_logits`), `mean_all`, `region`, `checkpoint`, `custom_vjp(..., deterministic=...)`, and stateless counter RNG keys (`rng_key`, `fold_in`, `split_key`).
+- Scaffold a runnable starter anytime with `sleek init autograd my_train.py`.
+- **Built-in guardrails:** `ag.Trainer` refuses disconnected parameters in `params` at CPU trace time (`allow_unused_params=True` to opt out), `sleek.autograd` refuses implicit outer-product broadcasts (`(N, 1) + (N,) -> (N, N)`), `cross_entropy` refuses inputs produced by `softmax` / `sigmoid`, and `custom_vjp(..., deterministic=False)` refuses placement inside `recompute=True` checkpoint regions (check `ag.is_recomputing()` to guard Python side effects).
+
+### Explicit Path: `ag.value_and_grad` -> Verify -> Inspect VRAM -> Capture
+```python
+import sleek.autograd as ag
+
+step = ag.value_and_grad(
+    loss_fn,
+    specs={"x": ((M, D), "float32"), "w": ((H, D), "float32")},
+    argnums=(1,),
+)
+
+# 1. Exact float64 central finite-difference gradient check on CPU ($0.00)
+report = step.check_grad({"x": x_np, "w": w_np}, eps=1e-4, rtol=1e-3, atol=1e-5)
+assert report.passed, report.explain()
+
+# 2. Inspect static liveness-packed transient VRAM savings before touching a GPU
+plan = step.slab_plan
+print(plan.naive_transient_bytes, "->", plan.planned_transient_bytes)
+
+# 3. Lower to GPU and capture single CUDAGraph with AdamW
+runner = step.compile_gpu({"x": x_g, "w": w_g})
+opt = ag.AdamW({"w": w_g}, lr=1e-2, max_grad_norm=1.0)
+runner.capture_train_step(opt)
+runner.train_step()
+```
+
+### Pure-CPU Cross-Compilation & Offline Execution
+Precompile every kernel in a training step on CPU for datacenter Blackwell, then run zero-recompile offline on B200 or B300:
+```python
+step.precompile("sm_100f")
+# On target B200/B300 host: set SLEEK_AOT_OFFLINE=1
+```
+
+## 2. Explicit Memory, Streams & `CUDAGraph` Discipline
+
+- **Tensors & copies:** `sleek.from_numpy(arr).to("cuda")`, `sleek.empty(shape, dtype=..., device="cuda")` (stream-ordered driver pool), `.copy_()`, `.fill_()`, `.cpu().numpy()`, and zero-copy `sleek.from_dlpack(obj)` (automatically marks PyTorch `requires_grad=True` tensors read-only by default). Non-contiguous GPU `reshape()` raises `NoKernelError` instead of silently copying, and `bool(cuda_tensor)` raises `TypeError` instead of triggering a hidden device-to-host sync.
+- **Capture discipline:** Warm up kernels outside capture on a dedicated stream, synchronize, then enter `with sleek.cuda.graph(g, stream=st):`. Allocations, synchronous host/device copies (`cpu()`, `item()`, `tolist()`, `sync=True` copies), and uncached kernel compilation inside capture raise `CaptureError` loudly; async pinned `non_blocking=True` DMA remains supported, and touched tensors stay alive via the graph.
+- **Zero-overhead replay & observability:** Use `CUDAGraph.upload()`, `CUDAGraph.replay_n(count)`, `sleek.cuda.graph_region(name)` (records exact node ranges in `g.regions`/`g.explain()`/`g.to_dict()` and forwards optional NVTX ranges for `nsys --cuda-graph-trace=node`), `CUDAGraph.debug_dot(path)` (`cuGraphDebugDotPrint`), `GpuAutogradRunner.verify_graph_parity()`, `GpuAutogradRunner.profile_regions()`, `SLEEK_LINEINFO=1` (forwards `CUTE_DSL_LINEINFO=1` for `ncu`), `PreparedCall`, and `sleek.arena` / `sleek.memory_plan` (`device_preset("b200" | "b300" | "rtx5090" | ...)`).
+
+```python
+st = sleek.cuda.Stream()
+with sleek.cuda.stream(st):
+    fn(a=a, b=b, c=c)          # warmup outside capture
+    st.synchronize()
+    g = sleek.cuda.CUDAGraph()
+    with sleek.cuda.graph(g, stream=st):
+        fn(a=a, b=b, c=c)
+    g.replay()
+```
+
+## 3. Device-Wide Parallel Algorithms (`sleek.algorithms`)
+
+All device-wide primitives separate CPU planning from explicit scratch ownership so they stay 100% `CUDAGraph`-capturable:
+```python
+import sleek.algorithms as alg
+
+plan = alg.select.plan(x_i32, pred=lambda v: (v > 0) & (v < 100))   # CPU-only immutable AlgPlan
+ws = alg.Workspace(plan.workspace.nbytes)                           # explicit stream-owned scratch
+kept = alg.select(x_i32, pred=lambda v: (v > 0) & (v < 100), workspace=ws)
+```
+
+## 4. Strict Safetensors I/O (`sleek.io`)
+
+Use `sleek.io` for strict, zero-pickle flat tensor file loading/saving (`pread`/`mmap`/staged host-to-device paths backed by the Rust runtime).
+
+## Trade-Offs & Determinism Rules
+
+- Static-slab autograd requires **fixed shapes and static control flow** per captured graph (bucketing or recompiling per shape signature). For highly dynamic control flow, mix individual Sleek kernels inside PyTorch via `sleek.torch` / DLPack.
+- Always use explicit seeded RNG instances (`np.random.default_rng((seed, worker_id, step))`) rather than global mutable NumPy PRNG state.
+
+## Further Reading
+
+- Online docs: `https://ologan.com/docs/guides/autograd/` & `https://ologan.com/docs/runtime/`
+- Repository guides (when checked out): `docs/guides/autograd.md`, `docs/runtime/index.md`, `docs/reference/cli.md`
+- Runnable showcase: `showcases/08-static-autograd-blackwell/`

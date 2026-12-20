@@ -4,7 +4,7 @@
 #
 # Build the release wheels inside the manylinux_2_28 container, so that they run on any Linux with glibc 2.28 or later:
 #   ologan-sleek  one abi3 wheel (CPython 3.11 and later) for the architecture (bundling _dsl_data), and a source distribution
-#   sleek-ptx  one pure-Python wheel
+#   sleek-ptx  one pure-Python wheel and a source distribution
 #
 #   scripts/build-wheels.sh                 x86_64, into dist/
 #   ARCH=aarch64 scripts/build-wheels.sh    the same for 64-bit Arm (emulated unless the host is Arm)
@@ -42,6 +42,7 @@ if [ -x /opt/maturin ]; then MATURIN=/opt/maturin; else
 export CARGO_TARGET_DIR=/io/target/manylinux-$(uname -m)
 $MATURIN build --release --compatibility manylinux_2_28 --interpreter /opt/python/cp311-cp311/bin/python --out "$OUT"
 $MATURIN sdist --out "$OUT"
-/opt/python/cp312-cp312/bin/python -m pip wheel -q --no-deps --wheel-dir "$OUT" packages/sleek-ptx
+/opt/python/cp312-cp312/bin/python -m pip install -q build
+/opt/python/cp312-cp312/bin/python -m build --sdist --wheel --outdir "$OUT" packages/sleek-ptx
 ls -l "$OUT"
 '

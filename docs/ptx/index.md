@@ -14,9 +14,11 @@ to accept a kernel and to find the record that verified it.
 
 ## Install
 
-`sleek-ptx` is its own package in the repository, with no dependencies:
+`sleek-ptx` is included automatically with `ologan-sleek`, or can be installed standalone from PyPI with zero dependencies:
 
 ```bash
+pip install sleek-ptx
+# or from a source checkout:
 pip install ./packages/sleek-ptx
 ```
 

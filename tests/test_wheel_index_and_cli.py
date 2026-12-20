@@ -39,6 +39,8 @@ def test_build_wheel_index_from_dir_and_audit(tmp_path: Path):
         zf.writestr("sleek/__main__.py", "def main(): return 0\n")
         zf.writestr("sleek/_native.abi3.so", b"\x7fELF")
         zf.writestr("sleek/_dsl_data/catalog.py", "PROGRAMS = {}\n")
+        zf.writestr("sleek/_dsl_data/skills/sleek-kernels/SKILL.md", "---\nname: sleek-kernels\n---\n")
+        zf.writestr("sleek/_dsl_data/skills/sleek-autograd-runtime/SKILL.md", "---\nname: sleek-autograd-runtime\n---\n")
         for i in range(105):
             zf.writestr(f"sleek/_dsl_data/baselines/sm_100f/p{i}.json", "{}\n")
 
@@ -57,6 +59,7 @@ def test_build_wheel_index_from_dir_and_audit(tmp_path: Path):
     errs = bwi.audit_wheel(bad_whl)
     assert any("remote/_dev/" in e for e in errs)
     assert any("catalog.py" in e for e in errs)
+    assert any("sleek-kernels/SKILL.md" in e for e in errs)
 
     # Generate PEP 503 index + SHA256SUMS.txt
     out = tmp_path / "simple"
@@ -144,30 +147,48 @@ def test_build_wheel_index_from_releases_json(tmp_path: Path):
 
 def test_stamp_dev_version(tmp_path: Path):
     sdv = _load_script("stamp_dev_version")
-    (tmp_path / "packages" / "sleek-ptx").mkdir(parents=True)
+    (tmp_path / "packages" / "sleek-ptx" / "src" / "sleek_ptx").mkdir(parents=True)
     (tmp_path / "crates" / "sleek-native").mkdir(parents=True)
-    (tmp_path / "pyproject.toml").write_text('[project]\nname = "ologan-sleek"\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "python" / "sleek").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "ologan-sleek"\nversion = "0.1.1"\ndependencies = ["numpy>=1.26", "sleek-ptx>=0.1.1"]\n',
+        encoding="utf-8",
+    )
     (tmp_path / "packages" / "sleek-ptx" / "pyproject.toml").write_text(
-        '[project]\nname = "sleek-ptx"\nversion = "0.1.0"\n', encoding="utf-8"
+        '[project]\nname = "sleek-ptx"\nversion = "0.1.1"\n', encoding="utf-8"
+    )
+    (tmp_path / "Cargo.toml").write_text(
+        '[workspace]\nmembers = ["crates/sleek-native"]\n\n[workspace.package]\nversion = "0.1.1"\n',
+        encoding="utf-8",
     )
     (tmp_path / "crates" / "sleek-native" / "Cargo.toml").write_text(
-        '[package]\nname = "sleek-native"\nversion = "0.1.0"\n', encoding="utf-8"
+        '[package]\nname = "sleek-native"\nversion.workspace = true\n', encoding="utf-8"
+    )
+    (tmp_path / "python" / "sleek" / "__init__.py").write_text('__version__ = "0.1.1"\n', encoding="utf-8")
+    (tmp_path / "packages" / "sleek-ptx" / "src" / "sleek_ptx" / "__init__.py").write_text(
+        '__version__ = "0.1.1"\n', encoding="utf-8"
     )
 
     pep, sem = sdv.stamp_workspace(tmp_path, stamp="202612162300")
-    assert pep == "0.1.0.dev202612162300"
-    assert sem == "0.1.0-dev.202612162300"
-    assert 'version = "0.1.0.dev202612162300"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "0.1.0.dev202612162300"' in (
+    assert pep == "0.1.1.dev202612162300"
+    assert sem == "0.1.1-dev.202612162300"
+    assert 'version = "0.1.1.dev202612162300"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    assert '"sleek-ptx>=0.1.1.dev202612162300"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "0.1.1.dev202612162300"' in (
         tmp_path / "packages" / "sleek-ptx" / "pyproject.toml"
     ).read_text(encoding="utf-8")
-    assert 'version = "0.1.0-dev.202612162300"' in (
-        tmp_path / "crates" / "sleek-native" / "Cargo.toml"
+    assert 'version = "0.1.1-dev.202612162300"' in (tmp_path / "Cargo.toml").read_text(encoding="utf-8")
+    assert '__version__ = "0.1.1.dev202612162300"' in (
+        tmp_path / "python" / "sleek" / "__init__.py"
+    ).read_text(encoding="utf-8")
+    assert '__version__ = "0.1.1.dev202612162300"' in (
+        tmp_path / "packages" / "sleek-ptx" / "src" / "sleek_ptx" / "__init__.py"
     ).read_text(encoding="utf-8")
 
     pep2, sem2 = sdv.stamp_workspace(tmp_path, stamp="202612170001", bump_patch=True)
-    assert pep2 == "0.1.1.dev202612170001"
-    assert sem2 == "0.1.1-dev.202612170001"
+    assert pep2 == "0.1.2.dev202612170001"
+    assert sem2 == "0.1.2-dev.202612170001"
+    assert '"sleek-ptx>=0.1.2.dev202612170001"' in (tmp_path / "pyproject.toml").read_text(encoding="utf-8")
 
 
 def test_resolve_user_file_program_and_cli_explain(tmp_path: Path):
@@ -300,3 +321,64 @@ def test_cli_cache_and_spend(tmp_path: Path):
     assert j_spend["by_gpu"]["B200"]["runs"] == 1
     assert j_spend["by_gpu"]["B300"]["runs"] == 1
     assert abs(j_spend["spent_usd"] - 0.041) < 1e-6
+
+
+def test_cli_version_doctor_json_explain_error_and_init_autograd(tmp_path: Path):
+    import sleek
+
+    env = dict(os.environ)
+    env["SLEEK_DSL_BLOCK"] = "torch"
+
+    p_ver = subprocess.run(
+        [sys.executable, "-m", "sleek", "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    assert sleek.__version__ in p_ver.stdout
+
+    p_doc = subprocess.run(
+        [sys.executable, "-m", "sleek", "doctor", "--no-gpu", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    j_doc = json.loads(p_doc.stdout)
+    assert j_doc["ok"] is True
+    assert j_doc["target"] is None
+    assert "sleek-kernels" in j_doc["skills"]
+    assert "sleek-autograd-runtime" in j_doc["skills"]
+
+    p_bad = subprocess.run(
+        [sys.executable, "-m", "sleek", "explain", "definitely_not_a_real_program_xyz"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert p_bad.returncode == 2
+    assert "Traceback" not in p_bad.stderr
+    assert "sleek catalog" in p_bad.stderr
+
+    ag_script = tmp_path / "my_train.py"
+    p_init = subprocess.run(
+        [sys.executable, "-m", "sleek", "init", "autograd", str(ag_script)],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    assert "created autograd starter" in p_init.stdout
+    assert ag_script.is_file()
+
+    # The scaffolded autograd starter must run end-to-end on CPU with zero PyTorch.
+    p_run = subprocess.run(
+        [sys.executable, str(ag_script), "--steps", "2"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=env,
+    )
+    assert "[gradcheck] PASS" in p_run.stdout
+    assert "step 2/2:" in p_run.stdout

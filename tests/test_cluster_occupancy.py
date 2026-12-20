@@ -85,6 +85,7 @@ def test_launch_mac_scales_by_cluster_ctas_and_falls_back(monkeypatch):
     assert hl._launch_mac(man22) == 148
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not sleek.cuda.is_available(), reason="requires CUDA GPU")
 def test_live_gpu_max_active_clusters_and_runner_parity():
     from sleek.remote.runner import _CudaDriver

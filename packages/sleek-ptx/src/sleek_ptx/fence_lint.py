@@ -172,7 +172,7 @@ class Lin:
 
 def build_defs(ins):
     defs = {}
-    for i, (_, kind, stmt) in enumerate(ins):
+    for _, kind, stmt in ins:
         if kind != "ins":
             continue
         s, op = opcode(stmt)
@@ -285,12 +285,12 @@ def blocks_of(ins):
         for (sc, nm), idx in labels.items():
             if nm == name and sc == scope_chain_scope:
                 return idx
-        for (sc, nm), idx in labels.items():
+        for (_sc, nm), idx in labels.items():
             if nm == name:
                 return idx
         return None
     succ = [set() for _ in blocks]
-    for k, (st, en) in enumerate(blocks):
+    for k, (_st, en) in enumerate(blocks):
         last = en - 1
         scope, kind, stmt = ins[last]
         s, op = opcode(stmt) if kind == "ins" else ("", "")
@@ -396,12 +396,12 @@ def lint_forms(ins, defs, cache, blocks, preds, full, ringed):
         regs, of = [], {}
         keys = {i: dkey(i) for i in fills}
         by_root = {}
-        for i, k in keys.items():
+        for k in keys.values():
             if k is not None:
                 by_root.setdefault(k[0], set()).add(k[1])
         for root, cs in sorted(by_root.items()):
             known = sorted(cs)
-            gap = min((b2 - a2 for a2, b2 in zip(known, known[1:])), default=None)
+            gap = min((b2 - a2 for a2, b2 in zip(known, known[1:], strict=False)), default=None)
             for c in known:
                 regs.append((root, c, c + gap if gap else None))
         if any(k is None for k in keys.values()):
@@ -473,7 +473,7 @@ def lint_forms(ins, defs, cache, blocks, preds, full, ringed):
         def j(x, y):
             c = y[1] if not x[1] else x[1] if not y[1] else min(x[1], y[1])
             return (x[0] or y[0], c, x[2] or y[2], x[3] or y[3])
-        return tuple(j(x, y) for x, y in zip(a, b))
+        return tuple(j(x, y) for x, y in zip(a, b, strict=True))
     cp_bad = _forward(ins, blocks, preds, tuple(zero for _ in regions), cp_step, cp_join) if plain else set()
 
     # ---- 1-D bulk loads: state (in-flight (barrier, dst root), armed barriers, read since barrier, since fence)
@@ -658,7 +658,7 @@ def _single_thread_blocks(ins, defs, cache, blocks, preds):
     entered from that branch alone). One-dimensional thread blocks are assumed."""
     succ = _succs(preds)
     entries = set()
-    for k, (st, en) in enumerate(blocks):
+    for k, (_st, en) in enumerate(blocks):
         kind, stmt = ins[en - 1][1], ins[en - 1][2]
         g = _guard(stmt) if kind == "ins" else None
         if not g or not opcode(stmt)[1].startswith("bra"):
@@ -780,7 +780,7 @@ def lint_function(name, body):
     ins = instructions(body)
     defs, cache = build_defs(ins), {}
     full, empty, ringed, pair = set(), set(), set(), {}
-    for i, (_, kind, stmt) in enumerate(ins):
+    for _, kind, stmt in ins:
         if kind == "ins" and (TMA_LOAD.match(opcode(stmt)[0]) or BULK_LOAD.match(opcode(stmt)[0])):
             ops = operands(stmt)
             bar = next((o for o in reversed(ops) if o.startswith("[") and "{" not in o), None)

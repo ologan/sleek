@@ -15,14 +15,27 @@ CONTAINER=${CONTAINER:-$(command -v docker || command -v podman || true)}
 [ -n "$CONTAINER" ] || { echo "test-wheels.sh: neither docker nor podman found" >&2; exit 2; }
 PY_HOST=${PY_HOST:-$(command -v python3)}
 "$PY_HOST" scripts/build_wheel_index.py --audit-dist "$OUT"
+EXTRA_ENV=()
+if [ "$ARCH" = "aarch64" ] && [ "$(uname -m)" != "aarch64" ]; then
+    # Avoid QEMU user-mode SVE bugs in OpenBLAS inside emulated aarch64 containers.
+    EXTRA_ENV+=(-e OPENBLAS_CORETYPE=ARMV8 -e OPENBLAS_NUM_THREADS=1)
+fi
 # shellcheck disable=SC2086
-"$CONTAINER" ${CONTAINER_OPTS:-} run --rm --platform "linux/$ARCH" -v "$PWD:/io:ro,z" -e PYTHONDONTWRITEBYTECODE=1 -e OUT="$OUT" -e PYTHONS="$PYTHONS" \
+"$CONTAINER" ${CONTAINER_OPTS:-} run --rm --platform "linux/$ARCH" -v "$PWD:/io:ro,z" -e PYTHONDONTWRITEBYTECODE=1 -e OUT="$OUT" -e PYTHONS="$PYTHONS" "${EXTRA_ENV[@]}" \
     "quay.io/pypa/manylinux_2_28_$ARCH" bash -euo pipefail -c '
 for py in $PYTHONS; do
     /opt/python/$py/bin/python -m venv /tmp/$py
     /tmp/$py/bin/python -m pip install -q pytest numpy
     /tmp/$py/bin/python -m pip install -q --no-index --find-links "/io/$OUT" ologan-sleek sleek-ptx
+    export SLEEK_DSL_BLOCK=torch
+    /tmp/$py/bin/sleek --version >/dev/null
     /tmp/$py/bin/sleek doctor --no-gpu >/dev/null
+    /tmp/$py/bin/sleek explain bf16_gemm --target sm_100f >/dev/null
+    /tmp/$py/bin/sleek skills list >/dev/null
+    /tmp/$py/bin/sleek skills install --dest "/tmp/skills-$py" >/dev/null
+    test -f "/tmp/skills-$py/sleek-kernels/SKILL.md"
+    test -f "/tmp/skills-$py/sleek-autograd-runtime/SKILL.md"
+    /tmp/$py/bin/sleek-ptx --version >/dev/null
     /tmp/$py/bin/sleek-ptx --help >/dev/null
     cd /tmp && /tmp/$py/bin/python -m pytest -q -p no:cacheprovider -m "not gpu and not compile" \
         /io/tests /io/packages/sleek-ptx/tests | tail -1 | sed "s/^/$py: /"

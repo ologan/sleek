@@ -78,7 +78,7 @@ def test_rope_cpu_gradcheck_2d_3d_4d(shape, seq_len, head_dim):
         atol=1e-5,
         max_samples_per_param=24,
     )
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_grad_accum_runner_methods_exposed():

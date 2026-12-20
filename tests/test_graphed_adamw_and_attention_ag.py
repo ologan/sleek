@@ -28,7 +28,7 @@ def test_cpu_attention_autograd_causal_softcap_gqa_gradcheck():
         "v": (rng.standard_normal((1, 2, 8, 16)) * 0.3).astype(np.float32),
     }
     rep = step.check_grad(inp, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_cpu_adamw_set_lr_and_reset_step_state():

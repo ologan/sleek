@@ -13,18 +13,12 @@ from typing import Any
 
 import numpy as np
 
-from .formats import round_bf16
+from .formats import bf16_bits as f32_to_bf16_u16, round_bf16  # noqa: F401
 
 
 def bf16_bits_u16(arr_f32: np.ndarray) -> np.ndarray:
     """Convert already-BF16-rounded float32 array to its raw uint16 BF16 bits."""
     return (np.ascontiguousarray(arr_f32, dtype=np.float32).view(np.uint32) >> np.uint32(16)).astype(np.uint16)
-
-
-def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Round float32/float64 array to nearest-even BF16 and return raw uint16 bits."""
-    r = round_bf16(np.ascontiguousarray(arr, dtype=np.float32))
-    return bf16_bits_u16(r)
 
 
 def eval_cond_numpy(

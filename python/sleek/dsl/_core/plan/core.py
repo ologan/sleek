@@ -737,12 +737,8 @@ def _mark(F, name, note):
 
 def _as_graph(prog):
     """Return the underlying ``ProgramGraph`` for a ``ProgramGraph``, ``Program``, or legacy object."""
-    from ..graph.program import ProgramGraph
-    if isinstance(prog, ProgramGraph):
-        return prog
-    if hasattr(prog, "graph"):
-        return prog.graph
-    return getattr(prog, "core", None)
+    from ..graph.program import as_program_graph
+    return as_program_graph(prog, optional=True)
 
 
 def _active_pin_where(g, target: str | None = None) -> dict:

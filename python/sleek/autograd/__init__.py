@@ -11,13 +11,16 @@ from __future__ import annotations
 
 from typing import Callable
 
+from ..dsl._core.graph.slabs import CheckpointRegionSummary, LivenessReport, TensorLivenessEntry
 from ._compiled import AutogradStep, GradCheckEntry, GradCheckReport
 from ._gpu import GpuAutogradRunner
+from ._gpu_runner import GraphParityReport
 from ._ops import (
     add,
     attention,
     cosine_lr,
     cross_entropy,
+    cross_entropy_from_logits,
     div,
     embedding,
     exp,
@@ -48,7 +51,19 @@ from ._ops import (
     transpose,
 )
 from ._optim import AdamW, load_checkpoint, save_checkpoint
-from ._tracer import Var, build_autograd_step, checkpoint, custom_vjp
+from ._tracer import (
+    Var,
+    build_autograd_step,
+    checkpoint,
+    current_region,
+    custom_vjp,
+    fold_in,
+    in_checkpoint_region,
+    is_recomputing,
+    region,
+    rng_key,
+    split_key,
+)
 from ._trainer import Trainer
 
 
@@ -86,10 +101,21 @@ __all__ = [
     "save_checkpoint",
     "load_checkpoint",
     "GpuAutogradRunner",
+    "GraphParityReport",
     "GradCheckEntry",
     "GradCheckReport",
+    "LivenessReport",
+    "TensorLivenessEntry",
+    "CheckpointRegionSummary",
     "Var",
+    "region",
     "checkpoint",
+    "current_region",
+    "in_checkpoint_region",
+    "is_recomputing",
+    "rng_key",
+    "fold_in",
+    "split_key",
     "value_and_grad",
     "grad",
     "custom_vjp",
@@ -125,4 +151,5 @@ __all__ = [
     "mean_all",
     "mse_loss",
     "cross_entropy",
+    "cross_entropy_from_logits",
 ]

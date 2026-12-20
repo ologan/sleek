@@ -4,7 +4,9 @@
 the card changes.** It is built for engineers writing or shipping NVIDIA Blackwell kernels with CuTe DSL across
 workstation cards (`sm_120a`), B200 (`sm_100f` / `sm_100a`), and B300 (`sm_100f` zero-recompile or native `sm_103f`).
 
-Core Sleek is 100% PyTorch-free (`SLEEK_DSL_BLOCK=torch`), with an optional zero-copy `sleek.torch` bridge (`torch.compile(fullgraph=True)` + autograd). BSD-3-Clause.
+Core Sleek is 100% PyTorch-free (`SLEEK_DSL_BLOCK=torch`), with an optional zero-copy `sleek.torch` bridge (`torch.compile(fullgraph=True)` + autograd). Only single-GPU & NVIDIA Blackwell — for now. BSD-3-Clause.
+
+- **Website & Docs:** [ologan.com/sleek](https://ologan.com/sleek/) · [Documentation](https://ologan.com/docs/) · [Changelog](https://github.com/ologan/sleek/blob/main/CHANGELOG.md)
 
 ## Three Parts, Usable Together or Standalone
 
@@ -31,7 +33,7 @@ sleek-ptx lint path/to/kernel.ptx
 
 ```bash
 pip install "ologan-sleek[all]"
-sleek init gemm my_gemm.py                                 # or: fused | attention | external
+sleek init gemm my_gemm.py                                 # or: fused | attention | external | autograd
 sleek audit my_gemm.py --target sm_100f                    # CPU REG / STACK / SASS / fence_lint
 sleek verify my_gemm.py --backend local --write-record     # local GPU
 sleek tune my_gemm.py --backend modal:B200 --max-usd 0.50  # 1 container, saves winner to TuneCache
@@ -46,8 +48,39 @@ from sleek.dsl.attention import AttentionVariant
 from sleek.dsl.block_mask import causal_block_mask
 
 fn = sleek.compile(AttentionVariant(name="flex", head_dim=128, softcap=50.0, batched=True, block_mask=True))
-bm = causal_block_mask(B=2, H=8, T=4096, block_q=256, block_kv=128)
-out, lse = fn(q, k, v, block_mask=bm)
+bm = causal_block_mask(4096, batch=2, heads=8, q_block_size=256, kv_block_size=128)
+out, lse = fn(q, k, v, block_mask=bm, return_lse=True)
+```
+
+Or use the optional zero-copy PyTorch bridge (`torch.compile(fullgraph=True)` + autograd ready):
+
+```python
+import sleek.torch as st
+from sleek.dsl.block_mask import document_block_mask
+
+bm = document_block_mask(cu_seqlens=[0, 317, 1024, 1500, 4096], seq_len=4096)
+out = st.flex_attention(
+    q, k, v,
+    block_mask=bm,
+    doc_id=doc_id,
+    score_mod=lambda s, q, k, h, h_q: s - 0.05 * abs(q - k),
+)
+```
+
+### 3. Agent Skills
+
+Sleek ships two focused Agent Skills (`sleek-kernels` and `sleek-autograd-runtime`) both in `.agents/skills/` and bundled version-locked inside the `ologan-sleek` wheel:
+
+```bash
+sleek skills install                  # installs into .agents/skills/ (default)
+sleek skills install --claude         # installs into .claude/skills/
+sleek skills install --all            # installs into both .agents/skills/ and .claude/skills/
+sleek skills install --global         # installs into user home (~/.agents/skills/ or ~/.claude/skills/)
+sleek skills list                     # inspect bundled skills
+sleek skills path                     # print bundled skills directory
+
+# Or directly from GitHub via skills.sh:
+npx skills add ologan/sleek
 ```
 
 Compilation runs **once locally on CPU** (`CUDA_VISIBLE_DEVICES=""`) into a content-addressed `.so` cache
@@ -66,14 +99,14 @@ zero PyTorch, and hard `BudgetLedger` spend caps. A single `sm_100f` `.so` runs 
 
 Eight self-contained showcases live under `showcases/`:
 
-- [`showcases/01-your-kernel-verified`](showcases/01-your-kernel-verified/README.md) — static PTX fence-lint audit + external kernel Schema-3 verification
-- [`showcases/02-desk-to-b200`](showcases/02-desk-to-b200/README.md) — one program, identical `numeric_hash` across `sm_120a` and `sm_100f`
-- [`showcases/03-dynamic-moe`](showcases/03-dynamic-moe/README.md) — dynamic MoE Grouped GEMM in a single CUDA Graph
-- [`showcases/04-fa4-on-sleek`](showcases/04-fa4-on-sleek/README.md) — FlashAttention-4-class forward & backward on Sleek (`sm_100f` / `sm_103f`)
-- [`showcases/05-custom-attention-research`](showcases/05-custom-attention-research/README.md) — 3-tier attention reuse ladder (`AttentionVariant`, `auto_attention_schedule`, `ExternalKernel.from_cute`) verified bit-exact across B200 & B300
-- [`showcases/06-autotune-blackwell`](showcases/06-autotune-blackwell/README.md) — Peled-POR schedule synthesis, CPU spill/PTX pruning, single-container B200/desk autotuning (`gemm`, `moe`, `attention`), and `TuneCache` reuse
-- [`showcases/07-flex-attention-blackwell`](showcases/07-flex-attention-blackwell/README.md) — 4-D Blackwell FlexAttention parity (`BlockMask`, unaligned `doc_id`, prefix-LM + softcap, captured `head_bias`, deterministic sparse backward) bit-exact across B200 & B300
-- [`showcases/08-static-autograd-blackwell`](showcases/08-static-autograd-blackwell/README.md) — zero-PyTorch static-slab autograd & single-`CUDAGraph` LM training (`ag.Trainer`, `embedding`, `rope`, `layer_norm`, `SwiGLU`, `softmax`, `cross_entropy`, clipped `AdamW`, `cosine_lr`, `micro_steps` grad accum, zero-pickle `.npz` checkpoints with `0`-bit resume, `51–81%` transient slab VRAM saved, `0` loop allocs)
+- [`showcases/01-your-kernel-verified`](https://github.com/ologan/sleek/blob/main/showcases/01-your-kernel-verified/README.md) — static PTX fence-lint audit + external kernel Schema-3 verification
+- [`showcases/02-desk-to-b200`](https://github.com/ologan/sleek/blob/main/showcases/02-desk-to-b200/README.md) — one program, identical `numeric_hash` across `sm_120a` and `sm_100f`
+- [`showcases/03-dynamic-moe`](https://github.com/ologan/sleek/blob/main/showcases/03-dynamic-moe/README.md) — dynamic MoE Grouped GEMM in a single CUDA Graph
+- [`showcases/04-fa4-on-sleek`](https://github.com/ologan/sleek/blob/main/showcases/04-fa4-on-sleek/README.md) — FlashAttention-4-class forward & backward on Sleek (`sm_100f` / `sm_103f`)
+- [`showcases/05-custom-attention-research`](https://github.com/ologan/sleek/blob/main/showcases/05-custom-attention-research/README.md) — 3-tier attention reuse ladder (`AttentionVariant`, `auto_attention_schedule`, `ExternalKernel.from_cute`) verified bit-exact across B200 & B300
+- [`showcases/06-autotune-blackwell`](https://github.com/ologan/sleek/blob/main/showcases/06-autotune-blackwell/README.md) — Peled-POR schedule synthesis, CPU spill/PTX pruning, single-container B200/desk autotuning (`gemm`, `moe`, `attention`), and `TuneCache` reuse
+- [`showcases/07-flex-attention-blackwell`](https://github.com/ologan/sleek/blob/main/showcases/07-flex-attention-blackwell/README.md) — 4-D Blackwell FlexAttention parity (`BlockMask`, unaligned `doc_id`, prefix-LM + softcap, captured `head_bias`, deterministic sparse backward) bit-exact across B200 & B300
+- [`showcases/08-static-autograd-blackwell`](https://github.com/ologan/sleek/blob/main/showcases/08-static-autograd-blackwell/README.md) — zero-PyTorch static-slab autograd & single-`CUDAGraph` LM training (`ag.Trainer`, `ag.checkpoint`, `embedding`, `rope`, `layer_norm`, `SwiGLU`, `softmax`, `cross_entropy`, clipped `AdamW`, `cosine_lr`, `micro_steps` grad accum, zero-pickle `.npz` checkpoints with `0`-bit resume, `51–81%` transient slab VRAM saved, `0` loop allocs)
 
 ## Building from Source
 
@@ -87,11 +120,22 @@ make docs        # documentation site (strict warnings)
 make wheels      # portable manylinux_2_28 abi3 wheels (x86_64 & aarch64)
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), [docs/start/install.md](docs/start/install.md),
-[docs/guides/architecture.md](docs/guides/architecture.md), [docs/guides/autograd.md](docs/guides/autograd.md),
-[docs/guides/custom-attention.md](docs/guides/custom-attention.md),
-[docs/guides/remote-modal.md](docs/guides/remote-modal.md), and [CHANGELOG.md](CHANGELOG.md).
+See [CONTRIBUTING.md](https://github.com/ologan/sleek/blob/main/CONTRIBUTING.md), [Install](https://ologan.com/docs/install/),
+[Architecture](https://github.com/ologan/sleek/blob/main/docs/guides/architecture.md), [Static-Slab Autograd](https://ologan.com/docs/guides/autograd/),
+[Custom Attention](https://github.com/ologan/sleek/blob/main/docs/guides/custom-attention.md),
+[Remote Modal](https://ologan.com/docs/guides/remote-modal/), [CLI Reference](https://ologan.com/docs/reference/cli/), and
+[CHANGELOG.md](https://github.com/ologan/sleek/blob/main/CHANGELOG.md).
+
+## Acknowledgements
+
+Sleek builds on and learns from the open GPU systems community, in particular:
+
+- **[NVIDIA CUTLASS & CuTe DSL](https://github.com/NVIDIA/cutlass)** and the NVIDIA PTX ISA, which power Sleek's kernel compilation back end and synchronisation rules.
+- **[FlashAttention](https://github.com/Dao-AILab/flash-attention)** and **[QuACK](https://github.com/Dao-AILab/quack)** (Dao Lab) — Sleek is written clean-room without copying their code, yet owes a debt to them and rides in their wake: their open Blackwell kernel engineering set the algorithmic, structural, and performance bar we learn from and measure against.
+- **[PyTorch](https://pytorch.org/)**, whose tensor semantics (`shape`, `stride()`, `dtype`, views, `copy_`, `to`, `fill_`) Sleek adopts for familiarity and interoperates with at zero copy over DLPack.
+
+See the full credits (including DLPack, Apache TVM-FFI, NumPy, `safetensors`, Rust/PyO3/Maturin, and ThunderKittens) at [ologan.com/acknowledgements](https://ologan.com/acknowledgements/).
 
 ## Licence
 
-BSD-3-Clause, see [LICENSE](LICENSE).
+BSD-3-Clause, see [LICENSE](https://github.com/ologan/sleek/blob/main/LICENSE).

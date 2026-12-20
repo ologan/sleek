@@ -32,13 +32,8 @@ BD = 128
 
 
 def _as_graph(prog) -> ProgramGraph | None:
-    if isinstance(prog, ProgramGraph):
-        return prog
-    if hasattr(prog, "graph"):
-        return prog.graph
-    if hasattr(prog, "core") and isinstance(prog.core, ProgramGraph):
-        return prog.core
-    return None
+    from ..graph.program import as_program_graph
+    return as_program_graph(prog, optional=True)
 
 
 def _resolve_op(prog, plan) -> str:

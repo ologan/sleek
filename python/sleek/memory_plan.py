@@ -44,10 +44,107 @@ class Request:
     dtype: str
     site: str                       # "file:line function" of the first caller outside Sleek
     live: bool = True
+    region: str | None = None       # active sleek.cuda.graph_region() / ag.region() label, if any
 
 
 DEVICE_FIELDS = ("name", "major", "minor", "total_memory", "multi_processor_count", "L2_cache_size",
                  "max_threads_per_multi_processor", "shared_memory_per_block_optin", "warp_size", "clock_rate")
+
+# Nominal published Blackwell device profiles for $0.00 CPU-only dry-run planning.
+# Run `device_record()` on the live GPU when you need exact machine-specific hardware numbers.
+DEVICE_PRESETS: dict[str, dict[str, int | str]] = {
+    "b200": {
+        "name": "NVIDIA B200 (nominal preset)",
+        "major": 10,
+        "minor": 0,
+        "total_memory": 192_000_000_000,
+        "multi_processor_count": 148,
+        "L2_cache_size": 134_217_728,
+        "max_threads_per_multi_processor": 2048,
+        "shared_memory_per_block_optin": 232_448,
+        "warp_size": 32,
+        "clock_rate": 1_837_000,
+    },
+    "b300": {
+        "name": "NVIDIA B300 (nominal preset)",
+        "major": 10,
+        "minor": 3,
+        "total_memory": 288_000_000_000,
+        "multi_processor_count": 160,
+        "L2_cache_size": 134_217_728,
+        "max_threads_per_multi_processor": 2048,
+        "shared_memory_per_block_optin": 232_448,
+        "warp_size": 32,
+        "clock_rate": 2_000_000,
+    },
+    "rtx6000pro": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell (nominal preset)",
+        "major": 12,
+        "minor": 0,
+        "total_memory": 96 << 30,
+        "multi_processor_count": 188,
+        "L2_cache_size": 134_217_728,
+        "max_threads_per_multi_processor": 1536,
+        "shared_memory_per_block_optin": 101_376,
+        "warp_size": 32,
+        "clock_rate": 2_617_000,
+    },
+    "rtx5090": {
+        "name": "NVIDIA GeForce RTX 5090 (nominal preset)",
+        "major": 12,
+        "minor": 0,
+        "total_memory": 32 << 30,
+        "multi_processor_count": 170,
+        "L2_cache_size": 100_663_296,
+        "max_threads_per_multi_processor": 1536,
+        "shared_memory_per_block_optin": 101_376,
+        "warp_size": 32,
+        "clock_rate": 2_407_000,
+    },
+    "rtx5070ti": {
+        "name": "NVIDIA GeForce RTX 5070 Ti (nominal preset)",
+        "major": 12,
+        "minor": 0,
+        "total_memory": 16 << 30,
+        "multi_processor_count": 70,
+        "L2_cache_size": 50_331_648,
+        "max_threads_per_multi_processor": 1536,
+        "shared_memory_per_block_optin": 101_376,
+        "warp_size": 32,
+        "clock_rate": 2_452_000,
+    },
+}
+
+_PRESET_ALIASES = {
+    "b200": "b200",
+    "b300": "b300",
+    "rtx6000pro": "rtx6000pro",
+    "rtxpro6000": "rtx6000pro",
+    "6000pro": "rtx6000pro",
+    "rtx5090": "rtx5090",
+    "5090": "rtx5090",
+    "rtx5070ti": "rtx5070ti",
+    "5070ti": "rtx5070ti",
+}
+
+
+def device_preset(name: str) -> dict[str, int | str]:
+    """Return a nominal Blackwell device-record dict for CPU-only ``planning()`` / ``Trainer.plan_memory()``.
+
+    Supported names: ``b200``, ``b300``, ``rtx6000pro``, ``rtx5090``, ``rtx5070ti`` (case- and hyphen-insensitive).
+    """
+    norm = "".join(ch for ch in str(name).lower() if ch.isalnum())
+    key = _PRESET_ALIASES.get(norm)
+    if key is None:
+        supported = ", ".join(sorted(DEVICE_PRESETS))
+        raise ValueError(f"unknown device preset {name!r}; expected one of: {supported}")
+    return dict(DEVICE_PRESETS[key])
+
+
+def _active_region_tag() -> str | None:
+    from . import cuda
+
+    return cuda.current_graph_region()
 
 
 def device_record():
@@ -81,7 +178,7 @@ class Plan:
 
     def _request(self, nbytes, shape, dtype):
         """Record a request; its storage, at a planned address (distinct, 512-byte aligned, never memory)."""
-        r = Request(int(nbytes), tuple(shape), dtype.name, _site())
+        r = Request(int(nbytes), tuple(shape), dtype.name, _site(), region=_active_region_tag())
         with _LOCK:
             self.requests.append(r)
             self.live_bytes += r.nbytes
@@ -112,6 +209,59 @@ class Plan:
             n, b = out.get(r.site, (0, 0))
             out[r.site] = (n + 1, b + r.nbytes)
         return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
+
+    def by_region(self, live_only=False):
+        """{region_or_unlabeled: (requests, bytes)}, largest first."""
+        out = {}
+        for r in self.requests:
+            if live_only and not r.live:
+                continue
+            tag = r.region or "<unlabeled>"
+            n, b = out.get(tag, (0, 0))
+            out[tag] = (n + 1, b + r.nbytes)
+        return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
+
+    def summary(self, *, reserve_bytes: int = 512 << 20) -> dict:
+        """Structured summary of planned VRAM, headroom, and zero hidden CUDA graph pool bytes."""
+        total = int(self.device.total_memory)
+        usable = max(0, total - int(reserve_bytes))
+        headroom = usable - int(self.peak_bytes)
+        return {
+            "device": self.device.name,
+            "device_total_memory": total,
+            "reserve_bytes": int(reserve_bytes),
+            "peak_bytes": int(self.peak_bytes),
+            "live_bytes": int(self.live_bytes),
+            "pinned_bytes": int(self.pinned_bytes),
+            "cuda_graph_private_pool_bytes": 0,
+            "headroom_bytes": headroom,
+            "fits": headroom >= 0,
+            "requests": len(self.requests),
+        }
+
+    def explain(self, *, top: int = 10, reserve_bytes: int = 512 << 20) -> str:
+        """Human- and agent-readable summary of planned VRAM by region and allocation site."""
+        s = self.summary(reserve_bytes=reserve_bytes)
+        status = "FITS" if s["fits"] else "OOM"
+        lines = [
+            f"MemoryPlan({s['device']}, {status})",
+            f"  peak VRAM   : {s['peak_bytes']:,} B ({s['peak_bytes'] / (1 << 20):.3f} MiB) "
+            f"| live={s['live_bytes']:,} B | pinned={s['pinned_bytes']:,} B "
+            f"| cuda_graph_private_pool=0 B",
+            f"  headroom    : {s['headroom_bytes']:,} B ({s['headroom_bytes'] / (1 << 30):.2f} GiB) "
+            f"of {s['device_total_memory'] / (1 << 30):.2f} GiB (reserve={s['reserve_bytes'] >> 20} MiB)",
+        ]
+        by_reg = self.by_region()
+        if any(k != "<unlabeled>" for k in by_reg):
+            lines.append("  by region:")
+            for reg, (cnt, nb) in list(by_reg.items())[: max(0, int(top))]:
+                lines.append(f"    - {reg:<26s} {nb:>12,} B ({cnt} allocs)")
+        by_s = self.by_site()
+        if by_s:
+            lines.append(f"  top sites (up to {min(top, len(by_s))}):")
+            for site, (cnt, nb) in list(by_s.items())[: max(0, int(top))]:
+                lines.append(f"    - {site:<42s} {nb:>12,} B ({cnt} allocs)")
+        return "\n".join(lines)
 
 
 class PlannedStorage:

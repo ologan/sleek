@@ -32,14 +32,7 @@ def default_probe_seed(program_name: str) -> int:
     return int(hashlib.sha256(f"sleek-probe-v1:{program_name}".encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
 
 
-def bf16_bits_u16(f32_arr: np.ndarray) -> np.ndarray:
-    a = np.ascontiguousarray(f32_arr, dtype=np.float32)
-    u32 = a.view(np.uint32)
-    return ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
-
-
-def bf16_u16_to_f32(u16_arr: np.ndarray) -> np.ndarray:
-    return (np.ascontiguousarray(u16_arr, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+from .._oracle.formats import bf16_bits as bf16_bits_u16, bf16_value as bf16_u16_to_f32  # noqa: F401
 
 
 def compute_input_digest(inputs: dict[str, np.ndarray], scalars: dict[str, int | float]) -> str:

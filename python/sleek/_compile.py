@@ -580,9 +580,16 @@ def compile(
     When ``use_tuned=True``, saved winning schedule pins from ``TuneCache`` are applied automatically
     before explicit ``pins`` overrides.
     """
+    from . import CaptureError, _capture
     from .dsl.attention import AttentionVariant
     from .dsl.inspect import inspect_artifact
     from .remote.aot_cache import compile_program_aot
+
+    if _capture.depth > 0:
+        raise CaptureError(
+            "sleek.compile: cannot compile kernels during CUDA graph capture; "
+            "compile and warm up kernels outside sleek.cuda.graph(...)"
+        )
 
     eff_target = _resolve_default_target(target)
     eff_pins: dict[str, Any] | None = dict(pins) if pins else None

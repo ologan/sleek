@@ -1,13 +1,14 @@
 # Building wheels
 
 The release wheels are built inside the `manylinux_2_28` container of the Python Packaging Authority, so that they
-install on any Linux with glibc 2.28 or later. One build gives three files:
+install on any Linux with glibc 2.28 or later. One build gives four files:
 
 | file | what it is |
 |---|---|
 | `ologan_sleek-VERSION-cp311-abi3-manylinux_2_28_ARCH.whl` | the runtime and its native module, for every CPython from 3.11 (the stable ABI) |
-| `ologan_sleek-VERSION.tar.gz` | the source distribution |
+| `ologan_sleek-VERSION.tar.gz` | the `ologan-sleek` source distribution |
 | `sleek_ptx-VERSION-py3-none-any.whl` | the PTX checks, pure Python |
+| `sleek_ptx-VERSION.tar.gz` | the `sleek-ptx` source distribution |
 
 The native module is Rust (PyO3, built with maturin). It loads the NVIDIA driver when it first needs it, so the
 build needs neither a GPU nor a CUDA toolkit.
@@ -23,7 +24,7 @@ make test-wheels                 # install them in clean environments and run th
 ```
 
 `make wheels` runs `scripts/build-wheels.sh`. Inside the container it installs the Rust toolchain that
-`rust-toolchain.toml` names and maturin, builds the abi3 wheel against CPython 3.11, the source distribution and the
+`rust-toolchain.toml` names and maturin, builds the abi3 wheel against CPython 3.11, the source distributions, and the
 pure-Python wheel, and lists `dist/`.
 
 `make test-wheels` runs `scripts/test-wheels.sh`. For each of CPython 3.11, 3.12, 3.13 and 3.14 it makes an empty
@@ -72,6 +73,6 @@ The emulated tests check the wheel, its imports and the host code. They cannot c
 `.github/workflows/wheels.yml` runs on version tags (`v*`), pushes to `main` (rolling `dev` pre-release wheels stamped
 via `scripts/stamp_dev_version.py`), and manual `workflow_dispatch`. It stages bundled `_dsl_data/` via
 `scripts/stage_dsl_data.py stage`, builds the `abi3` wheel for each architecture on a native runner (`ubuntu-latest` and
-`ubuntu-24.04-arm`), builds the `sdist` and `sleek-ptx` pure wheel, audits and installs them through a local PEP 503
+`ubuntu-24.04-arm`), builds both sdists and the `sleek-ptx` pure wheel, audits and installs them through a local PEP 503
 index on CPython 3.11 and 3.14 (`verify-wheels`), and publishes all verified assets plus `SHA256SUMS.txt` to GitHub
 Releases.

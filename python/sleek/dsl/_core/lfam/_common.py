@@ -27,3 +27,14 @@ def add_scalar(ir, gt, name: str, dtype, where):
     g.where = where
     gt[name] = g
     return g
+
+
+def op_of(prog, kind: str) -> str:
+    """Return the operator attribute string of the first node matching ``kind`` in ``prog``."""
+    for v, _, _, _ in getattr(prog, "free_stores", ()):
+        if v.node.op == kind:
+            return v.node.attr
+    for v in getattr(prog, "values", {}).values():
+        if v.node.op == kind:
+            return v.node.attr
+    raise AssertionError(f"{kind} family without a {kind} node")

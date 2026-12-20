@@ -166,6 +166,7 @@ def _runtime_libraries():
 
 def _load_shared(so, libs):
     import ctypes
+
     import tvm_ffi
     with _lock:
         if not _LOADED or _LOADED[0][0] != libs:

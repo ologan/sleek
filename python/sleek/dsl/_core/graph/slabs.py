@@ -8,8 +8,16 @@ exact liveness intervals, pack disjoint transient buffers into shared byte slabs
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+_RUN_TLS = threading.local()
+
+
+def is_recomputing() -> bool:
+    """Return ``True`` while executing a rematerialization block inside ``StepGraph.run``."""
+    return bool(getattr(_RUN_TLS, "recomputing", False))
 
 
 _DTYPE_BYTES = {
@@ -105,6 +113,8 @@ class Block:
     contracts: tuple[str, ...] = ()
     comm_collective: str | None = None
     dtype: str | None = None
+    region: str | None = None
+    is_recompute: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +140,139 @@ class BufferPlacement:
     @property
     def end_offset(self) -> int:
         return self.slab_offset + self.nbytes
+
+
+@dataclass(frozen=True)
+class TensorLivenessEntry:
+    """Why one transient tensor occupies static slab bytes across ``[birth, death]``."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: str
+    nbytes: int
+    pool: str
+    slab_offset: int
+    birth: int
+    death: int
+    region: str | None
+    reason: str
+    kept_alive_by: str
+    live_at_peak: bool
+
+
+@dataclass(frozen=True)
+class CheckpointRegionSummary:
+    """Summary of one named checkpoint/save region (rematerialized vs saved vs early-stop pruned)."""
+
+    name: str
+    recompute: bool
+    ops_total: int
+    ops_recomputed: int
+    ops_pruned: int
+    ops_saved_subregion: int
+    boundary_input_bytes: int
+    internal_freed_bytes: int
+    bloat_warning: str | None = None
+
+
+@dataclass(frozen=True)
+class LivenessReport:
+    """Plan-time answer to 'why is this tensor alive?' and 'what drives peak VRAM?'."""
+
+    peak_step_index: int
+    peak_op_name: str
+    peak_phase: str
+    peak_live_bytes: int
+    slab_peak_bytes: int
+    naive_transient_bytes: int
+    persistent_bytes: int
+    fragmentation_bytes: int
+    entries: tuple[TensorLivenessEntry, ...]
+    peak_entries: tuple[TensorLivenessEntry, ...]
+    bytes_by_reason: dict[str, int]
+    regions: tuple[CheckpointRegionSummary, ...]
+    warnings: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "peak_step_index": self.peak_step_index,
+            "peak_op_name": self.peak_op_name,
+            "peak_phase": self.peak_phase,
+            "peak_live_bytes": self.peak_live_bytes,
+            "slab_peak_bytes": self.slab_peak_bytes,
+            "naive_transient_bytes": self.naive_transient_bytes,
+            "persistent_bytes": self.persistent_bytes,
+            "fragmentation_bytes": self.fragmentation_bytes,
+            "bytes_by_reason": dict(self.bytes_by_reason),
+            "regions": [
+                {
+                    "name": r.name,
+                    "recompute": r.recompute,
+                    "ops_total": r.ops_total,
+                    "ops_recomputed": r.ops_recomputed,
+                    "ops_pruned": r.ops_pruned,
+                    "ops_saved_subregion": r.ops_saved_subregion,
+                    "boundary_input_bytes": r.boundary_input_bytes,
+                    "internal_freed_bytes": r.internal_freed_bytes,
+                    "bloat_warning": r.bloat_warning,
+                }
+                for r in self.regions
+            ],
+            "peak_tensors": [
+                {
+                    "name": e.name,
+                    "shape": list(e.shape),
+                    "dtype": e.dtype,
+                    "nbytes": e.nbytes,
+                    "pool": e.pool,
+                    "slab_offset": e.slab_offset,
+                    "birth": e.birth,
+                    "death": e.death,
+                    "region": e.region,
+                    "reason": e.reason,
+                    "kept_alive_by": e.kept_alive_by,
+                }
+                for e in self.peak_entries
+            ],
+            "warnings": list(self.warnings),
+        }
+
+    def explain(self, *, top: int = 12) -> str:
+        """Human- and agent-readable explanation of peak-watermark tensors, regions, and bloat warnings."""
+        lines = [
+            f"LivenessReport(peak_step=[{self.peak_step_index:02d}] {self.peak_phase} {self.peak_op_name})",
+            f"  peak live   : {self.peak_live_bytes:,} B ({self.peak_live_bytes / (1 << 20):.3f} MiB) "
+            f"| slab={self.slab_peak_bytes:,} B (frag={self.fragmentation_bytes:,} B) "
+            f"| naive={self.naive_transient_bytes:,} B",
+        ]
+        if self.bytes_by_reason:
+            parts = ", ".join(f"{k}={v:,} B" for k, v in sorted(self.bytes_by_reason.items(), key=lambda kv: -kv[1]))
+            lines.append(f"  at peak by reason: {parts}")
+        if self.regions:
+            lines.append("  regions:")
+            for r in self.regions:
+                mode = "recompute" if r.recompute else "save"
+                sub = f", saved_sub={r.ops_saved_subregion}" if r.ops_saved_subregion else ""
+                lines.append(
+                    f"    - {r.name:<22s} [{mode:<9s}] ops={r.ops_total} "
+                    f"(recomp={r.ops_recomputed}, pruned={r.ops_pruned}{sub}) "
+                    f"boundary_in={r.boundary_input_bytes:,} B, freed={r.internal_freed_bytes:,} B"
+                )
+        if self.peak_entries:
+            lines.append(f"  live at peak (top {min(top, len(self.peak_entries))} of {len(self.peak_entries)}):")
+            for e in self.peak_entries[: max(0, int(top))]:
+                reg = f" region={e.region}" if e.region else ""
+                pool_s = f" pool={e.pool}" if e.pool != "default" else ""
+                lines.append(
+                    f"    - {e.name:<20s} {e.nbytes:>10,} B [{e.reason:<18s}] "
+                    f"[{e.birth:02d}..{e.death:02d}] kept_by={e.kept_alive_by}{reg}{pool_s}"
+                )
+        for w in self.warnings:
+            lines.append(f"  WARNING: {w}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.explain()
 
 
 @dataclass(frozen=True)
@@ -183,6 +326,100 @@ class SlabPlan:
             "saved_bytes": self.saved_bytes,
             "total_bytes": self.total_bytes,
         }
+
+    def liveness_report(
+        self,
+        *,
+        specs: dict[str, TensorSpec] | None = None,
+        checkpoint_regions: tuple[CheckpointRegionSummary, ...] = (),
+    ) -> LivenessReport:
+        """Compute exact peak-watermark live tensors and classify why each transient tensor is alive."""
+        n_ops = len(self.schedule)
+        peak_idx = 0
+        peak_live = 0
+        for idx in range(n_ops):
+            live_b = sum(pl.nbytes for pl in self.placements.values() if pl.birth <= idx <= pl.death)
+            if live_b > peak_live:
+                peak_live = live_b
+                peak_idx = idx
+
+        # Pre-index which tensors are read by any recompute block
+        read_by_recompute: set[str] = set()
+        for op in self.schedule:
+            if op.block.is_recompute:
+                read_by_recompute.update(op.reads)
+
+        entries: list[TensorLivenessEntry] = []
+        bytes_by_reason: dict[str, int] = {}
+        for pl in self.placements.values():
+            prod = self.schedule[pl.birth] if pl.birth < n_ops else None
+            last = self.schedule[pl.death] if pl.death < n_ops else None
+            prod_phase = prod.phase if prod is not None else "fwd"
+            prod_recomp = bool(prod.block.is_recompute) if prod is not None else False
+            last_phase = last.phase if last is not None else prod_phase
+            last_recomp = bool(last.block.is_recompute) if last is not None else False
+            if prod_phase == "fwd" and pl.name in read_by_recompute:
+                reason = "CHECKPOINT_INPUT"
+            elif prod_recomp:
+                reason = "RECOMPUTE_TEMP"
+            elif prod_phase == "bwd":
+                reason = "BACKWARD_GRAD"
+            elif prod_phase == "fwd" and last_phase == "bwd":
+                reason = "SAVED_FOR_BACKWARD"
+            else:
+                reason = "FWD_TEMP"
+
+            if last is not None:
+                ltag = "recompute" if last_recomp else last_phase
+                kept_by = f"{ltag} {last.block.name}"
+            else:
+                kept_by = "?"
+
+            sp = specs.get(pl.name) if specs else None
+            is_peak = pl.birth <= peak_idx <= pl.death
+            if is_peak:
+                bytes_by_reason[reason] = bytes_by_reason.get(reason, 0) + pl.nbytes
+            entries.append(
+                TensorLivenessEntry(
+                    name=pl.name,
+                    shape=sp.shape if sp is not None else (),
+                    dtype=sp.dtype if sp is not None else "unknown",
+                    nbytes=pl.nbytes,
+                    pool=pl.pool,
+                    slab_offset=pl.slab_offset,
+                    birth=pl.birth,
+                    death=pl.death,
+                    region=prod.block.region if prod is not None else None,
+                    reason=reason,
+                    kept_alive_by=kept_by,
+                    live_at_peak=is_peak,
+                )
+            )
+
+        entries.sort(key=lambda e: (-e.nbytes, e.birth, e.name))
+        peak_entries = tuple(e for e in entries if e.live_at_peak)
+        peak_op = self.schedule[peak_idx] if n_ops else None
+        peak_phase = (
+            ("recompute" if peak_op.block.is_recompute else peak_op.phase) if peak_op is not None else "none"
+        )
+        peak_name = peak_op.block.name if peak_op is not None else "empty"
+        warnings = tuple(r.bloat_warning for r in checkpoint_regions if r.bloat_warning)
+
+        return LivenessReport(
+            peak_step_index=peak_idx,
+            peak_op_name=peak_name,
+            peak_phase=peak_phase,
+            peak_live_bytes=peak_live,
+            slab_peak_bytes=self.planned_transient_bytes,
+            naive_transient_bytes=self.naive_transient_bytes,
+            persistent_bytes=self.persistent_bytes,
+            fragmentation_bytes=max(0, self.planned_transient_bytes - peak_live),
+            entries=tuple(entries),
+            peak_entries=peak_entries,
+            bytes_by_reason=bytes_by_reason,
+            regions=tuple(checkpoint_regions),
+            warnings=warnings,
+        )
 
 
 class StepGraph:
@@ -339,6 +576,8 @@ class StepGraph:
                     contracts=blk.contracts,
                     comm_collective=blk.comm_collective,
                     dtype=blk.dtype,
+                    region=blk.region,
+                    is_recompute=blk.is_recompute,
                 )
                 self.blocks[idx] = updated
                 return updated
@@ -351,6 +590,7 @@ class StepGraph:
         *,
         strict_ctx: bool = False,
         poison_fn: Callable[[ScheduledOp, tuple[BufferPlacement, ...]], None] | None = None,
+        region_hook: Callable[[str], Any] | None = None,
     ) -> None:
         """Execute the compiled forward + backward schedule in order against ``ctx``.
 
@@ -358,25 +598,62 @@ class StepGraph:
           ``writes`` for that phase so any undeclared tensor access raises ``KeyError`` by name.
         * ``poison_fn`` (when set) is invoked right after each op with all transient placements
           whose ``death == op.index`` so debug runners can overwrite freed slab bytes with NaN/0xFF.
+        * ``region_hook`` (when set) is a context-manager factory called once per contiguous run
+          of executable ops sharing the same ``(phase_tag, block.region)`` label.
         """
         dying_at: dict[int, list[BufferPlacement]] = {}
         if poison_fn is not None:
             for pl in plan.placements.values():
                 dying_at.setdefault(pl.death, []).append(pl)
         blocks_by_name = {b.name: b for b in self.blocks}
-        for op in plan.schedule:
-            blk = blocks_by_name.get(op.block.name, op.block)
-            fn = blk.forward_fn if op.phase == "fwd" else blk.backward_fn
+
+        def _exec_one(op: ScheduledOp, blk: Block, fn: Callable[[dict[str, Any]], None] | None) -> None:
             if fn is not None:
-                if strict_ctx:
-                    allowed = dict.fromkeys((*op.reads, *op.writes))
-                    op_ctx = {k: ctx[k] for k in allowed if k in ctx}
-                    fn(op_ctx)
-                else:
-                    fn(ctx)
+                prev_rc = bool(getattr(_RUN_TLS, "recomputing", False))
+                if blk.is_recompute:
+                    _RUN_TLS.recomputing = True
+                try:
+                    if strict_ctx:
+                        allowed = dict.fromkeys((*op.reads, *op.writes))
+                        op_ctx = {k: ctx[k] for k in allowed if k in ctx}
+                        fn(op_ctx)
+                    else:
+                        fn(ctx)
+                finally:
+                    if blk.is_recompute:
+                        _RUN_TLS.recomputing = prev_rc
             if poison_fn is not None:
                 dead = dying_at.get(op.index)
                 if dead:
                     poison_fn(op, tuple(dead))
+
+        if region_hook is None:
+            for op in plan.schedule:
+                blk = blocks_by_name.get(op.block.name, op.block)
+                fn = blk.forward_fn if op.phase == "fwd" else blk.backward_fn
+                _exec_one(op, blk, fn)
+            return
+
+        # Group contiguous executable ops sharing (phase_tag, block.region)
+        active_label: str | None = None
+        active_cm: Any = None
+        try:
+            for op in plan.schedule:
+                blk = blocks_by_name.get(op.block.name, op.block)
+                fn = blk.forward_fn if op.phase == "fwd" else blk.backward_fn
+                if fn is not None:
+                    ptag = "recompute" if blk.is_recompute else op.phase
+                    label = f"{ptag}/{blk.region}" if blk.region else ptag
+                    if label != active_label:
+                        if active_cm is not None:
+                            active_cm.__exit__(None, None, None)
+                            active_cm = None
+                        active_cm = region_hook(label)
+                        active_cm.__enter__()
+                        active_label = label
+                _exec_one(op, blk, fn)
+        finally:
+            if active_cm is not None:
+                active_cm.__exit__(None, None, None)
 
 

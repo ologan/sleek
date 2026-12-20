@@ -1,0 +1,103 @@
+---
+name: sleek-kernels
+description: >-
+  Write, port, audit, verify, and benchmark NVIDIA Blackwell GPU kernels with
+  Sleek (`ologan-sleek` / `sleek-ptx`): `@kernel` DSL authoring, implementing new
+  attention architectures (3-tier reuse ladder: `AttentionVariant`, Peled-POR
+  schedule synthesis, `ExternalKernel.from_cute`), CPU static preflight (`explain`,
+  `inspect`, `audit`, `0 B` spills, `fence_lint`), portable `sm_120a` / `sm_100f` /
+  `sm_103f` targeting, single-container Modal B200/B300 verification & autotuning,
+  and zero-copy PyTorch interop.
+---
+
+# Developing & Verifying Blackwell Kernels with Sleek
+
+Use this skill when writing a new GPU kernel, porting a PyTorch or CuTe DSL op
+to Sleek, implementing a custom attention architecture, auditing PTX/SASS, or
+verifying and benchmarking kernels on local Blackwell GPUs or Modal B200/B300.
+
+## Core Design Laws (Read First)
+
+1. **No hidden device math:** Core Sleek has only `numpy` and `sleek-ptx` as dependencies. Unbacked tensor ops raise `sleek.NoKernelError`.
+2. **Explicit types & rounding:** Casts, accumulators, and dtypes (`BF16`, `FP16`, `FP32`, `FP8`, `MXFP8`, `NVFP4`) are explicit in the kernel specification.
+3. **CPU preflight before spending GPU time:** Always run `sleek explain` and `sleek inspect` (and `--dry-run` before Modal) so spills (`STACK > 0`), missing proxy fences, or GLIBC mismatches fail on CPU for `$0.00`.
+4. **Never launch single-kernel cloud sweeps:** Batch variants, shapes, or A/B comparisons into **one** Modal container via `sleek compare`, `sleek tune`, `sleek batch`, or `Executor.session()`.
+
+## Choose Your Tier on the 3-Tier Reuse Ladder
+
+| Need | Tier | Entry point |
+|---|---|---|
+| Standard GEMM + epilogue, norm, elementwise, SwiGLU, reduction | **Tier 1 (`@kernel`)** | `@sleek.dsl.kernel(target=...)` + `sleek.compile(...)` |
+| Attention with custom logits/mask/softmax (Softcap, ALiBi, Sinks, Sliding Window, `BlockMask`, custom `score_mod`) | **Tier 1 (`AttentionVariant`)** | `sleek.dsl.attention.AttentionVariant` (inherits `sm_120a` + `sm_100f`/`sm_103f` fwd, symbolic SM10x 3-kernel bwd, float64 oracle) |
+| Structurally new attention/pipeline (Sigmoid Attention, Differential, MLA, custom TMEM/warp roles) | **Tier 2 (Budgets & POR)** | `sleek.dsl.arch.hardware_budget` + `sleek.dsl.schedule.auto_attention_schedule` / `verify_schedule` (Peled POR deadlock/race proof on CPU) |
+| Completely hand-written CuTe DSL kernel | **Tier 3 (`ExternalKernel`)** | `ExternalKernel.from_cute(...)` (derives `Contract`, runs CPU preflight, runs identically on local/B200/B300) |
+
+For target details (`sm_120a` vs `sm_100f` vs `sm_103f`), attention backward flags, and schedule synthesis snippets, see [references/attention-and-targets.md](./references/attention-and-targets.md).
+
+## Standard Kernel Workflow (Zero-Cost CPU -> Local GPU -> Cloud)
+
+### 1. Scaffold & Author
+```bash
+sleek doctor --no-gpu                    # sanity check environment without a GPU
+sleek init attention my_attn.py          # Tier 1 custom attention starter
+sleek init external my_kernel.py         # Tier 3 custom CuTe DSL starter
+```
+
+Minimal `@kernel` example:
+```python
+import sleek
+from sleek.dsl import BF16, dims, kernel, stdlib
+
+M, N, K = dims(M=None, N=None, K=None)
+
+@kernel(target="sm_120a")
+def linear_silu(a: BF16[M, K], b: BF16[N, K]):
+    return {"c": BF16(stdlib.silu(a @ b.T))}
+
+fn = sleek.compile(linear_silu)
+fn(a=a, b=b, c=c)  # accepts sleek.Tensor or zero-copy CUDA torch.Tensor
+```
+
+### 2. Explain & Static CPU Preflight (`$0.00`)
+```bash
+sleek explain my_attn.py --target sm_100f
+sleek inspect my_attn.py --target sm_100f   # checks REG, STACK == 0, sleek-ptx fence_lint, GLIBC <= 2.39, SASS mix
+```
+You can also audit any third-party `.ptx`, `.cubin`, `.o`, `.so`, or `.py` kernel on CPU:
+```bash
+sleek audit path/to/kernel.ptx --target sm_100f
+```
+
+### 3. Verify & Benchmark Locally (`$0.00`)
+```bash
+sleek verify my_attn.py --backend local --write-record
+sleek bench my_attn.py --backend local --reps 40
+```
+- Confirm torch-free behavior with `SLEEK_DSL_BLOCK=torch` when developing core kernels.
+- Set `SLEEK_LINEINFO=1` during compilation to forward `CUTE_DSL_LINEINFO=1` for Nsight Compute (`ncu`) SASS/PTX line correlation.
+- Use `sleek verify` / `np.testing.assert_allclose(...)` (comparing against Sleek's pure-NumPy oracle or a reference tensor) and `sleek.timing.compare(...)` for controlled local timings.
+
+### 4. Verify, Compare & Autotune on Modal B200 / B300 (Pennies, Batched)
+Always preview cost first (`--dry-run`) and pass a hard `--max-usd` cap:
+```bash
+sleek verify my_attn.py --backend modal:B200 --dry-run
+sleek verify my_attn.py --fwd-bwd --backend modal:B300 --bench-dims T=2048 --max-usd 0.50
+sleek compare my_attn.py --targets sm_100f,sm_103f --backend modal:B300 --max-usd 0.50
+sleek tune my_attn.py --backend modal:B200 --max-usd 0.50
+```
+- `sleek tune` compiles candidate schedules in parallel on CPU, prunes spills and duplicate PTX for `$0.00`, and packs every survivor into **one** Modal container with interleaved `A/B/C/C/B/A` CUDA-graph timing and 95% CIs.
+- `VerdictCache` skips redundant remote launches when `.so`, PTX, inputs, and oracle are unchanged (`--fresh` to override).
+- Check cumulative remote spend anytime with `sleek spend`.
+
+## Optional Zero-Copy PyTorch Interop (`sleek.torch`)
+
+When integrating a Sleek kernel inside an existing PyTorch model without copying tensors:
+- Pass CUDA `torch.Tensor`s directly into any `sleek.compile(...)` callable (stream-aware via `torch.cuda.current_stream()`), or convert explicitly with `sleek.from_dlpack(t)`.
+- `sleek.from_dlpack(t)` automatically marks PyTorch tensors with `requires_grad=True` read-only so in-place writes cannot silently bypass PyTorch's autograd version counter (pass `readonly=False` only when intentionally mutating a writable buffer; producer-read-only buffers still refuse).
+- Use `sleek.torch.flex_attention(q, k, v, block_mask=..., score_mod=..., softcap=...)` or `sleek.torch.wrap_kernel(...)` for `torch.compile`-compatible drop-in use.
+
+## Further Reading
+
+- Online docs: `https://ologan.com/docs/`
+- Repository guides (when checked out): `docs/guides/first-kernel.md`, `docs/guides/architecture.md`, `docs/guides/custom-attention.md`, `docs/guides/remote-modal.md`, `docs/reference/cli.md`
+- Runnable showcases: `showcases/05-custom-attention-research/`, `showcases/06-autotune-blackwell/`, `showcases/07-flex-attention-blackwell/`

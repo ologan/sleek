@@ -37,16 +37,7 @@ def dtype_of(name: str):
     raise KeyError(f"_verify._cuda.dtype_of: unknown dtype {name!r}")
 
 
-def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Round float32 NumPy array to BF16 raw uint16 bits (IEEE round-to-nearest-even)."""
-    f32 = np.ascontiguousarray(arr, dtype=np.float32)
-    u32 = f32.view(np.uint32)
-    u16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
-    return u16
-
-
-def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (np.ascontiguousarray(u16, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+from .._oracle.formats import bf16_bits as f32_to_bf16_u16, bf16_value as bf16_u16_to_f32  # noqa: F401
 
 
 def from_np(arr: np.ndarray, dt_name: str | None = None, *, raw_bf16_u16: bool = False):

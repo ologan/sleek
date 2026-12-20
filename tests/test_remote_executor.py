@@ -243,3 +243,41 @@ def test_sleek_cli_cpu_subcommands(tmp_path, capsys):
 
         assert sleek_cli.main(["bench", "rms_norm_bf16", "--backend", "modal:B300", "--dry-run"]) == 0
         assert "modal:B300" in capsys.readouterr().out
+
+
+def test_remote_runner_loads_standalone_in_bare_container(tmp_path):
+    """Modal containers copy runner.py, _cuda_driver.py, and _worker.py into /opt/sleek/
+    and load runner.py via spec_from_file_location with no sleek package installed."""
+    import importlib.util
+    import shutil
+    import subprocess
+    import sys
+
+    remote_dir = Path(__file__).resolve().parents[1] / "python" / "sleek" / "remote"
+    for fname in ("runner.py", "_cuda_driver.py", "_worker.py"):
+        shutil.copy2(remote_dir / fname, tmp_path / fname)
+
+    spec = importlib.util.spec_from_file_location("_sleek_remote_runner_standalone", tmp_path / "runner.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        assert mod.__package__ == ""
+        assert callable(mod.run_bundle_watched)
+        assert callable(mod._f32_to_bf16_u16)
+        assert callable(mod._bf16_u16_to_f32)
+        assert callable(mod._CudaDriver)
+        assert callable(mod._worker_loop)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    proc = subprocess.run(
+        [sys.executable, "-I", str(tmp_path / "runner.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "usage: runner.py" in proc.stderr
+

@@ -361,10 +361,30 @@ impl Graph {
         Ok(graph_state(self)?.nodes)
     }
 
+    /// Export this captured CUDA graph's topology to a Graphviz `.dot` file (`cuGraphDebugDotPrint`).
+    #[pyo3(signature = (path, flags = 0))]
+    fn debug_dot(&self, path: &str, flags: u32) -> PyResult<()> {
+        let st = graph_state(self)?;
+        if st.graph == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
+        }
+        let cpath = std::ffi::CString::new(path)
+            .map_err(|_| pyo3::exceptions::PyValueError::new_err("path must not contain interior NUL bytes"))?;
+        driver::graph_debug_dot_print(st.graph, &cpath, flags).map_err(crate::err)
+    }
+
     #[getter]
     fn capturing(&self) -> PyResult<bool> {
         Ok(graph_state(self)?.capturing.is_some())
     }
+}
+
+/// If `stream` (default: current) is actively capturing a CUDA graph, return its current node count.
+#[pyfunction]
+#[pyo3(signature = (stream = None))]
+pub fn capturing_node_count(stream: Option<&Stream>) -> PyResult<Option<usize>> {
+    let s = stream.map(|s| s.handle).unwrap_or_else(current_handle);
+    driver::stream_capturing_node_count(s).map_err(crate::err)
 }
 
 fn destroy(st: &mut GraphState) -> PyResult<()> {

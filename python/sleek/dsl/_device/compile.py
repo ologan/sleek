@@ -375,10 +375,16 @@ def _build_compile_meta(prog, art, mac_info: dict, elapsed_s: float) -> dict:
     return meta
 
 
+def _lineinfo_enabled() -> bool:
+    return os.environ.get("SLEEK_LINEINFO", "").strip().lower() in ("1", "true", "yes")
+
+
 def _env(ptx_dir, target=None):
     shutil.rmtree(ptx_dir, ignore_errors=True)
     os.makedirs(ptx_dir)
     os.environ.update(CUTE_DSL_KEEP="ptx", CUTE_DSL_DUMP_DIR=ptx_dir, CUTE_DSL_NO_CACHE="1")
+    if _lineinfo_enabled():
+        os.environ["CUTE_DSL_LINEINFO"] = "1"
     if target:
         os.environ["CUTE_DSL_ARCH"] = target
 
@@ -781,6 +787,8 @@ def _pool_init():
     os.environ["CUTE_DSL_KEEP"] = "ptx"
     os.environ["CUTE_DSL_DUMP_DIR"] = _POOL_DUMP_DIR
     os.environ["CUTE_DSL_NO_CACHE"] = "1"
+    if _lineinfo_enabled():
+        os.environ["CUTE_DSL_LINEINFO"] = "1"
     atexit.register(lambda d=_POOL_DUMP_DIR: shutil.rmtree(d, ignore_errors=True))
     import cuda.bindings.driver  # noqa: F401
     import cutlass.cute  # noqa: F401
@@ -943,6 +951,8 @@ def compile_batch(tasks, jobs=1, *, target=None, fresh=False):
     pkg = __package__.rsplit(".", 1)[0]
     cmd = [sys.executable, "-m", f"{pkg}._device.compile", "--worker"]
     base_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    if _lineinfo_enabled():
+        base_env["CUTE_DSL_LINEINFO"] = "1"
     if fresh:
         base_env["SLEEK_DSL_NO_CUBIN_CACHE"] = "1"
     sp = [p for p in sys.path if p]

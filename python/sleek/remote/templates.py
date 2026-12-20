@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Starter templates for ``sleek init <gemm|fused|attention|external> <path>``."""
+"""Starter templates for ``sleek init <gemm|fused|attention|external|autograd> <path>``."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -140,16 +140,105 @@ kernel = ExternalKernel.from_cute(
 '''
 
 
+AUTOGRAD_TEMPLATE = '''\
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Zero-PyTorch static-slab autograd starter (`ag.Trainer`, `ag.checkpoint`, `check_grad`, `SlabPlan`).
+
+Run on CPU ($0.00, no GPU required):
+    python3 {filename}
+
+Run as a single zero-allocation CUDAGraph on a local Blackwell GPU ($0.00):
+    python3 {filename} --gpu
+"""
+from __future__ import annotations
+
+import argparse
+
+import numpy as np
+
+import sleek
+import sleek.autograd as ag
+
+
+def mlp_block(x, gamma, w_gate, w_up, w_down):
+    h = ag.rms_norm(x, gamma, eps=1e-5)
+    return x + ag.linear(ag.swiglu(ag.linear(h, w_gate), ag.linear(h, w_up)), w_down)
+
+
+def loss_fn(x, targets, gamma, w_gate, w_up, w_down, w_head):
+    h = ag.checkpoint(mlp_block, x, gamma, w_gate, w_up, w_down)
+    return ag.cross_entropy_from_logits(ag.linear(h, w_head), targets)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Sleek static-slab autograd starter ({stem})")
+    ap.add_argument("--gpu", action="store_true", help="Run as a single CUDAGraph on a local Blackwell GPU")
+    ap.add_argument("--steps", type=int, default=5, help="Training steps to execute (default: 5)")
+    args = ap.parse_args()
+
+    rng = np.random.default_rng(0)
+    m_tok, d_model, d_ff, vocab = (64, 64, 128, 64) if args.gpu else (8, 16, 32, 12)
+    raw_params = {{
+        "gamma": np.ones((d_model,), dtype=np.float32),
+        "w_gate": (rng.standard_normal((d_ff, d_model)) * 0.2).astype(np.float32),
+        "w_up": (rng.standard_normal((d_ff, d_model)) * 0.2).astype(np.float32),
+        "w_down": (rng.standard_normal((d_model, d_ff)) * 0.2).astype(np.float32),
+        "w_head": (rng.standard_normal((vocab, d_model)) * 0.2).astype(np.float32),
+    }}
+    params = (
+        {{k: sleek.from_numpy(v).to("cuda") for k, v in raw_params.items()}}
+        if args.gpu
+        else raw_params
+    )
+
+    tr = ag.Trainer(
+        loss_fn,
+        params=params,
+        batch_specs={{"x": ((m_tok, d_model), "float32"), "targets": ((m_tok,), "int32")}},
+        lr=1.5e-2,
+        max_grad_norm=1.0,
+        warmup_steps=2,
+        total_steps=max(args.steps, 2),
+        name="{stem}",
+    )
+    print(tr.compiled.explain())
+
+    if not args.gpu:
+        sample = {{
+            **raw_params,
+            "x": (rng.standard_normal((m_tok, d_model)) * 0.5).astype(np.float32),
+            "targets": rng.integers(0, vocab, size=(m_tok,), dtype=np.int32),
+        }}
+        rep = tr.compiled.check_grad(sample, eps=1e-4, rtol=1e-3, atol=1e-5)
+        assert rep.passed, rep.explain()
+        print(rep.explain())
+
+    for s in range(args.steps):
+        batch = {{
+            "x": (rng.standard_normal((m_tok, d_model)) * 0.5).astype(np.float32),
+            "targets": rng.integers(0, vocab, size=(m_tok,), dtype=np.int32),
+        }}
+        loss = tr.step(batch)
+        print(f"step {{s + 1}}/{{args.steps}}: loss={{loss:.6f}} lr={{tr.lr:.5f}}")
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 _TEMPLATES: dict[str, str] = {
     "gemm": GEMM_TEMPLATE,
     "fused": FUSED_TEMPLATE,
     "attention": ATTENTION_TEMPLATE,
     "external": EXTERNAL_TEMPLATE,
+    "autograd": AUTOGRAD_TEMPLATE,
 }
 
 
 def scaffold_kernel_file(kind: str, dest: str | Path, *, force: bool = False) -> Path:
-    """Write a starter ``gemm``, ``fused``, ``attention``, or ``external`` kernel file to ``dest``."""
+    """Write a starter ``gemm``, ``fused``, ``attention``, ``external``, or ``autograd`` file to ``dest``."""
     p = Path(dest)
     if p.exists() and not force:
         raise FileExistsError(f"Destination already exists: {p} (pass --force to overwrite)")
@@ -166,6 +255,7 @@ def scaffold_kernel_file(kind: str, dest: str | Path, *, force: bool = False) ->
 
 __all__ = [
     "ATTENTION_TEMPLATE",
+    "AUTOGRAD_TEMPLATE",
     "EXTERNAL_TEMPLATE",
     "FUSED_TEMPLATE",
     "GEMM_TEMPLATE",

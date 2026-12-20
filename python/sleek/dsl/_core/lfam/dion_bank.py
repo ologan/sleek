@@ -7,18 +7,16 @@ from __future__ import annotations
 
 from ..base import EmitError, dt
 from ..lang import Dim
+from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t, op_of as _op_of_kind
 from .registry import FamilyDecl, declare
 
 DION_OPS = ("accumulate", "select", "gather", "energy", "ratio", "candidate", "latch", "commit", "fallback_copy")
+
+
 def _op_of(prog) -> str:
-    for v, _, _, _ in getattr(prog, "free_stores", ()):
-        if v.node.op == "dion_bank":
-            return v.node.attr
-    for v in getattr(prog, "values", {}).values():
-        if v.node.op == "dion_bank":
-            return v.node.attr
-    raise AssertionError("dion_bank family without a dion_bank node")
-from ._common import add_dim as _add_dim, add_scalar as _add_s, add_tensor as _add_t
+    return _op_of_kind(prog, "dion_bank")
+
+
 def _lower_dion_bank(p, ir, gt):
     op = _op_of(p)
     if op not in DION_OPS:

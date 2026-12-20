@@ -9,7 +9,8 @@ Sleek installs two command-line tools:
 
 | Command | Summary |
 |---|---|
-| `sleek doctor [--no-gpu]` | Inspect installed package, active CUDA device, `sleek-ptx`, `nvidia-cutlass-dsl`, `modal`, `$SLEEK_HOME`, and bundled Schema-3 verification records. |
+| `sleek --version` / `-V` | Print the installed `sleek` version and exit. |
+| `sleek doctor [--no-gpu] [--json]` | Inspect installed package, active CUDA device, `sleek-ptx`, `nvidia-cutlass-dsl`, `modal`, `$SLEEK_HOME`, bundled Schema-3 verification records, and bundled Agent Skills (`--no-gpu` skips CUDA probing completely). |
 | `sleek catalog [--target sm_100f] [--filter SUBSTR] [--json]` | List shipped catalog programs and whether a Schema-3 verification record exists for `--target`. |
 | `sleek explain PROGRAM [--target sm_100f] [--pin K=V]` | Pure-CPU explanation of mathform, derived/arbitrary/pinned plan fields, and provenance for a catalog name or `file.py[:symbol]` (no GPU required). |
 | `sleek build PROGRAM [--target sm_100f] [--pin K=V] [--fresh] [--json]` | Compile a catalog name, `AttentionVariant`, `ExternalKernel`, or `file.py[:symbol]` on CPU (`CUDA_VISIBLE_DEVICES=""`) into `$SLEEK_HOME/cache/aot/<target>/`, check `GLIBC <= 2.39`, collect `REG`/`STACK`, fingerprint PTX, and run `sleek-ptx` fence lint. |
@@ -21,9 +22,10 @@ Sleek installs two command-line tools:
 | `sleek compare BASE [CAND] [--backend local\|modal:B200\|modal:B300] [--targets sm_100f,sm_103f] [--backward] [--bench-dims K=V,...] [--base-pin K=V] [--cand-pin K=V] [--dims K=V,...] [--reps 40] [--no-cuda-graph] [--no-interleaved] [--dry-run]` | Parallel-compile and preflight both kernels (or 3-kernel `--backward` pipelines) on CPU, then A/B compare them interleaved (`A/B/B/A` CUDA graphs with 95% CIs) inside **ONE** container — including mixed-target portable vs native comparisons (`--targets sm_100f,sm_103f` on `modal:B300`, with automatic `sm_103f -> sm_103a` resolution for block-scaled FP4/MXFP8). |
 | `sleek batch SPEC.json [--backend local\|modal:B200\|modal:B300] [--jobs 4] [--ref-kernel NAME] [--no-cuda-graph] [--max-usd 0.50] [--dry-run]` | Compile a JSON sweep of kernels/shapes/pins in parallel on CPU and run the entire batch in **ONE** container. |
 | `sleek tune PROGRAM [--backend local\|modal:B200\|modal:B300] [--pin K=V] [--backward] [--bench-dims K=V,...] [--nondet-dq] [--max-candidates 6] [--jobs 4] [--reps 30] [--no-cuda-graph] [--no-interleaved] [--no-save] [--dry-run]` | CPU-pruned, single-container interleaved CUDA-graphed schedule autotuner across GEMM (including SM10x TMA-multicast clusters `(2, 2)` / `(2, 4)`), Grouped GEMM, Attention (forward & 3-kernel `--backward`), and Norm/Row families: enumerates legal `code`-class schedules, compiles in parallel on CPU, drops spills and duplicate PTX for `$0.00`, times every unique survivor interleaved with 95% CIs in **ONE** container, and saves winning pins to `$SLEEK_HOME/cache/tune/` (reuse with `--use-tuned`). |
-| `sleek init {gemm\|fused\|attention\|external} PATH [--force]` | Scaffold a ready-to-run `@kernel` GEMM+epilogue, fused row-wise norm, Tier-1 `AttentionVariant`, or Tier-3 `ExternalKernel.from_cute` starter file with CPU preflight, local `sm_120a`, and Modal `B200`/`B300` commands wired in. |
+| `sleek init {gemm\|fused\|attention\|external\|autograd} PATH [--force]` | Scaffold a ready-to-run `@kernel` GEMM+epilogue, fused row-wise norm, Tier-1 `AttentionVariant`, Tier-3 `ExternalKernel.from_cute`, or zero-PyTorch static-slab `ag.Trainer` starter file. |
 | `sleek cache [list\|path\|prune] [--keep-days N\|--all] [--json]` | Inspect the local content-addressed AOT `.so` cache or prune old entries. |
 | `sleek spend [--ledger PATH] [--max-usd 0.50] [--recent 10] [--json]` | Summarize cumulative Modal GPU spend, per-GPU breakdown, and remaining cap from `$SLEEK_HOME/modal_ledger.md`. |
+| `sleek skills [list\|path\|install] [--claude\|--all] [--global] [--dest DIR] [--skill NAME] [--force] [--dry-run] [--json]` | List, locate, or install Sleek's bundled Agent Skills (`sleek-kernels`, `sleek-autograd-runtime`) into `.agents/skills/` (default), `.claude/skills/`, or both. |
 
 ### Environment Variables
 
@@ -35,6 +37,8 @@ Sleek installs two command-line tools:
 | `SLEEK_CPU_LIMIT` | Optional ceiling on parallel CPU worker processes during multi-program checks. |
 | `SLEEK_ROOT` | Overrides the catalog/locks/baselines root directory. |
 | `SLEEK_AOT_OFFLINE` | Set to `1` to load precompiled relocatable `.so` artifacts from `$SLEEK_HOME/cache/aot/<target>/` by `(program_hash, plan_hash)` with zero compiler/CUDA toolkit required (raises an error on cache miss). |
+| `SLEEK_LINEINFO` | Set to `1` during kernel compilation to forward `CUTE_DSL_LINEINFO=1` for Nsight Compute (`ncu`) SASS/PTX source-line correlation. |
+| `SLEEK_DSL_BLOCK` | Optional comma-separated module names blocked from import (for example `SLEEK_DSL_BLOCK=torch` to assert zero PyTorch imports in CI or showcases). |
 
 ## `sleek-ptx`
 

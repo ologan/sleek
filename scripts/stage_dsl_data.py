@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Stage Sleek's shipped catalog, locks, and Schema-3 verification records into ``python/sleek/_dsl_data/``.
+"""Stage Sleek's shipped catalog, locks, Schema-3 verification records, and Agent Skills into ``python/sleek/_dsl_data/``.
 
 Used during wheel builds (both ``scripts/build-wheels.sh`` inside ``manylinux_2_28`` containers and
 ``scripts/build_wheel.py`` locally) so the resulting ``sleek`` wheel is self-contained without
@@ -67,7 +67,11 @@ def stage(repo_root: Path) -> Path:
         shutil.rmtree(stage_dir)
     csrc = stage_dir / "catalog_src"
     csrc.mkdir(parents=True, exist_ok=True)
-    (csrc / "__init__.py").write_text("", encoding="utf-8")
+    (csrc / "__init__.py").write_text(
+        "# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.\n"
+        "# SPDX-License-Identifier: BSD-3-Clause\n",
+        encoding="utf-8",
+    )
     shutil.copy2(repo_root / "examples" / "dsl" / "sites.py", csrc / "sites.py")
     for mod in ("programs.py", "programs_t3.py", "programs_t4.py"):
         shutil.copy2(repo_root / "tests" / "dsl" / mod, csrc / mod)
@@ -109,6 +113,21 @@ def stage(repo_root: Path) -> Path:
                 for f in sorted(tdir.glob("*.json")):
                     if f.stem in shipped:
                         shutil.copy2(f, td / f.name)
+
+    sroot = repo_root / ".agents" / "skills"
+    if sroot.is_dir():
+        dst_skills = stage_dir / "skills"
+        dst_skills.mkdir(parents=True, exist_ok=True)
+        for sdir in sorted(sroot.iterdir()):
+            if not sdir.is_dir() or sdir.name.startswith("."):
+                continue
+            if not (sdir / "SKILL.md").is_file():
+                continue
+            shutil.copytree(
+                sdir,
+                dst_skills / sdir.name,
+                ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", ".pytest_cache"),
+            )
 
     return stage_dir
 

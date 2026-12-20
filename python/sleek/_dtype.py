@@ -8,7 +8,10 @@ values. `str(dtype)` is `sleek.<name>`; a dtype pickles as a reference to this m
 """
 import numpy as np
 
-__all__ = ["dtype", "device", "ALL_DTYPES", "from_numpy_dtype", "from_dl", "parse_device", "CUDA", "CPU", "META"]
+__all__ = [
+    "dtype", "device", "ALL_DTYPES", "from_numpy_dtype", "from_dl", "parse_device",
+    "CUDA", "CPU", "META", "f32_to_bf16_u16", "bf16_u16_to_f32",
+]
 
 
 class dtype:
@@ -128,3 +131,20 @@ def parse_device(spec):
     if spec is CUDA or spec is CPU or spec is META:
         return spec
     return device(spec)
+
+
+def f32_to_bf16_u16(arr) -> np.ndarray:
+    """Round a float32 (or float-convertible) array to IEEE-754 round-to-nearest-even BF16 ``uint16`` bits."""
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rb = ((u32 >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
+    bf16 = ((u32 + rb) >> np.uint32(16)).astype(np.uint16)
+    if np.any(is_nan):
+        bf16 = np.where(is_nan, ((u32 >> np.uint32(16)) | np.uint32(0x0040)).astype(np.uint16), bf16)
+    return bf16
+
+
+def bf16_u16_to_f32(u16) -> np.ndarray:
+    """Convert raw BF16 ``uint16`` bit patterns to ``float32``."""
+    raw = np.ascontiguousarray(u16, dtype=np.uint16)
+    return (raw.astype(np.uint32) << np.uint32(16)).view(np.float32)

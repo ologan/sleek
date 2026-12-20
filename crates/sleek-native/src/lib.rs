@@ -373,6 +373,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<streams::Event>()?;
     m.add_class::<streams::Graph>()?;
     m.add_function(wrap_pyfunction!(streams::capture_keep, m)?)?;
+    m.add_function(wrap_pyfunction!(streams::capturing_node_count, m)?)?;
     m.add_class::<centry::CEntry>()?;
     m.add_class::<centry::CEntryBatch>()?;
     m.add_class::<ffi::DLMeta>()?;

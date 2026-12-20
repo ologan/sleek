@@ -75,7 +75,7 @@ def test_autograd_bias_matmul_sub_div_and_rmsnorm_dgamma_gradcheck():
         "target": (rng.standard_normal((8, 12)) * 0.4).astype(np.float32),
     }
     rep = step.check_grad(inputs, eps=1e-5, rtol=1e-4, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_step_graph_runner_uploads_graph_and_exposes_replay_n():

@@ -70,7 +70,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Stamp dev version
         if: needs.plan.outputs.channel == 'dev'
-        run: python3 scripts/stamp_dev_version.py --root . --stamp "${{ needs.plan.outputs.dev_stamp }}"
+        run: python3 scripts/stamp_dev_version.py --root . --bump-patch --stamp "${{ needs.plan.outputs.dev_stamp }}"
       - name: Stage bundled _dsl_data
         run: python3 scripts/stage_dsl_data.py stage --root .
       - uses: PyO3/maturin-action@v1
@@ -94,13 +94,13 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - name: Stamp dev version
         if: needs.plan.outputs.channel == 'dev'
-        run: python3 scripts/stamp_dev_version.py --root . --stamp "${{ needs.plan.outputs.dev_stamp }}"
+        run: python3 scripts/stamp_dev_version.py --root . --bump-patch --stamp "${{ needs.plan.outputs.dev_stamp }}"
       - name: Stage bundled _dsl_data
         run: python3 scripts/stage_dsl_data.py stage --root .
       - name: Build sdist and sleek-ptx wheel
         run: |
           uv build --sdist --out-dir dist
-          uv build --wheel --package sleek-ptx --out-dir dist
+          uv build --sdist --wheel --package sleek-ptx --out-dir dist
       - name: Clean staged _dsl_data
         if: always()
         run: python3 scripts/stage_dsl_data.py clean --root .
@@ -135,7 +135,15 @@ jobs:
               /tmp/$py/bin/python -m pip install -q pytest numpy
               /tmp/$py/bin/python -m pip install -q --pre \
                 --index-url http://127.0.0.1:8765/simple/ --no-deps ologan-sleek sleek-ptx
+              export SLEEK_DSL_BLOCK=torch
+              /tmp/$py/bin/sleek --version >/dev/null
               /tmp/$py/bin/sleek doctor --no-gpu >/dev/null
+              /tmp/$py/bin/sleek explain bf16_gemm --target sm_100f >/dev/null
+              /tmp/$py/bin/sleek skills list >/dev/null
+              /tmp/$py/bin/sleek skills install --dest "/tmp/skills-$py" >/dev/null
+              test -f "/tmp/skills-$py/sleek-kernels/SKILL.md"
+              test -f "/tmp/skills-$py/sleek-autograd-runtime/SKILL.md"
+              /tmp/$py/bin/sleek-ptx --version >/dev/null
               /tmp/$py/bin/sleek-ptx --help >/dev/null
               cd /tmp && /tmp/$py/bin/python -m pytest -q -p no:cacheprovider -m "not gpu and not compile" \
                 /io/tests /io/packages/sleek-ptx/tests

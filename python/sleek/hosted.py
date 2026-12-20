@@ -23,7 +23,7 @@ holding the program's identity, `{program, program_hash, plan_hash, target, dsl_
 (`baselines/<program>.json`, computed again at every load) or of an oracle-verified local record
 (`local_verified/`, written by `verify_local_kernel()`), the fence lint passes it, and the build's control failed the
 lint. Anything else is refused with `UnverifiedError`: `kernel()` has no `unverified=` bypass. Unfenced race controls
-for tests are derived solely from verified instances via `sleek.testing.launch_unfenced_control()`.
+for verification tests are derived solely from verified instances through the internal control hook.
 
 **The checks** (`check_arguments`, at prepare): every argument named, no other; each tensor on the device; its dtype the
 manifest's (8- and 4-bit codes and scale bytes may also be `uint8`, as the DSL's own harness allocates them); data
@@ -177,7 +177,7 @@ _CLASS_PROGRAMS = {"exact": set(), "exact-on-product": set(), "bound": set(), "a
 
 
 def _record_control_launch(program: str) -> None:
-    """Internal hook called exclusively by ``sleek.testing.launch_unfenced_control``."""
+    """Internal hook recording an unfenced race-control launch for verification tests."""
     with _lock:
         _VERIFICATION_STATS["control"] += 1
         _VERIFICATION_PROGRAMS["control"].add(str(program))
@@ -731,6 +731,12 @@ def _ensure_impl(program, catalog=None, target=None):
             mk = _module_cache_key(prog, art, ident)
             entry = _try_module_cache(st, program, key, meta, ident, mk, prog=prog)
             if entry is None:
+                if _capture.depth > 0:
+                    from ._errors import CaptureError
+                    raise CaptureError(
+                        f"sleek.hosted: cannot compile uncached kernel {program!r} during CUDA graph capture; "
+                        "call sleek.hosted.kernel(...) before sleek.cuda.graph(...)"
+                    )
                 entry = _build_into(st, program, key, meta, ident, catalog, mod_key=mk, prog=prog)
         if not st.shared(key).exists() and not _link(st.object(key), st.shared(key)):
             raise RuntimeError(f"sleek.hosted: {program}: could not link the object (a C compiler driver: $CC or cc)")
@@ -796,6 +802,12 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
         misses.append((-weight, p, prog, key, meta, ident, mk))
 
     if misses:
+        if _capture.depth > 0:
+            from ._errors import CaptureError
+            raise CaptureError(
+                f"sleek.hosted: cannot compile {len(misses)} uncached kernel(s) during CUDA graph capture; "
+                "warm up kernels before sleek.cuda.graph(...)"
+            )
         misses.sort(key=lambda x: x[0])
         tmp_root = Path(os.environ.get("SLEEK_HOSTED_TMP") or tempfile.gettempdir())
         tmp_root.mkdir(parents=True, exist_ok=True)

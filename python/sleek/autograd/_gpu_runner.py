@@ -3,11 +3,65 @@
 """Static-slab, single-``CUDAGraph`` GPU runner for ``sleek.autograd``."""
 from __future__ import annotations
 
+import contextlib
+from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
+from .._dtype import bf16_u16_to_f32
 from ..dsl._core.graph.slabs import SlabPlan
 from ..graph.runner import StepGraphRunner
 from ._gpu_kernels import _make_accum_add_kernel, _make_accum_scale_kernel, _to_2d
+
+
+@dataclass(frozen=True)
+class GraphParityReport:
+    """Bit-exact parity result comparing one eager ``fwd+bwd`` run against one captured ``CUDAGraph`` replay."""
+
+    passed: bool
+    loss_bit_exact: bool
+    mismatched_grads: tuple[str, ...]
+    max_abs_diff: float
+    nodes: int
+
+    def explain(self) -> str:
+        """Human- and agent-readable explanation of eager-vs-graph parity verification."""
+        status = "PASS" if self.passed else "FAIL"
+        if self.passed:
+            return (
+                f"[graph_parity] {status} (0-bit diff across loss + all grads, "
+                f"max_abs_diff=0.0, graph_nodes={self.nodes})"
+            )
+        return (
+            f"[graph_parity] {status} (loss_bit_exact={self.loss_bit_exact}, "
+            f"mismatched_grads={list(self.mismatched_grads)}, "
+            f"max_abs_diff={self.max_abs_diff:.3e}, graph_nodes={self.nodes})"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serializable dictionary of eager-vs-graph parity verification."""
+        return {
+            "passed": self.passed,
+            "loss_bit_exact": self.loss_bit_exact,
+            "mismatched_grads": list(self.mismatched_grads),
+            "max_abs_diff": self.max_abs_diff,
+            "nodes": self.nodes,
+        }
+
+    def __str__(self) -> str:
+        return self.explain()
+
+
+def _tensor_raw_and_f32(t) -> tuple[np.ndarray, np.ndarray]:
+    """Copy a GPU tensor to host returning ``(raw_u8_bytes, float32_values)``."""
+    arr = np.ascontiguousarray(t.cpu().numpy())
+    raw = arr.view(np.uint8).copy()
+    if str(t.dtype.name) == "bfloat16":
+        f32 = bf16_u16_to_f32(arr)
+    else:
+        f32 = arr.astype(np.float32, copy=False)
+    return raw, f32
 
 
 class GpuAutogradRunner:
@@ -51,6 +105,26 @@ class GpuAutogradRunner:
     def poisoned_count(self) -> int:
         return self.runner.poisoned_count
 
+    @property
+    def cuda_graph(self):
+        """Captured standalone ``fwd+bwd`` ``CUDAGraph`` (or ``None`` before ``capture()``)."""
+        return self.runner.cuda_graph
+
+    @property
+    def train_graph(self):
+        """Captured single-graph ``[fwd+bwd+opt]`` ``CUDAGraph`` (or ``None`` before ``capture_train_step()``)."""
+        return self._train_graph
+
+    @property
+    def accum_graph(self):
+        """Captured ``[fwd+bwd+grad_accum]`` ``CUDAGraph`` (or ``None`` before ``capture_accum_step()``)."""
+        return self._accum_graph
+
+    @property
+    def apply_graph(self):
+        """Captured ``[scale+opt+zero_accum]`` ``CUDAGraph`` (or ``None`` before ``capture_accum_step()``)."""
+        return self._apply_graph
+
     def run_eager(self) -> None:
         self.runner.run_eager()
 
@@ -62,6 +136,139 @@ class GpuAutogradRunner:
 
     def replay_n(self, count: int) -> None:
         self.runner.replay_n(count)
+
+    def verify_graph_parity(self, *, strict: bool = True) -> GraphParityReport:
+        """Verify bit-exact parity (0-bit diff) between eager ``fwd+bwd`` and captured ``CUDAGraph`` replay.
+
+        Zeroes ``loss`` and every gradient buffer on GPU between the eager snapshot and the graph
+        replay so stale eager outputs can never falsely pass. Never mutates parameters or optimizer state.
+        """
+        import sleek
+
+        # 1. Run eager fwd+bwd and capture host bit snapshots
+        self.runner.run_eager()
+        sleek.cuda.synchronize()
+        loss_name = self.step.loss_name
+        eager_loss_raw, eager_loss_f32 = _tensor_raw_and_f32(self.runner.ctx[loss_name])
+        eager_grads: dict[str, tuple[np.ndarray, np.ndarray]] = {
+            wn: _tensor_raw_and_f32(self.runner.ctx[f"d_{wn}"]) for wn in self.step.wrt_names
+        }
+
+        # 2. Ensure standalone fwd+bwd CUDA graph is captured (already warmed by eager run above)
+        if self.runner.cuda_graph is None:
+            self.runner.capture(warmup=0)
+
+        # 3. Clear loss & grad outputs on GPU, then replay captured graph
+        self.runner.ctx[loss_name].fill_(0.0)
+        for wn in self.step.wrt_names:
+            self.runner.ctx[f"d_{wn}"].fill_(0.0)
+        self.runner.replay()
+        sleek.cuda.synchronize()
+
+        # 4. Compare raw bytes bit-for-bit
+        graph_loss_raw, graph_loss_f32 = _tensor_raw_and_f32(self.runner.ctx[loss_name])
+        loss_exact = bool(np.array_equal(eager_loss_raw, graph_loss_raw))
+        max_diff = 0.0 if loss_exact else float(np.max(np.abs(eager_loss_f32 - graph_loss_f32)))
+        mismatched: list[str] = []
+        for wn in self.step.wrt_names:
+            g_raw, g_f32 = _tensor_raw_and_f32(self.runner.ctx[f"d_{wn}"])
+            e_raw, e_f32 = eager_grads[wn]
+            if not np.array_equal(e_raw, g_raw):
+                mismatched.append(wn)
+                d = float(np.max(np.abs(e_f32 - g_f32))) if e_f32.size else 0.0
+                if d > max_diff:
+                    max_diff = d
+
+        nodes = int(self.runner.cuda_graph.nodes) if self.runner.cuda_graph is not None else 0
+        report = GraphParityReport(
+            passed=(loss_exact and not mismatched),
+            loss_bit_exact=loss_exact,
+            mismatched_grads=tuple(mismatched),
+            max_abs_diff=max_diff,
+            nodes=nodes,
+        )
+        if strict and not report.passed:
+            raise AssertionError(report.explain())
+        return report
+
+    def profile_regions(self, *, warmup: int = 3, iters: int = 10) -> dict[str, Any]:
+        """Measure per-region eager GPU latency vs. single-``CUDAGraph`` ``replay_n`` latency.
+
+        Uses paired CUDA ``Event(enable_timing=True)`` timestamps around contiguous ``(phase, region)``
+        spans (zero CUPTI overhead) and reports launch-overhead savings from graph replay.
+        """
+        import sleek
+
+        n_warm = max(0, int(warmup))
+        n_iters = max(1, int(iters))
+        for _ in range(n_warm):
+            self.runner.run_eager()
+        if self.runner.cuda_graph is None:
+            self.runner.capture(warmup=0)
+        sleek.cuda.synchronize()
+
+        # Eager per-region CUDA event timing
+        recorded: list[tuple[str, Any, Any]] = []
+        region_order: list[str] = []
+
+        @contextlib.contextmanager
+        def _event_hook(label: str):
+            if label not in region_order:
+                region_order.append(label)
+            ev0 = sleek.cuda.Event(enable_timing=True)
+            ev1 = sleek.cuda.Event(enable_timing=True)
+            ev0.record()
+            try:
+                yield
+            finally:
+                ev1.record()
+                recorded.append((label, ev0, ev1))
+
+        ev_e0 = sleek.cuda.Event(enable_timing=True)
+        ev_e1 = sleek.cuda.Event(enable_timing=True)
+        ev_e0.record()
+        for _ in range(n_iters):
+            self.runner.run_eager(region_hook=_event_hook)
+        ev_e1.record()
+        sleek.cuda.synchronize()
+
+        eager_total_ms = float(ev_e0.elapsed_time(ev_e1)) / float(n_iters)
+        totals: dict[str, float] = {k: 0.0 for k in region_order}
+        for label, ev0, ev1 in recorded:
+            totals[label] += float(ev0.elapsed_time(ev1))
+
+        # Full captured CUDA graph replay timing
+        for _ in range(n_warm):
+            self.runner.replay()
+        sleek.cuda.synchronize()
+        ev_g0 = sleek.cuda.Event(enable_timing=True)
+        ev_g1 = sleek.cuda.Event(enable_timing=True)
+        ev_g0.record()
+        self.runner.replay_n(n_iters)
+        ev_g1.record()
+        sleek.cuda.synchronize()
+        graph_replay_ms = float(ev_g0.elapsed_time(ev_g1)) / float(n_iters)
+
+        sum_reg_ms = sum(v / float(n_iters) for v in totals.values())
+        denom = max(sum_reg_ms, 1e-9)
+        regions_out = [
+            {
+                "name": label,
+                "ms": round(totals[label] / float(n_iters), 4),
+                "pct": round(100.0 * (totals[label] / float(n_iters)) / denom, 1),
+            }
+            for label in region_order
+        ]
+        speedup = eager_total_ms / max(graph_replay_ms, 1e-9)
+        return {
+            "iters": n_iters,
+            "graph_nodes": int(self.runner.cuda_graph.nodes),
+            "eager_total_ms": round(eager_total_ms, 4),
+            "graph_replay_ms": round(graph_replay_ms, 4),
+            "graph_speedup_x": round(speedup, 2),
+            "launch_overhead_saved_ms": round(max(0.0, eager_total_ms - graph_replay_ms), 4),
+            "regions": regions_out,
+        }
 
     def grads(self) -> dict[str, Any]:
         return {wn: self.runner.ctx[f"d_{wn}"] for wn in self.step.wrt_names}
@@ -90,8 +297,10 @@ class GpuAutogradRunner:
         saved_count = int(opt.step_count)
         g = sleek.cuda.CUDAGraph()
         with sleek.cuda.graph(g):
-            self.runner.run_eager()
-            opt.step(grads)
+            with sleek.cuda.graph_region("fwd_bwd"):
+                self.runner.run_eager()
+            with sleek.cuda.graph_region("adamw_step"):
+                opt.step(grads)
         # Capture records the GPU kernels without executing them; restore host counter cleanly
         opt.step_count = saved_count
         g.upload()
@@ -185,18 +394,24 @@ class GpuAutogradRunner:
 
         g_acc = sleek.cuda.CUDAGraph()
         with sleek.cuda.graph(g_acc):
-            self.runner.run_eager()
-            for op in add_ops:
-                op()
+            with sleek.cuda.graph_region("fwd_bwd"):
+                self.runner.run_eager()
+            with sleek.cuda.graph_region("grad_accum"):
+                for op in add_ops:
+                    op()
         g_acc.upload()
 
         saved_count = int(opt.step_count)
         g_app = sleek.cuda.CUDAGraph()
         with sleek.cuda.graph(g_app):
-            for op in scale_ops:
-                op()
-            opt.step(accum_views)
-            self._accum_arena.storage("acc").fill_(0.0)
+            if scale_ops:
+                with sleek.cuda.graph_region("grad_scale"):
+                    for op in scale_ops:
+                        op()
+            with sleek.cuda.graph_region("adamw_step"):
+                opt.step(accum_views)
+            with sleek.cuda.graph_region("zero_accum"):
+                self._accum_arena.storage("acc").fill_(0.0)
         opt.step_count = saved_count
         g_app.upload()
         sleek.cuda.synchronize()

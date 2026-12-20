@@ -40,11 +40,8 @@ class _EpiNode:
 
 
 def _as_graph(prog) -> ProgramGraph:
-    if isinstance(prog, ProgramGraph):
-        return prog
-    if hasattr(prog, "graph"):
-        return prog.graph
-    return prog.core
+    from ...graph.program import as_program_graph
+    return as_program_graph(prog)
 
 
 def emit_tcgen05_chain(prog, plan, *, _control_allow_racy: bool = False) -> str:

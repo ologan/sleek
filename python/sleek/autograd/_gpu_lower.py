@@ -1,0 +1,955 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Per-operator GPU lowering handlers for ``sleek.autograd`` (dispatched from ``_gpu.py``)."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+from .._compile import compile as _sleek_compile
+from ..dsl._core.graph.slabs import StepGraph
+from ._gpu_kernels import (
+    _KernelCache,
+    _make_bf16_gemm,
+    _make_broadcast_scalar,
+    _make_cast_2d,
+    _make_colsum_2d,
+    _make_div_bwd_db,
+    _make_embed_bwd,
+    _make_embed_fwd,
+    _make_layernorm_bwd_row,
+    _make_layernorm_fwd,
+    _make_map_binary,
+    _make_mse_bwd,
+    _make_rmsnorm_dx,
+    _make_rmsnorm_fwd,
+    _make_rope_kernel,
+    _make_softmax_bwd,
+    _make_softmax_fwd,
+    _make_sum_row_1d,
+    _make_swiglu_bwd,
+    _make_swiglu_fwd,
+    _make_unary_bwd,
+    _make_unary_fwd,
+    _make_xent_bwd,
+    _make_xent_fwd,
+    _to_2d,
+)
+
+
+@dataclass
+class _GpuLowerState:
+    """Shared lowering state across operators in one ``compile_step_gpu`` pass."""
+
+    sg: StepGraph
+    cache: _KernelCache
+    device: str
+    precompile_only: bool
+    scratch_casts: dict[str, str] = field(default_factory=dict)
+    dgrow_scratches: dict[str, str] = field(default_factory=dict)
+    colsum_part_scratches: dict[str, str] = field(default_factory=dict)
+    sum_col_scratches: dict[str, str] = field(default_factory=dict)
+    xent_row_scratches: dict[str, str] = field(default_factory=dict)
+    attn_scratches: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    def ensure_bf16_scratch(self, src_name: str) -> str:
+        if src_name in self.scratch_casts:
+            return self.scratch_casts[src_name]
+        sp = self.sg.specs[src_name]
+        sname = f"_bf16_{src_name}"
+        self.sg.declare(sname, sp.shape, "bfloat16", persistent=False)
+        self.scratch_casts[src_name] = sname
+        return sname
+
+
+def _lower_loss_seed(st: _GpuLowerState, meta: dict[str, Any]):
+    attrs = meta["attrs"]
+    seed_g = attrs["seed_grad"]
+    unused = attrs["unused_grads"]
+
+    def _seed_gpu(ctx, _sg=seed_g, _un=unused):
+        ctx[_sg].fill_(1.0)
+        for u in _un:
+            ctx[u].fill_(0.0)
+
+    return None, _seed_gpu, meta["saved"], [], []
+
+
+def _lower_grad_accum(st: _GpuLowerState, meta: dict[str, Any]):
+    bwd_ins = meta["bwd_inputs"]
+    dst = meta["bwd_outputs"][0]
+    sp = st.sg.specs[dst]
+    rows = int(math.prod(sp.shape[:-1])) if len(sp.shape) > 1 else 1
+    cols = int(sp.shape[-1])
+    add_k = _make_map_binary(st.cache, "add", sp.dtype, sp.dtype, sp.dtype, rows, cols)
+
+    def _acc_gpu(ctx, _pins=bwd_ins, _dst=dst, _k=add_k):
+        _k(a=_to_2d(ctx[_pins[0]]), b=_to_2d(ctx[_pins[1]]), y=_to_2d(ctx[_dst]))
+        for extra in _pins[2:]:
+            _k(a=_to_2d(ctx[_dst]), b=_to_2d(ctx[extra]), y=_to_2d(ctx[_dst]))
+
+    return None, _acc_gpu, meta["saved"], [], []
+
+
+def _lower_binary(st: _GpuLowerState, meta: dict[str, Any]):
+    kind = meta["kind"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sa, sb, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    if sa.shape != sb.shape:
+        raise NotImplementedError(f"GPU {kind}: broadcasted shapes {sa.shape} vs {sb.shape} not yet supported")
+    rows = int(math.prod(so.shape[:-1])) if len(so.shape) > 1 else 1
+    cols = int(so.shape[-1])
+    fk = _make_map_binary(st.cache, kind, sa.dtype, sb.dtype, so.dtype, rows, cols)
+
+    def _f2(ctx, _a=ins[0], _b=ins[1], _y=outs[0], _k=fk):
+        _k(a=_to_2d(ctx[_a]), b=_to_2d(ctx[_b]), y=_to_2d(ctx[_y]))
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dy_dt = st.sg.specs[dy_n].dtype
+        if kind == "add":
+            c0 = _make_cast_2d(st.cache, dy_dt, st.sg.specs[bwd_targets[0]].dtype, rows, cols) if bwd_targets[0] else None
+            c1 = _make_cast_2d(st.cache, dy_dt, st.sg.specs[bwd_targets[1]].dtype, rows, cols) if bwd_targets[1] else None
+
+            def _b_add(ctx, _dy=dy_n, _t0=bwd_targets[0], _t1=bwd_targets[1], _c0=c0, _c1=c1):
+                if _t0 is not None:
+                    _c0(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_t0]))
+                if _t1 is not None:
+                    _c1(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_t1]))
+
+            bwd_fn = _b_add
+        elif kind == "sub":
+            c0 = _make_cast_2d(st.cache, dy_dt, st.sg.specs[bwd_targets[0]].dtype, rows, cols) if bwd_targets[0] else None
+            c1 = (
+                _make_unary_fwd(st.cache, "scale", dy_dt, st.sg.specs[bwd_targets[1]].dtype, rows, cols, factor=-1.0)
+                if bwd_targets[1]
+                else None
+            )
+
+            def _b_sub(ctx, _dy=dy_n, _t0=bwd_targets[0], _t1=bwd_targets[1], _c0=c0, _c1=c1):
+                if _t0 is not None:
+                    _c0(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_t0]))
+                if _t1 is not None:
+                    _c1(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_t1]))
+
+            bwd_fn = _b_sub
+        elif kind == "mul":
+            k0 = _make_map_binary(st.cache, "mul", dy_dt, sb.dtype, st.sg.specs[bwd_targets[0]].dtype, rows, cols) if bwd_targets[0] else None
+            k1 = _make_map_binary(st.cache, "mul", dy_dt, sa.dtype, st.sg.specs[bwd_targets[1]].dtype, rows, cols) if bwd_targets[1] else None
+
+            def _b_mul(ctx, _dy=dy_n, _a=ins[0], _b=ins[1], _t0=bwd_targets[0], _t1=bwd_targets[1], _k0=k0, _k1=k1):
+                if _t0 is not None:
+                    _k0(a=_to_2d(ctx[_dy]), b=_to_2d(ctx[_b]), y=_to_2d(ctx[_t0]))
+                if _t1 is not None:
+                    _k1(a=_to_2d(ctx[_dy]), b=_to_2d(ctx[_a]), y=_to_2d(ctx[_t1]))
+
+            bwd_fn = _b_mul
+        elif kind == "div":
+            k0 = _make_map_binary(st.cache, "div", dy_dt, sb.dtype, st.sg.specs[bwd_targets[0]].dtype, rows, cols) if bwd_targets[0] else None
+            k1 = (
+                _make_div_bwd_db(st.cache, dy_dt, sa.dtype, sb.dtype, st.sg.specs[bwd_targets[1]].dtype, rows, cols)
+                if bwd_targets[1]
+                else None
+            )
+
+            def _b_div(ctx, _dy=dy_n, _a=ins[0], _b=ins[1], _t0=bwd_targets[0], _t1=bwd_targets[1], _k0=k0, _k1=k1):
+                if _t0 is not None:
+                    _k0(a=_to_2d(ctx[_dy]), b=_to_2d(ctx[_b]), y=_to_2d(ctx[_t0]))
+                if _t1 is not None:
+                    _k1(dy=_to_2d(ctx[_dy]), a=_to_2d(ctx[_a]), b=_to_2d(ctx[_b]), db=_to_2d(ctx[_t1]))
+
+            bwd_fn = _b_div
+        else:
+            raise NotImplementedError(f"GPU backward for {kind!r} not yet wired")
+    return _f2, bwd_fn, meta["saved"], [], []
+
+
+def _lower_unary(st: _GpuLowerState, meta: dict[str, Any]):
+    kind = meta["kind"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    sx, so = st.sg.specs[ins[0]], st.sg.specs[outs[0]]
+    rows = int(math.prod(so.shape[:-1])) if len(so.shape) > 1 else 1
+    cols = int(so.shape[-1])
+    fac = float(meta["attrs"].get("factor", 1.0))
+    fk = _make_unary_fwd(st.cache, kind, sx.dtype, so.dtype, rows, cols, factor=fac)
+
+    def _fu(ctx, _x=ins[0], _y=outs[0], _k=fk):
+        _k(x=_to_2d(ctx[_x]), y=_to_2d(ctx[_y]))
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n, dx_n = bwd_ins[0], bwd_outs[0]
+        if kind == "scale":
+            bk = _make_unary_fwd(st.cache, "scale", st.sg.specs[dy_n].dtype, st.sg.specs[dx_n].dtype, rows, cols, factor=fac)
+
+            def _bu_sc(ctx, _dy=dy_n, _dx=dx_n, _k=bk):
+                _k(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_dx]))
+
+            bwd_fn = _bu_sc
+        else:
+            bk = _make_unary_bwd(st.cache, kind, sx.dtype, st.sg.specs[dy_n].dtype, st.sg.specs[dx_n].dtype, rows, cols, factor=fac)
+
+            def _bu(ctx, _x=ins[0], _dy=dy_n, _dx=dx_n, _k=bk):
+                _k(x=_to_2d(ctx[_x]), dy=_to_2d(ctx[_dy]), dx=_to_2d(ctx[_dx]))
+
+            bwd_fn = _bu
+    return _fu, bwd_fn, meta["saved"], [], []
+
+
+def _lower_swiglu(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sg_sp, su_sp, so_sp = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    rows = int(math.prod(so_sp.shape[:-1])) if len(so_sp.shape) > 1 else 1
+    cols = int(so_sp.shape[-1])
+    fk = _make_swiglu_fwd(st.cache, sg_sp.dtype, su_sp.dtype, so_sp.dtype, rows, cols)
+
+    def _fsw(ctx, _g=ins[0], _u=ins[1], _y=outs[0], _k=fk):
+        _k(gate=_to_2d(ctx[_g]), up=_to_2d(ctx[_u]), y=_to_2d(ctx[_y]))
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dg_n, du_n = bwd_targets[0], bwd_targets[1]
+        if dg_n is None or du_n is None:
+            raise NotImplementedError("GPU swiglu backward requires both gate and up gradients")
+        bk = _make_swiglu_bwd(
+            st.cache, sg_sp.dtype, su_sp.dtype, st.sg.specs[dy_n].dtype, st.sg.specs[dg_n].dtype, st.sg.specs[du_n].dtype, rows, cols
+        )
+
+        def _bsw(ctx, _g=ins[0], _u=ins[1], _dy=dy_n, _dg=dg_n, _du=du_n, _k=bk):
+            _k(gate=_to_2d(ctx[_g]), up=_to_2d(ctx[_u]), dy=_to_2d(ctx[_dy]), dg=_to_2d(ctx[_dg]), du=_to_2d(ctx[_du]))
+
+        bwd_fn = _bsw
+    return _fsw, bwd_fn, meta["saved"], [], []
+
+
+def _lower_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sx, sw, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    m, d = sx.shape
+    eps = float(meta["attrs"]["eps"])
+    fk = _make_rmsnorm_fwd(st.cache, sx.dtype, sw.dtype, so.dtype, m, d, eps)
+
+    def _fr(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
+        _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dx_n = bwd_targets[0]
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        dgrow_n = st.dgrow_scratches.get(bname)
+        cspart_n = st.colsum_part_scratches.get(bname)
+        if dgrow_n is not None:
+            extra_bwd_writes.append(dgrow_n)
+        if cspart_n is not None:
+            extra_bwd_writes.append(cspart_n)
+        bk_row = _make_rmsnorm_dx(
+            st.cache,
+            sx.dtype,
+            sw.dtype,
+            st.sg.specs[dy_n].dtype,
+            st.sg.specs[dx_n].dtype if dx_n is not None else None,
+            m,
+            d,
+            eps,
+            need_dg_row=(dw_n is not None),
+        )
+        bk_col = _make_colsum_2d(st.cache, "float32", st.sg.specs[dw_n].dtype, m, d) if dw_n is not None else None
+
+        def _br(ctx, _x=ins[0], _w=ins[1], _dy=dy_n, _dx=dx_n, _dw=dw_n, _dg=dgrow_n, _sp=cspart_n, _kr=bk_row, _kc=bk_col):
+            if _dx is not None and _dw is not None:
+                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dg_row=ctx[_dg])
+                _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+            elif _dx is not None:
+                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
+            elif _dw is not None:
+                _kr(x=ctx[_x], dy=ctx[_dy], dg_row=ctx[_dg])
+                _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+
+        bwd_fn = _br
+    return _fr, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta["attrs"]
+    has_bias = bool(attrs.get("has_bias"))
+    sx, sw, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    m, d = int(sx.shape[0]), int(sx.shape[1])
+    eps = float(attrs["eps"])
+    bias_n = ins[2] if has_bias else None
+    dt_b = st.sg.specs[bias_n].dtype if bias_n is not None else None
+    fk = _make_layernorm_fwd(st.cache, sx.dtype, sw.dtype, dt_b, so.dtype, m, d, eps)
+
+    if bias_n is not None:
+        def _fln(ctx, _x=ins[0], _w=ins[1], _b=bias_n, _y=outs[0], _k=fk):
+            _k(x=ctx[_x], w=ctx[_w], b=ctx[_b], y=ctx[_y])
+    else:
+        def _fln(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
+            _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dx_n = bwd_targets[0]
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        db_n = bwd_targets[2] if (has_bias and len(bwd_targets) > 2) else None
+        dwrow_n = st.dgrow_scratches.get(bname)
+        cspart_n = st.colsum_part_scratches.get(bname)
+        if dwrow_n is not None:
+            extra_bwd_writes.append(dwrow_n)
+        if cspart_n is not None:
+            extra_bwd_writes.append(cspart_n)
+        bk_row = (
+            _make_layernorm_bwd_row(
+                st.cache,
+                sx.dtype,
+                sw.dtype,
+                st.sg.specs[dy_n].dtype,
+                st.sg.specs[dx_n].dtype if dx_n is not None else None,
+                m,
+                d,
+                eps,
+                need_dw_row=(dw_n is not None),
+            )
+            if (dx_n is not None or dw_n is not None)
+            else None
+        )
+        bk_dw = _make_colsum_2d(st.cache, "float32", st.sg.specs[dw_n].dtype, m, d) if dw_n is not None else None
+        bk_db = _make_colsum_2d(st.cache, st.sg.specs[dy_n].dtype, st.sg.specs[db_n].dtype, m, d) if db_n is not None else None
+
+        def _bln(
+            ctx,
+            _x=ins[0],
+            _w=ins[1],
+            _dy=dy_n,
+            _dx=dx_n,
+            _dw=dw_n,
+            _db=db_n,
+            _dwr=dwrow_n,
+            _sp=cspart_n,
+            _kr=bk_row,
+            _kdw=bk_dw,
+            _kdb=bk_db,
+        ):
+            if _dx is not None and _dw is not None:
+                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dw_row=ctx[_dwr])
+                _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+            elif _dx is not None:
+                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
+            elif _dw is not None:
+                _kr(x=ctx[_x], dy=ctx[_dy], dw_row=ctx[_dwr])
+                _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+            if _db is not None:
+                _kdb(x=ctx[_dy], s=ctx[_db], s_part=ctx[_sp])
+
+        bwd_fn = _bln
+    return _fln, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_embedding(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta["attrs"]
+    st_sp, sid_sp = st.sg.specs[ins[0]], st.sg.specs[ins[1]]
+    v_dim, d_dim = int(st_sp.shape[0]), int(st_sp.shape[1])
+    m_dim = int(sid_sp.shape[0])
+    fk = _make_embed_fwd(st.cache, st_sp.dtype, sid_sp.dtype, v_dim, m_dim, d_dim)
+
+    def _femb(ctx, _t=ins[0], _ids=ins[1], _y=outs[0], _k=fk):
+        _k(table=ctx[_t], ids=ctx[_ids], y=ctx[_y])
+
+    bwd_fn = None
+    if bwd_outs:
+        dt_n = bwd_targets[0]
+        if dt_n is not None:
+            if not attrs.get("has_segments") or len(ins) < 4:
+                raise NotImplementedError(
+                    "GPU embedding backward requires deterministic CSR segments: pass offsets=... and pos=... "
+                    "from sleek.autograd.prepare_embedding_segments(indices, vocab_size)"
+                )
+            dy_n = bwd_ins[0]
+            off_n, pos_n = ins[2], ins[3]
+            bk = _make_embed_bwd(st.cache, st.sg.specs[dy_n].dtype, st.sg.specs[dt_n].dtype, v_dim, m_dim, d_dim)
+
+            def _bemb(ctx, _dy=dy_n, _off=off_n, _pos=pos_n, _dt=dt_n, _k=bk):
+                _k(dy=ctx[_dy], offsets=ctx[_off], pos=ctx[_pos], d_table=ctx[_dt])
+
+            bwd_fn = _bemb
+    return _femb, bwd_fn, meta["saved"], [], []
+
+
+def _lower_matmul(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sa, sb, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    m, k_dim = sa.shape
+    n_dim = sb.shape[1]
+    if sa.dtype != "bfloat16" or sb.dtype != "bfloat16":
+        raise TypeError(f"GPU matmul expects bfloat16 inputs, got {sa.dtype}, {sb.dtype}")
+    fk = _make_bf16_gemm(st.cache, "mm_fwd", so.dtype, "K", "N", m, n_dim, k_dim)
+
+    def _fmm(ctx, _a=ins[0], _b=ins[1], _y=outs[0], _k=fk):
+        _k(a=ctx[_a], b=ctx[_b].T, c=ctx[_y])
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        da_n, db_n = bwd_targets[0], bwd_targets[1]
+        dy_bf16 = st.scratch_casts.get(dy_n, dy_n)
+        cast_k = None
+        if dy_bf16 != dy_n:
+            extra_bwd_writes.append(dy_bf16)
+            cast_k = _make_cast_2d(st.cache, st.sg.specs[dy_n].dtype, "bfloat16", m, n_dim)
+        k_da = _make_bf16_gemm(st.cache, "mm_da", st.sg.specs[da_n].dtype, "K", "K", m, k_dim, n_dim) if da_n else None
+        k_db = _make_bf16_gemm(st.cache, "mm_db", st.sg.specs[db_n].dtype, "M", "N", k_dim, n_dim, m) if db_n else None
+
+        def _bmm(ctx, _a=ins[0], _b=ins[1], _dy=dy_n, _dy16=dy_bf16, _ck=cast_k, _da=da_n, _db=db_n, _kda=k_da, _kdb=k_db):
+            if _ck is not None:
+                _ck(x=ctx[_dy], y=ctx[_dy16])
+            dy_src = ctx[_dy16]
+            if _da is not None:
+                _kda(a=dy_src, b=ctx[_b], c=ctx[_da])
+            if _db is not None:
+                _kdb(a=ctx[_a].T, b=dy_src.T, c=ctx[_db])
+
+        bwd_fn = _bmm
+    return _fmm, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_linear(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    has_bias = bool(meta["attrs"].get("has_bias"))
+    sx, sw, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
+    m, k_dim = sx.shape
+    n_dim = sw.shape[0]
+    if sx.dtype != "bfloat16" or sw.dtype != "bfloat16":
+        raise TypeError(f"GPU linear expects bfloat16 inputs, got {sx.dtype}, {sw.dtype}")
+    bias_n = ins[2] if has_bias else None
+    dt_bias = st.sg.specs[bias_n].dtype if bias_n is not None else None
+    fk = _make_bf16_gemm(st.cache, "lin_fwd", so.dtype, "K", "K", m, n_dim, k_dim, dt_bias=dt_bias)
+
+    if bias_n is not None:
+        def _flin(ctx, _x=ins[0], _w=ins[1], _b=bias_n, _y=outs[0], _k=fk):
+            _k(a=ctx[_x], b=ctx[_w], bias=ctx[_b], c=ctx[_y])
+    else:
+        def _flin(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
+            _k(a=ctx[_x], b=ctx[_w], c=ctx[_y])
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dx_n, dw_n = bwd_targets[0], bwd_targets[1]
+        db_n = bwd_targets[2] if (has_bias and len(bwd_targets) > 2) else None
+        dy_bf16 = st.scratch_casts.get(dy_n, dy_n)
+        cast_k = None
+        if dy_bf16 != dy_n:
+            extra_bwd_writes.append(dy_bf16)
+            cast_k = _make_cast_2d(st.cache, st.sg.specs[dy_n].dtype, "bfloat16", m, n_dim)
+        k_dx = _make_bf16_gemm(st.cache, "lin_dx", st.sg.specs[dx_n].dtype, "K", "N", m, k_dim, n_dim) if dx_n else None
+        k_dw = _make_bf16_gemm(st.cache, "lin_dw", st.sg.specs[dw_n].dtype, "M", "N", n_dim, k_dim, m) if dw_n else None
+        k_db = _make_colsum_2d(st.cache, st.sg.specs[dy_n].dtype, st.sg.specs[db_n].dtype, m, n_dim) if db_n else None
+        cspart_n = st.colsum_part_scratches.get(bname)
+        if cspart_n is not None:
+            extra_bwd_writes.append(cspart_n)
+
+        def _blin(
+            ctx,
+            _x=ins[0],
+            _w=ins[1],
+            _dy=dy_n,
+            _dy16=dy_bf16,
+            _ck=cast_k,
+            _dx=dx_n,
+            _dw=dw_n,
+            _db=db_n,
+            _sp=cspart_n,
+            _kdx=k_dx,
+            _kdw=k_dw,
+            _kdb=k_db,
+        ):
+            if _ck is not None:
+                _ck(x=ctx[_dy], y=ctx[_dy16])
+            dy_src = ctx[_dy16]
+            if _dx is not None:
+                _kdx(a=dy_src, b=ctx[_w].T, c=ctx[_dx])
+            if _dw is not None:
+                _kdw(a=dy_src.T, b=ctx[_x].T, c=ctx[_dw])
+            if _db is not None:
+                _kdb(x=ctx[_dy], s=ctx[_db], s_part=ctx[_sp])
+
+        bwd_fn = _blin
+    return _flin, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_reshape(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+
+    def _frsh(ctx, _x=ins[0], _y=outs[0]):
+        ctx[_y].copy_(ctx[_x].view(*ctx[_y].shape))
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n, dx_n = bwd_ins[0], bwd_outs[0]
+
+        def _brsh(ctx, _dy=dy_n, _dx=dx_n):
+            ctx[_dx].copy_(ctx[_dy].view(*ctx[_dx].shape))
+
+        bwd_fn = _brsh
+    return _frsh, bwd_fn, meta["saved"], [], []
+
+
+def _lower_sum_all(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sx = st.sg.specs[ins[0]]
+    rows = int(math.prod(sx.shape[:-1])) if len(sx.shape) > 1 else 1
+    cols = int(sx.shape[-1])
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        if rows > 1:
+            cname = st.sum_col_scratches[bname]
+            pname = st.colsum_part_scratches[bname]
+            extra_fwd_writes.extend([cname, pname])
+            k_col = _make_colsum_2d(st.cache, sx.dtype, "float32", rows, cols)
+            k_row = _make_sum_row_1d(st.cache, "float32", cols, scale_fac=1.0)
+
+            def _fsum(ctx, _x=ins[0], _c=cname, _p=pname, _o=outs[0], _kc=k_col, _kr=k_row):
+                _kc(x=_to_2d(ctx[_x]), s=ctx[_c], s_part=ctx[_p])
+                _kr(x=_to_2d(ctx[_c]), y=ctx[_o])
+
+            fwd_fn = _fsum
+        else:
+            k_row = _make_sum_row_1d(st.cache, sx.dtype, cols, scale_fac=1.0)
+
+            def _fsum1(ctx, _x=ins[0], _o=outs[0], _kr=k_row):
+                _kr(x=_to_2d(ctx[_x]), y=ctx[_o])
+
+            fwd_fn = _fsum1
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n, dx_n = bwd_ins[0], bwd_targets[0]
+        k_bc = _make_broadcast_scalar(st.cache, st.sg.specs[dx_n].dtype, rows, cols)
+
+        def _bsum(ctx, _dy=dy_n, _dx=dx_n, _k=k_bc):
+            d2 = _to_2d(ctx[_dx])
+            _k(ref=d2, s=ctx[_dy], dx=d2)
+
+        bwd_fn = _bsum
+    return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, []
+
+
+def _lower_softmax(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    xn = ins[0]
+    sp_x, sp_o = st.sg.specs[xn], st.sg.specs[outs[0]]
+    ax = int(meta["attrs"].get("axis", len(sp_x.shape) - 1))
+    if ax != len(sp_x.shape) - 1:
+        raise NotImplementedError(f"GPU softmax requires last axis ({len(sp_x.shape) - 1}), got axis={ax}")
+    rows = int(math.prod(sp_x.shape[:-1])) if len(sp_x.shape) > 1 else 1
+    cols = int(sp_x.shape[-1])
+    k_sf = _make_softmax_fwd(st.cache, sp_x.dtype, sp_o.dtype, rows, cols)
+
+    def _fsm(ctx, _x=xn, _o=outs[0], _k=k_sf):
+        _k(x=_to_2d(ctx[_x]), y=_to_2d(ctx[_o]))
+
+    saved = meta["saved"]
+    bwd_fn = None
+    if bwd_outs:
+        saved = (outs[0],)
+        dx_n = bwd_targets[0]
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            k_sb = _make_softmax_bwd(st.cache, sp_o.dtype, st.sg.specs[dy_n].dtype, st.sg.specs[dx_n].dtype, rows, cols)
+
+            def _bsm(ctx, _y=outs[0], _dy=dy_n, _dx=dx_n, _k=k_sb):
+                _k(y=_to_2d(ctx[_y]), dy=_to_2d(ctx[_dy]), dx=_to_2d(ctx[_dx]))
+
+            bwd_fn = _bsm
+    return _fsm, bwd_fn, saved, [], []
+
+
+def _lower_cross_entropy(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sl, st_t = st.sg.specs[ins[0]], st.sg.specs[ins[1]]
+    m, v = int(sl.shape[0]), int(sl.shape[1])
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        rname = st.xent_row_scratches[bname]
+        extra_fwd_writes.append(rname)
+        k_xfwd = _make_xent_fwd(st.cache, sl.dtype, st_t.dtype, m, v)
+        k_xmean = _make_sum_row_1d(st.cache, "float32", m, scale_fac=1.0 / float(m))
+
+        def _fxent(ctx, _lg=ins[0], _tg=ins[1], _rl=rname, _o=outs[0], _kf=k_xfwd, _km=k_xmean):
+            _kf(logits=ctx[_lg], targets=ctx[_tg], row_loss=ctx[_rl])
+            _km(x=_to_2d(ctx[_rl]), y=ctx[_o])
+
+        fwd_fn = _fxent
+
+    bwd_fn = None
+    if bwd_outs:
+        dy_n, dx_n = bwd_ins[0], bwd_targets[0]
+        if dx_n is None:
+            raise NotImplementedError("GPU cross_entropy backward expects wrt logits")
+        k_xbwd = _make_xent_bwd(st.cache, sl.dtype, st_t.dtype, st.sg.specs[dx_n].dtype, m, v)
+
+        def _bxent(ctx, _lg=ins[0], _tg=ins[1], _dy=dy_n, _dx=dx_n, _k=k_xbwd):
+            _k(logits=ctx[_lg], targets=ctx[_tg], d_loss=ctx[_dy], dx=ctx[_dx])
+
+        bwd_fn = _bxent
+    return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, []
+
+
+def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    saved = meta["saved"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta["attrs"]
+
+    sq, sk, sv = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[ins[2]]
+    if sq.dtype != "bfloat16" or sk.dtype != "bfloat16" or sv.dtype != "bfloat16":
+        raise TypeError(f"GPU attention expects bfloat16 q/k/v, got {sq.dtype}, {sk.dtype}, {sv.dtype}")
+    b_dim, hq_dim, t_dim, d_dim = (int(x) for x in sq.shape)
+    causal_f = bool(attrs.get("causal", False))
+    softcap_v = float(attrs.get("softcap", 0.0) or 0.0)
+    eff_scale = float(attrs.get("scale", 1.0 / math.sqrt(float(d_dim))))
+    asc = st.attn_scratches[bname]
+    lse_n = asc["lse"]
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        extra_fwd_writes.append(lse_n)
+    if bwd_outs:
+        saved = tuple(dict.fromkeys((*saved, outs[0], lse_n)))
+
+    from ..dsl.attention import AttentionVariant
+
+    var_key = ("attn", d_dim, causal_f, round(softcap_v, 6))
+    if var_key not in st.cache._cache:
+        vname = f"ag_attn_d{d_dim}_{'c' if causal_f else 'f'}_{int(round(softcap_v * 10))}"
+        variant = AttentionVariant(
+            name=vname,
+            head_dim=d_dim,
+            causal=causal_f,
+            softcap=softcap_v,
+            batched=True,
+        )
+        st.cache._cache[var_key] = _sleek_compile(variant, target=st.cache.target, allow_spill=st.cache.allow_spill)
+    attn_fn = st.cache._cache[var_key]
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        def _fattn(ctx, _q=ins[0], _k=ins[1], _v=ins[2], _o=outs[0], _lse=lse_n, _sc=eff_scale, _fn=attn_fn):
+            _fn(ctx[_q], ctx[_k], ctx[_v], scale=_sc, out=ctx[_o], lse=ctx[_lse])
+
+        fwd_fn = _fattn
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        do_n = bwd_ins[0]
+        dq_n, dk_n, dv_n = bwd_targets[0], bwd_targets[1], bwd_targets[2]
+        if dq_n is None or dk_n is None or dv_n is None:
+            raise NotImplementedError("GPU attention backward requires all three gradients (dq, dk, dv)")
+        bwd_art, _ = attn_fn._ensure_bwd(nondet_dq=False, load_objects=(not st.precompile_only))
+        eff_cg = int(bwd_art.cta_group)
+        qb = (t_dim + 127) // 128
+        sem_n = f"_attn_sem_{bname}"
+        sem_shape = (b_dim, hq_dim, qb, 2) if eff_cg == 2 else (b_dim, hq_dim, qb)
+        st.sg.declare(sem_n, sem_shape, "int32", persistent=False)
+        lse2_n, delta_n, dqa_n = asc["lse_log2"], asc["delta"], asc["dq_accum"]
+        dq16_n, dk16_n, dv16_n = asc["dq16"], asc["dk16"], asc["dv16"]
+        extra_bwd_writes.extend([lse2_n, delta_n, dqa_n, sem_n, dq16_n, dk16_n, dv16_n])
+        do_bf16 = st.scratch_casts.get(do_n, do_n)
+        cast_do = None
+        if st.sg.specs[do_n].dtype != "bfloat16":
+            do_bf16 = st.ensure_bf16_scratch(do_n)
+            extra_bwd_writes.append(do_bf16)
+            cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, "bfloat16", b_dim * hq_dim * t_dim, d_dim)
+        cast_q = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dq_n].dtype, b_dim * hq_dim * t_dim, d_dim) if st.sg.specs[dq_n].dtype != "bfloat16" else None
+        hkv_dim = int(sk.shape[1])
+        cast_kv = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dk_n].dtype, b_dim * hkv_dim * t_dim, d_dim) if st.sg.specs[dk_n].dtype != "bfloat16" else None
+
+        def _battn(
+            ctx,
+            _q=ins[0],
+            _k=ins[1],
+            _v=ins[2],
+            _o=outs[0],
+            _lse=lse_n,
+            _do=do_n,
+            _do16=do_bf16,
+            _cdo=cast_do,
+            _dq=dq_n,
+            _dk=dk_n,
+            _dv=dv_n,
+            _dq16=dq16_n,
+            _dk16=dk16_n,
+            _dv16=dv16_n,
+            _cq=cast_q,
+            _ckv=cast_kv,
+            _l2=lse2_n,
+            _dl=delta_n,
+            _dqa=dqa_n,
+            _sm=sem_n,
+            _sc=eff_scale,
+            _cg=eff_cg,
+            _fn=attn_fn,
+        ):
+            if _cdo is not None:
+                _cdo(x=_to_2d(ctx[_do]), y=_to_2d(ctx[_do16]))
+            out_dq = ctx[_dq16] if _cq is not None else ctx[_dq]
+            out_dk = ctx[_dk16] if _ckv is not None else ctx[_dk]
+            out_dv = ctx[_dv16] if _ckv is not None else ctx[_dv]
+            _fn.backward(
+                ctx[_q],
+                ctx[_k],
+                ctx[_v],
+                ctx[_o],
+                ctx[_lse],
+                ctx[_do16],
+                scale=_sc,
+                cta_group=_cg,
+                out=(out_dq, out_dk, out_dv),
+                scratch=(ctx[_l2], ctx[_dl], ctx[_dqa], ctx[_sm]),
+            )
+            if _cq is not None:
+                _cq(x=_to_2d(out_dq), y=_to_2d(ctx[_dq]))
+            if _ckv is not None:
+                _ckv(x=_to_2d(out_dk), y=_to_2d(ctx[_dk]))
+                _ckv(x=_to_2d(out_dv), y=_to_2d(ctx[_dv]))
+
+        bwd_fn = _battn
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
+
+
+def _lower_rope(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    xn, cn, sn = ins[0], ins[1], ins[2]
+    sp_x, sp_c, sp_o = st.sg.specs[xn], st.sg.specs[cn], st.sg.specs[outs[0]]
+    m_r = int(math.prod(sp_x.shape[:-1]))
+    c_r = int(sp_x.shape[-1])
+    k_rope = _make_rope_kernel(st.cache, sp_x.dtype, sp_o.dtype, m_r, c_r)
+
+    def _frope(ctx, _x=xn, _c=cn, _s=sn, _o=outs[0], _k=k_rope):
+        _k(x=_to_2d(ctx[_x]), cos=ctx[_c], sin=ctx[_s], out=_to_2d(ctx[_o]))
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dx_n = bwd_targets[0]
+        if (len(bwd_targets) > 1 and bwd_targets[1] is not None) or (
+            len(bwd_targets) > 2 and bwd_targets[2] is not None
+        ):
+            raise NotImplementedError("GPU rope backward currently supports wrt x only (cos/sin are positional tables)")
+        if dx_n is not None:
+            sp_dy, sp_dx = st.sg.specs[bwd_ins[0]], st.sg.specs[dx_n]
+            nsin_n = f"{bname}__nsin"
+            t_r, h_r = int(sp_c.shape[0]), int(sp_c.shape[1])
+            st.sg.declare(nsin_n, sp_c.shape, "float32", persistent=False)
+            extra_bwd_writes.append(nsin_n)
+            k_neg = _make_unary_fwd(st.cache, "neg", "float32", "float32", t_r, h_r)
+            k_rope_b = _make_rope_kernel(st.cache, sp_dy.dtype, sp_dx.dtype, m_r, c_r)
+
+            def _brope(ctx, _dy=bwd_ins[0], _c=cn, _s=sn, _ns=nsin_n, _dx=dx_n, _kn=k_neg, _kr=k_rope_b):
+                _kn(x=ctx[_s], y=ctx[_ns])
+                _kr(x=_to_2d(ctx[_dy]), cos=ctx[_c], sin=ctx[_ns], out=_to_2d(ctx[_dx]))
+
+            bwd_fn = _brope
+    return _frope, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_transpose(st: _GpuLowerState, meta: dict[str, Any]):
+    import numpy as np
+
+    import sleek
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta["attrs"]
+
+    xn = ins[0]
+    sp_x, sp_o = st.sg.specs[xn], st.sg.specs[outs[0]]
+    d0, d1 = int(attrs["dim0"]), int(attrs["dim1"])
+    ndim = len(sp_x.shape)
+    fwd_fn = None
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+
+    if d0 == d1:
+        def _ft_id(ctx, _x=xn, _o=outs[0]):
+            ctx[_o].copy_(ctx[_x])
+
+        fwd_fn = _ft_id
+        if bwd_outs and bwd_targets[0] is not None:
+            dx_n = bwd_targets[0]
+            if st.sg.specs[bwd_ins[0]].dtype == st.sg.specs[dx_n].dtype:
+                def _bt_id(ctx, _dy=bwd_ins[0], _dx=dx_n):
+                    ctx[_dx].copy_(ctx[_dy])
+            else:
+                rows = int(math.prod(sp_x.shape[:-1])) if ndim > 1 else 1
+                cols = int(sp_x.shape[-1])
+                k_tc = _make_cast_2d(st.cache, st.sg.specs[bwd_ins[0]].dtype, st.sg.specs[dx_n].dtype, rows, cols)
+
+                def _bt_id(ctx, _dy=bwd_ins[0], _dx=dx_n, _k=k_tc):
+                    _k(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_dx]))
+            bwd_fn = _bt_id
+        return fwd_fn, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+    if d0 == ndim - 1 or d1 == ndim - 1:
+        raise NotImplementedError(
+            f"GPU transpose currently requires dim0/dim1 not to swap the innermost contiguous dim "
+            f"(shape={sp_x.shape}, dims=({d0}, {d1}))"
+        )
+    outer_in, outer_out = sp_x.shape[:-1], sp_o.shape[:-1]
+    rows = int(math.prod(outer_in))
+    d_inner = int(sp_x.shape[-1])
+    if phase_mode != "bwd_only":
+        fwd_perm_np = np.ascontiguousarray(
+            np.swapaxes(np.arange(rows, dtype=np.int32).reshape(outer_in), d0, d1).reshape(-1),
+            dtype=np.int32,
+        )
+        fwd_perm_g = None if st.precompile_only else sleek.from_numpy(fwd_perm_np).to(st.device)
+        k_tf = _make_embed_fwd(st.cache, sp_x.dtype, "int32", rows, rows, d_inner)
+
+        def _ftrans(ctx, _x=xn, _o=outs[0], _fp=fwd_perm_g, _k=k_tf):
+            _k(table=_to_2d(ctx[_x]), ids=_fp, y=_to_2d(ctx[_o]))
+
+        fwd_fn = _ftrans
+    if bwd_outs and bwd_targets[0] is not None:
+        dx_n = bwd_targets[0]
+        sp_dy, sp_dx = st.sg.specs[bwd_ins[0]], st.sg.specs[dx_n]
+        bwd_perm_np = np.ascontiguousarray(
+            np.swapaxes(np.arange(rows, dtype=np.int32).reshape(outer_out), d0, d1).reshape(-1),
+            dtype=np.int32,
+        )
+        bwd_perm_g = None if st.precompile_only else sleek.from_numpy(bwd_perm_np).to(st.device)
+        k_tb = _make_embed_fwd(st.cache, sp_dy.dtype, "int32", rows, rows, d_inner)
+        if sp_dy.dtype == sp_dx.dtype:
+            def _btrans(ctx, _dy=bwd_ins[0], _dx=dx_n, _bp=bwd_perm_g, _k=k_tb):
+                _k(table=_to_2d(ctx[_dy]), ids=_bp, y=_to_2d(ctx[_dx]))
+        else:
+            tmp_n = f"{bname}__tcast"
+            st.sg.declare(tmp_n, sp_dx.shape, sp_dy.dtype, persistent=False)
+            extra_bwd_writes.append(tmp_n)
+            k_tc = _make_cast_2d(st.cache, sp_dy.dtype, sp_dx.dtype, rows, d_inner)
+
+            def _btrans(ctx, _dy=bwd_ins[0], _tmp=tmp_n, _dx=dx_n, _bp=bwd_perm_g, _k=k_tb, _kc=k_tc):
+                _k(table=_to_2d(ctx[_dy]), ids=_bp, y=_to_2d(ctx[_tmp]))
+                _kc(x=_to_2d(ctx[_tmp]), y=_to_2d(ctx[_dx]))
+
+        bwd_fn = _btrans
+    return fwd_fn, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_mse_loss(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_outs = meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sp_p, sp_t = st.sg.specs[ins[0]], st.sg.specs[ins[1]]
+    rows = int(math.prod(sp_p.shape[:-1])) if len(sp_p.shape) > 1 else 1
+    cols = int(sp_p.shape[-1])
+
+    def _fmse(ctx, _out=outs[0]):
+        ctx[_out].fill_(0.0)
+
+    bwd_fn = None
+    if bwd_outs:
+        dp_n = bwd_targets[0]
+        if dp_n is None or (len(bwd_targets) > 1 and bwd_targets[1] is not None):
+            raise NotImplementedError("GPU mse_loss backward expects wrt pred only (not target)")
+        bk = _make_mse_bwd(st.cache, sp_p.dtype, sp_t.dtype, st.sg.specs[dp_n].dtype, rows, cols)
+
+        def _bmse(ctx, _p=ins[0], _t=ins[1], _dp=dp_n, _k=bk):
+            _k(p_in=_to_2d(ctx[_p]), t_in=_to_2d(ctx[_t]), dp=_to_2d(ctx[_dp]))
+
+        bwd_fn = _bmse
+    return _fmse, bwd_fn, meta["saved"], [], []
+
+
+_OP_HANDLERS = {
+    "_loss_seed": _lower_loss_seed,
+    "grad_accum": _lower_grad_accum,
+    "add": _lower_binary,
+    "sub": _lower_binary,
+    "mul": _lower_binary,
+    "div": _lower_binary,
+    "relu": _lower_unary,
+    "relu2": _lower_unary,
+    "silu": _lower_unary,
+    "gelu": _lower_unary,
+    "sigmoid": _lower_unary,
+    "tanh": _lower_unary,
+    "exp": _lower_unary,
+    "log": _lower_unary,
+    "scale": _lower_unary,
+    "swiglu": _lower_swiglu,
+    "rms_norm": _lower_rms_norm,
+    "layer_norm": _lower_layer_norm,
+    "embedding": _lower_embedding,
+    "matmul": _lower_matmul,
+    "linear": _lower_linear,
+    "reshape": _lower_reshape,
+    "sum_all": _lower_sum_all,
+    "softmax": _lower_softmax,
+    "cross_entropy": _lower_cross_entropy,
+    "attention": _lower_attention,
+    "rope": _lower_rope,
+    "transpose": _lower_transpose,
+    "mse_loss": _lower_mse_loss,
+}
+
+
+def lower_op_to_gpu(st: _GpuLowerState, meta: dict[str, Any]):
+    """Dispatch one ``AutogradStep`` op metadata record to its GPU forward/backward lowering handler."""
+    kind = meta["kind"]
+    handler = _OP_HANDLERS.get(kind)
+    if handler is None:
+        raise NotImplementedError(f"sleek.autograd GPU backend does not yet support op kind {kind!r}")
+    return handler(st, meta)

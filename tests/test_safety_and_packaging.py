@@ -17,7 +17,6 @@ import pytest
 
 def test_sleek_dsl_lazy_exports_stay_pure_stdlib():
     """Importing ``sleek.dsl`` and resolving its lazy front-door classes loads zero third-party deps."""
-    repo_root = Path(__file__).resolve().parents[1]
     code = (
         "import sys\n"
         "import sleek.dsl as dsl\n"
@@ -34,7 +33,6 @@ def test_sleek_dsl_lazy_exports_stay_pure_stdlib():
         "assert callable(causal_block_mask) and callable(emit_schedule_skeleton)\n"
     )
     env = dict(os.environ)
-    env["PYTHONPATH"] = f"{repo_root / 'python'}:{repo_root / 'packages' / 'sleek-ptx' / 'src'}"
     env["SLEEK_DSL_BLOCK"] = "torch"
     proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

@@ -8,7 +8,13 @@ from typing import Any
 
 import numpy as np
 
-from ..dsl._core.graph.slabs import SlabPlan, StepGraph, TensorSpec
+from ..dsl._core.graph.slabs import (
+    CheckpointRegionSummary,
+    LivenessReport,
+    SlabPlan,
+    StepGraph,
+    TensorSpec,
+)
 
 _NP_DTYPE = {
     "float32": np.float32,
@@ -38,7 +44,8 @@ class GradCheckReport:
     atol: float
     entries: tuple[GradCheckEntry, ...]
 
-    def summary(self) -> str:
+    def explain(self) -> str:
+        """Human- and agent-readable summary of numerical gradient verification."""
         status = "PASS" if self.passed else "FAIL"
         lines = [f"[gradcheck] {status} (eps={self.eps:g}, rtol={self.rtol:g}, atol={self.atol:g})"]
         for e in self.entries:
@@ -48,6 +55,28 @@ class GradCheckReport:
                 f"(checked={e.numel_checked})"
             )
         return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-serializable dictionary of numerical gradient verification results."""
+        return {
+            "passed": self.passed,
+            "eps": self.eps,
+            "rtol": self.rtol,
+            "atol": self.atol,
+            "entries": [
+                {
+                    "name": e.name,
+                    "passed": e.passed,
+                    "max_abs_err": e.max_abs_err,
+                    "rel_l2_err": e.rel_l2_err,
+                    "numel_checked": e.numel_checked,
+                }
+                for e in self.entries
+            ],
+        }
+
+    def __str__(self) -> str:
+        return self.explain()
 
 
 class AutogradStep:
@@ -63,6 +92,8 @@ class AutogradStep:
         step_graph: StepGraph,
         slab_plan: SlabPlan,
         block_meta: tuple[dict[str, Any], ...],
+        unused_wrt_names: tuple[str, ...] = (),
+        checkpoint_regions: tuple[CheckpointRegionSummary, ...] = (),
     ) -> None:
         self.name = name
         self.input_specs = input_specs
@@ -71,8 +102,17 @@ class AutogradStep:
         self.step_graph = step_graph
         self.slab_plan = slab_plan
         self.block_meta = block_meta
+        self.unused_wrt_names = tuple(unused_wrt_names)
+        self.checkpoint_regions = tuple(checkpoint_regions)
 
-    def explain(self) -> str:
+    def liveness_report(self) -> LivenessReport:
+        """Pure-CPU plan-time report explaining why each transient tensor is alive and what drives peak VRAM."""
+        return self.slab_plan.liveness_report(
+            specs=self.step_graph.specs,
+            checkpoint_regions=self.checkpoint_regions,
+        )
+
+    def explain(self, *, liveness: bool = False) -> str:
         """Pure-CPU explanation of ops, liveness, slab byte savings, and exact peak VRAM ($0.00)."""
         p = self.slab_plan
         n_fwd = sum(1 for op in p.schedule if op.phase == "fwd" and op.block.forward_fn is not None)
@@ -88,15 +128,25 @@ class AutogradStep:
             f"(saved {p.saved_bytes:,} B, {saved_pct:.1f}%)",
             f"  total VRAM  : {p.total_bytes:,} B ({p.total_bytes / (1 << 20):.3f} MiB) — zero overlap verified",
         ]
+        if self.checkpoint_regions:
+            reg_s = ", ".join(
+                f"{r.name}[{'recompute' if r.recompute else 'save'}]" for r in self.checkpoint_regions
+            )
+            lines.append(f"  regions     : {reg_s}")
         for op in p.schedule:
             if (op.phase == "fwd" and op.block.forward_fn is None) or (
                 op.phase == "bwd" and op.block.backward_fn is None
             ):
                 continue
+            ptag = "rc " if op.block.is_recompute else f"{op.phase:<3s}"
+            reg_tag = f" @{op.block.region}" if op.block.region else ""
             lines.append(
-                f"  [{op.index:02d}] {op.phase:<3s} {op.block.name:<22s} "
-                f"reads={list(op.reads)} -> writes={list(op.writes)}"
+                f"  [{op.index:02d}] {ptag} {op.block.name:<22s} "
+                f"reads={list(op.reads)} -> writes={list(op.writes)}{reg_tag}"
             )
+        if liveness:
+            lines.append("")
+            lines.append(self.liveness_report().explain())
         return "\n".join(lines)
 
     def _allocate_numpy_ctx(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:

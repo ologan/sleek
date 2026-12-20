@@ -7,15 +7,129 @@ Spelled as `torch.cuda` where the meaning is the same. Differences: allocation d
 driver pool's reserved bytes (Sleek allocates stream-ordered from the device's default pool).
 """
 import contextlib
+import ctypes
 import functools
+import threading
+from dataclasses import dataclass
+from pathlib import Path
 
 from . import _capture, _native
 
-__all__ = ["Stream", "Event", "CUDAGraph", "graph", "stream", "current_stream", "current_stream_handle", "default_stream", "current_device",
+__all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "graph", "graph_region", "current_graph_region",
+           "nvtx_range", "stream", "current_stream", "current_stream_handle", "default_stream", "current_device",
            "set_device", "is_capturing", "synchronize", "is_available",
            "is_initialized", "get_device_capability", "get_device_properties", "mem_get_info", "memory_stats",
            "memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved",
            "reset_peak_memory_stats", "empty_cache", "l2_persist_window", "max_active_clusters"]
+
+_REGION_TLS = threading.local()
+
+
+@functools.cache
+def _nvtx_backend():
+    """Lazily detect an optional NVTX provider (Python ``nvtx`` package or ``libnvToolsExt.so.1``)."""
+    try:
+        import nvtx  # type: ignore[import-not-found]
+
+        return ("py", nvtx.annotate)
+    except Exception:
+        pass
+    for libname in ("libnvToolsExt.so.1", "libnvToolsExt.so"):
+        try:
+            lib = ctypes.CDLL(libname)
+            push = lib.nvtxRangePushA
+            push.argtypes = [ctypes.c_char_p]
+            push.restype = ctypes.c_int
+            pop = lib.nvtxRangePop
+            pop.argtypes = []
+            pop.restype = ctypes.c_int
+            return ("c", (push, pop))
+        except Exception:
+            continue
+    return None
+
+
+@contextlib.contextmanager
+def nvtx_range(name: str):
+    """Optional NVTX range marker (bridges to ``nvtx`` / ``libnvToolsExt`` when installed; no-op otherwise)."""
+    backend = _nvtx_backend()
+    if backend is None:
+        yield
+        return
+    kind, impl = backend
+    if kind == "py":
+        with impl(str(name)):
+            yield
+        return
+    push, pop = impl
+    push(str(name).encode("utf-8"))
+    try:
+        yield
+    finally:
+        pop()
+
+
+@dataclass(frozen=True)
+class GraphRegion:
+    """One named region recorded inside a captured ``CUDAGraph`` with exact CUDA node range."""
+
+    name: str
+    depth: int
+    start_node: int
+    end_node: int
+
+    @property
+    def node_count(self) -> int:
+        return max(0, self.end_node - self.start_node)
+
+
+def current_graph_region() -> str | None:
+    """Return the active hierarchical ``sleek.cuda.graph_region`` path on this thread, or ``None``."""
+    stack = getattr(_REGION_TLS, "region_stack", None)
+    if not stack:
+        return None
+    return "/".join(stack)
+
+
+@contextlib.contextmanager
+def graph_region(name: str):
+    """Annotate a named region for ``CUDAGraph.regions``, ``sleek.memory_plan``, and optional NVTX traces.
+
+    Outside graph capture this makes zero CUDA driver calls, so it is safe on CPU-only machines and
+    inside ``sleek.memory_plan.planning(...)``. Inside ``with sleek.cuda.graph(g):``, it records exact
+    ``[start_node, end_node)`` CUDA graph node spans into ``g.regions`` via ``cuStreamGetCaptureInfo_v2``.
+    """
+    label = str(name)
+    stack = getattr(_REGION_TLS, "region_stack", None)
+    if stack is None:
+        stack = []
+        _REGION_TLS.region_stack = stack
+    depth = len(stack)
+    stack.append(label)
+
+    active_g = getattr(_REGION_TLS, "active_graph", None)
+    slot: int | None = None
+    start_n = 0
+    if active_g is not None and _capture.depth > 0:
+        cur = _native.capturing_node_count()
+        start_n = int(cur) if cur is not None else 0
+        slot = len(active_g._regions)
+        active_g._regions.append(None)
+
+    try:
+        with nvtx_range(label):
+            yield
+    finally:
+        if active_g is not None and slot is not None:
+            cur_end = _native.capturing_node_count() if _capture.depth > 0 else None
+            end_n = int(cur_end) if cur_end is not None else start_n
+            active_g._regions[slot] = GraphRegion(
+                name=label,
+                depth=depth,
+                start_node=start_n,
+                end_node=max(start_n, end_n),
+            )
+        stack.pop()
 
 
 class Stream:
@@ -143,17 +257,20 @@ class CUDAGraph:
     The graph keeps alive everything its captured work touches: every Sleek tensor handed to a kernel during the
     capture, the tensors of Sleek's own copies and fills, and every `PreparedCall` launched in it. Dropping the
     last reference to the graph releases them (after waiting for the device if the graph was replayed)."""
-    __slots__ = ("_g", "_stream")
+    __slots__ = ("_g", "_stream", "_regions")
 
     def __init__(self):
         self._g = _native.Graph()
         self._stream = None
+        self._regions = []
 
     def _capture_begin(self, stream, capture_error_mode="global"):
         mode = {"global": 0, "thread_local": 1, "relaxed": 2}[capture_error_mode]
         self._stream = stream
+        self._regions = []
         self._g.begin(stream._s, mode)
         _capture.depth += 1
+        _REGION_TLS.active_graph = self
 
     def _capture_end(self):
         was = self._g.capturing
@@ -162,6 +279,8 @@ class CUDAGraph:
         finally:
             if was and not self._g.capturing:
                 _capture.depth -= 1
+                if getattr(_REGION_TLS, "active_graph", None) is self:
+                    _REGION_TLS.active_graph = None
 
     def upload(self, stream=None):
         """Pre-upload the instantiated graph executable to the GPU (eliminates first-replay cold spike)."""
@@ -177,6 +296,49 @@ class CUDAGraph:
     @property
     def nodes(self):
         return self._g.nodes
+
+    @property
+    def regions(self) -> tuple[GraphRegion, ...]:
+        """Named regions recorded during capture via ``sleek.cuda.graph_region(...)``."""
+        return tuple(r for r in self._regions if r is not None)
+
+    def debug_dot(self, path, *, verbose: bool = False, flags: int = 0) -> Path:
+        """Export this captured CUDA graph's topology to a Graphviz ``.dot`` file (``cuGraphDebugDotPrint``)."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        eff_flags = int(flags) | (1 if verbose else 0)
+        self._g.debug_dot(str(out), eff_flags)
+        return out
+
+    def to_dict(self) -> dict:
+        """JSON-serializable summary of captured nodes, zero private-pool bytes, and named regions."""
+        return {
+            "nodes": int(self.nodes),
+            "kept_objects": int(self._g.kept),
+            "private_pool_bytes": 0,
+            "regions": [
+                {
+                    "name": r.name,
+                    "depth": r.depth,
+                    "start_node": r.start_node,
+                    "end_node": r.end_node,
+                    "node_count": r.node_count,
+                }
+                for r in self.regions
+            ],
+        }
+
+    def explain(self) -> str:
+        """Human- and agent-readable explanation of captured nodes, zero private-pool bytes, and named regions."""
+        regs = self.regions
+        lines = [
+            f"CUDAGraph(nodes={self.nodes}, kept_objects={self._g.kept}, "
+            f"private_pool_bytes=0, regions={len(regs)})"
+        ]
+        for r in regs:
+            indent = "  " * (r.depth + 1)
+            lines.append(f"{indent}- {r.name:<28s} nodes={r.node_count} ([{r.start_node}..{r.end_node}))")
+        return "\n".join(lines)
 
 
 @contextlib.contextmanager

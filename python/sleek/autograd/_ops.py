@@ -882,9 +882,14 @@ def softmax(x: Var, *, axis: int = -1) -> Var:
 
 
 def cross_entropy(logits: Var, targets: Var) -> Var:
-    """Numerically stable mean cross-entropy loss: ``logits: [M, V]``, ``targets: [M]`` (int32/int64)."""
+    """Numerically stable mean cross-entropy loss from raw logits: ``logits: [M, V]``, ``targets: [M]`` (int32/int64)."""
     if logits.ndim != 2 or targets.ndim != 1 or logits.shape[0] != targets.shape[0]:
         raise ValueError(f"cross_entropy expects logits:[M, V] and targets:[M], got {logits.shape} and {targets.shape}")
+    if logits._producer_op in ("softmax", "sigmoid"):
+        raise ValueError(
+            f"cross_entropy expects raw unnormalized logits, not probabilities produced by {logits._producer_op}(); "
+            "pass raw logits directly into cross_entropy (or cross_entropy_from_logits)"
+        )
     builder = _active_trace()
     ln, tn = logits.name, targets.name
     m = logits.shape[0]
@@ -921,6 +926,9 @@ def cross_entropy(logits: Var, targets: Var) -> Var:
     )
     out_ref.append(out.name)
     return out
+
+
+cross_entropy_from_logits = cross_entropy
 
 
 def rope_cos_sin(seq_len: int, head_dim: int, *, theta: float = 10000.0) -> tuple[np.ndarray, np.ndarray]:

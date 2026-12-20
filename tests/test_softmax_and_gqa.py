@@ -20,7 +20,7 @@ def test_softmax_shift_stability_and_gradcheck(shape):
         name=f"softmax_check_{len(shape)}d",
     )
     rep = step.check_grad({"a": x, "b": w}, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_gqa_llama3_softmax_gated_block_gradcheck():
@@ -82,4 +82,4 @@ def test_gqa_llama3_softmax_gated_block_gradcheck():
         atol=2e-5,
         max_samples_per_param=6,
     )
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()

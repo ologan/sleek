@@ -31,7 +31,7 @@ def test_transpose_cpu_gradcheck(shape, d0, d1):
         name=f"transpose_check_{len(shape)}d",
     )
     rep = step.check_grad({"a": x, "b": w}, eps=1e-4, rtol=1e-3, atol=1e-5, max_samples_per_param=24)
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_causal_transformer_block_cpu_gradcheck():
@@ -93,7 +93,7 @@ def test_causal_transformer_block_cpu_gradcheck():
         atol=2e-5,
         max_samples_per_param=6,
     )
-    assert rep.passed, rep.summary()
+    assert rep.passed, rep.explain()
 
 
 def test_offline_aot_cache_lookup_and_miss_without_compiler(tmp_path, monkeypatch):

@@ -12,7 +12,7 @@ import numpy as np
 
 from . import _capture, _native, memory_plan as _memory_plan
 from ._dtype import CPU, CUDA, META, dtype as _dtype_cls, from_dl, from_numpy_dtype, parse_device
-from ._errors import NoKernelError
+from ._errors import CaptureError, NoKernelError
 
 _int = int
 _DEV_CPU, _DEV_CUDA, _DEV_CUDA_HOST = 1, 2, 3
@@ -40,7 +40,7 @@ def _is_contig(shape, strides):
     if 0 in shape:
         return True
     acc = 1
-    for s, st in zip(reversed(shape), reversed(strides)):
+    for s, st in zip(reversed(shape), reversed(strides), strict=True):
         if s != 1:
             if st != acc:
                 return False
@@ -166,6 +166,18 @@ class Tensor:
 
     def __repr__(self):
         return f"sleek.Tensor(shape={tuple(self.shape)}, dtype={self.dtype.name}, device={self.device})"
+
+    def __bool__(self):
+        if self.is_cuda:
+            raise TypeError(
+                "bool(sleek.Tensor) is disallowed on CUDA tensors (would require a hidden device-to-host sync "
+                "or hide shape bugs); call .cpu().item() explicitly outside CUDA graphs or use a kernel"
+            )
+        if self.device is META:
+            raise TypeError("bool(sleek.Tensor) is not defined on meta tensors")
+        if self._numel != 1:
+            raise RuntimeError(f"bool value of a sleek.Tensor with {self._numel} elements is ambiguous")
+        return bool(self.item())
 
     # ------------------------------------------------------------------ views
     def view(self, *args):
@@ -340,6 +352,11 @@ class Tensor:
     def cpu(self):
         if not self.is_cuda:
             return self
+        if _capture.depth:
+            raise CaptureError(
+                "cannot copy a CUDA tensor to host via cpu() during CUDA graph capture; "
+                "move host reads outside sleek.cuda.graph(...) or use pinned memory with non_blocking=True"
+            )
         out = empty(self.shape, dtype=self.dtype, device=CPU)
         _copy(out, self, False)
         return out
@@ -515,7 +532,7 @@ def _host_array(ptr, shape, strides, dt, keep, writeable=True):
     isz = dt.itemsize
     if any(st < 0 for st in strides):
         raise ValueError("negative strides are not supported")
-    nbytes = sum((s - 1) * st for s, st in zip(shape, strides)) * isz + isz
+    nbytes = sum((s - 1) * st for s, st in zip(shape, strides, strict=True)) * isz + isz
     buf = (ctypes.c_uint8 * nbytes).from_address(ptr)
     buf._keep = keep
     arr = np.ndarray(shape, dtype=dt.np, buffer=buf, strides=tuple(st * isz for st in strides))
@@ -540,7 +557,7 @@ def _view_strides(old_shape, old_strides, new_shape):
     if _numel(old_shape) == 0:
         return _contig_strides(new_shape)
     # drop size-1 dims, group the old dims into contiguous chunks, map new dims onto chunks
-    old = [(s, st) for s, st in zip(old_shape, old_strides) if s != 1]
+    old = [(s, st) for s, st in zip(old_shape, old_strides, strict=True) if s != 1]
     n_new = len(new_shape)
     new_strides = [0] * n_new
     chunks = []
@@ -677,8 +694,15 @@ def tensor(data, dtype=None, device=None):
     return t.to(parse_device(device)) if device is not None else t
 
 
-def from_dlpack(obj):
-    """Zero-copy import of a DLPack producer (torch tensors included). The producer's memory stays alive."""
+def from_dlpack(obj, *, readonly=None):
+    """Zero-copy import of a DLPack producer (torch tensors included). The producer's memory stays alive.
+
+    When ``readonly`` is ``None`` (default), Sleek honours any producer ``DLPACK_FLAG_BITMASK_READ_ONLY`` flag and
+    also marks tensors with ``getattr(obj, "requires_grad", False)`` read-only so in-place writes cannot silently
+    bypass PyTorch's autograd version counter. Pass ``readonly=True`` to force a read-only view, or
+    ``readonly=False`` to opt into writing a writable producer buffer (producer-read-only buffers still refuse).
+    """
+    torch_requires_grad = bool(getattr(obj, "requires_grad", False))
     if hasattr(obj, "__dlpack__"):
         dev = obj.__dlpack_device__()[0] if hasattr(obj, "__dlpack_device__") else _DEV_CUDA
         kw = {"max_version": (1, 3)}
@@ -691,7 +715,17 @@ def from_dlpack(obj):
             cap = obj.__dlpack__(**kw)
     else:
         cap = obj
-    return _from_capsule(cap)
+    t = _from_capsule(cap)
+    if readonly is False and t._ro:
+        raise ValueError(
+            "from_dlpack(readonly=False): cannot drop the read-only flag on a DLPack buffer exported as read-only "
+            "by its producer; copy the tensor first"
+        )
+    if readonly is True or (readonly is None and torch_requires_grad):
+        t._ro = True
+        if t._np is not None and t._np.flags.writeable:
+            t._np.flags.writeable = False
+    return t
 
 
 def _from_capsule(cap):
@@ -727,7 +761,7 @@ def _layout2d(t):
     if t.is_contiguous():
         n = t._numel * isz
         return (1, n, n)
-    dims = [(s, st) for s, st in zip(t.shape, t._strides) if s != 1]
+    dims = [(s, st) for s, st in zip(t.shape, t._strides, strict=True) if s != 1]
     run, j = 1, len(dims) - 1
     while j >= 0 and dims[j][1] == run:  # the innermost contiguous run
         run *= dims[j][0]
@@ -790,6 +824,11 @@ def _copy(dst, src, non_blocking):
         _capture.keep(dst, src)
     pageable = host_side is not None and not host_side._is_pinned()
     sync = host_side is not None and (not non_blocking or pageable)
+    if _capture.depth and sync:
+        raise CaptureError(
+            "cannot perform synchronous host/device copy during CUDA graph capture; "
+            "move host transfers outside sleek.cuda.graph(...) or use pinned host memory with non_blocking=True"
+        )
     if dst.is_contiguous() and src.is_contiguous():
         n = dst._numel * dst.dtype.itemsize
         if pageable and host_side is src and n >= _STAGED_MIN:
@@ -850,6 +889,11 @@ def _fill(t, value):
             _native.memset(t._ptr, lo, 4, t._numel * 2)
             return
         if t.is_contiguous():  # an 8-byte pattern: a host-staged copy
+            if _capture.depth:
+                raise CaptureError(
+                    "fill_ with an 8-byte non-repeating pattern requires a synchronous host-staged copy "
+                    "which is disallowed during CUDA graph capture; pre-fill before sleek.cuda.graph(...)"
+                )
             host = np.full(t._numel, bits, dtype=np.uint64)
             _native.memcpy(t._ptr, host.__array_interface__["data"][0], host.nbytes, True)
             return
