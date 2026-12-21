@@ -27,11 +27,12 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
     rc = plan.get("row.contract")
     ckw = {"contract": str(rc).split("+")[0], "contract_sub": str(rc).endswith("+sub"), "scalar_rows": True} if rc else {"scalar_rows": True}
     for r in reds:
-        if r.op not in ("rsum", "rmax", "rmin"):
-            raise EmitError("E-FAMILY", f"{r.op} in a CTA-per-row program: rsum, rmax or rmin", r.where, "ex.sum / ex.max / ex.min")
+        if r.op not in ("rsum", "rmean", "rmax", "rmin"):
+            raise EmitError("E-FAMILY", f"{r.op} in a CTA-per-row program: rsum, rmean, rmax or rmin", r.where, "ex.sum / ex.mean / ex.max / ex.min")
     rootnodes = [st.node for st in stores]
     allnodes = _expr.nodes_of(rootnodes)
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R", "C")]
+    col_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("C",)]
     row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R",)]
     full_out = [(st.node, st.out) for st in stores if st.node.kind == "full"]
     row_out = [(st.node, st.out) for st in stores if st.node.kind == "row"]
@@ -50,7 +51,8 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
     w(f"ITERS = {cols // vec // nt}  # chunks per thread")
     w("")
     w("")
-    opname = {"rsum": ("cutlass.Float32(0.0)", "{a} + {b}", "ADD"), "rmax": ("cutlass.Float32(float('-inf'))", "cute.arch.fmax({a}, {b})", "MAX"),
+    opname = {"rsum": ("cutlass.Float32(0.0)", "{a} + {b}", "ADD"), "rmean": ("cutlass.Float32(0.0)", "{a} + {b}", "ADD"),
+              "rmax": ("cutlass.Float32(float('-inf'))", "cute.arch.fmax({a}, {b})", "MAX"),
               "rmin": ("cutlass.Float32(float('inf'))", "cute.arch.fmin({a}, {b})", "MIN")}
     uses_col = any(n.op == "colidx" for n in allnodes)
 
@@ -72,6 +74,8 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
             w(f"seg{j} = segs{j}[i].load()")
         for g in full_in:
             w(f"ld_{g.name} = k_{g.name}[i].load()")
+        for g in col_in:
+            w(f"ld_{g.name} = k_{g.name}[i].load()")
         if uses_col:
             w("colv = cute.make_rmem_tensor((VEC,), cutlass.Int32)")
             w("for e in cutlass.range_constexpr(VEC):")
@@ -85,6 +89,8 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
             w("tidx, _, _ = cute.arch.thread_idx()")
             w("row, _, _ = cute.arch.block_idx()")
             w("warp, lane = tidx // 32, tidx % 32")
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_wait()")
             w("smem = cutlass.utils.SmemAllocator()")
             w(f"sRed = smem.allocate_tensor(cutlass.Float32, cute.make_layout(({max(len(reds), 1)} * WARPS,)), byte_alignment=4)")
             segnodes = []
@@ -117,6 +123,9 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
                 w.ind += 1
             for g in full_in:
                 w(f"g_{g.name} = cute.zipped_divide({g.name}[row, None], (VEC,))")
+                w(f"k_{g.name} = []")
+            for g in col_in:
+                w(f"g_{g.name} = cute.zipped_divide({g.name}, (VEC,))")
                 w(f"k_{g.name} = []")
             # Fuse ex.segsum sources that share (offsets, pos) into one loop over p (loads pos[p] once, bit-identical order).
             seg_groups = []
@@ -161,6 +170,10 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
                     w(f"rx_{g.name} = cute.make_rmem_tensor((VEC,), {g.name}.element_type)")
                     w(f"cute.autovec_copy(g_{g.name}[None, tidx + THREADS * i], rx_{g.name})")
                     w(f"k_{g.name}.append(rx_{g.name})")
+                for g in col_in:
+                    w(f"rx_{g.name} = cute.make_rmem_tensor((VEC,), {g.name}.element_type)")
+                    w(f"cute.autovec_copy(g_{g.name}[None, tidx + THREADS * i], rx_{g.name})")
+                    w(f"k_{g.name}.append(rx_{g.name})")
             row_values(memo)
             pending = list(enumerate(reds))
             while pending:                                  # the reductions that wait for no other one share one barrier
@@ -188,6 +201,8 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
                     w(f"tot{k} = sRed[{k} * WARPS]")
                     w("for wi in cutlass.range_constexpr(1, WARPS):")
                     w(f"    tot{k} = " + comb.format(a=f"tot{k}", b=f"sRed[{k} * WARPS + wi]"))
+                    if r.op == "rmean":
+                        w(f"tot{k} = tot{k} * cutlass.Float32({(1.0 / float(cols))!r})")
                     memo[id(r)] = f"tot{k}"
                 row_values(memo)
             row_values(memo)
@@ -223,11 +238,14 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
                         w("pass")
                         for nd, o in plain:
                             w(f"{o.name}[row{'' if o.column < 0 else f', {o.column}'}] = cutlass.Float32(0.0).to({o.name}.element_type)")
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
         with w.block():
-            w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.size({first.name}, mode=[0]), 1, 1], block=[THREADS, 1, 1], stream=stream)")
+            pdl_kw = ", use_pdl=True" if plan.get("pdl") else ""
+            w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.size({first.name}, mode=[0]), 1, 1], block=[THREADS, 1, 1], stream=stream{pdl_kw})")
         w("")
         w("return host")
     w("")

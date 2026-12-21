@@ -33,7 +33,7 @@ python3 showcases/02-desk-to-b200/run.py --cpu-only
 
 ## Measured B200 / B300 Results (`sm_100f` / `sm_103f`)
 
-All datacenter numbers below are measured on NVIDIA B200 (`sm_100f`, CC 10.0, 148 SMs, `nvidia-cutlass-dsl 4.9.0`, CUDA 13.2) and B300 (`sm_100f` & `sm_103f`, CC 10.3, 148 SMs) using interleaved CUDA-Graph timing (`A,B,A,B,A,B`), rotating `>= 140 MiB` pools, `0xA5` canary guards, `0 B` stack frames (`ptxas -v`), and `sleek-ptx` fence lint PASS / control FAIL:
+All datacenter numbers below are measured on NVIDIA B200 (`sm_100f`, CC 10.0, 148 SMs, `nvidia-cutlass-dsl 4.9.0`, CUDA 13.5) and B300 (`sm_100f` & `sm_103f`, CC 10.3, 148 SMs) using interleaved CUDA-Graph timing (`A,B,A,B,A,B`), rotating `>= 140 MiB` pools, `0xA5` canary guards, `0 B` stack frames (`ptxas -v`), and `sleek-ptx` fence lint PASS / control FAIL:
 
 | Capability | Headline B200 / B300 Result |
 |---|---|

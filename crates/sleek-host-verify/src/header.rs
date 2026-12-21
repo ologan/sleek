@@ -22,7 +22,6 @@ pub struct StructField {
 pub struct WrapperParam {
     pub ty: String,
     pub name: String,
-    pub is_ptr: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -134,9 +133,8 @@ pub fn parse_header(text: &str) -> Result<ParsedHeader, String> {
         let mut parts = p.split_whitespace();
         let ty = parts.next().ok_or_else(|| format!("empty param {p:?}"))?.to_string();
         let last = parts.last().ok_or_else(|| format!("param missing name {p:?}"))?;
-        let is_ptr = last.starts_with('*') || p.contains('*');
         let name = last.trim_start_matches('*').to_string();
-        params.push(WrapperParam { ty, name, is_ptr });
+        params.push(WrapperParam { ty, name });
     }
 
     Ok(ParsedHeader {

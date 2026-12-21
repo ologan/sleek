@@ -397,9 +397,9 @@ def tune(
         return TuneReport(base_prog.name, target, card, driver_version(), dsl_ver, sh, shape_tuple, res, dims=norm_dims)
 
     import sleek
+    from sleek_ptx import fence_lint as fl
 
     from .dsl._device import compile as dcomp
-    from .dsl._tools import fence_lint as fl
     from .hosted import Kernel, _CObject
 
     work = tempfile.mkdtemp(prefix=f"sleek-autotune-{base_prog.name}-")

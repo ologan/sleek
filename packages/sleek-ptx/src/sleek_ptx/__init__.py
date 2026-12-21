@@ -13,13 +13,14 @@ The command line is ``sleek-ptx`` (``python -m sleek_ptx``): ``lint``, ``fingerp
 
 import hashlib
 
-from .fence_lint import async_free, lint_accepts, lint_text, reasons, verdict
+from .fence_lint import async_free, lint_accepts, lint_text, pdl_lint_text, reasons, verdict
 from .ptx_fingerprint import bag_diff, fingerprint
-from .sass_stats import inspect_object
+from .sass_stats import inspect_object, inspect_symbols, parse_elf_symbols
 
-__version__ = "0.1.2"
-__all__ = ["__version__", "async_free", "bag_diff", "fingerprint", "inspect_object", "lint_accepts", "lint_text",
-           "module_fingerprint", "reasons", "verdict"]
+__version__ = "0.1.3"
+__all__ = ["__version__", "async_free", "bag_diff", "fingerprint", "inspect_object", "inspect_symbols",
+           "lint_accepts", "lint_text", "module_fingerprint", "parse_elf_symbols", "pdl_lint_text",
+           "reasons", "verdict"]
 
 
 def module_fingerprint(*paths) -> tuple[str, str]:

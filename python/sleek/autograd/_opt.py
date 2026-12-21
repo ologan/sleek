@@ -196,6 +196,58 @@ def _make_folded_scale_node(
     )
 
 
+def _make_fused_linear_xent_node(
+    *,
+    op_cls: type,
+    name: str,
+    hn: str,
+    wn: str,
+    tn: str,
+    yn: str,
+    chunk_size: int,
+    region: str | None,
+    saved_override: bool,
+):
+    from ._linear_xent import linear_cross_entropy_bwd_numpy, linear_cross_entropy_fwd_numpy
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        mean_l, _lse, _val, _iv = linear_cross_entropy_fwd_numpy(ctx[hn], ctx[wn], ctx[tn])
+        ctx[yn][0] = mean_l
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        need_dh = dins[0] is not None
+        need_dw = dins[1] is not None
+        if not (need_dh or need_dw):
+            return
+        dl = float(ctx[douts[0]].reshape(-1)[0])
+        dh, dw = linear_cross_entropy_bwd_numpy(
+            ctx[hn], ctx[wn], ctx[tn], dl, need_dh=need_dh, need_dw=need_dw
+        )
+        if need_dh and dh is not None:
+            ctx[dins[0]][...] = dh.astype(ctx[dins[0]].dtype)
+        if need_dw and dw is not None:
+            ctx[dins[1]][...] = dw.astype(ctx[dins[1]].dtype)
+
+    return op_cls(
+        name=name,
+        kind="linear_cross_entropy",
+        inputs=(hn, wn, tn),
+        outputs=(yn,),
+        saved=(hn, wn, tn),
+        attrs={
+            "chunk_size": int(chunk_size),
+            "ignore_index": -100,
+            "label_smoothing": 0.0,
+            "z_loss": 0.0,
+            "softcap": 0.0,
+        },
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+        region=region,
+        saved_override=saved_override,
+    )
+
+
 def optimize_traced_ops(
     builder: Any,
     *,
@@ -414,6 +466,62 @@ def optimize_traced_ops(
                 eliminated_tensors=(tn,),
                 est_bytes_saved=saved_b,
                 detail=f"{op_i.name}({f1:g}) -> {op_j.name}({f2:g}) => {folded_name}({prod:g})",
+            )
+        )
+
+    # Pass 3.5: Fuse `logits = linear(h, w); loss = cross_entropy(logits, targets)` -> `linear_cross_entropy(h, w, targets)`
+    # Eliminates materializing full [M, V] logits and [M, V] d_logits when V >= 2048 and M >= 64 (BF16, no bias).
+    from ._linear_xent import bytes_saved_vs_materialized, choose_chunk_size
+
+    uses = _consumer_indices()
+    producer = {o: idx for idx, op in enumerate(ops) if op is not None for o in op.outputs}
+    for j, op_j in enumerate(ops):
+        if op_j is None or op_j.kind != "cross_entropy":
+            continue
+        ln, tn = op_j.inputs[0], op_j.inputs[1]
+        yn = op_j.outputs[0]
+        i = producer.get(ln)
+        if i is None or i >= j or ops[i] is None:
+            continue
+        op_i = ops[i]
+        if op_i.kind != "linear" or op_i.attrs.get("has_bias") or not _same_scope(i, j):
+            continue
+        if len(uses.get(ln, ())) != 1:
+            continue
+        hn, wn = op_i.inputs[0], op_i.inputs[1]
+        sh_h, dt_h = builder.specs[hn]
+        sh_w, dt_w = builder.specs[wn]
+        if dt_h != "bfloat16" or dt_w != "bfloat16":
+            continue
+        if len(sh_h) != 2 or len(sh_w) != 2:
+            continue
+        m_dim, v_dim = int(sh_h[0]), int(sh_w[0])
+        if v_dim < 2048 or m_dim < 64:
+            continue
+        bc = choose_chunk_size(m_dim, v_dim, "auto")
+        fused_name = f"fused_linear_xent_{op_j.name}"
+        ops[j] = _make_fused_linear_xent_node(
+            op_cls=op_cls,
+            name=fused_name,
+            hn=hn,
+            wn=wn,
+            tn=tn,
+            yn=yn,
+            chunk_size=bc,
+            region=op_j.region,
+            saved_override=op_j.saved_override,
+        )
+        ops[i] = None
+        eliminated_specs.add(ln)
+        saved_b = bytes_saved_vs_materialized(m_dim, v_dim, bc)
+        records.append(
+            OptimizationRecord(
+                rule="fuse_linear_cross_entropy",
+                replaced_ops=(op_i.name, op_j.name),
+                replacement_op=fused_name,
+                eliminated_tensors=(ln,),
+                est_bytes_saved=saved_b,
+                detail=f"{op_i.name} + {op_j.name} -> {fused_name}({hn}, {wn}, {tn}, chunk_size={bc})",
             )
         )
 

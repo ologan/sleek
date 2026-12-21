@@ -6,12 +6,6 @@ from __future__ import annotations
 import argparse
 
 from ._cli import (
-    _build_executor,  # noqa: F401
-    _parse_kv_dims,  # noqa: F401
-    _parse_kv_scalars,  # noqa: F401
-    _parse_pin_value,  # noqa: F401
-    _parse_pins,  # noqa: F401
-    _pkg_version,  # noqa: F401
     cmd_audit,
     cmd_batch,
     cmd_bench,

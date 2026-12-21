@@ -148,18 +148,24 @@ def cmd_doctor(args) -> int:
     dev_name = "skipped (--no-gpu)" if args.no_gpu else "none (CPU-only)"
     cuda_drv: str = "unavailable"
     graph_caps: dict[str, bool] = {}
+    locality_dict: dict[str, Any] | None = None
     if not args.no_gpu:
         try:
             drv_maj, drv_min = sleek.cuda.driver_version()
             cuda_drv = f"{drv_maj}.{drv_min}"
             graph_caps = sleek.cuda.graph_capabilities()
+            if graph_caps.get("green_contexts"):
+                locality_dict = sleek.cuda.locality_info().to_dict()
         except Exception:
             cuda_drv = "unavailable"
             graph_caps = {}
+            locality_dict = None
     else:
         cuda_drv = "skipped (--no-gpu)"
 
-    ptxas_v = _cli_tool_version("ptxas")
+    from sleek._ptx_runtime import parse_ptxas_version
+
+    ptxas_v = parse_ptxas_version()["display"]
     nvdisasm_v = _cli_tool_version("nvdisasm")
     cuobjdump_v = _cli_tool_version("cuobjdump")
 
@@ -215,6 +221,7 @@ def cmd_doctor(args) -> int:
             "cuobjdump": cuobjdump_v,
             "nvdisasm": nvdisasm_v,
             "graph_capabilities": graph_caps,
+            "locality": locality_dict,
             "device": dev_name,
             "target": dev_arch,
             "catalog_programs": shipped,
@@ -243,6 +250,13 @@ def cmd_doctor(args) -> int:
         if disabled:
             cap_s += f" (missing: {', '.join(disabled)})"
         print(f"  graphs 13+: {cap_s}")
+    if locality_dict is not None:
+        mps_tag = "MPS active" if locality_dict["mps_active"] else "MPS off"
+        print(
+            f"  locality:   {locality_dict['locality_domain_count']} domain(s), "
+            f"uniform={locality_dict['per_domain_uniform_sms']} SMs, max={locality_dict['per_domain_max_sms']} SMs, "
+            f"cosched_align={locality_dict['coscheduled_alignment']} ({mps_tag})"
+        )
     print(f"  device:     {dev_name} (target: {dev_arch or 'none'})")
     print(f"  catalog:    {shipped} shipped site programs")
     print(f"  records:    {per_target or 'none'}" + (f" ({matching_records} apply to {dev_arch})" if dev_arch else ""))
@@ -370,49 +384,18 @@ def cmd_build(args) -> int:
     return 0
 
 
-def cmd_inspect(args) -> int:
-    from sleek.dsl.arch import describe_target, hardware_budget
-    from sleek.dsl.inspect import format_inspection_report, inspect_artifact
-    from sleek.remote.aot_cache import compile_program_aot
+def _run_inspection(args, *, label: str) -> int:
+    """Shared static preflight inspection engine backing both ``sleek inspect`` and ``sleek audit``."""
+    from types import SimpleNamespace
 
-    p_cand = Path(args.program)
-    if p_cand.is_file() and p_cand.suffix in (".so", ".o", ".cubin", ".ptx"):
-        rep = inspect_artifact(
-            p_cand,
-            target=args.target or "",
-            max_stack_bytes=(-1 if args.allow_spill else 0),
-        )
-        budget = hardware_budget(rep.target or args.target) if (rep.target or args.target) in ("sm_100f", "sm_103f", "sm_120a", "sm_121a") else None
-    else:
-        tgt = args.target or "sm_100f"
-        pins = _parse_pins(getattr(args, "pin", None))
-        art = compile_program_aot(
-            args.program,
-            target=tgt,
-            pins=pins,
-            fresh=args.fresh,
-            cache_dir=args.cache_dir,
-            catalog=args.catalog,
-        )
-        rep = inspect_artifact(art, max_stack_bytes=(-1 if args.allow_spill else 0))
-        budget = hardware_budget(tgt)
-    if args.json:
-        print(json.dumps({"inspection": rep.to_dict(), "hardware_budget": budget}, indent=2))
-        return 0 if rep.preflight_ok else 1
-    if budget:
-        print(describe_target(budget["target"]))
-    print(format_inspection_report(rep))
-    return 0 if rep.preflight_ok else 1
-
-
-def cmd_audit(args) -> int:
     from sleek.dsl._core.base import TARGETS
     from sleek.dsl.arch import describe_target, hardware_budget
     from sleek.dsl.inspect import format_inspection_report, inspect_artifact
     from sleek.remote.aot_cache import compile_program_aot
 
+    spec = args.path if label == "audit" else args.program
     target_arg = args.target or ""
-    p_cand = Path(args.path)
+    p_cand = Path(spec)
     art = None
     if p_cand.is_file() and p_cand.suffix in (".ptx", ".cubin", ".o", ".so"):
         rep = inspect_artifact(
@@ -426,7 +409,7 @@ def cmd_audit(args) -> int:
         tgt = target_arg or "sm_100f"
         pins = _parse_pins(getattr(args, "pin", None))
         art = compile_program_aot(
-            args.path,
+            spec,
             target=tgt,
             pins=pins,
             fresh=args.fresh,
@@ -438,34 +421,36 @@ def cmd_audit(args) -> int:
         budget = hardware_budget(tgt) if tgt in TARGETS else None
 
     modal_res = None
-    if args.modal and rep.preflight_ok:
+    modal_gpu = getattr(args, "modal", None)
+    if modal_gpu and rep.preflight_ok:
         if art is None:
             print(
-                "[audit] --modal requires a Python kernel (.py[:symbol]) or catalog program, "
+                f"[{label}] --modal requires a Python kernel (.py[:symbol]) or catalog program, "
                 "not a raw .ptx/.cubin/.o/.so binary",
                 file=sys.stderr,
             )
             return 2
-        from sleek.remote.executor import DEFAULT_MODAL_MAX_USD, Executor
+        from .remote import _build_executor
 
-        gpu = str(args.modal).strip()
+        gpu = str(modal_gpu).strip()
         backend = gpu if gpu.startswith("modal:") else f"modal:{gpu}"
-        max_usd = args.max_usd
-        if max_usd is None:
-            env_cap = os.environ.get("SLEEK_MODAL_MAX_USD")
-            max_usd = float(env_cap) if env_cap else DEFAULT_MODAL_MAX_USD
-        ex = Executor(
+        ex_args = SimpleNamespace(
             backend=backend,
             target=eff_tgt or None,
-            max_usd=max_usd,
-            ledger_path=args.ledger,
+            max_usd=args.max_usd,
+            ledger=args.ledger,
+            timeout=120,
             cache_dir=args.cache_dir,
+            runtime_lib=None,
+            wheel=None,
             allow_spill=bool(args.allow_spill),
+            no_verdict_cache=False,
         )
+        ex = _build_executor(ex_args)
         dims = _parse_kv_dims(args.dims)
         pins = _parse_pins(getattr(args, "pin", None))
         modal_res = ex.bench(
-            args.path,
+            spec,
             dims=dims,
             pins=pins,
             reps=args.reps,
@@ -474,8 +459,9 @@ def cmd_audit(args) -> int:
             catalog=args.catalog,
         )
 
+    json_key = "audit" if label == "audit" else "inspection"
     if args.json:
-        payload: dict[str, Any] = {"audit": rep.to_dict(), "hardware_budget": budget}
+        payload: dict[str, Any] = {json_key: rep.to_dict(), "hardware_budget": budget}
         if modal_res is not None:
             payload["modal_bench"] = modal_res.to_dict() if hasattr(modal_res, "to_dict") else modal_res
         print(json.dumps(payload, indent=2))
@@ -483,12 +469,15 @@ def cmd_audit(args) -> int:
 
     if budget:
         print(describe_target(budget["target"]))
-    print(format_inspection_report(rep).replace("[inspect]", "[audit]", 1))
+    report_txt = format_inspection_report(rep)
+    if label != "inspect":
+        report_txt = report_txt.replace("[inspect]", f"[{label}]", 1)
+    print(report_txt)
     if modal_res is not None:
         med = getattr(modal_res, "median_ms", None)
         tflops = getattr(modal_res, "tflops", None)
         cost = getattr(modal_res, "cost_usd", None)
-        parts = [f"backend=modal:{args.modal}"]
+        parts = [f"backend=modal:{modal_gpu}"]
         if med is not None:
             parts.append(f"median={med:.3f} ms")
         if tflops is not None:
@@ -497,6 +486,14 @@ def cmd_audit(args) -> int:
             parts.append(f"cost=${cost:.4f}")
         print("  [modal] " + " | ".join(parts))
     return 0 if rep.preflight_ok else 1
+
+
+def cmd_inspect(args) -> int:
+    return _run_inspection(args, label="inspect")
+
+
+def cmd_audit(args) -> int:
+    return _run_inspection(args, label="audit")
 
 
 def cmd_init(args) -> int:

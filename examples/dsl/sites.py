@@ -1373,13 +1373,13 @@ def grouped_gemm_prog(name, *, mode="var_m", act=None, mx8=False):
     if act == "relu2":
         @kernel(name=name)
         def fa(a: IT[R, C]):
-            pre, y = ex.grouped_matmul(a, mode=mode, act="relu2", mx8=mx8)
+            pre, y = ex.grouped_matmul(a, mode=mode, act="relu2", precision="mxfp8" if mx8 else "bf16")
             return {"pre": BF16(pre), "y": BF16(y)}
         return fa
 
     @kernel(name=name)
     def f(a: IT[R, C]):
-        return {"y": BF16(ex.grouped_matmul(a, mode=mode, mx8=mx8))}
+        return {"y": BF16(ex.grouped_matmul(a, mode=mode, precision="mxfp8" if mx8 else "bf16"))}
     return f
 
 

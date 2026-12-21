@@ -25,10 +25,9 @@ You can also inspect any shipped catalog program across multiple Blackwell targe
 compiler, and no PyTorch required:
 
 ```python
-from sleek.dsl._core.catalog import load_catalog
-from sleek.dsl import make_plan
+from sleek.dsl import Catalog, make_plan
 
-cat = load_catalog()
+cat = Catalog()
 p120 = cat.program("bf16_gemm")
 p120.target = "sm_120a"
 p100 = cat.program("bf16_gemm")

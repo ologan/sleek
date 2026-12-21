@@ -17,6 +17,7 @@
 //! list is behind a mutex. Any thread may create or drop storage.
 
 use crate::driver::{self, Res, Stream};
+use crate::locality::MemPoolOwner;
 use crate::streams::StreamOwner;
 use pyo3::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +34,7 @@ struct Deferred {
     ptr: u64,
     stream: Stream,
     _owner: Option<Arc<StreamOwner>>,
+    _pool: Option<Arc<MemPoolOwner>>,
 }
 static DEFERRED: Mutex<Vec<Deferred>> = Mutex::new(Vec::new());
 /// Page-locked host blocks dropped during a capture: `cuMemFreeHost` synchronises, which would invalidate it.
@@ -58,6 +60,8 @@ pub enum Kind {
     Device {
         stream: Stream,
         owner: Option<Arc<StreamOwner>>,
+        pool: Option<Arc<MemPoolOwner>>,
+        requested_locality_domain: Option<u8>,
     },
     Pinned,
     /// Memory owned by someone else (a DLPack producer): dropping `keep` releases it.
@@ -98,6 +102,62 @@ pub(crate) fn round_alloc_size(nbytes: usize) -> Option<usize> {
     nbytes.checked_next_multiple_of(512)
 }
 
+fn alloc_device_raw(nbytes: usize, stream: Stream, pool_handle: Option<u64>) -> Result<u64, AllocError> {
+    if nbytes == 0 {
+        return Ok(0);
+    }
+    if CAPTURES.load(Ordering::SeqCst) > 0 {
+        return Err(AllocError::Capture);
+    }
+    // Round up so every allocation is >= 256-byte aligned and sized like torch's smallest block (512 B).
+    let rounded = round_alloc_size(nbytes)
+        .ok_or_else(|| AllocError::Cuda(driver::CuError::out_of_memory("allocation size overflow")))?;
+    let ptr = match pool_handle {
+        Some(h) => driver::alloc_from_pool_async(h, rounded, stream)?,
+        None => driver::alloc_async(rounded, stream)?,
+    };
+    ALLOCS.fetch_add(1, Ordering::Relaxed);
+    let live = LIVE_BYTES.fetch_add(nbytes as u64, Ordering::Relaxed) + nbytes as u64;
+    PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+    Ok(ptr)
+}
+
+/// Allocate stream-ordered raw device memory from the default pool with counter tracking and
+/// capture-mode enforcement (`CAPTURES`). Returns `Ok(0)` for `nbytes == 0`.
+pub(crate) fn alloc_raw_tracked(nbytes: usize, stream: Stream) -> Result<u64, AllocError> {
+    alloc_device_raw(nbytes, stream, None)
+}
+
+/// Stream-ordered free of a tracked raw device allocation (respecting `CAPTURES` deferral).
+pub(crate) fn free_raw_tracked(
+    ptr: u64,
+    nbytes: usize,
+    stream: Stream,
+    owner: Option<Arc<StreamOwner>>,
+    pool: Option<Arc<MemPoolOwner>>,
+) {
+    if ptr == 0 {
+        return;
+    }
+    LIVE_BYTES.fetch_sub(nbytes as u64, Ordering::Relaxed);
+    FREES.fetch_add(1, Ordering::Relaxed);
+    if CAPTURES.load(Ordering::SeqCst) > 0 {
+        if let Ok(mut d) = DEFERRED.lock() {
+            d.push(Deferred {
+                ptr,
+                stream,
+                _owner: owner,
+                _pool: pool,
+            });
+        }
+        return;
+    }
+    // A failed free cannot be reported from a destructor; the memory stays in the pool.
+    let _ = driver::free_async(ptr, stream);
+    drop(owner);
+    drop(pool);
+}
+
 impl Storage {
     pub fn device(nbytes: usize, stream: Stream, owner: Option<Arc<StreamOwner>>) -> Result<Storage, AllocError> {
         Self::device_with_pin(nbytes, stream, owner, false)
@@ -109,6 +169,26 @@ impl Storage {
         owner: Option<Arc<StreamOwner>>,
         address_pinned: bool,
     ) -> Result<Storage, AllocError> {
+        Self::device_inner(nbytes, stream, owner, None, address_pinned)
+    }
+
+    pub fn device_in_pool(
+        nbytes: usize,
+        stream: Stream,
+        owner: Option<Arc<StreamOwner>>,
+        pool: Arc<MemPoolOwner>,
+        address_pinned: bool,
+    ) -> Result<Storage, AllocError> {
+        Self::device_inner(nbytes, stream, owner, Some(pool), address_pinned)
+    }
+
+    fn device_inner(
+        nbytes: usize,
+        stream: Stream,
+        owner: Option<Arc<StreamOwner>>,
+        pool: Option<Arc<MemPoolOwner>>,
+        address_pinned: bool,
+    ) -> Result<Storage, AllocError> {
         if nbytes == 0 {
             return Ok(Storage {
                 ptr: 0,
@@ -117,27 +197,29 @@ impl Storage {
                 address_pinned: AtomicBool::new(address_pinned),
             });
         }
-        if CAPTURES.load(Ordering::SeqCst) > 0 {
-            return Err(AllocError::Capture);
-        }
-        // Round up so every allocation is >= 256-byte aligned and sized like torch's smallest block (512 B).
-        let rounded = round_alloc_size(nbytes).ok_or_else(|| {
-            AllocError::Cuda(driver::CuError {
-                code: driver::ERROR_OUT_OF_MEMORY,
-                name: "CUDA_ERROR_OUT_OF_MEMORY".into(),
-                what: "allocation size overflow",
-            })
-        })?;
-        let ptr = driver::alloc_async(rounded, stream)?;
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
-        let live = LIVE_BYTES.fetch_add(nbytes as u64, Ordering::Relaxed) + nbytes as u64;
-        PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
+        let requested_locality_domain = pool.as_ref().and_then(|p| p.requested_locality_domain);
+        let ptr = alloc_device_raw(nbytes, stream, pool.as_ref().map(|p| p.handle))?;
         Ok(Storage {
             ptr,
             nbytes,
-            kind: Kind::Device { stream, owner },
+            kind: Kind::Device {
+                stream,
+                owner,
+                pool,
+                requested_locality_domain,
+            },
             address_pinned: AtomicBool::new(address_pinned),
         })
+    }
+
+    pub fn requested_locality_domain(&self) -> Option<u8> {
+        match &self.kind {
+            Kind::Device {
+                requested_locality_domain,
+                ..
+            } => *requested_locality_domain,
+            _ => None,
+        }
     }
 
     pub fn pinned(nbytes: usize) -> Res<Storage> {
@@ -176,22 +258,10 @@ impl Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         match std::mem::replace(&mut self.kind, Kind::Empty) {
-            Kind::Device { stream, owner } => {
-                LIVE_BYTES.fetch_sub(self.nbytes as u64, Ordering::Relaxed);
-                FREES.fetch_add(1, Ordering::Relaxed);
-                if CAPTURES.load(Ordering::SeqCst) > 0 {
-                    if let Ok(mut d) = DEFERRED.lock() {
-                        d.push(Deferred {
-                            ptr: self.ptr,
-                            stream,
-                            _owner: owner,
-                        });
-                    }
-                    return;
-                }
-                // A failed free cannot be reported from a destructor; the memory stays in the pool.
-                let _ = driver::free_async(self.ptr, stream);
-                drop(owner);
+            Kind::Device {
+                stream, owner, pool, ..
+            } => {
+                free_raw_tracked(self.ptr, self.nbytes, stream, owner, pool);
             }
             Kind::Pinned => {
                 PINNED_BYTES.fetch_sub(self.nbytes as u64, Ordering::Relaxed);
@@ -249,7 +319,8 @@ pub fn deferred_count() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::round_alloc_size;
+    use super::{AllocError, alloc_raw_tracked, round_alloc_size};
+    use crate::driver::ERROR_OUT_OF_MEMORY;
 
     #[test]
     fn round_alloc_size_edges_and_overflow() {
@@ -259,5 +330,14 @@ mod tests {
         assert_eq!(round_alloc_size(513), Some(1024));
         assert_eq!(round_alloc_size(usize::MAX), None);
         assert_eq!(round_alloc_size(usize::MAX - 510), None);
+    }
+
+    #[test]
+    fn alloc_raw_tracked_zero_and_overflow() {
+        assert!(matches!(alloc_raw_tracked(0, 0), Ok(0)));
+        assert!(matches!(
+            alloc_raw_tracked(usize::MAX, 0),
+            Err(AllocError::Cuda(e)) if e.code == ERROR_OUT_OF_MEMORY
+        ));
     }
 }

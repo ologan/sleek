@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 // SPDX-License-Identifier: BSD-3-Clause
-//! DLPack, the second FFI module (with `driver.rs`): the C structures of DLPack 1.x, capsules in both
+//! DLPack, the second FFI module (with `driver`): the C structures of DLPack 1.x, capsules in both
 //! directions, and the DLPack C exchange table (`__dlpack_c_exchange_api__`) that TVM-FFI reads from a tensor
 //! class to convert its tensors at the C level and to find the current stream.
 //!
@@ -70,8 +70,6 @@ pub struct DLManagedTensorVersioned {
 pub const VERSION: DLPackVersion = DLPackVersion { major: 1, minor: 3 };
 pub const KDL_CUDA: i32 = 2;
 pub const DLPACK_FLAG_BITMASK_READ_ONLY: u64 = 1 << 0;
-#[allow(dead_code)]
-pub const DLPACK_FLAG_BITMASK_IS_COPIED: u64 = 1 << 1;
 
 /// A view's DLPack description, cached on the Python tensor (`Tensor._dl`). The shape and stride arrays
 /// live as long as this object, which is what `dltensor_from_py_object_no_sync` hands out.
@@ -191,7 +189,7 @@ unsafe extern "C" fn capsule_destructor_legacy(cap: *mut pyo3::ffi::PyObject) {
     }
 }
 
-fn managed_versioned(keep: Py<PyAny>, meta: &DLMeta, flags: u64) -> *mut DLManagedTensorVersioned {
+fn prepare_export(keep: Py<PyAny>, meta: &DLMeta) -> (DLTensor, *mut c_void) {
     let ctx = Box::new(ExportCtx {
         _keep: keep,
         _shape: meta.shape.clone(),
@@ -216,12 +214,17 @@ fn managed_versioned(keep: Py<PyAny>, meta: &DLMeta, flags: u64) -> *mut DLManag
     meta.fill(&mut t);
     t.shape = ctx._shape.as_ptr() as *mut i64;
     t.strides = ctx._strides.as_ptr() as *mut i64;
+    (t, Box::into_raw(ctx) as *mut c_void)
+}
+
+fn managed_versioned(keep: Py<PyAny>, meta: &DLMeta, flags: u64) -> *mut DLManagedTensorVersioned {
+    let (dl_tensor, manager_ctx) = prepare_export(keep, meta);
     Box::into_raw(Box::new(DLManagedTensorVersioned {
         version: VERSION,
-        manager_ctx: Box::into_raw(ctx) as *mut c_void,
+        manager_ctx,
         deleter: Some(delete_versioned),
         flags,
-        dl_tensor: t,
+        dl_tensor,
     }))
 }
 
@@ -246,33 +249,10 @@ pub fn export_capsule<'py>(
                 Some(capsule_destructor_versioned),
             )
         } else {
-            let ctx = Box::new(ExportCtx {
-                _keep: keep,
-                _shape: meta.shape.clone(),
-                _strides: meta.strides.clone(),
-            });
-            let mut t = DLTensor {
-                data: std::ptr::null_mut(),
-                device: DLDevice {
-                    device_type: 0,
-                    device_id: 0,
-                },
-                ndim: 0,
-                dtype: DLDataType {
-                    code: 0,
-                    bits: 0,
-                    lanes: 0,
-                },
-                shape: std::ptr::null_mut(),
-                strides: std::ptr::null_mut(),
-                byte_offset: 0,
-            };
-            meta.fill(&mut t);
-            t.shape = ctx._shape.as_ptr() as *mut i64;
-            t.strides = ctx._strides.as_ptr() as *mut i64;
+            let (dl_tensor, manager_ctx) = prepare_export(keep, meta);
             let mt = Box::into_raw(Box::new(DLManagedTensor {
-                dl_tensor: t,
-                manager_ctx: Box::into_raw(ctx) as *mut c_void,
+                dl_tensor,
+                manager_ctx,
                 deleter: Some(delete_legacy),
             }));
             pyo3::ffi::PyCapsule_New(mt as *mut c_void, c"dltensor".as_ptr(), Some(capsule_destructor_legacy))
@@ -329,7 +309,11 @@ pub fn import_capsule(cap: &Bound<'_, PyAny>) -> PyResult<Imported> {
                     )));
                 }
                 pyo3::ffi::PyCapsule_SetName(raw, c"used_dltensor_versioned".as_ptr());
-                (&(*p).dl_tensor, Producer::Versioned(p), (*p).flags & 1 != 0)
+                (
+                    &(*p).dl_tensor,
+                    Producer::Versioned(p),
+                    (*p).flags & DLPACK_FLAG_BITMASK_READ_ONLY != 0,
+                )
             } else if pyo3::ffi::PyCapsule_IsValid(raw, c"dltensor".as_ptr()) == 1 {
                 let p = pyo3::ffi::PyCapsule_GetPointer(raw, c"dltensor".as_ptr()) as *mut DLManagedTensor;
                 pyo3::ffi::PyCapsule_SetName(raw, c"used_dltensor".as_ptr());

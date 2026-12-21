@@ -69,7 +69,8 @@ only in B (0 lines):
 | `sleek-ptx lint FILE.ptx ...` | per function: refilled barriers, empty barriers, releases, fenced releases, fenced and warp-synchronised releases; what is missing, if anything; per file a verdict: `PASS`, `FAIL`, or `VACUOUS` when there is nothing asynchronous to check. `--json` prints one object per file; `--pdl-entry-wait` also requires an unpredicated `griddepcontrol.wait` before the first global read (for kernels launched with Programmatic Dependent Launch whose contract is to wait on entry). |
 | `sleek-ptx fingerprint FILE.ptx ...` | per function: instruction count, the `raw`, `norm` and `bag` hashes, the instruction classes and the mbarrier operations. `--json` prints everything. |
 | `sleek-ptx diff A B` | the instructions only in A and only in B, registers erased. A and B may be files or folders of PTX files. |
-| `sleek-ptx sass FILE ...` | registers, stack and SASS instruction counts of the device code in an object (`.o`, `.so`, `.cubin`). Needs `cuobjdump` and `nvdisasm` (`--no-sass`: only `cuobjdump`). |
+| `sleek-ptx sass FILE ...` | registers, stack and SASS instruction counts of the device code in an object (`.o`, `.so`, `.cubin`). Needs `cuobjdump` and `nvdisasm` (`--no-sass`: only `cuobjdump`; `--symbols`: include parsed ELF symbol table). |
+| `sleek-ptx symbols FILE ...` | human-readable CUDA ELF symbol table (name, section, binding, type, size) via `cuobjdump --dump-elf-symbols` (`--json` supported). |
 
 Exit status: 0 when every file was read and, for `lint`, none failed; 1 when `lint` failed a file; 2 for a usage error,
 a file that cannot be read or a missing CUDA tool. `python -m sleek_ptx` is the same command.

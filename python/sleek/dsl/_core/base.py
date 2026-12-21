@@ -186,6 +186,8 @@ from . import target_caps as _target_caps
 BLACKWELL_COMMON_FEATURES = frozenset({
     "tma", "ldmatrix", "stmatrix", "mbarrier", "setmaxnreg",
     "atomic_fmax_f32", "shfl", "pdl",
+    # Empirically verified under ptxas 13.5.79 / PTX ISA 9.5 across all Blackwell targets:
+    "ptx95_trig_2pi", "ptx95_locality_sregs", "atom_b16", "atom_b128", "cp_wait_sync_restrict",
 })
 SM12X_BASE_FEATURES = BLACKWELL_COMMON_FEATURES | frozenset({
     "warp_mma_f16bf16", "warp_mma_blockscaled",

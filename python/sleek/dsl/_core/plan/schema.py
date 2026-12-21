@@ -358,6 +358,7 @@ FIELD_EFFECT_DECLS: tuple[FieldEffectDecl, ...] = (
     # --- Additional tcgen05 / attention / family / program-fact fields (code-only; never change output bits)
     FieldEffectDecl("colred.col_tile", "code"),
     FieldEffectDecl("tcgen05.attn_opt", "code"),
+    FieldEffectDecl("pdl", "code"),
     FieldEffectDecl("tcgen05.attn_cta_group", "code"),
     FieldEffectDecl("tcgen05.attn_lpt", "code"),
     FieldEffectDecl("tcgen05.attn_so_stages", "code"),

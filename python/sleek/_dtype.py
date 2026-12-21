@@ -9,7 +9,7 @@ values. `str(dtype)` is `sleek.<name>`; a dtype pickles as a reference to this m
 import numpy as np
 
 __all__ = [
-    "dtype", "device", "ALL_DTYPES", "from_numpy_dtype", "from_dl", "parse_device",
+    "dtype", "device", "ALL_DTYPES", "by_name", "from_numpy_dtype", "from_dl", "parse_device",
     "CUDA", "CPU", "META", "f32_to_bf16_u16", "bf16_u16_to_f32",
 ]
 
@@ -58,6 +58,55 @@ ALL_DTYPES = (bool, uint8, uint16, uint32, uint64, int8, int16, int32, int64, fl
               float8_e4m3fn, float8_e5m2, float8_e8m0fnu, float8_e4m3fnuz, float8_e5m2fnuz, float4_e2m1fn_x2)
 _BY_NP = {d.np: d for d in ALL_DTYPES if d.native}
 _BY_DL = {d.dl: d for d in ALL_DTYPES}
+_BY_NAME: dict[str, dtype] = {
+    **{d.name: d for d in ALL_DTYPES},
+    "u8": uint8,
+    "u16": uint16,
+    "u32": uint32,
+    "u64": uint64,
+    "i8": int8,
+    "i16": int16,
+    "i32": int32,
+    "i64": int64,
+    "f16": float16,
+    "fp16": float16,
+    "half": float16,
+    "bf16": bfloat16,
+    "f32": float32,
+    "fp32": float32,
+    "float": float32,
+    "f64": float64,
+    "fp64": float64,
+    "double": float64,
+    "fp8_e4m3fn": float8_e4m3fn,
+    "e4m3fn": float8_e4m3fn,
+    "e4m3": float8_e4m3fn,
+    "fp8_e5m2": float8_e5m2,
+    "e5m2": float8_e5m2,
+    "e8m0fnu": float8_e8m0fnu,
+    "e8m0": float8_e8m0fnu,
+    "e4m3fnuz": float8_e4m3fnuz,
+    "e5m2fnuz": float8_e5m2fnuz,
+    "fp4_e2m1fn_x2": float4_e2m1fn_x2,
+    "e2m1fn_x2": float4_e2m1fn_x2,
+}
+
+
+def by_name(name: str | dtype) -> dtype:
+    """Resolve a canonical or short dtype name (e.g. ``'bfloat16'``, ``'bf16'``, ``'f32'``) to a Sleek ``dtype``."""
+    if isinstance(name, dtype):
+        return name
+    if not isinstance(name, str):
+        raise ValueError(f"unknown sleek dtype name: {name!r}")
+    key = name.strip().lower()
+    if key.startswith("sleek."):
+        key = key[6:]
+    elif key.startswith("torch."):
+        key = key[6:]
+    d = _BY_NAME.get(key)
+    if d is None:
+        raise ValueError(f"unknown sleek dtype name: {name!r}")
+    return d
 
 
 def from_numpy_dtype(npd):

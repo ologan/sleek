@@ -84,7 +84,7 @@ print(sc.graph_capabilities())   # memcpy_batch, conditional_nodes, pdl_edges, d
 
 ## Measured RTX 5070 Ti (CUDA 13.5, Driver `620.85.02`) Summary
 
-Reproduce with `python scripts/run_release_benchmarks.py`:
+Reproduce with `python scripts/bench_r79_cuda135_graphs.py` and `python scripts/bench_r80_cuda135_integration.py`:
 
 | Benchmark | Result |
 |---|---|

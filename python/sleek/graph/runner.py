@@ -59,18 +59,10 @@ class StepGraphRunner:
         self.slabs: dict[str, object] = {}
         self.views: dict[str, object] = {}
         if materialize_slabs and plan.planned_transient_bytes > 0:
-            dt_map = {
-                "bfloat16": sleek.bfloat16,
-                "float16": sleek.float16,
-                "float32": sleek.float32,
-                "uint8": sleek.uint8,
-                "int32": sleek.int32,
-                "int64": sleek.int64,
-                "float8_e4m3fn": sleek.float8_e4m3fn,
-            }
+            from .._dtype import by_name as _dtype_by_name
 
             def _view(slab, off, shape, dt_name):
-                td = dt_map[dt_name]
+                td = _dtype_by_name(dt_name)
                 nbytes = math.prod(shape) * td.itemsize
                 return slab[off:off + nbytes].view(td).view(*shape)
 
@@ -157,6 +149,31 @@ class StepGraphRunner:
         if self._cuda_graph is None:
             raise RuntimeError("StepGraphRunner.capture() must be called before replay_n()")
         self._cuda_graph.replay_n(int(count))
+
+    def explain(self) -> str:
+        """Human- and agent-readable summary of ``StepGraph`` slabs, views, and captured ``CUDAGraph``."""
+        name = getattr(self.graph, "name", "step_graph")
+        n_ops = len(getattr(self.plan, "schedule", ()))
+        alloc_b = self.slab_bytes_allocated
+        naive_b = int(getattr(self.plan, "naive_transient_bytes", 0))
+        persist_b = int(getattr(self.plan, "persistent_bytes", 0))
+        saved_pct = (100.0 * (1.0 - alloc_b / float(naive_b))) if naive_b > 0 and alloc_b > 0 else 0.0
+        cg = self._cuda_graph
+        cg_s = f"captured(nodes={cg.nodes})" if cg is not None else "eager(not captured)"
+        lines = [
+            f"StepGraphRunner({name!r}, device={self.device!r}, ops={n_ops}, slabs={len(self.slabs)}, "
+            f"views={len(self.views)}, cuda_graph={cg_s})",
+            f"  slabs       : allocated={alloc_b:,} B ({alloc_b / (1 << 20):.3f} MiB) "
+            f"vs naive={naive_b:,} B ({saved_pct:.1f}% saved), persistent={persist_b:,} B",
+        ]
+        if self.poison_freed:
+            lines.append(f"  debug       : poison_freed=True (poisoned_count={self.poisoned_count})")
+        if cg is not None:
+            lines.append(f"  graph       : {cg.explain().splitlines()[0]}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.explain()
 
 
 __all__ = [

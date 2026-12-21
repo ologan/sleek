@@ -3,15 +3,20 @@
 //! `sleek._native`: Sleek's native runtime. It moves bytes and manages CUDA objects; shapes, strides and
 //! dtypes live in Python (`python/sleek`). Modules:
 //!
-//! - `driver`: the CUDA driver (FFI; the primary context, memory, copies, fills, streams, events, graphs);
+//! - `centry`: `CEntry` & `CEntryBatch` direct C entry-point launch wrappers (FFI);
+//! - `driver`: the CUDA driver (FFI; primary context, memory/pools, VMM, streams, events, modules, graphs, locality);
 //! - `ffi`: DLPack capsules and the DLPack C exchange table (FFI);
-//! - `files`: file reads into device memory for the weight loader (FFI to the OS);
-//! - `memory`: `Storage` (device, pinned, foreign) and its counters;
-//! - `streams`: `Stream`, `Event`, `Graph`, each thread's current stream.
+//! - `files`: file reads and overlapped host-to-device staging into device memory (FFI to the OS);
+//! - `graph_ops`: symbolic expressions/guards, `NativeKernel`, graph introspection/diffing, `NativePatchExecutor`,
+//!   `GraphBuilder`, and `BuiltGraph`;
+//! - `locality`: CUDA 13.4/13.5 locality domains, `GreenContext` SM partitioning, and localized `MemoryPool`s;
+//! - `memory`: `Storage` (device, pinned, foreign), tracked raw allocations, capture-deferred frees, and counters;
+//! - `streams`: `Stream`, `Event`, `Graph`, and each thread's current stream;
+//! - `vmm`: `VmmArena` driver VMM virtual-address regions.
 //!
-//! `unsafe` appears only in `driver`, `ffi` and `files`. Errors from the driver raise `CudaError` (or its subclass
-//! `OutOfMemoryError`) with the driver's error name; no Rust panic crosses into Python (PyO3 turns a panic
-//! into `PanicException`) or into C (`ffi` catches unwinding).
+//! `unsafe` appears only in `centry`, `driver`, `ffi`, and `files`. Errors from the driver raise `CudaError`
+//! (or its subclass `OutOfMemoryError`) with the driver's error name; no Rust panic crosses into Python
+//! (PyO3 turns a panic into `PanicException`) or into C (`ffi` catches unwinding).
 //!
 //! Every function here may be called from any thread; blocking waits release the GIL.
 
@@ -20,8 +25,10 @@ mod driver;
 mod ffi;
 mod files;
 mod graph_ops;
+mod locality;
 mod memory;
 mod streams;
+mod vmm;
 
 use memory::{AllocError, Storage};
 use pyo3::create_exception;
@@ -259,10 +266,18 @@ fn memory_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     d.set_item("captures_active", memory::CAPTURES.load(Ordering::SeqCst))?;
     d.set_item("deferred_frees", memory::deferred_count())?;
     if driver::is_initialized() {
-        // CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT = 5, _HIGH = 6, USED_MEM_CURRENT = 7, _HIGH = 8
-        d.set_item("reserved", driver::pool_attribute(5).map_err(err)?)?;
-        d.set_item("peak_reserved", driver::pool_attribute(6).map_err(err)?)?;
-        d.set_item("pool_used", driver::pool_attribute(7).map_err(err)?)?;
+        d.set_item(
+            "reserved",
+            driver::pool_attribute(driver::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT).map_err(err)?,
+        )?;
+        d.set_item(
+            "peak_reserved",
+            driver::pool_attribute(driver::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH).map_err(err)?,
+        )?;
+        d.set_item(
+            "pool_used",
+            driver::pool_attribute(driver::CU_MEMPOOL_ATTR_USED_MEM_CURRENT).map_err(err)?,
+        )?;
     }
     Ok(d)
 }
@@ -271,8 +286,8 @@ fn memory_stats(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
 fn reset_peak_memory() -> PyResult<()> {
     memory::PEAK_BYTES.store(memory::LIVE_BYTES.load(Ordering::Relaxed), Ordering::Relaxed);
     if driver::is_initialized() {
-        driver::pool_reset_high(6).map_err(err)?;
-        driver::pool_reset_high(8).map_err(err)?;
+        driver::pool_reset_high(driver::CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH).map_err(err)?;
+        driver::pool_reset_high(driver::CU_MEMPOOL_ATTR_USED_MEM_HIGH).map_err(err)?;
     }
     Ok(())
 }
@@ -394,6 +409,20 @@ impl Storage {
         if self.is_device() { memory::BASE_ALIGNMENT } else { 16 }
     }
 
+    #[getter]
+    fn locality_domain(&self) -> Option<u8> {
+        self.requested_locality_domain()
+    }
+
+    /// Hardware locality domain ordinal (`CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL`, `-1` if unlocalized/single-domain).
+    fn driver_locality_domain(&self) -> i32 {
+        if self.is_device() && self.ptr != 0 {
+            driver::pointer_locality_domain(self.ptr)
+        } else {
+            -1
+        }
+    }
+
     fn __repr__(&self) -> String {
         let k = match self.kind {
             memory::Kind::Empty => "empty",
@@ -420,7 +449,14 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<graph_ops::NativePatchExecutor>()?;
     m.add_class::<graph_ops::GraphBuilder>()?;
     m.add_class::<graph_ops::BuiltGraph>()?;
-    m.add_class::<graph_ops::VmmArena>()?;
+    m.add_class::<vmm::VmmArena>()?;
+    m.add_class::<locality::GreenContext>()?;
+    m.add_class::<locality::MemoryPool>()?;
+    m.add_function(wrap_pyfunction!(locality::locality_topology, m)?)?;
+    m.add_function(wrap_pyfunction!(locality::discover_sm_split, m)?)?;
+    m.add_function(wrap_pyfunction!(locality::split_sms, m)?)?;
+    m.add_function(wrap_pyfunction!(locality::pointer_locality_domain, m)?)?;
+    m.add_function(wrap_pyfunction!(locality::device_storage_in_pool, m)?)?;
     m.add_function(wrap_pyfunction!(graph_ops::inspect_graph_nodes, m)?)?;
     m.add_function(wrap_pyfunction!(graph_ops::dual_capture_diff, m)?)?;
     m.add_function(wrap_pyfunction!(streams::capture_keep, m)?)?;

@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Callable
 
 from ..dsl._core.graph.slabs import CheckpointRegionSummary, LivenessReport, TensorLivenessEntry
+from ._checkpoint import load_checkpoint, save_checkpoint
 from ._compiled import AutogradStep, GradCheckEntry, GradCheckReport
 from ._gpu import GpuAutogradRunner
 from ._gpu_runner import GraphParityReport
@@ -21,13 +22,13 @@ from ._ops import (
     attention,
     cosine_lr,
     cross_entropy,
-    cross_entropy_from_logits,
     div,
     embedding,
     exp,
     gelu,
     layer_norm,
     linear,
+    linear_cross_entropy,
     log,
     matmul,
     mean_all,
@@ -52,7 +53,8 @@ from ._ops import (
     transpose,
 )
 from ._opt import OptimizationRecord
-from ._optim import AdamW, load_checkpoint, save_checkpoint
+from ._optim import AdamW
+from ._optim_base import StaticArenaOptimizer
 from ._tracer import (
     Var,
     build_autograd_step,
@@ -87,22 +89,11 @@ def value_and_grad(
     )
 
 
-def grad(
-    fn: Callable[..., Var],
-    *,
-    specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
-    argnums: tuple[int, ...] | list[int] | None = None,
-    name: str | None = None,
-    optimize: bool = True,
-) -> AutogradStep:
-    """Alias for ``value_and_grad`` returning a static ``AutogradStep``."""
-    return value_and_grad(fn, specs=specs, argnums=argnums, name=name, optimize=optimize)
-
-
 __all__ = [
     "AutogradStep",
     "OptimizationRecord",
     "AdamW",
+    "StaticArenaOptimizer",
     "Trainer",
     "save_checkpoint",
     "load_checkpoint",
@@ -123,7 +114,6 @@ __all__ = [
     "fold_in",
     "split_key",
     "value_and_grad",
-    "grad",
     "custom_vjp",
     "add",
     "add_rms_norm",
@@ -158,5 +148,5 @@ __all__ = [
     "mean_all",
     "mse_loss",
     "cross_entropy",
-    "cross_entropy_from_logits",
+    "linear_cross_entropy",
 ]

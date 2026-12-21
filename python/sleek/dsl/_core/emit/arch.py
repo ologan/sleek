@@ -55,6 +55,42 @@ class BlackwellArch:
         return self.target.has("pdl")
 
     @property
+    def has_cvt_rs_bf16(self) -> bool:
+        return self.target.has("cvt_rs_bf16x2")
+
+    @property
+    def has_redux_f32(self) -> bool:
+        return self.target.has("redux_f32")
+
+    @property
+    def has_block_scaled_fp4(self) -> bool:
+        return self.target.has("warp_mma_blockscaled") or self.target.has("tcgen05_mma_mxf4nvf4_block16_1cta")
+
+    @property
+    def has_tma_reduce_store(self) -> bool:
+        return self.target.has("tma_reduce_add_2d") or self.target.has("tma")
+
+    @property
+    def has_ptx95_trig_2pi(self) -> bool:
+        return self.target.has("ptx95_trig_2pi")
+
+    @property
+    def has_ptx95_locality_sregs(self) -> bool:
+        return self.target.has("ptx95_locality_sregs")
+
+    @property
+    def has_atom_b16(self) -> bool:
+        return self.target.has("atom_b16")
+
+    @property
+    def has_atom_b128(self) -> bool:
+        return self.target.has("atom_b128")
+
+    @property
+    def has_cp_wait_sync_restrict(self) -> bool:
+        return self.target.has("cp_wait_sync_restrict")
+
+    @property
     def mufu_ops_per_clk(self) -> int:
         return self.target.mufu_ops_per_clk
 

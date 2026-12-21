@@ -679,6 +679,9 @@ def compile_program_aot(
                 "releases": lm.get("releases", 0),
                 "fenced": lm.get("fenced", 0),
                 "async_free": lm.get("async_free", False),
+                "pdl_wait_count": int(lm.get("pdl_wait_count", 0) or 0),
+                "pdl_launch_count": int(lm.get("pdl_launch_count", 0) or 0),
+                "pdl_lint": str(lm.get("pdl_lint", "inactive") or "inactive"),
             }
             if lm
             else None

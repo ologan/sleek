@@ -54,9 +54,44 @@ def hardware_budget(target: str | Target) -> dict[str, Any]:
         "supports_2cta": bool(getattr(arch, "supports_2cta", False)),
         "has_clc": bool(arch.has_clc),
         "has_pdl": bool(arch.has_pdl),
+        "has_cvt_rs_bf16": bool(arch.has_cvt_rs_bf16),
+        "has_redux_f32": bool(arch.has_redux_f32),
+        "has_block_scaled_fp4": bool(arch.has_block_scaled_fp4),
+        "has_tma_reduce_store": bool(arch.has_tma_reduce_store),
         "has_ld_red_max": bool(arch.has_ld_red_max),
+        "has_ptx95_trig_2pi": bool(arch.has_ptx95_trig_2pi),
+        "has_ptx95_locality_sregs": bool(arch.has_ptx95_locality_sregs),
+        "has_atom_b16": bool(arch.has_atom_b16),
+        "has_atom_b128": bool(arch.has_atom_b128),
+        "has_cp_wait_sync_restrict": bool(arch.has_cp_wait_sync_restrict),
         "features": sorted(t.features),
     }
+
+
+def capability_matrix(targets: tuple[str, ...] = ("sm_120a", "sm_121a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")) -> dict[str, dict[str, bool]]:
+    """Return a structured Blackwell ISA capability matrix across sub-architectures (ptxas 13.5 verified)."""
+    caps = (
+        "has_tcgen05",
+        "has_tmem",
+        "supports_2cta",
+        "has_clc",
+        "has_pdl",
+        "has_cvt_rs_bf16",
+        "has_redux_f32",
+        "has_block_scaled_fp4",
+        "has_tma_reduce_store",
+        "has_ld_red_max",
+        "has_ptx95_trig_2pi",
+        "has_ptx95_locality_sregs",
+        "has_atom_b16",
+        "has_atom_b128",
+        "has_cp_wait_sync_restrict",
+    )
+    out: dict[str, dict[str, bool]] = {}
+    for tgt in targets:
+        b = hardware_budget(tgt)
+        out[tgt] = {c: bool(b[c]) for c in caps}
+    return out
 
 
 def describe_target(target: str | Target) -> str:
@@ -70,7 +105,14 @@ def describe_target(target: str | Target) -> str:
             ("2-CTA", b["supports_2cta"]),
             ("CLC", b["has_clc"]),
             ("PDL", b["has_pdl"]),
+            ("cvt.rs.bf16", b["has_cvt_rs_bf16"]),
+            ("redux.f32", b["has_redux_f32"]),
+            ("FP4-block", b["has_block_scaled_fp4"]),
+            ("TMA-reduce", b["has_tma_reduce_store"]),
             ("ld.red.max", b["has_ld_red_max"]),
+            ("trig.2pi", b["has_ptx95_trig_2pi"]),
+            ("loc-sregs", b["has_ptx95_locality_sregs"]),
+            ("atom.b16/b128", b["has_atom_b16"] and b["has_atom_b128"]),
         )
         if v
     ]
@@ -94,6 +136,7 @@ __all__ = [
     "Sm121Arch",
     "Target",
     "arch_for_target",
+    "capability_matrix",
     "default_card_for",
     "describe_target",
     "hardware_budget",

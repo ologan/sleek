@@ -165,7 +165,7 @@ def mlp_block(x, gamma, w_gate, w_up, w_down):
 
 def loss_fn(x, targets, gamma, w_gate, w_up, w_down, w_head):
     h = ag.checkpoint(mlp_block, x, gamma, w_gate, w_up, w_down)
-    return ag.cross_entropy_from_logits(ag.linear(h, w_head), targets)
+    return ag.cross_entropy(ag.linear(h, w_head), targets)
 
 
 def main() -> None:

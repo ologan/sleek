@@ -23,6 +23,17 @@ SHT_NOBITS = 8
 _RES_FUNC_RE = re.compile(r"^\s*Function\s+([^\s:]+):\s*$")
 _RES_KV_RE = re.compile(r"([A-Z0-9_\[\]]+):(\d+)")
 _SASS_INSN_RE = re.compile(r"/\*[0-9a-fA-F]+\*/\s+(?:@!?U?P\d+\s+)?([A-Z][A-Z0-9_.]*)")
+# CUDA 13.5+ human-readable `cuobjdump --dump-elf-symbols` rows:
+#   FUNC   GLOBAL  DEFAULT  ENTRY            k
+#   OBJECT WEAK    DEFAULT  -             U  .nv.reservedSmem.offset0
+_ELF_SYM_RE = re.compile(
+    r"^\s*(FUNC|OBJECT|NOTYPE|SECTION|FILE|TLS|COMMON)\s+"
+    r"(LOCAL|GLOBAL|WEAK)\s+"
+    r"(DEFAULT|INTERNAL|HIDDEN|PROTECTED)\s+"
+    r"(\S+)\s+"
+    r"(?:([A-Z])\s+)?"
+    r"(\S+)\s*$"
+)
 
 TRACKED_OPCODES = (
     "UTCHMMA",
@@ -118,7 +129,62 @@ def _parse_sass(text: str) -> dict[str, Any]:
     }
 
 
-def inspect_object(path: str | Path, *, with_sass: bool = True) -> dict[str, Any]:
+def parse_elf_symbols(text: str) -> list[dict[str, str]]:
+    """Parse CUDA 13.5+ human-readable ``cuobjdump --dump-elf-symbols`` symbol table output."""
+    syms: list[dict[str, str]] = []
+    for ln in text.splitlines():
+        m = _ELF_SYM_RE.match(ln)
+        if not m:
+            continue
+        sym_type, bind, vis, section, flag, name = m.groups()
+        syms.append(
+            {
+                "type": sym_type,
+                "bind": bind,
+                "visibility": vis,
+                "section": section,
+                "flag": flag or "",
+                "name": name,
+            }
+        )
+    return syms
+
+
+def inspect_symbols(path: str | Path) -> dict[str, Any]:
+    """Inspect human-readable ELF symbol tables across embedded CUDA device ELFs (CUDA 13.5+ ``cuobjdump``)."""
+    p = Path(path)
+    elfs = extract_device_elfs(p)
+    if not elfs:
+        raise RuntimeError(f"no embedded CUDA device ELF (e_machine={EM_CUDA}) found in {p}")
+    cuobjdump = shutil.which("cuobjdump")
+    if not cuobjdump:
+        raise FileNotFoundError("cuobjdump not found in PATH")
+    all_syms: list[dict[str, str]] = []
+    entries: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="sleek_syms_") as td:
+        for idx, blob in enumerate(elfs):
+            cubin = Path(td) / f"dev_{idx}.cubin"
+            cubin.write_bytes(blob)
+            r = subprocess.run(
+                [cuobjdump, "--dump-elf-symbols", str(cubin)],
+                capture_output=True, text=True, check=True,
+            )
+            syms = parse_elf_symbols(r.stdout)
+            for s in syms:
+                s["cubin_index"] = str(idx)
+                all_syms.append(s)
+                if s["type"] == "FUNC" and s["section"] == "ENTRY":
+                    entries.append(s["name"])
+    return {
+        "path": str(p),
+        "device_elfs": len(elfs),
+        "entry_kernels": entries,
+        "symbol_count": len(all_syms),
+        "symbols": all_syms,
+    }
+
+
+def inspect_object(path: str | Path, *, with_sass: bool = True, with_symbols: bool = False) -> dict[str, Any]:
     """Inspect embedded CUDA device ELF(s) inside a host `.o`, `.so`, or raw `.cubin`."""
     p = Path(path)
     elfs = extract_device_elfs(p)
@@ -154,6 +220,12 @@ def inspect_object(path: str | Path, *, with_sass: bool = True) -> dict[str, Any
                 "cubin_bytes": len(blob),
                 "functions": funcs,
             }
+            if with_symbols:
+                r_sym = subprocess.run(
+                    [cuobjdump, "--dump-elf-symbols", str(cubin)],
+                    capture_output=True, text=True, check=True,
+                )
+                entry["symbols"] = parse_elf_symbols(r_sym.stdout)
             if with_sass:
                 r_dis = subprocess.run(
                     [nvdisasm, "-c", str(cubin)],

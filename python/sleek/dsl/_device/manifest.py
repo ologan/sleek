@@ -600,7 +600,10 @@ def write(prog, meta, fp, out):
     m["ptx"] = None if fp is None else {"bag": fp["bag"], "norm": fp["norm"]}
     m["lint"] = None if fp is None else {"kernel": fp["lint"], "unfenced_control": fp["control_lint"],
                                          "releases": fp["releases"], "fenced": fp["fenced"],
-                                         "async_free": fp.get("async_free")}
+                                         "async_free": fp.get("async_free"),
+                                         "pdl_wait_count": int(fp.get("pdl_wait_count", 0) or 0),
+                                         "pdl_launch_count": int(fp.get("pdl_launch_count", 0) or 0),
+                                         "pdl_lint": str(fp.get("pdl_lint", "inactive") or "inactive")}
     m["baseline"] = baseline_status(prog.name, fp, target=m.get("target") or "sm_120a")
     json.dump(m, open(os.path.join(out, prog.name + ".manifest.json"), "w"), indent=1)
     return m

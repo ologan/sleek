@@ -8,7 +8,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .._compile import compile as _sleek_compile
+from .._ptx_runtime import resolve_target
 from ..dsl._core.graph.slabs import StepGraph
+from ._fast_norms import (
+    FAST_NORM_MAX_CTAS,
+    compile_partial_dw_reduce_cubin,
+    compile_rmsnorm_bwd_fused_cubin,
+    compile_xent_bwd_vec4_cubin,
+    get_fast_rmsnorm_bwd_kernels,
+    get_fast_xent_bwd_vec4_kernel,
+    launch_fast_rmsnorm_bwd,
+    launch_fast_xent_bwd_vec4,
+    norm_bwd_v4_chunks,
+)
 from ._gpu_kernels import (
     _KernelCache,
     _make_add_rmsnorm_bwd_fused,
@@ -24,6 +36,7 @@ from ._gpu_kernels import (
     _make_layernorm_fwd,
     _make_map_binary,
     _make_mse_bwd,
+    _make_mse_fwd_row,
     _make_rmsnorm_dx,
     _make_rmsnorm_fwd,
     _make_rope_kernel,
@@ -55,6 +68,7 @@ class _GpuLowerState:
     precompile_only: bool
     scratch_casts: dict[str, str] = field(default_factory=dict)
     dgrow_scratches: dict[str, str] = field(default_factory=dict)
+    dwpart_scratches: dict[str, str] = field(default_factory=dict)
     colsum_part_scratches: dict[str, str] = field(default_factory=dict)
     sum_col_scratches: dict[str, str] = field(default_factory=dict)
     xent_row_scratches: dict[str, str] = field(default_factory=dict)
@@ -71,6 +85,66 @@ class _GpuLowerState:
         self.sg.declare(sname, sp.shape, "bfloat16", persistent=False)
         self.scratch_casts[src_name] = sname
         return sname
+
+
+def _can_use_fast_rmsnorm_bwd(sg: StepGraph, meta: dict[str, Any], has_rstd: bool) -> bool:
+    """Return True iff the vectorized 4-wide single-pass ``_fast_norms`` backward PTX kernel applies."""
+    if not has_rstd or not meta.get("bwd_outputs"):
+        return False
+    kind = meta["kind"]
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins = meta["bwd_inputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    if kind == "rms_norm":
+        sx, sw = sg.specs[ins[0]], sg.specs[ins[1]]
+        dy_n = bwd_ins[0]
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        if dx_n is None or dw_n is None:
+            return False
+        m, d = int(sx.shape[0]), int(sx.shape[1])
+        dt_g = sg.specs[dy_n].dtype
+        return (
+            m >= 1
+            and d <= 4096
+            and (d % 4) == 0
+            and sx.dtype == "bfloat16"
+            and sw.dtype in ("bfloat16", "float32")
+            and dt_g in ("bfloat16", "float32")
+            and sg.specs[dx_n].dtype == dt_g
+            and sg.specs[dw_n].dtype in ("bfloat16", "float32")
+        )
+    if kind == "add_rms_norm":
+        sh, sw = sg.specs[outs[1]], sg.specs[ins[2]]
+        dy_key = f"d_{_orig_name(outs[0])}"
+        dh_key = f"d_{_orig_name(outs[1])}"
+        dy_n = dy_key if dy_key in bwd_ins else None
+        dh_in_n = dh_key if dh_key in bwd_ins else None
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dres_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        dw_n = bwd_targets[2] if len(bwd_targets) > 2 else None
+        if dy_n is None or dw_n is None or (dx_n is None and dres_n is None):
+            return False
+        m, d = int(sh.shape[0]), int(sh.shape[1])
+        dt_g = sg.specs[dy_n].dtype
+        if not (
+            m >= 1
+            and d <= 4096
+            and (d % 4) == 0
+            and sh.dtype == "bfloat16"
+            and sw.dtype in ("bfloat16", "float32")
+            and dt_g in ("bfloat16", "float32")
+            and sg.specs[dw_n].dtype in ("bfloat16", "float32")
+        ):
+            return False
+        if dh_in_n is not None and sg.specs[dh_in_n].dtype != dt_g:
+            return False
+        if dx_n is not None and sg.specs[dx_n].dtype != dt_g:
+            return False
+        if dres_n is not None and sg.specs[dres_n].dtype != dt_g:
+            return False
+        return True
+    return False
 
 
 def _lower_loss_seed(st: _GpuLowerState, meta: dict[str, Any]):
@@ -276,6 +350,55 @@ def _lower_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
         use_rstd = rstd_n is not None
         if use_rstd:
             saved = tuple(dict.fromkeys((*saved, rstd_n)))
+        dwpart_n = st.dwpart_scratches.get(bname)
+        if dwpart_n is not None and _can_use_fast_rmsnorm_bwd(st.sg, meta, use_rstd):
+            assert dx_n is not None and dw_n is not None and rstd_n is not None
+            extra_bwd_writes.append(dwpart_n)
+            gx = min(m, FAST_NORM_MAX_CTAS)
+            chunks = norm_bwd_v4_chunks(d)
+            dt_dw = st.sg.specs[dw_n].dtype
+            dt_grad = st.sg.specs[dy_n].dtype
+            if st.precompile_only:
+                tgt = str(resolve_target(st.cache.target))
+                compile_rmsnorm_bwd_fused_cubin(
+                    tgt, False, sw.dtype, False, chunks, st.cache.allow_spill, dt_grad
+                )
+                compile_partial_dw_reduce_cubin(tgt, dt_dw, st.cache.allow_spill)
+                nk_bwd = nk_red = None
+            else:
+                nk_bwd, nk_red = get_fast_rmsnorm_bwd_kernels(
+                    st.cache.target,
+                    False,
+                    sw.dtype,
+                    False,
+                    chunks,
+                    st.cache.allow_spill,
+                    dt_dw=dt_dw,
+                    dt_grad=dt_grad,
+                )
+            st.cache._cache[("fast_rmsnorm_bwd", sw.dtype, False, dt_dw, dt_grad, chunks)] = (nk_bwd, nk_red)
+
+            def _br_fast(
+                ctx,
+                _x=ins[0],
+                _w=ins[1],
+                _dy=dy_n,
+                _rs=rstd_n,
+                _dx=dx_n,
+                _dwp=dwpart_n,
+                _dw=dw_n,
+                _m=m,
+                _d=d,
+                _gx=gx,
+                _nkb=nk_bwd,
+                _nkr=nk_red,
+            ):
+                launch_fast_rmsnorm_bwd(
+                    _nkb, _nkr, ctx[_x], ctx[_w], ctx[_dy], ctx[_rs], ctx[_dx], ctx[_dwp], ctx[_dw], m=_m, d=_d, gx=_gx
+                )
+
+            return fwd_fn, _br_fast, saved, extra_fwd_writes, extra_bwd_writes
+
         dgrow_n = st.dgrow_scratches.get(bname)
         cspart_n = st.colsum_part_scratches.get(bname)
         if dgrow_n is not None:
@@ -377,6 +500,78 @@ def _lower_add_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
         use_rstd = rstd_n is not None
         if use_rstd:
             saved = tuple(dict.fromkeys((*saved, rstd_n)))
+        dwpart_n = st.dwpart_scratches.get(bname)
+        if dwpart_n is not None and _can_use_fast_rmsnorm_bwd(st.sg, meta, use_rstd):
+            assert dy_n is not None and dw_n is not None and rstd_n is not None
+            primary_dx = dx_n if dx_n is not None else dres_n
+            assert primary_dx is not None
+            both_out = bool(dx_n is not None and dres_n is not None)
+            has_dhi = dh_in_n is not None
+            extra_bwd_writes.append(dwpart_n)
+            gx = min(m, FAST_NORM_MAX_CTAS)
+            chunks = norm_bwd_v4_chunks(d)
+            dt_dw = st.sg.specs[dw_n].dtype
+            dt_grad = st.sg.specs[dy_n].dtype
+            if st.precompile_only:
+                tgt = str(resolve_target(st.cache.target))
+                compile_rmsnorm_bwd_fused_cubin(
+                    tgt, has_dhi, sw.dtype, both_out, chunks, st.cache.allow_spill, dt_grad
+                )
+                compile_partial_dw_reduce_cubin(tgt, dt_dw, st.cache.allow_spill)
+                nk_bwd = nk_red = None
+            else:
+                nk_bwd, nk_red = get_fast_rmsnorm_bwd_kernels(
+                    st.cache.target,
+                    has_dhi,
+                    sw.dtype,
+                    both_out,
+                    chunks,
+                    st.cache.allow_spill,
+                    dt_dw=dt_dw,
+                    dt_grad=dt_grad,
+                )
+            st.cache._cache[("fast_add_rmsnorm_bwd", sw.dtype, has_dhi, both_out, dt_dw, dt_grad, chunks)] = (
+                nk_bwd,
+                nk_red,
+            )
+
+            def _bar_fast(
+                ctx,
+                _h=outs[1],
+                _w=ins[2],
+                _dy=dy_n,
+                _dhi=dh_in_n,
+                _rs=rstd_n,
+                _p=primary_dx,
+                _dr=dres_n,
+                _both=both_out,
+                _dwp=dwpart_n,
+                _dw=dw_n,
+                _m=m,
+                _d=d,
+                _gx=gx,
+                _nkb=nk_bwd,
+                _nkr=nk_red,
+            ):
+                launch_fast_rmsnorm_bwd(
+                    _nkb,
+                    _nkr,
+                    ctx[_h],
+                    ctx[_w],
+                    ctx[_dy],
+                    ctx[_rs],
+                    ctx[_p],
+                    ctx[_dwp],
+                    ctx[_dw],
+                    m=_m,
+                    d=_d,
+                    gx=_gx,
+                    dh_in=(ctx[_dhi] if _dhi is not None else None),
+                    dres=(ctx[_dr] if _both else None),
+                )
+
+            return fwd_fn, _bar_fast, saved, extra_fwd_writes, extra_bwd_writes
+
         dgrow_n = st.dgrow_scratches.get(bname)
         cspart_n = st.colsum_part_scratches.get(bname)
         if dgrow_n is not None:
@@ -951,6 +1146,41 @@ def _lower_cross_entropy(st: _GpuLowerState, meta: dict[str, Any]):
         use_lse = lse_n is not None
         if use_lse:
             saved = tuple(dict.fromkeys((*saved, lse_n)))
+        dt_dx = st.sg.specs[dx_n].dtype
+        if (
+            use_lse
+            and sl.dtype == "bfloat16"
+            and dt_dx in ("bfloat16", "float32")
+            and st_t.dtype in ("int32", "int64")
+            and (v % 4) == 0
+        ):
+            assert lse_n is not None
+            if st.precompile_only:
+                tgt = str(resolve_target(st.cache.target))
+                compile_xent_bwd_vec4_cubin(tgt, st_t.dtype, st.cache.allow_spill, dt_dx)
+                nk_xbwd = None
+            else:
+                nk_xbwd = get_fast_xent_bwd_vec4_kernel(
+                    st.cache.target, st_t.dtype, st.cache.allow_spill, dt_dx=dt_dx
+                )
+            st.cache._cache[("xent_bwd_lse", "fast_vec4", st_t.dtype, dt_dx)] = nk_xbwd
+
+            def _bxent_fast(
+                ctx,
+                _lg=ins[0],
+                _tg=ins[1],
+                _lse=lse_n,
+                _dy=dy_n,
+                _dx=dx_n,
+                _m=m,
+                _v=v,
+                _im=inv_m,
+                _nk=nk_xbwd,
+            ):
+                launch_fast_xent_bwd_vec4(_nk, ctx[_lg], ctx[_tg], ctx[_lse], ctx[_dy], ctx[_dx], m=_m, v=_v, inv_m=_im)
+
+            bwd_fn = _bxent_fast
+            return fwd_fn, bwd_fn, saved, extra_fwd_writes, []
         k_xbwd = _make_xent_bwd(
             st.cache, sl.dtype, st_t.dtype, st.sg.specs[dx_n].dtype, m, v, use_saved_lse=use_lse
         )
@@ -965,6 +1195,197 @@ def _lower_cross_entropy(st: _GpuLowerState, meta: dict[str, Any]):
 
         bwd_fn = _bxent
     return fwd_fn, bwd_fn, saved, extra_fwd_writes, []
+
+
+def _lower_linear_cross_entropy(st: _GpuLowerState, meta: dict[str, Any]):
+    from ._linear_xent import (
+        choose_chunk_size,
+        chunk_spans,
+        get_chunk_xent_kernels,
+        run_linear_cross_entropy_bwd,
+        run_linear_cross_entropy_fwd,
+    )
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    hn, wn, tn = ins[0], ins[1], ins[2]
+    sh, sw, stg = st.sg.specs[hn], st.sg.specs[wn], st.sg.specs[tn]
+    if sh.dtype != "bfloat16" or sw.dtype != "bfloat16":
+        raise TypeError(f"GPU linear_cross_entropy expects bfloat16 hidden/weight, got {sh.dtype}, {sw.dtype}")
+    m, d = int(sh.shape[0]), int(sh.shape[1])
+    v = int(sw.shape[0])
+    bc = choose_chunk_size(m, v, attrs.get("chunk_size", "auto"))
+    spans = chunk_spans(m, bc)
+    ign = int(attrs.get("ignore_index", -100))
+    eps_ls = float(attrs.get("label_smoothing", 0.0))
+    zl = float(attrs.get("z_loss", 0.0))
+    sc = float(attrs.get("softcap", 0.0))
+
+    # Static-slab scratch declarations (reused across chunks; 0 [M, V] allocation)
+    if phase_mode == "bwd_only":
+        src_bn = meta.get("recompute_block_name") or meta.get("fwd_block_name") or bname
+    else:
+        src_bn = bname
+    lse_n = f"_lce_lse_{src_bn}"
+    iv_n = f"_lce_iv_{src_bn}"
+    buf_n = f"_lce_buf_{bname}"
+    rl_n = f"_lce_rl_{bname}"
+    val_n = f"_lce_val_{bname}"
+    if buf_n not in st.sg.specs:
+        st.sg.declare(buf_n, (bc, v), "bfloat16", persistent=False)
+    if phase_mode != "bwd_only":
+        if rl_n not in st.sg.specs:
+            st.sg.declare(rl_n, (m,), "float32", persistent=False)
+        if val_n not in st.sg.specs:
+            st.sg.declare(val_n, (m,), "float32", persistent=False)
+        if lse_n not in st.sg.specs:
+            st.sg.declare(lse_n, (m,), "float32", persistent=False)
+        if iv_n not in st.sg.specs:
+            st.sg.declare(iv_n, (1,), "float32", persistent=False)
+
+    k_fwd_gemm = _make_bf16_gemm(st.cache, "lce_fwd", "bfloat16", "K", "K", bc, v, d)
+    if st.precompile_only:
+        from ._linear_xent import (
+            compile_chunk_xent_bwd_cubin,
+            compile_chunk_xent_fwd_cubin,
+            compile_xent_reduce_mean_cubin,
+        )
+
+        tgt = str(resolve_target(st.cache.target))
+        compile_chunk_xent_fwd_cubin(tgt, stg.dtype, st.cache.allow_spill)
+        compile_xent_reduce_mean_cubin(tgt, st.cache.allow_spill)
+        compile_chunk_xent_bwd_cubin(tgt, stg.dtype, st.cache.allow_spill)
+        nk_fwd = nk_red = nk_bwd = None
+    else:
+        nk_fwd, nk_red, nk_bwd = get_chunk_xent_kernels(st.cache.target, stg.dtype, st.cache.allow_spill)
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        extra_fwd_writes.extend([buf_n, rl_n, val_n, lse_n, iv_n])
+
+        def _flce(
+            ctx,
+            _h=hn,
+            _w=wn,
+            _tg=tn,
+            _buf=buf_n,
+            _rl=rl_n,
+            _val=val_n,
+            _lse=lse_n,
+            _iv=iv_n,
+            _o=outs[0],
+            _spans=spans,
+            _v=v,
+            _ign=ign,
+            _ls=eps_ls,
+            _zl=zl,
+            _sc=sc,
+            _kg=k_fwd_gemm,
+            _nkf=nk_fwd,
+            _nkr=nk_red,
+        ):
+            run_linear_cross_entropy_fwd(
+                ctx[_h],
+                ctx[_w],
+                ctx[_tg],
+                buf=ctx[_buf],
+                row_loss=ctx[_rl],
+                valid=ctx[_val],
+                lse=ctx[_lse],
+                loss_out=ctx[_o],
+                inv_valid=ctx[_iv],
+                k_fwd_gemm=_kg,
+                nk_fwd=_nkf,
+                nk_red=_nkr,
+                spans=_spans,
+                vocab_size=_v,
+                ignore_index=_ign,
+                label_smoothing=_ls,
+                z_loss=_zl,
+                softcap=_sc,
+            )
+
+        fwd_fn = _flce
+
+    saved = tuple(dict.fromkeys((*meta["saved"], lse_n, iv_n)))
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_n = bwd_ins[0]
+        dh_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        extra_bwd_writes.append(buf_n)
+        k_dh = (
+            _make_bf16_gemm(st.cache, "lce_dh", st.sg.specs[dh_n].dtype, "K", "N", bc, d, v)
+            if dh_n is not None
+            else None
+        )
+        k_dw = (
+            _make_bf16_gemm(st.cache, "lce_dw", st.sg.specs[dw_n].dtype, "M", "N", v, d, bc, accum=False)
+            if dw_n is not None
+            else None
+        )
+        k_dw_acc = (
+            _make_bf16_gemm(st.cache, "lce_dw", st.sg.specs[dw_n].dtype, "M", "N", v, d, bc, accum=True)
+            if (dw_n is not None and len(spans) > 1)
+            else None
+        )
+
+        def _blce(
+            ctx,
+            _h=hn,
+            _w=wn,
+            _tg=tn,
+            _buf=buf_n,
+            _lse=lse_n,
+            _iv=iv_n,
+            _dy=dy_n,
+            _dh=dh_n,
+            _dw=dw_n,
+            _spans=spans,
+            _v=v,
+            _ign=ign,
+            _ls=eps_ls,
+            _zl=zl,
+            _sc=sc,
+            _kg=k_fwd_gemm,
+            _nkb=nk_bwd,
+            _kdh=k_dh,
+            _kdw=k_dw,
+            _kdw_acc=k_dw_acc,
+        ):
+            run_linear_cross_entropy_bwd(
+                ctx[_h],
+                ctx[_w],
+                ctx[_tg],
+                buf=ctx[_buf],
+                lse=ctx[_lse],
+                inv_valid=ctx[_iv],
+                d_loss=ctx[_dy],
+                d_hidden=(ctx[_dh] if _dh is not None else None),
+                d_weight=(ctx[_dw] if _dw is not None else None),
+                k_fwd_gemm=_kg,
+                nk_bwd=_nkb,
+                k_dh=_kdh,
+                k_dw=_kdw,
+                k_dw_acc=_kdw_acc,
+                spans=_spans,
+                vocab_size=_v,
+                ignore_index=_ign,
+                label_smoothing=_ls,
+                z_loss=_zl,
+                softcap=_sc,
+            )
+
+        bwd_fn = _blce
+
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
 
 
 def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
@@ -1278,6 +1699,8 @@ def _lower_transpose(st: _GpuLowerState, meta: dict[str, Any]):
 
 
 def _lower_mse_loss(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
     ins, outs = meta["inputs"], meta["outputs"]
     bwd_outs = meta["bwd_outputs"]
     bwd_targets = meta.get("bwd_targets", ())
@@ -1285,8 +1708,20 @@ def _lower_mse_loss(st: _GpuLowerState, meta: dict[str, Any]):
     rows = int(math.prod(sp_p.shape[:-1])) if len(sp_p.shape) > 1 else 1
     cols = int(sp_p.shape[-1])
 
-    def _fmse(ctx, _out=outs[0]):
-        ctx[_out].fill_(0.0)
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        rname = f"{bname}__mse_row"
+        st.sg.declare(rname, (rows,), "float32", persistent=False)
+        extra_fwd_writes.append(rname)
+        k_row = _make_mse_fwd_row(st.cache, sp_p.dtype, sp_t.dtype, rows, cols)
+        k_sum = _make_sum_row_1d(st.cache, "float32", rows, scale_fac=1.0 / float(rows * cols))
+
+        def _fmse(ctx, _p=ins[0], _t=ins[1], _r=rname, _out=outs[0], _kr=k_row, _ks=k_sum):
+            _kr(p_in=_to_2d(ctx[_p]), t_in=_to_2d(ctx[_t]), row_sq=ctx[_r])
+            _ks(x=ctx[_r].view(1, rows), y=ctx[_out])
+
+        fwd_fn = _fmse
 
     bwd_fn = None
     if bwd_outs:
@@ -1299,7 +1734,7 @@ def _lower_mse_loss(st: _GpuLowerState, meta: dict[str, Any]):
             _k(p_in=_to_2d(ctx[_p]), t_in=_to_2d(ctx[_t]), dp=_to_2d(ctx[_dp]))
 
         bwd_fn = _bmse
-    return _fmse, bwd_fn, meta["saved"], [], []
+    return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, []
 
 
 _OP_HANDLERS = {
@@ -1329,6 +1764,7 @@ _OP_HANDLERS = {
     "sum_all": _lower_sum_all,
     "softmax": _lower_softmax,
     "cross_entropy": _lower_cross_entropy,
+    "linear_cross_entropy": _lower_linear_cross_entropy,
     "attention": _lower_attention,
     "rope": _lower_rope,
     "transpose": _lower_transpose,

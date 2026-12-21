@@ -77,7 +77,7 @@ def test_autograd_refuses_implicit_outer_product_broadcasts():
     assert rep.passed, rep.explain()
 
 
-def test_cross_entropy_refuses_probabilities_and_supports_alias():
+def test_cross_entropy_refuses_probabilities():
     with pytest.raises(ValueError, match="raw unnormalized logits.*softmax"):
         ag.value_and_grad(
             lambda logits, targets: ag.cross_entropy(ag.softmax(logits), targets),
@@ -92,9 +92,8 @@ def test_cross_entropy_refuses_probabilities_and_supports_alias():
             argnums=(0,),
         )
 
-    assert ag.cross_entropy_from_logits is ag.cross_entropy
     step = ag.value_and_grad(
-        lambda logits, targets: ag.cross_entropy_from_logits(logits, targets),
+        lambda logits, targets: ag.cross_entropy(logits, targets),
         specs={"logits": ((4, 8), "float32"), "targets": ((4,), "int32")},
         argnums=(0,),
     )
@@ -198,3 +197,166 @@ def test_gpu_bool_and_capture_dtoh_guardrails():
     mat = sleek.zeros(4, 6, device="cuda").T
     with pytest.raises(sleek.NoKernelError, match="reshape would copy"):
         mat.reshape(24)
+
+import keyword  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from _helpers import has_cuda, to_bf16_cuda  # noqa: E402
+
+from sleek.graph import ParameterizationError, ParameterizedGraph  # noqa: E402
+
+
+def test_wrap_kernel_identifier_guard_logic():
+    """Verify identifier validation in ``python/sleek/torch/_wrap.py`` rejects unsafe op/arg names."""
+    src = (Path(__file__).resolve().parents[1] / "python" / "sleek" / "torch" / "_wrap.py").read_text(encoding="utf-8")
+    assert "ns.isidentifier() and name_only.isidentifier()" in src
+    assert "not n.isidentifier() or keyword.iskeyword(n)" in src
+    # Sanity check the exact predicate on malicious strings
+    for bad in ("a;import os", "foo bar", "class", "1abc", "a\nb"):
+        assert not (bad.isidentifier() and not keyword.iskeyword(bad))
+
+
+def test_r77_no_internal_dev_paths_in_public_python(monkeypatch, tmp_path: Path):
+    pkg_root = Path(__file__).resolve().parent.parent / "python" / "sleek"
+    forbidden = (
+        "/data" + "/agent",
+        "/home" + "/agent",
+        "/home" + "/alecco",
+        "eraseme",
+    )
+    leaks: list[str] = []
+    for p in sorted(pkg_root.rglob("*.py")):
+        rel = p.relative_to(pkg_root).as_posix()
+        if rel.startswith("remote/_dev/") or "__pycache__" in rel:
+            continue
+        txt = p.read_text(encoding="utf-8")
+        for needle in forbidden:
+            if needle in txt:
+                leaks.append(f"{rel} contains {needle!r}")
+    assert not leaks, f"Public package hygiene leaks detected: {leaks}"
+
+    from sleek.models.hf import _hub_cache_roots
+
+    monkeypatch.delenv("HUGGINGFACE_HUB_CACHE", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    roots = _hub_cache_roots()
+    assert tmp_path / "hf_home" / "hub" in roots
+    assert tmp_path / "xdg" / "huggingface" / "hub" in roots
+    assert all(("/data" + "/agent") not in str(r) for r in roots)
+
+
+def test_r87_compile_time_footgun_diagnostics_cpu():
+    # A. Large-vocab materialized logits diagnostic when optimize=False (cleared when optimize=True)
+    def lm_loss(h, w, targets):
+        return ag.cross_entropy(ag.linear(h, w), targets)
+
+    specs = {
+        "h": ((64, 64), "bfloat16"),
+        "w": ((16384, 64), "bfloat16"),
+        "targets": ((64,), "int32"),
+    }
+    step_unopt = ag.value_and_grad(lm_loss, specs=specs, argnums=(0, 1), optimize=False)
+    assert len(step_unopt.warnings) == 1
+    assert "optimize=False" in step_unopt.warnings[0] and "linear_cross_entropy" in step_unopt.warnings[0]
+    assert "WARN" in sleek.explain(step_unopt)
+
+    step_opt = ag.value_and_grad(lm_loss, specs=specs, argnums=(0, 1), optimize=True)
+    assert step_opt.warnings == ()
+
+    # B. Trainer.plan_memory BF16 masterless non-SR warning
+    def simple_loss(x, w):
+        y = ag.matmul(x, w)
+        return ag.mean_all(y * y)
+
+    pm_bad = ag.Trainer.plan_memory(
+        simple_loss,
+        param_specs={"w": ((64, 64), "bfloat16")},
+        batch_specs={"x": ((16, 64), "bfloat16")},
+        optimizer="adamw",
+        master_weights=False,
+    )
+    assert any("weight stalling" in w for w in pm_bad["warnings"])
+
+    pm_sr = ag.Trainer.plan_memory(
+        simple_loss,
+        param_specs={"w": ((64, 64), "bfloat16")},
+        batch_specs={"x": ((16, 64), "bfloat16")},
+        optimizer="adamw_sr",
+    )
+    assert pm_sr["warnings"] == []
+
+    pm_custom = ag.Trainer.plan_memory(
+        simple_loss,
+        param_specs={"w": ((64, 64), "bfloat16")},
+        batch_specs={"x": ((16, 64), "bfloat16")},
+        optimizer_state_bytes_per_param=1.0625,
+    )
+    assert pm_custom["warnings"] == []
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not has_cuda(), reason="CUDA required")
+def test_r87_gpu_trainer_bf16_warning_and_parameterized_graph_aliasing_guards():
+    # A. Live CUDA Trainer BF16 masterless non-SR diagnostic
+    def simple_loss(x, w):
+        y = ag.matmul(x, w)
+        return ag.mean_all(y * y)
+
+    w_bf16 = to_bf16_cuda(np.ones((64, 64), dtype=np.float32) * 0.1)
+    tr_bad = ag.Trainer(
+        simple_loss,
+        params={"w": w_bf16},
+        batch_specs={"x": ((16, 64), "bfloat16")},
+        optimizer="adamw",
+        master_weights=False,
+        stochastic_rounding=False,
+    )
+    assert len(tr_bad.warnings) == 1
+    assert "weight stalling" in tr_bad.warnings[0]
+    assert "WARN" in sleek.explain(tr_bad)
+    assert tr_bad.summary()["warnings"] == list(tr_bad.warnings)
+
+    tr_good = ag.Trainer(
+        simple_loss,
+        params={"w": to_bf16_cuda(np.ones((64, 64), dtype=np.float32) * 0.1)},
+        batch_specs={"x": ((16, 64), "bfloat16")},
+        optimizer="adamw_sr",
+    )
+    assert tr_good.warnings == ()
+
+    # B. ParameterizedGraph non-contiguous dynamic input & overlapping storage guards
+    def copy_two(ctx, a, b):
+        out = ctx.alloc(a.shape, sleek.float32, name="out")
+        ctx.copy(out, a)
+        return out
+
+    pg = ParameterizedGraph(copy_two, dynamic_dims={0: (0,)}, chunking="none", name="r87_guard")
+    x_full = sleek.zeros((32, 16), dtype=sleek.float32, device="cuda")
+    y_disj = sleek.zeros((32, 16), dtype=sleek.float32, device="cuda")
+
+    # 1. Non-contiguous dynamic input refused on first call
+    x_T = x_full.transpose(0, 1)
+    assert not x_T.is_contiguous()
+    with pytest.raises(ParameterizationError, match="non-contiguous"):
+        pg(x_T, y_disj)
+
+    # 2. Overlapping storage between distinct inputs refused
+    x_alias = x_full[:16]
+    with pytest.raises(ParameterizationError, match="overlapping device storage"):
+        pg(x_full, x_alias)
+
+    # 3. Clean contiguous disjoint inputs trace cleanly, and a subsequent transposed call is caught!
+    _ = pg(x_full, y_disj)
+    sleek.cuda.synchronize()
+    with pytest.raises(ParameterizationError, match="non-contiguous"):
+        pg(x_full.transpose(0, 1), y_disj)
+
+    # 4. Explicit opt-in allow_aliased_inputs=True permits intentional read-only aliasing
+    pg_alias = ParameterizedGraph(
+        copy_two, dynamic_dims={0: (0,)}, chunking="none", allow_aliased_inputs=True, name="r87_alias_ok"
+    )
+    out_ok = pg_alias(x_full, x_alias)
+    sleek.cuda.synchronize()
+    assert tuple(out_ok.shape) == (32, 16)

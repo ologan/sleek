@@ -4,11 +4,15 @@
 
 Enforces the layered DAG documented in ``docs/ARCHITECTURE.md`` (complementing ``tests/dsl/test_layers.py``):
 
-  Layer 0 (pure leaves):          _dtype, envlock, dsl._core, dsl._tools
-  Layer 1 (runtime core):         _native, _errors, _capture, cuda, memory_plan, _tensor, arena, io, timing, compat
-  Layer 2 (compile/DSL/host):     _kernel_store, _kernel_audit, _kernel_precompile, _prepared, kernels, runlog, dsl, graph, hosted, kernel_handle
-  Layer 3 (feature libraries):    algorithms, models, fuse  (mutually acyclic; may import Layers 0..2 only)
-  Layer 4 (tooling/orchestration): autotune, remote, testing (top-level leaves; never imported by Layers 0..3)
+  Layer 0 (pure leaves):          _dtype, _skills, envlock
+  Layer 1 (runtime core):         _native, _errors, _capture, _cuda_locality, _cuda_trace, cuda, memory_plan,
+                                  _tensor, arena, io, timing
+  Layer 2 (compile/DSL/host/PTX): __init__, _ptx_runtime, quant, _kernel_store, _kernel_audit, _kernel_precompile,
+                                  _prepared, kernels, runlog, dsl, graph, hosted, _hosted_launch, kernel_handle
+  Layer 3 (feature libraries):    algorithms, models, fuse, paged_kv (mutually acyclic; may import Layers 0..2 only)
+  Layer 4 (tooling/engines):      autotune, remote, testing (mutually acyclic; may import Layers 0..2 only)
+  Layer 5 (compiled ops/models):  _compile, autograd, _attention, equivariance (may import Layers 0..5; never L6)
+  Layer 6 (top-level surfaces):   torch, _cli, __main__ (top-level leaves; never imported by Layers 0..5)
 """
 from __future__ import annotations
 
@@ -30,20 +34,26 @@ SYMBOL_TO_PKG = {
 }
 
 LAYER_OF = {
-    "__init__": 2,
+    # Layer 0: pure leaves
     "_dtype": 0,
     "_skills": 0,
     "envlock": 0,
+    # Layer 1: runtime core
     "_native": 1,
     "_errors": 1,
     "_capture": 1,
+    "_cuda_locality": 1,
+    "_cuda_trace": 1,
     "cuda": 1,
     "memory_plan": 1,
     "_tensor": 1,
     "arena": 1,
     "io": 1,
     "timing": 1,
-    "compat": 1,
+    # Layer 2: compile / DSL / host / shared PTX runtime
+    "__init__": 2,
+    "_ptx_runtime": 2,
+    "quant": 2,
     "_kernel_store": 2,
     "_kernel_audit": 2,
     "_kernel_precompile": 2,
@@ -55,18 +65,24 @@ LAYER_OF = {
     "hosted": 2,
     "_hosted_launch": 2,
     "kernel_handle": 2,
+    # Layer 3: independent feature libraries (no cross-imports)
     "algorithms": 3,
     "models": 3,
     "fuse": 3,
+    "paged_kv": 3,
+    # Layer 4: tooling / remote / autotune engines (no cross-imports)
     "autotune": 4,
     "remote": 4,
     "testing": 4,
-    "autograd": 5,
+    # Layer 5: compiled execution, attention, autograd & equivariance
     "_compile": 5,
+    "autograd": 5,
     "_attention": 5,
-    "torch": 5,
-    "_cli": 5,
-    "__main__": 5,
+    "equivariance": 5,
+    # Layer 6: top-level user surfaces (PyTorch interop & CLI)
+    "torch": 6,
+    "_cli": 6,
+    "__main__": 6,
 }
 
 
@@ -125,12 +141,15 @@ def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
         if target == top or target not in LAYER_OF:
             continue
         dst_layer = LAYER_OF[target]
-        # Layer 3 feature libraries (algorithms, models, fuse) must not cross-import each other.
+        # Layer 3 feature libraries (algorithms, models, fuse, paged_kv) must not cross-import each other.
         if src_layer == 3 and dst_layer == 3:
             pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 3 cross-import {top!r} -> {target!r} is forbidden")
-        # Layer 4 tooling leaves must not cross-import each other.
+        # Layer 4 tooling leaves (autotune, remote, testing) must not cross-import each other.
         if src_layer == 4 and dst_layer == 4:
             pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 4 cross-import {top!r} -> {target!r} is forbidden")
+        # equivariance stays decoupled from autograd internals.
+        if top == "equivariance" and target == "autograd":
+            pytest.fail(f"python/sleek/{rel}:{lineno}: equivariance must not import autograd")
         # Strict one-way layering: no module may import a higher layer.
         assert dst_layer <= src_layer, (
             f"python/sleek/{rel}:{lineno}: upward import {top!r} (L{src_layer}) -> {target!r} (L{dst_layer})"
@@ -144,4 +163,3 @@ def test_every_sleek_python_file_has_spdx_header():
         if not any("SPDX-License-Identifier:" in line for line in head):
             missing.append(rel)
     assert not missing, f"Python files under python/sleek/ missing SPDX-License-Identifier header: {missing}"
-

@@ -148,6 +148,22 @@ class Tensor:
         st.pin_address()
         return self
 
+    @property
+    def locality_domain(self) -> int | None:
+        """Requested CUDA 13.5 locality domain ID for this tensor's storage, or ``None`` if unlocalized."""
+        st = self._base.storage
+        return getattr(st, "locality_domain", None) if st is not None else None
+
+    @property
+    def driver_locality_domain(self) -> int:
+        """Live driver ``CU_POINTER_ATTRIBUTE_LOCALITY_DOMAIN_ORDINAL`` (``-1`` if unlocalized or single-domain)."""
+        if not self.is_cuda or self._ptr == 0:
+            return -1
+        st = self._base.storage
+        if st is not None and hasattr(st, "driver_locality_domain"):
+            return int(st.driver_locality_domain())
+        return int(_native.pointer_locality_domain(self._ptr))
+
     # ------------------------------------------------------------------ metadata
     def dim(self):
         return self.ndim
@@ -652,7 +668,7 @@ def _shadow_host(t):
     return Tensor._host(_Base(None, arr), arr, t.dtype)
 
 
-def empty(*size, dtype=None, device=None, pin_memory=False, address_pinned=False):
+def empty(*size, dtype=None, device=None, pin_memory=False, address_pinned=False, locality_domain=None):
     from . import float32
     dt = dtype or float32
     shape = _shape_arg(size)
@@ -666,7 +682,14 @@ def empty(*size, dtype=None, device=None, pin_memory=False, address_pinned=False
         arr = np.empty(shape, dtype=dt.np)
         return Tensor._host(_Base(None, arr), arr, dt)
     if dev is CUDA:
-        st = _native.device_storage(_numel(shape) * dt.itemsize, bool(address_pinned))
+        nbytes = _numel(shape) * dt.itemsize
+        if locality_domain is not None:
+            from . import cuda as _cuda
+
+            pool = _cuda.localized_mempool(int(locality_domain))
+            st = _native.device_storage_in_pool(nbytes, pool._p, bool(address_pinned))
+        else:
+            st = _native.device_storage(nbytes, bool(address_pinned))
         return Tensor._cuda(_Base(st), st.ptr, shape, _contig_strides(shape), dt)
     if dev is META:
         return Tensor._meta(_Base(None), 0, shape, _contig_strides(shape), dt)
@@ -677,21 +700,24 @@ def empty(*size, dtype=None, device=None, pin_memory=False, address_pinned=False
     return Tensor._host(_Base(None, arr), arr, dt)
 
 
-def zeros(*size, dtype=None, device=None, pin_memory=False, address_pinned=False):
-    t = empty(*size, dtype=dtype, device=device, pin_memory=pin_memory, address_pinned=address_pinned)
+def zeros(*size, dtype=None, device=None, pin_memory=False, address_pinned=False, locality_domain=None):
+    t = empty(*size, dtype=dtype, device=device, pin_memory=pin_memory, address_pinned=address_pinned,
+              locality_domain=locality_domain)
     return t.zero_()
 
 
-def full(size, fill_value, dtype=None, device=None, address_pinned=False):
+def full(size, fill_value, dtype=None, device=None, address_pinned=False, locality_domain=None):
     from . import float32, int64
     if dtype is None:
         dtype = int64 if isinstance(fill_value, _int) and not isinstance(fill_value, type(True)) else float32
-    return empty(size, dtype=dtype, device=device, address_pinned=address_pinned).fill_(fill_value)
+    return empty(size, dtype=dtype, device=device, address_pinned=address_pinned,
+                 locality_domain=locality_domain).fill_(fill_value)
 
 
-def empty_like(t, dtype=None, device=None, pin_memory=False, address_pinned=False):
+def empty_like(t, dtype=None, device=None, pin_memory=False, address_pinned=False, locality_domain=None):
+    eff_loc = t.locality_domain if (locality_domain is None and device is None and t.is_cuda) else locality_domain
     return empty(t.shape, dtype=dtype or t.dtype, device=t.device if device is None else device,
-                 pin_memory=pin_memory, address_pinned=address_pinned)
+                 pin_memory=pin_memory, address_pinned=address_pinned, locality_domain=eff_loc)
 
 
 def from_numpy(arr):

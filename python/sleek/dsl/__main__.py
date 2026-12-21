@@ -16,7 +16,6 @@ pure (no third-party import)
 tools (standard library only; any PTX file)
   python -m sleek.dsl lint FILE.ptx [...]            the fence lint (order, not counts: arrival and expect_tx byte counts are not checked)
   python -m sleek.dsl fingerprint FILE.ptx [...]     the PTX fingerprint (--json, --diff A B)
-  python -m sleek.dsl registered {calls,check,update} ...   hand-written kernels, registered (sleek.dsl.registered)
 device (imports cutlass; CPU only, no GPU)
   python -m sleek.dsl check [NAME ...] [--jobs N] [--fresh]    compile changed modules, fingerprint, lint; compare with baselines/
   python -m sleek.dsl build [NAME ...] [--jobs N] [--fresh]    the same without the comparison (writes build/)
@@ -110,14 +109,22 @@ def main(argv):
         return 0
     cmd, args = args[0], args[1:]
     if cmd == "lint":
-        from ._tools import fence_lint
-        return fence_lint.main(args)
+        from sleek_ptx.__main__ import main as _ptx_main
+
+        return _ptx_main(["lint", *args])
     if cmd == "fingerprint":
-        from ._tools import ptx_fingerprint
-        sys.argv = ["fingerprint"] + args
-        return ptx_fingerprint.main()
+        from sleek_ptx.__main__ import main as _ptx_main
+
+        if args and args[0] == "--diff":
+            return _ptx_main(["diff", *args[1:]])
+        return _ptx_main(["fingerprint", *args])
     if cmd == "measure":                        # a site's plan measured in user-catalog step (stdlib only)
-        from ._verify import measure
+        try:
+            from ._verify import measure
+        except ImportError as exc:
+            raise SystemExit(
+                "sleek.dsl measure is only available in a source checkout (excluded from release wheels)"
+            ) from exc
         return measure.main(args)
     if any(a in ("-h", "--help") for a in args):
         lines = [ln for ln in (__doc__ or "").splitlines() if f" {cmd} " in ln or ln.strip().startswith(f"python -m sleek.dsl {cmd}")]

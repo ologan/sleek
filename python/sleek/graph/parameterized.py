@@ -21,10 +21,14 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .. import _native, cuda
+from .._cuda_trace import ChromeTraceBuilder
+from .._ptx_runtime import NativeKernel, resolve_stream
 from .._tensor import Tensor, _bits, _contig_strides, empty
+from ._planners import ArenaLayout, plan_liveness_arena, plan_progressive_chunks
 from .sym import (
     GUARD_EQ,
     ParameterizationError,
@@ -37,79 +41,7 @@ from .sym import (
     SymTraceContext,
     UnsafeConcretizationError,
     _as_sym_int,
-    align_up,
-    sym_max,
 )
-
-# ------------------------------------------------------------------------------------------- Tier 1 NativeKernel
-
-
-class NativeKernel:
-    """Direct PTX/cubin CUDA kernel (Tier 1) that integrates natively with ``ParameterizedGraph``."""
-
-    def __init__(self, image: str | bytes, name: str) -> None:
-        self._nk = _native.NativeKernel(image, str(name))
-        self.name = str(name)
-
-    @property
-    def func(self) -> int:
-        return int(self._nk.func)
-
-    def param_layout(self) -> list[tuple[int, int]]:
-        """Exact ``[(offset, size), ...]`` from ``cuFuncGetParamInfo``."""
-        return [(int(o), int(s)) for o, s in self._nk.param_layout()]
-
-    def launch(
-        self,
-        grid: tuple[int, int, int],
-        block: tuple[int, int, int],
-        args: Sequence[Any],
-        *,
-        smem: int = 0,
-        stream: cuda.Stream | None = None,
-        pdl: bool = False,
-    ) -> None:
-        """Launch eagerly on ``stream`` (or current stream) with concrete tensors/scalars."""
-        specs: list[tuple[str, Any]] = []
-        keep: list[Any] = []
-        for a in args:
-            if isinstance(a, tuple) and len(a) == 2 and isinstance(a[0], str):
-                k, v = a
-                if hasattr(v, "data_ptr"):
-                    keep.append(v)
-                    specs.append((k, int(v.data_ptr())))
-                else:
-                    specs.append((k, v))
-            elif hasattr(a, "data_ptr"):
-                keep.append(a)
-                specs.append(("u64", int(a.data_ptr())))
-            elif isinstance(a, bool):
-                specs.append(("i32", int(a)))
-            elif isinstance(a, int):
-                specs.append(("i32", int(a)))
-            elif isinstance(a, float):
-                specs.append(("f32", float(a)))
-            elif isinstance(a, (bytes, bytearray)):
-                specs.append(("bytes", bytes(a)))
-            else:
-                raise TypeError(f"Unsupported NativeKernel argument type: {type(a).__name__}")
-        from .. import _capture
-
-        if _capture.depth and keep:
-            _capture.keep(*keep)
-        raw_s = None if stream is None else stream._s
-        self._nk.launch(
-            (int(grid[0]), int(grid[1]), int(grid[2])),
-            (int(block[0]), int(block[1]), int(block[2])),
-            specs,
-            int(smem),
-            raw_s,
-            bool(pdl),
-        )
-
-    def __repr__(self) -> str:
-        return repr(self._nk)
-
 
 # ------------------------------------------------------------------------------------------- Tier 2 Extensible Registry
 
@@ -122,118 +54,6 @@ def register_kernel_parameterizer(
 ) -> None:
     """Register a Tier-2 JIT kernel parameterizer (e.g. Triton) without coupling core Sleek to that JIT."""
     _EXTERNAL_PARAMETERIZERS.append((predicate, handler))
-
-
-# ------------------------------------------------------------------------------------------- Pure-Python Planners
-
-
-@dataclass(frozen=True)
-class ArenaLayout:
-    """Symbolic liveness-planned single contiguous arena layout for pure intermediates."""
-
-    slot_offsets: dict[int, SymInt]
-    total_bytes: SymInt
-    naive_hint_bytes: int
-    packed_hint_bytes: int
-    color_count: int
-
-    @property
-    def saved_pct(self) -> float:
-        if self.naive_hint_bytes <= 0:
-            return 0.0
-        return max(0.0, 100.0 * (1.0 - self.packed_hint_bytes / float(self.naive_hint_bytes)))
-
-
-def plan_liveness_arena(
-    intermediates: Sequence[tuple[int, SymInt, int, int]],
-    *,
-    align_bytes: int = 512,
-) -> ArenaLayout:
-    """Pack pure-intermediate slots ``(slot_id, size_sym, first_op, last_op)`` into disjoint symbolic colors.
-
-    Two intermediates whose ``[first_op, last_op]`` intervals do not overlap share the same arena
-    region, whose symbolic size is ``align_up(max(size_sym in color), align_bytes)``.
-    """
-    if not intermediates:
-        return ArenaLayout(
-            slot_offsets={},
-            total_bytes=SymInt.const(0),
-            naive_hint_bytes=0,
-            packed_hint_bytes=0,
-            color_count=0,
-        )
-    # Sort by interval start, then largest concrete size first (classic greedy interval coloring)
-    ordered = sorted(intermediates, key=lambda x: (x[2], -x[1].hint, x[0]))
-    colors: list[dict[str, Any]] = []
-    for slot_id, size_sym, first_op, last_op in ordered:
-        aligned = align_up(size_sym, align_bytes)
-        placed = False
-        for c in colors:
-            # Disjoint iff all intervals in color end strictly before first_op
-            if c["end"] < first_op:
-                c["slots"].append(slot_id)
-                c["size"] = sym_max(c["size"], aligned)
-                c["end"] = max(c["end"], last_op)
-                placed = True
-                break
-        if not placed:
-            colors.append({"slots": [slot_id], "size": aligned, "end": last_op})
-
-    slot_offsets: dict[int, SymInt] = {}
-    cur_offset = SymInt.const(0)
-    for c in colors:
-        for sid in c["slots"]:
-            slot_offsets[sid] = cur_offset
-        cur_offset = cur_offset + c["size"]
-
-    naive_bytes = sum(align_up(sz, align_bytes).hint for _, sz, _, _ in intermediates)
-    return ArenaLayout(
-        slot_offsets=slot_offsets,
-        total_bytes=cur_offset,
-        naive_hint_bytes=naive_bytes,
-        packed_hint_bytes=cur_offset.hint,
-        color_count=len(colors),
-    )
-
-
-def plan_progressive_chunks(num_ops: int, chunking: str | Sequence[int] = "auto") -> list[tuple[int, int]]:
-    """Split ``num_ops`` operations into progressive ``[start, end)`` chunk spans for cold-stream overlap.
-
-    - ``"none"``: single monolithic chunk ``[(0, num_ops)]``.
-    - ``"auto"``: monolithic when ``num_ops < 12``; otherwise progressive ``4 -> 8 -> 16 -> 32 -> ...``.
-    - Explicit sequence ``[c0, c1, ...]``: exact chunk sizes (trailing remainder appended if needed).
-    """
-    if num_ops <= 0:
-        return []
-    if chunking == "none":
-        return [(0, num_ops)]
-    if chunking == "auto":
-        if num_ops < 12:
-            return [(0, num_ops)]
-        sizes: list[int] = []
-        cur = 4
-        rem = num_ops
-        while rem > 0:
-            take = min(cur, rem)
-            sizes.append(take)
-            rem -= take
-            cur *= 2
-    else:
-        sizes = [int(x) for x in chunking]
-        if not sizes or any(x <= 0 for x in sizes):
-            raise ValueError(f"chunking sizes must be positive ints, got {chunking!r}")
-
-    spans: list[tuple[int, int]] = []
-    pos = 0
-    for sz in sizes:
-        if pos >= num_ops:
-            break
-        end = min(num_ops, pos + sz)
-        spans.append((pos, end))
-        pos = end
-    if pos < num_ops:
-        spans.append((pos, num_ops))
-    return spans
 
 
 # ------------------------------------------------------------------------------------------- Recorded Operations
@@ -273,15 +93,26 @@ class GraphTrace:
         trace_ctx: SymTraceContext,
         inputs: list[SymTensor],
         scalar_f32_map: dict[int, float],
+        *,
+        green_ctx: cuda.GreenContext | None = None,
     ) -> None:
         self.ctx = trace_ctx
         self.inputs = inputs
         self._scalar_f32_map = scalar_f32_map
+        self.green_ctx = green_ctx
         self.slots: list[_SlotAlloc] = []
         self.ops: list[_RecordedOp] = []
         self._keep_objects: list[Any] = []
         self._tma_total: int = 0
         self._local_dispatch_total: int = 0
+
+    def _effective_locality_domain(self) -> int | None:
+        if self.green_ctx is None:
+            return None
+        dom = getattr(self.green_ctx, "locality_domain", None)
+        if dom is not None and int(dom) >= 0:
+            return int(dom)
+        return None
 
     @property
     def guards(self) -> list[SymGuard]:
@@ -316,7 +147,7 @@ class GraphTrace:
         sym_strides.reverse()
         size_bytes = acc * int(dtype.itemsize)
         concrete_shape = tuple(s.hint for s in sym_shape)
-        probe = empty(concrete_shape, dtype=dtype, device="cuda")
+        probe = empty(concrete_shape, dtype=dtype, device="cuda", locality_domain=self._effective_locality_domain())
         slot_id = len(self.slots)
         sname = name or f"slot_{slot_id}"
         self.slots.append(
@@ -838,11 +669,13 @@ class GraphTrace:
         probes_b: list[Tensor] = []
         probe_pairs: list[tuple[int, int]] = []
         pair_to_sym: list[SymTensor] = []
+        loc_dom = self._effective_locality_domain()
         for t in sym_tensors:
             if t.address_pinned:
                 probes_b.append(t.probe)
             else:
-                alt = empty(t.concrete_shape(), dtype=t.dtype, device="cuda")
+                t_dom = loc_dom if loc_dom is not None else getattr(t.probe, "locality_domain", None)
+                alt = empty(t.concrete_shape(), dtype=t.dtype, device="cuda", locality_domain=t_dom)
                 probes_b.append(alt)
                 probe_pairs.append((int(t.probe.data_ptr()), int(alt.data_ptr())))
                 pair_to_sym.append(t)
@@ -851,7 +684,7 @@ class GraphTrace:
         # Comparing A2 vs B2 with same-pointer controls (A1, B1) empirically isolates uninitialized
         # C/LLVM struct tail padding or reserved CUtensorMap bytes [64..128] while still failing loud
         # on ANY deterministic unexplained byte diff.
-        cap_s = cuda.Stream()
+        cap_s = self.green_ctx.stream() if self.green_ctx is not None else cuda.Stream()
         with cuda.stream(cap_s):
             invoke_fn(probes_a)
             invoke_fn(probes_b)
@@ -1067,6 +900,7 @@ class _CompiledVariant:
     tma_sites: int
     local_dispatch_sites: int
     pinned_inputs: list[int]
+    pdl_edges: int = 0
 
 
 # ------------------------------------------------------------------------------------------- ParameterizedGraph
@@ -1089,6 +923,10 @@ class ParameterizedGraph:
         strict_trace: bool = True,
         alignment_bytes: int = 32,
         max_variants: int = 32,
+        upgrade_pdl: bool = False,
+        allow_aliased_inputs: bool = False,
+        green_ctx: cuda.GreenContext | None = None,
+        check_locality: bool = False,
         name: str = "",
     ) -> None:
         if memory_mode not in ("liveness_arena", "caching_allocator"):
@@ -1102,6 +940,10 @@ class ParameterizedGraph:
         self.strict_trace = bool(strict_trace)
         self.alignment_bytes = int(alignment_bytes)
         self.max_variants = max(1, int(max_variants))
+        self.upgrade_pdl = bool(upgrade_pdl)
+        self.allow_aliased_inputs = bool(allow_aliased_inputs)
+        self.green_ctx = green_ctx
+        self.check_locality = bool(check_locality)
         self.name = name or getattr(fn, "__name__", "parameterized_graph")
         self._variants: OrderedDict[int, _CompiledVariant] = OrderedDict()
         self._next_vid: int = 0
@@ -1149,6 +991,12 @@ class ParameterizedGraph:
         for arg_idx, a in enumerate(args):
             if hasattr(a, "data_ptr") and hasattr(a, "shape"):
                 dyn_set = set(self.dynamic_dims.get(arg_idx, ()))
+                if dyn_set and hasattr(a, "is_contiguous") and not a.is_contiguous():
+                    raise ParameterizationError(
+                        f"ParameterizedGraph({self.name!r}): dynamic input arg{arg_idx} is non-contiguous "
+                        f"(shape={tuple(a.shape)}, stride={tuple(a.stride())}). "
+                        f"Pass arg{arg_idx}.contiguous() before invoking ParameterizedGraph."
+                    )
                 is_pinned = bool(getattr(a, "address_pinned", False))
                 if is_pinned:
                     pinned_inputs.append(ptr_cursor)
@@ -1174,6 +1022,15 @@ class ParameterizedGraph:
                         )
                         t_strides.append(SymInt.const(int(s_val)))
                     stride_cursor += 1
+                # Guard row-major contiguity on dynamic tensors so a later transposed/strided view triggers re-check
+                if dyn_set and len(t_dims) > 0:
+                    exp_s = SymInt.const(1)
+                    for d_i in range(len(t_dims) - 1, -1, -1):
+                        if int(a.shape[d_i]) > 1:
+                            trace_ctx.record_guard(
+                                SymGuard(kind=GUARD_EQ, lhs=t_strides[d_i], rhs=exp_s, reason=f"arg{arg_idx}.contiguous")
+                            )
+                        exp_s = exp_s * t_dims[d_i]
 
                 p_val = int(a.data_ptr())
                 sptr = SymPtr(
@@ -1205,7 +1062,30 @@ class ParameterizedGraph:
             else:
                 raise TypeError(f"Unsupported ParameterizedGraph input type: {type(a).__name__}")
 
-        trace = GraphTrace(trace_ctx, sym_inputs, scalar_f32_map)
+        if not self.allow_aliased_inputs:
+            # Guard against overlapping storage ranges between distinct tensor inputs
+            spans: list[tuple[int, int, int]] = []
+            for arg_idx, a in enumerate(args):
+                if hasattr(a, "data_ptr") and hasattr(a, "shape"):
+                    p = int(a.data_ptr())
+                    nb = int(getattr(a, "nbytes", 0))
+                    if nb <= 0 and hasattr(a, "numel") and hasattr(a, "element_size"):
+                        nb = int(a.numel()) * int(a.element_size())
+                    if p > 0 and nb > 0:
+                        spans.append((arg_idx, p, p + nb))
+            for i in range(len(spans)):
+                ai, lo_i, hi_i = spans[i]
+                for j in range(i + 1, len(spans)):
+                    aj, lo_j, hi_j = spans[j]
+                    if lo_i < hi_j and lo_j < hi_i:
+                        raise ParameterizationError(
+                            f"ParameterizedGraph({self.name!r}): inputs arg{ai} and arg{aj} share overlapping "
+                            f"device storage ([0x{lo_i:x}..0x{hi_i:x}) vs [0x{lo_j:x}..0x{hi_j:x})). "
+                            "Aliased views can corrupt dynamic pointer patching; pass disjoint buffers "
+                            "(e.g. .contiguous()/.clone()) or allow_aliased_inputs=True for intentional read-only aliasing."
+                        )
+
+        trace = GraphTrace(trace_ctx, sym_inputs, scalar_f32_map, green_ctx=self.green_ctx)
         with trace_ctx:
             raw_out = self.fn(trace, *sym_args)
 
@@ -1255,8 +1135,8 @@ class ParameterizedGraph:
             )
             slot_specs_native.append((sl.is_output, sz_reg, off_reg))
 
-        # Warmup once on side stream before chunk capture
-        cap_stream = cuda.Stream()
+        # Warmup once on side stream (or bound GreenContext stream for retained SM locality!) before chunk capture
+        cap_stream = self.green_ctx.stream() if self.green_ctx is not None else cuda.Stream()
         with cuda.stream(cap_stream):
             for op in trace.ops:
                 op.capture_fn()
@@ -1265,6 +1145,7 @@ class ParameterizedGraph:
         chunk_graphs: list[cuda.CUDAGraph] = []
         chunk_raw_patches: list[list[dict[str, Any]]] = []
         total_nodes = 0
+        total_pdl_edges = 0
 
         for lo, hi in chunk_spans:
             g = cuda.CUDAGraph()
@@ -1274,6 +1155,12 @@ class ParameterizedGraph:
                     n_before = int(_native.capturing_node_count() or 0)
                     op.capture_fn()
                     raw_patches.extend(op.patch_builder(n_before, compiler))
+            if self.upgrade_pdl:
+                g.upgrade_pdl_edges()
+            try:
+                total_pdl_edges += sum(1 for e in g.edges() if e["pdl"])
+            except Exception:
+                pass
             chunk_graphs.append(g)
             chunk_raw_patches.append(raw_patches)
             total_nodes += int(g.nodes)
@@ -1334,6 +1221,9 @@ class ParameterizedGraph:
             chunk_patch_specs.append(resolved_list)
 
         keep_objs: list[Any] = list(trace._keep_objects)
+        if self.green_ctx is not None:
+            keep_objs.append(self.green_ctx)
+            keep_objs.append(cap_stream)
         for st_in in trace.inputs:
             if st_in.address_pinned and st_in.probe is not None:
                 keep_objs.append(st_in.probe)
@@ -1397,11 +1287,17 @@ class ParameterizedGraph:
             tma_sites=trace._tma_total,
             local_dispatch_sites=trace._local_dispatch_total,
             pinned_inputs=pinned_inputs,
+            pdl_edges=total_pdl_edges,
         )
 
-    def __call__(self, *args: Any, stream: cuda.Stream | None = None) -> Any:
+    def __call__(self, *args: Any, stream: cuda.Stream | int | None = None) -> Any:
+        eff_stream = resolve_stream(stream=stream)
+        if self.check_locality:
+            loc_target = self.green_ctx if self.green_ctx is not None else eff_stream
+            if loc_target is not None:
+                cuda.audit_locality(loc_target, [a for a in args if hasattr(a, "data_ptr")], strict=True)
         dims, strides, ptrs, scalars_i64, scalars_f32 = self._extract_runtime_inputs(args)
-        raw_stream = None if stream is None else stream._s
+        raw_stream = None if eff_stream is None else eff_stream._s
 
         # 1. Fast path: check cached variants in MRU order inside Rust
         matched_variant: _CompiledVariant | None = None
@@ -1459,6 +1355,7 @@ class ParameterizedGraph:
                     "tma_sites": v.tma_sites,
                     "local_dispatch_sites": v.local_dispatch_sites,
                     "pinned_inputs": v.pinned_inputs,
+                    "pdl_edges": v.pdl_edges,
                     "ops": v.op_summaries,
                     "stats": st,
                 }
@@ -1469,6 +1366,7 @@ class ParameterizedGraph:
             "chunking": self.chunking if isinstance(self.chunking, str) else list(self.chunking),
             "strict_trace": self.strict_trace,
             "alignment_bytes": self.alignment_bytes,
+            "green_ctx": None if self.green_ctx is None else self.green_ctx.to_dict(),
             "cache_hits": self._cache_hits,
             "cache_misses": self._cache_misses,
             "variants": variants_info,
@@ -1476,9 +1374,12 @@ class ParameterizedGraph:
 
     def explain(self) -> str:
         d = self.to_dict()
+        gc_s = ""
+        if self.green_ctx is not None:
+            gc_s = f", green_ctx={self.green_ctx.id}({self.green_ctx.sm_count}SM)"
         lines = [
             f"ParameterizedGraph({self.name!r}, variants={len(self._variants)}, "
-            f"memory_mode={self.memory_mode!r}, chunking={self.chunking!r}, "
+            f"memory_mode={self.memory_mode!r}, chunking={self.chunking!r}{gc_s}, "
             f"hits={self._cache_hits}, misses={self._cache_misses})"
         ]
         if not self._variants:
@@ -1496,10 +1397,10 @@ class ParameterizedGraph:
                     f"    liveness_arena: {v['arena_packed_bytes']} B packed vs {v['arena_naive_bytes']} B naive "
                     f"({v['arena_saved_pct']:.1f}% saved, {v['arena_colors']} colors)"
                 )
-            if v["tma_sites"] or v["local_dispatch_sites"] or v["pinned_inputs"]:
+            if v["tma_sites"] or v["local_dispatch_sites"] or v["pinned_inputs"] or v["pdl_edges"]:
                 lines.append(
                     f"    special: tma_patches={v['tma_sites']} local_dispatch={v['local_dispatch_sites']} "
-                    f"pinned_static_inputs={v['pinned_inputs']}"
+                    f"pdl_edges={v['pdl_edges']} pinned_static_inputs={v['pinned_inputs']}"
                 )
             lines.append(f"    guards ({len(v['guards'])}):")
             for g in v["guards"]:
@@ -1508,6 +1409,84 @@ class ParameterizedGraph:
             for op in v["ops"]:
                 lines.append(f"      [{op['index']}] {op['tier']}:{op['name']}  {op['summary']}")
         return "\n".join(lines)
+
+    def export_chrome_trace(self, path: str | Path) -> Path:
+        """Export traced variants, progressive chunks, op tiers, PDL/TMA counts, and liveness-arena
+        bytes to a Perfetto / ``chrome://tracing`` JSON file (100% PyTorch-free)."""
+        d = self.to_dict()
+        tb = ChromeTraceBuilder(f"Sleek ParameterizedGraph({self.name})")
+        for v in d["variants"]:
+            vid = int(v["variant_id"])
+            st = v["stats"]
+            tid_chunks = 10 * vid + 1
+            tid_ops = 10 * vid + 2
+            tid_mem = 10 * vid + 3
+            tb.add_thread(tid_chunks, f"Variant #{vid} Chunks & Replay")
+            tb.add_thread(tid_ops, f"Variant #{vid} Traced Ops")
+            avg_patch = float(st.get("avg_patch_us", 0.0))
+            avg_launch = float(st.get("avg_launch_us", 0.0))
+            t_cur = 0.0
+            if avg_patch > 0.0:
+                tb.add_duration(
+                    "rust_sym_patch",
+                    cat="patch",
+                    tid=tid_chunks,
+                    ts_us=t_cur,
+                    dur_us=avg_patch,
+                    args={"patched_nodes": st.get("patched_nodes", 0), "launches": st.get("launches", 0)},
+                )
+                t_cur += avg_patch
+            n_ops = max(1, len(v["ops"]))
+            total_span = max(avg_launch, float(n_ops) * 2.0)
+            for ci, (lo, hi) in enumerate(v["chunks"]):
+                c_dur = total_span * float(max(1, hi - lo)) / float(n_ops)
+                tb.add_duration(
+                    f"chunk_{ci}[{lo}..{hi})",
+                    cat="graph_chunk",
+                    tid=tid_chunks,
+                    ts_us=t_cur,
+                    dur_us=c_dur,
+                    args={
+                        "chunk_index": ci,
+                        "op_start": lo,
+                        "op_end": hi,
+                        "pdl_edges": v["pdl_edges"],
+                        "tma_sites": v["tma_sites"],
+                    },
+                )
+                t_cur += c_dur
+            op_cur = avg_patch
+            op_step = total_span / float(n_ops)
+            for op in v["ops"]:
+                tb.add_duration(
+                    f"[{op['index']}] {op['name']}",
+                    cat=op["tier"],
+                    tid=tid_ops,
+                    ts_us=op_cur,
+                    dur_us=op_step,
+                    args={
+                        "index": op["index"],
+                        "tier": op["tier"],
+                        "summary": op["summary"],
+                        "arena_packed_bytes": v["arena_packed_bytes"],
+                        "arena_saved_pct": v["arena_saved_pct"],
+                    },
+                )
+                op_cur += op_step
+            if v["arena_naive_bytes"] > 0:
+                tb.add_thread(tid_mem, f"Variant #{vid} Liveness Arena")
+                tb.add_counter(
+                    "Liveness Arena VRAM (MiB)",
+                    tid=tid_mem,
+                    ts_us=avg_patch,
+                    args={
+                        "packed_mib": round(float(v["arena_packed_bytes"]) / float(1 << 20), 4),
+                        "naive_mib": round(float(v["arena_naive_bytes"]) / float(1 << 20), 4),
+                        "saved_pct": v["arena_saved_pct"],
+                    },
+                )
+        tb.set_other_data("parameterized_graph", d)
+        return tb.write(path)
 
     def __str__(self) -> str:
         return self.explain()

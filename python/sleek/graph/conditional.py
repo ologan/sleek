@@ -10,13 +10,25 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
 from .. import cuda
 from .._dtype import int32 as _int32
+from .._ptx_runtime import NativeKernel, resolve_stream
 from .._tensor import Tensor, from_numpy, zeros
-from .parameterized import NativeKernel
+
+
+def _raw_stream(stream: cuda.Stream | int | Any | None):
+    """Unwrap a ``sleek.cuda.Stream``, ``int``, foreign stream, or ``None`` into ``_native.Stream | None``."""
+    eff = resolve_stream(stream=stream)
+    return None if eff is None else eff._s
+
+
+def _raw_graph(g: cuda.CUDAGraph | Any):
+    """Unwrap a ``sleek.cuda.CUDAGraph`` into its underlying ``_native.Graph`` consistently."""
+    return getattr(g, "_g", g)
 
 PTX_CONDITIONAL_KERNELS = r"""
 .version 8.4
@@ -248,7 +260,7 @@ def _validate_while_child_graph(body_graph: cuda.CUDAGraph) -> None:
 class WhileGraphRunner:
     """Single-launch CUDA 12.4+/13.5 ``WHILE`` loop wrapping any captured ``sleek.cuda.CUDAGraph``."""
 
-    def __init__(self, body_graph: cuda.CUDAGraph, *, stream: cuda.Stream | None = None) -> None:
+    def __init__(self, body_graph: cuda.CUDAGraph, *, stream: cuda.Stream | int | None = None) -> None:
         _validate_while_child_graph(body_graph)
         _, k_countdown, _, _ = _cond_kernels()
         self._steps_left = zeros((1,), dtype=_int32, device="cuda")
@@ -256,7 +268,7 @@ class WhileGraphRunner:
         _, h_while, bodies = gb.add_conditional_node(
             "while", num_bodies=1, default_value=1, assign_default=True
         )
-        n_child = bodies[0].add_child_graph_node(body_graph._g)
+        n_child = bodies[0].add_child_graph_node(_raw_graph(body_graph))
         bodies[0].add_kernel_node(
             k_countdown.func,
             (1, 1, 1),
@@ -266,16 +278,17 @@ class WhileGraphRunner:
         )
         gb.keep_objects(k_countdown, self._steps_left)
         self.built: cuda.BuiltGraph = gb.instantiate()
-        self.built.upload(None if stream is None else stream._s)
+        self.built.upload(_raw_stream(stream))
 
-    def run(self, count: int, *, stream: cuda.Stream | None = None) -> None:
+    def run(self, count: int, *, stream: cuda.Stream | int | None = None) -> None:
         """Execute ``body_graph`` exactly ``count`` times on GPU in ONE single ``cuGraphLaunch``."""
         n = int(count)
         if n <= 0:
             return
-        with cuda.stream(stream):
+        eff_s = resolve_stream(stream=stream)
+        with cuda.stream(eff_s):
             self._steps_left.fill_(n)
-            self.built.launch(None if stream is None else stream._s)
+            self.built.launch(_raw_stream(eff_s))
 
 
 class DecodeWhileRunner:
@@ -292,7 +305,7 @@ class DecodeWhileRunner:
         *,
         cur_tok: Tensor,
         eos_ids: Sequence[int] = (),
-        stream: cuda.Stream | None = None,
+        stream: cuda.Stream | int | None = None,
     ) -> None:
         _validate_while_child_graph(decode_graph)
         _, _, k_decode_init, k_decode_eos = _cond_kernels()
@@ -320,7 +333,7 @@ class DecodeWhileRunner:
         _, h_while, bodies = gb.add_conditional_node(
             "while", num_bodies=1, default_value=0, assign_default=False, deps=[n_init]
         )
-        n_step = bodies[0].add_child_graph_node(decode_graph)
+        n_step = bodies[0].add_child_graph_node(_raw_graph(decode_graph))
         bodies[0].add_kernel_node(
             k_decode_eos.func,
             (1, 1, 1),
@@ -349,26 +362,28 @@ class DecodeWhileRunner:
                 ("i32", self._n_eos),
             ],
         )
-        self.built.upload(None if stream is None else stream._s)
+        self.built.upload(_raw_stream(stream))
 
-    def launch(self, max_steps: int, *, stream: cuda.Stream | None = None) -> None:
+    def launch(self, max_steps: int, *, stream: cuda.Stream | int | None = None) -> None:
         """Queue up to ``max_steps`` GPU-driven decode steps in ONE launch (asynchronous; no host sync)."""
         n = int(max_steps)
         if n <= 0:
             return
         init = np.array([n, 0], dtype=np.int32)
-        with cuda.stream(stream):
+        eff_s = resolve_stream(stream=stream)
+        with cuda.stream(eff_s):
             self._state.copy_(from_numpy(init))
-            self.built.launch(None if stream is None else stream._s)
+            self.built.launch(_raw_stream(eff_s))
 
-    def run(self, max_steps: int, *, stream: cuda.Stream | None = None) -> int:
+    def run(self, max_steps: int, *, stream: cuda.Stream | int | None = None) -> int:
         """Launch single-graph EOS-aware decode, synchronize once, and return exact produced step count."""
         n = int(max_steps)
         if n <= 0:
             return 0
-        self.launch(n, stream=stream)
-        if stream is not None:
-            stream.synchronize()
+        eff_s = resolve_stream(stream=stream)
+        self.launch(n, stream=eff_s)
+        if eff_s is not None:
+            eff_s.synchronize()
         else:
             cuda.synchronize()
         return int(self._state.cpu().numpy()[1])

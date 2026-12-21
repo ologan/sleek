@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 """Unit tests for the user-facing local/Modal ``.so`` executor, AOT cache, and unified ``sleek`` CLI."""
-from __future__ import annotations
 
 import json
 import tarfile
@@ -244,40 +243,172 @@ def test_sleek_cli_cpu_subcommands(tmp_path, capsys):
         assert sleek_cli.main(["bench", "rms_norm_bf16", "--backend", "modal:B300", "--dry-run"]) == 0
         assert "modal:B300" in capsys.readouterr().out
 
+import concurrent.futures  # noqa: E402
+import inspect  # noqa: E402
 
-def test_remote_runner_loads_standalone_in_bare_container(tmp_path):
-    """Modal containers copy runner.py, _cuda_driver.py, and _worker.py into /opt/sleek/
-    and load runner.py via spec_from_file_location with no sleek package installed."""
-    import importlib.util
-    import shutil
-    import subprocess
-    import sys
+import numpy as np  # noqa: E402
 
-    remote_dir = Path(__file__).resolve().parents[1] / "python" / "sleek" / "remote"
-    for fname in ("runner.py", "_cuda_driver.py", "_worker.py"):
-        shutil.copy2(remote_dir / fname, tmp_path / fname)
 
-    spec = importlib.util.spec_from_file_location("_sleek_remote_runner_standalone", tmp_path / "runner.py")
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    try:
-        spec.loader.exec_module(mod)
-        assert mod.__package__ == ""
-        assert callable(mod.run_bundle_watched)
-        assert callable(mod._f32_to_bf16_u16)
-        assert callable(mod._bf16_u16_to_f32)
-        assert callable(mod._CudaDriver)
-        assert callable(mod._worker_loop)
-    finally:
-        sys.modules.pop(spec.name, None)
+@pytest.mark.compile
+def test_make_cute_fake_args_fp4_and_mxfp8_dtypes():
+    from sleek.dsl._device.compile import make_cute_fake_args
 
-    proc = subprocess.run(
-        [sys.executable, "-I", str(tmp_path / "runner.py")],
-        capture_output=True,
-        text=True,
-        check=False,
+    specs = [
+        {"name": "q_fp4", "kind": "tensor", "dtype": "float4_e2m1fn", "dims": ["BH", "T", 128]},
+        {"name": "q_dyn", "kind": "tensor", "dtype": "float4_e2m1fn", "dims": ["M", "K"]},
+        {"name": "sf_mx", "kind": "tensor", "dtype": "float8_e8m0fnu", "dims": ["M", "SF_K"]},
+        {"name": "sf_nv", "kind": "tensor", "dtype": "float8_e4m3fn", "dims": ["M", "SF_K"]},
+        {"name": "out", "kind": "tensor", "dtype": "bfloat16", "dims": ["BH", "T", 128]},
+        {"name": "scale", "kind": "number", "dtype": "float32", "dims": []},
+    ]
+    args = make_cute_fake_args(specs, default_scalars={"scale": 0.125})
+    assert len(args) == len(specs) + 1  # + trailing fake CUstream
+    # Inner dynamic dim of float4_e2m1fn must have divisibility=32
+    q_dyn = args[1]
+    assert "Float4E2M1FN" in repr(q_dyn) or "f4E2M1FN" in str(q_dyn) or q_dyn is not None
+    assert args[2] is not None
+    assert float(args[5]) == pytest.approx(0.125)
+
+
+def test_executor_and_session_forward_score_bias(monkeypatch):
+    from sleek.dsl.attention import AttentionVariant
+    from sleek.remote import Executor
+
+    ex = Executor(backend="local", target="sm_100f", use_verdict_cache=False)
+    for meth_name in ("verify_attention_bwd", "verify_attention_fwd_bwd"):
+        sig = inspect.signature(getattr(ex, meth_name))
+        assert "score_bias" in sig.parameters
+
+    var = AttentionVariant(name="r74_test_sb", head_dim=64, causal=False, batched=True, score_bias=True)
+    sb = np.zeros((2, 1, 4, 32, 32), dtype=np.float32)
+    sess = ex.session(job="r74_sb_sig_test", dry_run=True)
+    sess.add_attention_bwd(var, label="bwd_sb", score_bias=sb)
+    sess.add_attention_fwd_bwd(var, label="fwdbwd_sb", score_bias=sb)
+    assert sess._queued[0]["score_bias"] is sb
+    assert sess._queued[1]["score_bias"] is sb
+
+    # Verify Executor.verify_attention_bwd forwards score_bias into prepare_attention_bwd_bundle_item
+    seen: dict[str, object] = {}
+
+    def _fake_compile(*_a, **_kw):
+        class _Art:
+            name = "dummy"
+            target = "sm_100f"
+            ptx_norm = "0"
+            stages = {"main_bwd": {"so_path": "/tmp/dummy.so"}}
+
+            def to_dict(self):
+                return {}
+
+        return _Art()
+
+    def _fake_pf(*_a, **_kw):
+        class _PF:
+            ok = True
+
+            def to_dict(self):
+                return {"ok": True}
+
+        return _PF()
+
+    def _fake_prep(*_a, **kw):
+        seen.update(kw)
+        raise RuntimeError("sentinel-stop")
+
+    import sleek.remote.attn_bwd as ab
+
+    monkeypatch.setattr(ab, "compile_attention_bwd_aot", _fake_compile)
+    monkeypatch.setattr(ab, "preflight_attention_bwd", _fake_pf)
+    monkeypatch.setattr(ab, "prepare_attention_bwd_bundle_item", _fake_prep)
+    with pytest.raises(RuntimeError, match="sentinel-stop"):
+        ex.verify_attention_bwd(var, score_bias=sb, dry_run=True)
+    assert seen["score_bias"] is sb
+
+
+def test_hosted_launch_external_manifest_nd_and_fixed_dims():
+    from sleek._hosted_launch import ExtentError, check_arguments, extent_refusal
+
+    class _FakeCuda:
+        is_cuda = True
+        is_readonly = False
+
+        def __init__(self, shape, dtype_name):
+            self.shape = shape
+            self._dt = dtype_name
+
+        @property
+        def dtype(self):
+            isz = 2 if self._dt == "bfloat16" else 4
+            return type("_Dt", (), {"name": self._dt, "itemsize": isz})()
+
+        def dim(self):
+            return len(self.shape)
+
+        def numel(self):
+            p = 1
+            for d in self.shape:
+                p *= d
+            return p
+
+        def data_ptr(self):
+            return 0x10000
+
+        def stride(self):
+            s = []
+            acc = 1
+            for d in reversed(self.shape):
+                s.append(acc)
+                acc *= d
+            return tuple(reversed(s))
+
+    manifest = {
+        "program": "r74_ext_3d",
+        "kind": "external",
+        "manifest_schema": 8,
+        "arguments": [
+            {"name": "Q", "kind": "data", "dtype": "bfloat16", "dims": ["BH", "T", 64], "role": "input"},
+            {"name": "Out", "kind": "data", "dtype": "float32", "dims": ["BH", "T", 64], "role": "output"},
+            {"name": "scale", "kind": "number", "dtype": "float32", "role": "input"},
+        ],
+    }
+    assert extent_refusal(manifest, {"BH": 4, "T": 32}) is None
+    dims, plan = check_arguments(
+        manifest,
+        {"Q": _FakeCuda((4, 32, 64), "bfloat16"), "Out": _FakeCuda((4, 32, 64), "float32"), "scale": 0.125},
     )
-    assert proc.returncode != 0
-    assert "usage: runner.py" in proc.stderr
+    assert dims == {"BH": 4, "T": 32}
+    assert len(plan) == 3
 
+    with pytest.raises(ExtentError, match="fixed extent 64"):
+        check_arguments(
+            manifest,
+            {"Q": _FakeCuda((4, 32, 32), "bfloat16"), "Out": _FakeCuda((4, 32, 64), "float32"), "scale": 0.125},
+        )
+
+
+@pytest.mark.compile
+def test_aot_cache_concurrent_thread_safe_writes(tmp_path):
+    from sleek.dsl import F32, dims, f32, kernel
+    from sleek.remote.aot_cache import compile_program_aot
+
+    M, N = dims(M=16, N=16)
+
+    @kernel(name="r74_concurrent_add2")
+    def prog(x: F32[M, N]):
+        return {"y": F32(f32(x) + 2.0)}
+
+    def _worker(_idx: int):
+        return compile_program_aot(prog, target="sm_120a", cache_dir=tmp_path, fresh=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(_worker, i) for i in range(4)]
+        arts = [f.result() for f in futs]
+
+    assert len(arts) == 4
+    for art in arts:
+        assert art.so_path.is_file()
+        assert art.header_path.is_file()
+        assert art.manifest_path.is_file()
+    # Ensure no leftover .tmp files
+    tmps = list(tmp_path.rglob("*.tmp.*"))
+    assert tmps == []

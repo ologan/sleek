@@ -15,21 +15,38 @@
 //! they wrap; a `Graph`'s begin/end/replay are serialised by its mutex. The current stream is per thread.
 
 use crate::driver::{self, Event as EventHandle, Stream as StreamHandle};
+use crate::locality::GreenCtxOwner;
 use crate::memory;
 use pyo3::prelude::*;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+/// Metadata cached on a stream created from a Sleek `GreenContext`.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamGreenMeta {
+    pub id: u64,
+    pub sm_count: u32,
+    pub locality_domain: Option<u32>,
+    pub flags: u32,
+}
+
 /// Destroys a stream Sleek created when the last reference (a Python `Stream`, a storage allocated on it, or
-/// a thread's current-stream slot) goes.
+/// a thread's current-stream slot) goes. Also keeps any parent `GreenCtxOwner` alive until after stream teardown.
 pub struct StreamOwner {
     pub handle: StreamHandle,
+    pub green_ctx: Option<Arc<GreenCtxOwner>>,
+    pub green_meta: Option<StreamGreenMeta>,
 }
 
 impl Drop for StreamOwner {
     fn drop(&mut self) {
-        let _ = driver::stream_destroy(self.handle);
+        let h = self.handle;
+        let gc = self.green_ctx.take();
+        memory::run_or_defer(move || {
+            let _ = driver::stream_destroy(h);
+            drop(gc);
+        });
     }
 }
 
@@ -62,7 +79,11 @@ impl Stream {
         let h = driver::stream_create(priority).map_err(crate::err)?;
         Ok(Stream {
             handle: h,
-            owner: Some(Arc::new(StreamOwner { handle: h })),
+            owner: Some(Arc::new(StreamOwner {
+                handle: h,
+                green_ctx: None,
+                green_meta: None,
+            })),
         })
     }
 
@@ -70,6 +91,41 @@ impl Stream {
     #[staticmethod]
     fn external(handle: u64) -> Self {
         Stream { handle, owner: None }
+    }
+
+    /// Unique green-context ID if this stream is bound to a CUDA Green Context, else `None`.
+    #[getter]
+    fn green_ctx_id(&self) -> Option<u64> {
+        if let Some(m) = self.owner.as_ref().and_then(|o| o.green_meta) {
+            return Some(m.id);
+        }
+        driver::stream_get_green_ctx(self.handle).map(|(_, id, _)| id)
+    }
+
+    /// SM count of this stream's Green Context, or `None` for regular primary-context streams.
+    #[getter]
+    fn sm_count(&self) -> Option<u32> {
+        if let Some(m) = self.owner.as_ref().and_then(|o| o.green_meta) {
+            return Some(m.sm_count);
+        }
+        driver::stream_get_green_ctx(self.handle).map(|(_, _, info)| info.sm_count)
+    }
+
+    /// Locality domain ID of this stream's Green Context, if localized, else `None`.
+    #[getter]
+    fn locality_domain(&self) -> Option<u32> {
+        if let Some(m) = self.owner.as_ref().and_then(|o| o.green_meta) {
+            return m.locality_domain;
+        }
+        driver::stream_get_green_ctx(self.handle).and_then(|(_, _, info)| {
+            if (info.flags & driver::CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID) != 0
+                && info.locality_domain_id != driver::CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID_ANY
+            {
+                Some(info.locality_domain_id)
+            } else {
+                None
+            }
+        })
     }
 
     fn synchronize(&self, py: Python<'_>) -> PyResult<()> {
@@ -117,6 +173,19 @@ impl Stream {
 
     fn __hash__(&self) -> u64 {
         self.handle
+    }
+}
+
+impl Stream {
+    pub(crate) fn from_green_ctx(handle: u64, green_ctx: Arc<GreenCtxOwner>, green_meta: StreamGreenMeta) -> Self {
+        Stream {
+            handle,
+            owner: Some(Arc::new(StreamOwner {
+                handle,
+                green_ctx: Some(green_ctx),
+                green_meta: Some(green_meta),
+            })),
+        }
     }
 }
 
@@ -394,13 +463,7 @@ impl Graph {
         if st.graph == 0 {
             return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
         }
-        let nodes = driver::graph_get_nodes(st.graph).map_err(crate::err)?;
-        let mut counts = std::collections::HashMap::new();
-        for n in nodes {
-            let ty = driver::graph_node_type(n).map_err(crate::err)?;
-            *counts.entry(driver::graph_node_type_name(ty).to_string()).or_insert(0) += 1;
-        }
-        Ok(counts)
+        driver::graph_node_summary(st.graph).map_err(crate::err)
     }
 
     /// Return captured graph edges as `(from_node, to_node, from_port, to_port, edge_type)` via `cuGraphGetEdges_v2`.
@@ -433,7 +496,7 @@ impl Graph {
             if !m.is_pdl() {
                 let ft = driver::graph_node_type(f).map_err(crate::err)?;
                 let tt = driver::graph_node_type(t).map_err(crate::err)?;
-                if ft == 0 && tt == 0 {
+                if ft == driver::CU_GRAPH_NODE_TYPE_KERNEL && tt == driver::CU_GRAPH_NODE_TYPE_KERNEL {
                     from_v.push(f);
                     to_v.push(t);
                     old_meta.push(m);
@@ -535,20 +598,10 @@ impl Drop for Graph {
             }
         }
         if let Some((replayed, exec, graph, keep)) = cleanup {
-            memory::run_or_defer(move || {
-                // A replay may still be running on any stream: wait for the device before the kept storage is
-                // released (its frees are ordered on the streams that allocated it, not on the replay's stream).
-                if replayed && !keep.is_empty() {
-                    let _ = driver::synchronize();
-                }
-                if exec != 0 {
-                    let _ = driver::graph_exec_destroy(exec);
-                }
-                if graph != 0 {
-                    let _ = driver::graph_destroy(graph);
-                }
-                drop(keep);
-            });
+            // A replay may still be running on any stream: wait for the device before the kept storage is
+            // released (its frees are ordered on the streams that allocated it, not on the replay's stream).
+            let need_sync = replayed && !keep.is_empty();
+            driver::graph_destroy_deferred(exec, graph, need_sync, keep);
         }
         if ended_capture {
             memory::flush_deferred();

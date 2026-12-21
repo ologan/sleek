@@ -56,8 +56,6 @@ pub struct ExtentRule {
 
 #[derive(Debug, Clone)]
 pub struct InPlaceRule {
-    pub inputs: BTreeSet<String>,
-    pub outputs: BTreeSet<String>,
     pub allowed_pairs: BTreeSet<(String, String)>,
 }
 
@@ -65,7 +63,6 @@ pub struct InPlaceRule {
 pub struct Manifest {
     pub program: String,
     pub family: String,
-    pub schema: i64,
     pub arguments: Vec<ManifestArg>,
     pub extents: Vec<ExtentRule>,
     pub has_max_active_clusters: bool,
@@ -211,27 +208,12 @@ impl Manifest {
                     }
                 }
             }
-            let inputs = arguments
-                .iter()
-                .filter(|a| a.role == "input")
-                .map(|a| a.name.clone())
-                .collect();
-            let outputs = arguments
-                .iter()
-                .filter(|a| a.role == "output")
-                .map(|a| a.name.clone())
-                .collect();
-            in_place = Some(InPlaceRule {
-                inputs,
-                outputs,
-                allowed_pairs,
-            });
+            in_place = Some(InPlaceRule { allowed_pairs });
         }
 
         Ok(Manifest {
             program,
             family,
-            schema,
             arguments,
             extents,
             has_max_active_clusters,
@@ -343,7 +325,7 @@ impl Manifest {
         let mut leads = Vec::with_capacity(self.arguments.len());
         for a in &self.arguments {
             let t = &tensors[&a.name];
-            if a.align > 1 && !(t.data_ptr as usize).is_multiple_of(a.align) {
+            if a.align > 1 && (t.data_ptr as usize) % a.align != 0 {
                 return Err(ContractError::Argument(format!(
                     "{}: not {}-byte aligned (address {:#x})",
                     a.name, a.align, t.data_ptr
@@ -373,7 +355,7 @@ impl Manifest {
                     for i in 0..a.dims.len() {
                         if i != lead && t.shape[i] > 1 {
                             let stride_bits = (t.strides[i] as usize) * per_bits;
-                            if !stride_bits.is_multiple_of(need * 8) {
+                            if stride_bits % (need * 8) != 0 {
                                 return Err(ContractError::Argument(format!(
                                     "{}: stride along {} ({} elements) is not a multiple of {need} bytes",
                                     a.name, a.dims[i], t.strides[i]

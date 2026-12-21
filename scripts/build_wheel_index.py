@@ -30,9 +30,10 @@ KNOWN_PACKAGES = ("ologan-sleek", "sleek-ptx")
 
 _FORBIDDEN_WHEEL_FRAGMENTS: tuple[str, ...] = (
     "remote/_dev/",
-    "compat/torch/",
     "dsl/_verify/measure.py",
     "dsl/_verify/gemm_roles.py",
+    "_kernel_precompile.py",
+    "_kernel_audit.py",
     "remote/b200_runner.py",
     "remote/fa4_harness.py",
     "remote/modal_harness.py",

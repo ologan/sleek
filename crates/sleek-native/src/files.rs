@@ -19,10 +19,11 @@
 //! Thread safety: every function may be called from any thread; reader threads touch only host memory.
 
 use crate::driver::{self, CuError};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Mutex;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[derive(Debug)]
@@ -198,151 +199,166 @@ pub fn load(
         }
         "pinned" => {
             let fd = open(path, false)?;
-            let bufs: Vec<u64> = (0..nbuf.max(2))
-                .map(|_| driver::host_alloc(chunk))
-                .collect::<Result<_, _>>()?;
-            let events: Vec<u64> = (0..bufs.len())
-                .map(|_| driver::event_create(false))
-                .collect::<Result<_, _>>()?;
-            let mut used = vec![false; bufs.len()];
+            let staging = StagingBuffers::alloc(chunk, nbuf.max(2))?;
+            let mut used = vec![false; staging.len()];
             let r = (|| -> Result<(), FileError> {
                 let (mut lo, mut i) = (span_lo, 0usize);
                 while lo < span_hi {
-                    let b = i % bufs.len();
+                    let b = i % staging.len();
                     if used[b] {
-                        driver::event_synchronize(events[b])?;
+                        driver::event_synchronize(staging.events[b])?;
                     }
                     let n = chunk.min((span_hi - lo) as usize);
                     let tr = Instant::now();
-                    let got = pread_all(fd.0, bufs[b], n, lo, path)?;
+                    let got = pread_all(fd.0, staging.bufs[b], n, lo, path)?;
                     st.read_seconds += tr.elapsed().as_secs_f64();
                     if got == 0 {
                         break;
                     }
-                    copy_pieces(&segs, lo, got, bufs[b], stream, &mut st)?;
-                    driver::event_record(events[b], stream)?;
+                    copy_pieces(&segs, lo, got, staging.bufs[b], stream, &mut st)?;
+                    driver::event_record(staging.events[b], stream)?;
                     used[b] = true;
                     lo += got as u64;
                     i += 1;
                 }
-                driver::stream_synchronize(stream)?;
                 Ok(())
             })();
-            for e in events {
-                let _ = driver::event_destroy(e);
-            }
-            for b in bufs {
-                let _ = driver::host_free(b);
-            }
+            // Always drain the stream before `staging` drops and frees the pinned host buffers.
+            let sync = driver::stream_synchronize(stream);
+            drop(staging);
             r?;
+            sync?;
         }
         "direct" | "parallel" => {
             if chunk % 4096 != 0 {
                 return Err(FileError::Io("direct: chunk must be a multiple of 4096".into()));
             }
+            let fd = open(path, method == "direct")?;
             let alo = span_lo / 4096 * 4096; // O_DIRECT reads whole aligned blocks
             let nbytes = (span_hi - alo) as usize;
             let nbuf = nbuf.max(threads + 1);
-            let bufs: Vec<u64> = (0..nbuf).map(|_| driver::host_alloc(chunk)).collect::<Result<_, _>>()?;
-            let events: Vec<u64> = (0..nbuf)
-                .map(|_| driver::event_create(false))
-                .collect::<Result<_, _>>()?;
+            let staging = StagingBuffers::alloc(chunk, nbuf)?;
             let nchunks = nbytes.div_ceil(chunk);
-            let (free_tx, free_rx) = mpsc::channel::<usize>();
-            for b in 0..nbuf {
-                let _ = free_tx.send(b);
-            }
-            let free_rx = Arc::new(Mutex::new(free_rx));
-            let next = Arc::new(Mutex::new(0usize));
-            let (full_tx, full_rx) = mpsc::channel::<Result<(usize, usize, usize, f64), String>>();
-            let fdirect = Arc::new(open(path, method == "direct")?);
-            let bufs_arc = Arc::new(bufs.clone());
-            let mut handles = Vec::new();
-            for _ in 0..threads.max(1) {
-                let (free_rx, next, full_tx, fd, bufs, path) = (
-                    free_rx.clone(),
-                    next.clone(),
-                    full_tx.clone(),
-                    fdirect.clone(),
-                    bufs_arc.clone(),
-                    path.to_string(),
-                );
-                handles.push(std::thread::spawn(move || {
-                    loop {
-                        let k = {
-                            let mut g = next.lock().unwrap();
-                            let k = *g;
-                            *g += 1;
-                            k
-                        };
-                        if k >= nchunks {
-                            break;
-                        }
-                        let b = match free_rx.lock().unwrap().recv() {
-                            Ok(b) => b,
-                            Err(_) => break,
-                        };
-                        let tr = Instant::now();
-                        let want = chunk.min(nbytes - k * chunk).div_ceil(4096) * 4096;
-                        let r = pread_all(fd.0, bufs[b], want, alo + (k * chunk) as u64, &path)
-                            .map(|got| (k, b, got.min(chunk.min(nbytes - k * chunk)), tr.elapsed().as_secs_f64()))
-                            .map_err(|e| format!("{e:?}"));
-                        let _ = full_tx.send(r);
-                    }
-                }));
-            }
-            drop(full_tx);
-            let mut pending: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-            let mut result = Ok(());
-            'recv: for msg in full_rx.iter() {
-                match msg {
-                    Ok((k, b, got, rs)) => {
-                        st.read_seconds += rs;
-                        let r = copy_pieces(&segs, alo + (k * chunk) as u64, got, bufs[b], stream, &mut st)
-                            .and_then(|_| driver::event_record(events[b], stream));
-                        if let Err(e) = r {
-                            result = Err(FileError::Cuda(e));
-                            break;
-                        }
-                        pending.push_back(b);
-                        // recycle buffers whose copies are done; keep at most nbuf - threads in flight
-                        while let Some(&ob) = pending.front() {
-                            let must = pending.len() > nbuf.saturating_sub(threads);
-                            if !must && !driver::event_query(events[ob]).unwrap_or(false) {
-                                break;
-                            }
-                            if let Err(e) = driver::event_synchronize(events[ob]) {
-                                result = Err(FileError::Cuda(e));
-                                break 'recv;
-                            }
-                            pending.pop_front();
-                            let _ = free_tx.send(ob);
-                        }
-                    }
-                    Err(e) => {
-                        result = Err(FileError::Io(e));
-                        break;
-                    }
-                }
-            }
-            drop(free_tx);
-            for h in handles {
-                let _ = h.join();
-            }
-            let sync = driver::stream_synchronize(stream);
-            for e in events {
-                let _ = driver::event_destroy(e);
-            }
-            for b in bufs {
-                let _ = driver::host_free(b);
-            }
-            result?;
-            sync?;
+            let res = run_staged_pipeline(
+                &staging,
+                nbuf,
+                nchunks,
+                threads,
+                stream,
+                &mut st,
+                |k, buf| {
+                    let rem = chunk.min(nbytes - k * chunk);
+                    let want = rem.div_ceil(4096) * 4096;
+                    let got = pread_all(fd.0, buf, want, alo + (k * chunk) as u64, path)?;
+                    Ok(got.min(rem))
+                },
+                |k, buf, got, st| copy_pieces(&segs, alo + (k * chunk) as u64, got, buf, stream, st),
+            );
+            drop(staging);
+            res?;
         }
         _ => return Err(FileError::Io(format!("unknown method {method}"))),
     }
     st.seconds = t0.elapsed().as_secs_f64();
     Ok(st)
+}
+
+/// Overlapped multi-threaded producer + single-threaded DMA consumer over `nbuf` page-locked staging
+/// buffers and CUDA events. Joins all workers and synchronizes `stream` before returning so `staging`
+/// is always idle afterwards.
+fn run_staged_pipeline<P, E>(
+    staging: &StagingBuffers,
+    nbuf: usize,
+    nchunks: usize,
+    threads: usize,
+    stream: u64,
+    st: &mut Stats,
+    produce: P,
+    mut enqueue: E,
+) -> Result<(), FileError>
+where
+    P: Fn(usize, u64) -> Result<usize, FileError> + Sync,
+    E: FnMut(usize, u64, usize, &mut Stats) -> Result<(), CuError>,
+{
+    let (free_tx, free_rx) = mpsc::channel::<usize>();
+    for b in 0..nbuf {
+        let _ = free_tx.send(b);
+    }
+    let free_rx = Mutex::new(free_rx);
+    let next = Mutex::new(0usize);
+    let (full_tx, full_rx) = mpsc::channel::<Result<(usize, usize, usize, f64), FileError>>();
+    let produce_ref = &produce;
+    let bufs = &staging.bufs;
+    let events = &staging.events;
+
+    let result = std::thread::scope(|scope| {
+        for _ in 0..threads.max(1) {
+            let full_tx = full_tx.clone();
+            let free_rx = &free_rx;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let k = {
+                        let mut g = next.lock().unwrap_or_else(|e| e.into_inner());
+                        let k = *g;
+                        *g += 1;
+                        k
+                    };
+                    if k >= nchunks {
+                        break;
+                    }
+                    let b = match free_rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
+                        Ok(b) => b,
+                        Err(_) => break,
+                    };
+                    let tr = Instant::now();
+                    let r = produce_ref(k, bufs[b]).map(|got| (k, b, got, tr.elapsed().as_secs_f64()));
+                    let _ = full_tx.send(r);
+                }
+            });
+        }
+        drop(full_tx);
+
+        let mut pending: VecDeque<usize> = VecDeque::new();
+        let mut result = Ok(());
+        'recv: for msg in full_rx.iter() {
+            match msg {
+                Ok((k, b, got, rs)) => {
+                    st.read_seconds += rs;
+                    let r = enqueue(k, bufs[b], got, st).and_then(|_| driver::event_record(events[b], stream));
+                    if let Err(e) = r {
+                        result = Err(FileError::Cuda(e));
+                        break;
+                    }
+                    pending.push_back(b);
+                    // Recycle buffers whose copies are done; keep at most nbuf - threads in flight.
+                    while let Some(&ob) = pending.front() {
+                        let must = pending.len() > nbuf.saturating_sub(threads);
+                        if !must && !driver::event_query(events[ob]).unwrap_or(false) {
+                            break;
+                        }
+                        if let Err(e) = driver::event_synchronize(events[ob]) {
+                            result = Err(FileError::Cuda(e));
+                            break 'recv;
+                        }
+                        pending.pop_front();
+                        let _ = free_tx.send(ob);
+                    }
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(free_tx);
+        result
+    });
+
+    let sync = driver::stream_synchronize(stream);
+    result?;
+    sync?;
+    Ok(())
 }
 
 /// Copy host memory (pageable) to device memory through page-locked staging: `threads` workers copy chunks of
@@ -370,7 +386,7 @@ pub fn host_to_device(
     // is not ready (a process's first large copy, or another copy holds it), the copy goes through the driver's own pageable
     // path (torch's: page-locking the pool first cost ~120 ms of a process's first 64 MB copy), and the pool is page-locked
     // once, on another thread, for later copies
-    let Some((bufs, events)) = staging_try_take(chunk, nbuf) else {
+    let Some(staging) = staging_try_take(chunk, nbuf) else {
         staging_prepare(chunk, nbuf);
         driver::memcpy(dst, src, nbytes, stream).map_err(FileError::Cuda)?;
         driver::stream_synchronize(stream).map_err(FileError::Cuda)?;
@@ -379,90 +395,81 @@ pub fn host_to_device(
         return Ok(st);
     };
     let nchunks = nbytes.div_ceil(chunk);
-    let (free_tx, free_rx) = mpsc::channel::<usize>();
-    for b in 0..nbuf {
-        let _ = free_tx.send(b);
-    }
-    let free_rx = Arc::new(Mutex::new(free_rx));
-    let next = Arc::new(Mutex::new(0usize));
-    let (full_tx, full_rx) = mpsc::channel::<(usize, usize, usize, f64)>();
-    let bufs_arc = Arc::new(bufs.clone());
-    let mut handles = Vec::new();
-    for _ in 0..threads.max(1) {
-        let (free_rx, next, full_tx, bufs) = (free_rx.clone(), next.clone(), full_tx.clone(), bufs_arc.clone());
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let k = {
-                    let mut g = next.lock().unwrap();
-                    let k = *g;
-                    *g += 1;
-                    k
-                };
-                if k >= nchunks {
-                    break;
-                }
-                let b = match free_rx.lock().unwrap().recv() {
-                    Ok(b) => b,
-                    Err(_) => break,
-                };
-                let tr = Instant::now();
-                let n = chunk.min(nbytes - k * chunk);
-                // SAFETY: the caller guarantees `src..src+nbytes` is readable host memory; the staging buffer holds
-                // `chunk` bytes and is owned by this worker until it is sent back.
-                unsafe {
-                    std::ptr::copy_nonoverlapping((src as usize + k * chunk) as *const u8, bufs[b] as *mut u8, n)
-                };
-                let _ = full_tx.send((k, b, n, tr.elapsed().as_secs_f64()));
+    let res = run_staged_pipeline(
+        &staging,
+        nbuf,
+        nchunks,
+        threads,
+        stream,
+        &mut st,
+        |k, buf| {
+            let n = chunk.min(nbytes - k * chunk);
+            // SAFETY: the caller guarantees `src..src+nbytes` is readable host memory; the staging buffer holds
+            // `chunk` bytes and is owned by this worker until it is sent back.
+            unsafe {
+                std::ptr::copy_nonoverlapping((src as usize + k * chunk) as *const u8, buf as *mut u8, n);
             }
-        }));
-    }
-    drop(full_tx);
-    let mut pending: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    let mut result = Ok(());
-    'recv: for (k, b, n, cs) in full_rx.iter() {
-        st.read_seconds += cs;
-        if let Err(e) = driver::memcpy(dst + (k * chunk) as u64, bufs[b], n, stream)
-            .and_then(|_| driver::event_record(events[b], stream))
-        {
-            result = Err(FileError::Cuda(e));
-            break;
-        }
-        st.copies += 1;
-        pending.push_back(b);
-        while let Some(&ob) = pending.front() {
-            let must = pending.len() > nbuf.saturating_sub(threads);
-            if !must && !driver::event_query(events[ob]).unwrap_or(false) {
-                break;
-            }
-            if let Err(e) = driver::event_synchronize(events[ob]) {
-                result = Err(FileError::Cuda(e));
-                break 'recv;
-            }
-            pending.pop_front();
-            let _ = free_tx.send(ob);
-        }
-    }
-    drop(free_tx);
-    for h in handles {
-        let _ = h.join();
-    }
-    let sync = driver::stream_synchronize(stream);
-    staging_give(chunk, bufs, events);
-    result?;
-    sync?;
+            Ok(n)
+        },
+        |k, buf, n, st| {
+            driver::memcpy(dst + (k * chunk) as u64, buf, n, stream)?;
+            st.copies += 1;
+            Ok(())
+        },
+    );
+    staging_give(chunk, staging);
+    res?;
     st.seconds = t0.elapsed().as_secs_f64();
     Ok(st)
 }
 
-type Staging = (usize, Vec<u64>, Vec<u64>); // (chunk, page-locked buffers, events)
+/// RAII owner for a matched set of page-locked host buffers and CUDA events.
+/// Frees any partially initialized buffers/events automatically if allocation fails partway through,
+/// or on any early `?` exit after allocation.
+struct StagingBuffers {
+    bufs: Vec<u64>,
+    events: Vec<u64>,
+}
+
+impl StagingBuffers {
+    fn alloc(chunk: usize, nbuf: usize) -> Result<Self, FileError> {
+        let mut guard = Self {
+            bufs: Vec::with_capacity(nbuf),
+            events: Vec::with_capacity(nbuf),
+        };
+        for _ in 0..nbuf {
+            guard.bufs.push(driver::host_alloc(chunk)?);
+        }
+        for _ in 0..nbuf {
+            guard.events.push(driver::event_create(false)?);
+        }
+        Ok(guard)
+    }
+
+    fn len(&self) -> usize {
+        self.bufs.len()
+    }
+}
+
+impl Drop for StagingBuffers {
+    fn drop(&mut self) {
+        for e in self.events.drain(..) {
+            let _ = driver::event_destroy(e);
+        }
+        for b in self.bufs.drain(..) {
+            let _ = driver::host_free(b);
+        }
+    }
+}
+
+type Staging = (usize, StagingBuffers); // (chunk, page-locked buffers + events)
 static STAGING: Mutex<Vec<Staging>> = Mutex::new(Vec::new());
 
 /// The pooled staging buffers for `(chunk, nbuf)` if the pool holds them now, else None (never allocates).
-fn staging_try_take(chunk: usize, nbuf: usize) -> Option<(Vec<u64>, Vec<u64>)> {
+fn staging_try_take(chunk: usize, nbuf: usize) -> Option<StagingBuffers> {
     let mut pool = STAGING.lock().ok()?;
-    let i = pool.iter().position(|(c, b, _)| *c == chunk && b.len() >= nbuf)?;
-    let (_, b, e) = pool.swap_remove(i);
-    Some((b, e))
+    let i = pool.iter().position(|(c, s)| *c == chunk && s.len() >= nbuf)?;
+    Some(pool.swap_remove(i).1)
 }
 
 static PREPARED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -475,55 +482,17 @@ fn staging_prepare(chunk: usize, nbuf: usize) {
         _ => return,
     }
     std::thread::spawn(move || {
-        if let Ok((bufs, events)) = staging_alloc(chunk, nbuf) {
-            staging_give(chunk, bufs, events);
+        if let Ok(staging) = StagingBuffers::alloc(chunk, nbuf) {
+            staging_give(chunk, staging);
         }
     });
 }
 
-fn staging_alloc(chunk: usize, nbuf: usize) -> Result<(Vec<u64>, Vec<u64>), FileError> {
-    let mut bufs = Vec::with_capacity(nbuf);
-    for _ in 0..nbuf {
-        match driver::host_alloc(chunk) {
-            Ok(p) => bufs.push(p),
-            Err(e) => {
-                for p in bufs {
-                    let _ = driver::host_free(p);
-                }
-                return Err(FileError::Cuda(e));
-            }
-        }
+fn staging_give(chunk: usize, staging: StagingBuffers) {
+    if let Ok(mut pool) = STAGING.lock() {
+        pool.push((chunk, staging));
     }
-    let mut events = Vec::with_capacity(nbuf);
-    for _ in 0..nbuf {
-        match driver::event_create(false) {
-            Ok(ev) => events.push(ev),
-            Err(e) => {
-                for ev in events {
-                    let _ = driver::event_destroy(ev);
-                }
-                for p in bufs {
-                    let _ = driver::host_free(p);
-                }
-                return Err(FileError::Cuda(e));
-            }
-        }
-    }
-    Ok((bufs, events))
-}
-
-fn staging_give(chunk: usize, bufs: Vec<u64>, events: Vec<u64>) {
-    match STAGING.lock() {
-        Ok(mut pool) => pool.push((chunk, bufs, events)),
-        Err(_) => {
-            for e in events {
-                let _ = driver::event_destroy(e);
-            }
-            for b in bufs {
-                let _ = driver::host_free(b);
-            }
-        }
-    }
+    // If the mutex is poisoned, `staging` drops here and frees its events and pinned buffers automatically.
 }
 
 /// Read a byte range into host memory at `dst` (pageable or pinned; `nbytes` writable).
@@ -614,5 +583,22 @@ mod tests {
         let st = load("/nonexistent", &segs, "mmap", 4096, 2, 1, 0).unwrap();
         assert_eq!(st.bytes, 0);
         assert_eq!(st.copies, 0);
+    }
+
+    #[test]
+    fn load_rejects_unaligned_direct_chunk_and_unknown_method() {
+        let segs = [Segment {
+            offset: 0,
+            nbytes: 16,
+            dst: 0,
+        }];
+        assert!(matches!(
+            load("/nonexistent", &segs, "direct", 1000, 2, 1, 0),
+            Err(FileError::Io(_))
+        ));
+        assert!(matches!(
+            load("/nonexistent", &segs, "bogus", 4096, 2, 1, 0),
+            Err(FileError::Io(_))
+        ));
     }
 }

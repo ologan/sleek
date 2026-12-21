@@ -164,7 +164,7 @@ def tune_gemm(prog_builder, shape: tuple[int, int, int], *,
     from .._device import compile as dcomp
     from .._device.launch import launch_args
     from .._device.tensors import extents
-    from .._tools import fence_lint as fl
+    from sleek_ptx import fence_lint as fl
     from . import _cuda as C
     from .operands import make_inputs
     from .tensors import Tensors

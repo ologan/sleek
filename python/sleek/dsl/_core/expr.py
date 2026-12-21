@@ -1078,25 +1078,17 @@ class ex:
         return Proxy(p)
 
     @staticmethod
-    def grouped_matmul(a, *, mode="var_m", act=None, mx8=False, precision=None):
+    def grouped_matmul(a, *, mode="var_m", act=None, precision="bf16"):
         """Device-offset grouped GEMM (``bf16``, ``mxfp8``, ``mxfp4``, or ``nvfp4``) with zero host syncs.
 
         ``mode="var_m"`` computes ``A [TK, K] @ B [E*N, K]^T -> Y [TK, N]`` (with optional fused ``act="relu2"``
         returning ``(pre, y)``); ``mode="var_k"`` computes ``A [TK, M]^T @ B [TK, N] -> Y [E*M, N]``.
-        Passing ``mx8=True`` is a backward-compatible alias for ``precision="mxfp8"``.
         """
-        if precision is None:
-            prec = "mxfp8" if mx8 else "bf16"
-        else:
-            prec = str(precision)
-            if prec not in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
-                raise EmitError("E-EXPR-TYPE",
-                                f"ex.grouped_matmul precision={precision!r}: expected 'bf16', 'mxfp8', 'mxfp4', or 'nvfp4'",
-                                Where.here(), "precision='bf16', 'mxfp8', 'mxfp4', or 'nvfp4'")
-            if mx8 and prec != "mxfp8":
-                raise EmitError("E-EXPR-TYPE",
-                                f"ex.grouped_matmul conflicting mx8=True with precision={precision!r}",
-                                Where.here(), "pass precision=... without mx8=True")
+        prec = "bf16" if precision is None else str(precision)
+        if prec not in ("bf16", "mxfp8", "mxfp4", "nvfp4"):
+            raise EmitError("E-EXPR-TYPE",
+                            f"ex.grouped_matmul precision={precision!r}: expected 'bf16', 'mxfp8', 'mxfp4', or 'nvfp4'",
+                            Where.here(), "precision='bf16', 'mxfp8', 'mxfp4', or 'nvfp4'")
         want_dt = {"bf16": dt.bf16, "mxfp8": dt.e4m3, "mxfp4": dt.e2m1, "nvfp4": dt.e2m1}[prec]
         want_lbl = {"bf16": "BF16", "mxfp8": "E4M3", "mxfp4": "E2M1", "nvfp4": "E2M1"}[prec]
         if not isinstance(a, Proxy) or a.node.kind != "full" or a.dtype != want_dt:

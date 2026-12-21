@@ -121,8 +121,8 @@ def test_missing_optional_dep_error_messages(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_wrap_kernel_identifier_guard_logic():
-    """Verify identifier validation in ``python/sleek/torch.py`` rejects unsafe op/arg names."""
-    src = (Path(__file__).resolve().parents[1] / "python" / "sleek" / "torch.py").read_text(encoding="utf-8")
+    """Verify identifier validation in ``python/sleek/torch/_wrap.py`` rejects unsafe op/arg names."""
+    src = (Path(__file__).resolve().parents[1] / "python" / "sleek" / "torch" / "_wrap.py").read_text(encoding="utf-8")
     assert "ns.isidentifier() and name_only.isidentifier()" in src
     assert "not n.isidentifier() or keyword.iskeyword(n)" in src
     # Sanity check the exact predicate on malicious strings

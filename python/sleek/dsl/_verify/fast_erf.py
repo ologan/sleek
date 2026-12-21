@@ -17,10 +17,6 @@ def erf64(x):
     return np.fromiter(map(math.erf, a.ravel().tolist()), dtype=np.float64, count=a.size).reshape(a.shape)
 
 
-# Compatibility alias for tests checking fast_erf's callable
-torch_erf64 = erf64
-
-
 def install() -> bool:
     """Install ``erf64`` on ``sleek.dsl._oracle.interp`` (always succeeds, zero PyTorch)."""
     from .._oracle import interp

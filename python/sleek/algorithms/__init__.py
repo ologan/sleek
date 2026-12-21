@@ -19,8 +19,9 @@ from __future__ import annotations
 from typing import Any
 
 from sleek.dsl._core.base import CARDS, default_card_for
-from ..graph import TensorSpec
 from sleek.dsl._core.plan.core import make_plan as _make_dsl_plan
+from .._ptx_runtime import resolve_target as _resolve_target
+from ..graph import TensorSpec
 from ._core import (
     AlgPlan,
     Bounded,
@@ -29,7 +30,6 @@ from ._core import (
     GraphValue,
     Workspace,
     _align_up,
-    _check_not_capturing,
     _dsl_plan_for,
     attach_graph_op,
     compile_pred_kernel,
@@ -39,12 +39,7 @@ from ._core import (
     spec,
 )
 from ._ops import (
-    SCAN_TILE,
-    SELECT_TILE,
-    STEP5_TILE,
-    THREADS,
-    TILE,
-    ScanWorkspace,
+    SELECT_TILE as _SELECT_TILE,
     WatchdogError,
     _HIST_CTAS_PER_SM,
     _HIST_DT,
@@ -55,8 +50,6 @@ from ._ops import (
     _SCAN_POLICY,
     _SCAN_TILE_OP,
     _SELECT_DT,
-    _SELECT_PREDS,
-    _STEP5_TILES,
     _rs_ws_layout,
     _scan_ws_bytes,
     batched_topk_impl,
@@ -74,7 +67,6 @@ from ._ops import (
     scan_by_key_impl,
     scan_impl,
     segmented_radix_sort_impl,
-    segmented_radix_sort_ws_bytes,
     select_flagged_impl,
     select_if_impl,
     unique_by_key_impl,
@@ -87,42 +79,34 @@ __all__ = [
     "BoundedGraphValue",
     "BoundedSpec",
     "GraphValue",
-    "SCAN_TILE",
-    "SELECT_TILE",
-    "STEP5_TILE",
-    "ScanWorkspace",
-    "THREADS",
-    "TILE",
     "WatchdogError",
     "Workspace",
     "batched_topk",
     "graph_value",
     "grid_for",
     "histogram",
-    "histogram_even",
     "max_blocks",
     "non_trivial_runs",
     "partition",
     "partition3",
     "partition_flagged",
-    "partition_if",
-    "partition_three_way",
     "radix_sort",
     "reduce",
     "reduce_by_key",
-    "reduce_sum_f32",
-    "rle",
     "run_length_encode",
     "scan",
     "scan_by_key",
     "segmented_radix_sort",
     "select",
     "select_flagged",
-    "select_if",
     "spec",
     "unique",
     "unique_by_key",
 ]
+
+
+def _resolve_alg_target(target: str | None) -> str:
+    return str(_resolve_target(target, fallback="sm_100f") or "sm_100f")
 
 
 def _spec_of(x: Any) -> TensorSpec:
@@ -147,8 +131,9 @@ def _is_graph(x: Any) -> bool:
 class _ReduceOp:
     """Data-centric device reduction (``N -> 1``) supporting concrete tensors, ``Bounded`` tensors, and ``StepGraph``."""
 
-    def plan(self, x: Any, *, op: str = "add", target: str = "sm_120a", max_blocks_: int | None = None,
+    def plan(self, x: Any, *, op: str = "add", target: str | None = None, max_blocks_: int | None = None,
              max_blocks: int | None = None) -> AlgPlan:
+        eff_target = _resolve_alg_target(target)
         sp = _spec_of(x)
         key = (sp.dtype, op)
         if key not in _POLICY:
@@ -159,7 +144,7 @@ class _ReduceOp:
         if mb_arg is not None:
             mb = int(mb_arg)
         else:
-            sms = CARDS[default_card_for(target)].num_sms
+            sms = CARDS[default_card_for(eff_target)].num_sms
             mb = (2048 // threads) * sms * 5
         prog = p2 if n > tile else p1
         ws_sp = spec((_align_up(mb * sp.itemsize, 256),), "uint8", name="ws_reduce") if n > tile else None
@@ -167,10 +152,10 @@ class _ReduceOp:
         return AlgPlan(
             op_name="reduce",
             program=prog,
-            plan=_dsl_plan_for(prog, target),
+            plan=_dsl_plan_for(prog, eff_target),
             outputs=(out_sp,),
             workspace=ws_sp,
-            target=target,
+            target=eff_target,
             meta={"op": op, "tile": tile, "threads": threads, "max_blocks": mb, "p1": p1, "p2": p2},
             _runner=self._exec_plan,
         )
@@ -185,7 +170,7 @@ class _ReduceOp:
 
     def __call__(self, x: Any, out: Any = None, op: str = "add", init: Any = None, *,
                  max_blocks: int | None = None, partials: Any = None,
-                 workspace: Workspace | None = None, target: str = "sm_120a"):
+                 workspace: Workspace | None = None, target: str | None = None):
         if _is_graph(x):
             g = x.graph
             p = self.plan(x, op=op, target=target, max_blocks=max_blocks)
@@ -199,16 +184,13 @@ class _ReduceOp:
 reduce = _ReduceOp()
 
 
-def reduce_sum_f32(x, out=None, init=0.0, *, max_blocks=None, partials=None, workspace=None):
-    return reduce(x, out=out, op="add", init=init, max_blocks=max_blocks, partials=partials, workspace=workspace)
-
-
 # ---------------------------------------------------------------------------------------------------- 2. scan (N -> N)
 class _ScanOp:
     """Data-centric decoupled look-back prefix scan (``N -> N``), inclusive or exclusive."""
 
     def plan(self, x: Any, *, op: str = "add", inclusive: bool = True, watchdog: bool = False,
-             target: str = "sm_120a") -> AlgPlan:
+             target: str | None = None) -> AlgPlan:
+        eff_target = _resolve_alg_target(target)
         sp = _spec_of(x)
         key = (sp.dtype, op, bool(inclusive))
         if key not in _SCAN_POLICY:
@@ -223,16 +205,16 @@ class _ScanOp:
         return AlgPlan(
             op_name="scan",
             program=prog,
-            plan=_dsl_plan_for(prog, target),
+            plan=_dsl_plan_for(prog, eff_target),
             outputs=(out_sp,),
             workspace=ws_sp,
-            target=target,
+            target=eff_target,
             meta={"op": op, "inclusive": bool(inclusive), "watchdog": bool(watchdog), "tile": tile},
             _runner=self._exec_plan,
         )
 
     def _exec_plan(self, p: AlgPlan, x: Any, y: Any = None, *, init: Any = None, out: Any = None,
-                   workspace: Workspace | ScanWorkspace | None = None):
+                   workspace: Workspace | None = None):
         dst = out if out is not None else y
         return scan_impl(
             x, y=dst, op=p.meta["op"], init=init, inclusive=p.meta["inclusive"],
@@ -241,7 +223,7 @@ class _ScanOp:
 
     def __call__(self, x: Any, y: Any = None, op: str = "add", init: Any = None, *,
                  inclusive: bool = True, out: Any = None, watchdog: bool = False,
-                 workspace: Workspace | ScanWorkspace | None = None, target: str = "sm_120a"):
+                 workspace: Workspace | None = None, target: str | None = None):
         if _is_graph(x):
             g = x.graph
             p = self.plan(x, op=op, inclusive=inclusive, watchdog=watchdog, target=target)
@@ -263,32 +245,35 @@ class _SelectOrPartitionOp:
         self._mode = mode
 
     def plan(self, x: Any, *, pred: Any = "gt", arg: Any = 0, watchdog: bool = False,
-             target: str = "sm_120a", compile_expr: bool = True) -> AlgPlan:
+             target: str | None = None, compile_expr: bool = True) -> AlgPlan:
+        eff_target = _resolve_alg_target(target)
         sp = _spec_of(x)
         dt_tag = _SELECT_DT.get(sp.dtype)
         if dt_tag is None:
             raise ValueError(f"sleek.algorithms.{self._mode}: unsupported dtype={sp.dtype!r}")
         kind, key_or_op, pred_arg, pred_node = parse_predicate(pred, arg, dtype=sp.dtype)
-        ws_b = _scan_ws_bytes(sp.numel, SELECT_TILE, 1)
+        ws_b = _scan_ws_bytes(sp.numel, _SELECT_TILE, 1)
         ws_sp = spec((ws_b,), "uint8", name=f"ws_{self._mode}")
         out_sp = BoundedSpec(data=spec(sp.shape, sp.dtype, name="kept"), count=spec((1,), "int32", name="count"))
         if kind == "catalog":
             prog = f"{self._mode}_{dt_tag}_{key_or_op}_cub"
             if watchdog:
                 prog += "_wd"
-            dsl_plan = _dsl_plan_for(prog, target)
-            meta = {"kind": "catalog", "pred": key_or_op, "arg": pred_arg, "watchdog": bool(watchdog), "tile": SELECT_TILE}
+            dsl_plan = _dsl_plan_for(prog, eff_target)
+            meta = {"kind": "catalog", "pred": key_or_op, "arg": pred_arg, "watchdog": bool(watchdog), "tile": _SELECT_TILE}
         else:
             if watchdog:
                 raise ValueError(f"sleek.algorithms.{self._mode}: watchdog is only shipped for locked catalog predicates")
             assert pred_node is not None
-            prog, dsl_prog, cat_path = pred_program_and_catalog(self._mode, sp.dtype, key_or_op, pred_node, target=target)
+            prog, dsl_prog, cat_path = pred_program_and_catalog(
+                self._mode, sp.dtype, key_or_op, pred_node, target=eff_target
+            )
             dsl_plan = _make_dsl_plan(dsl_prog)
             # Proposal 4.3: compile/load custom ex predicates in plan() (or first eager call), never inside capture!
             k_obj = compile_pred_kernel(prog, cat_path) if compile_expr else None
             meta = {
                 "kind": "expr", "pred": key_or_op, "arg": None, "watchdog": False,
-                "tile": SELECT_TILE, "catalog": cat_path, "kernel": k_obj,
+                "tile": _SELECT_TILE, "catalog": cat_path, "kernel": k_obj,
             }
         return AlgPlan(
             op_name=self._mode,
@@ -296,13 +281,13 @@ class _SelectOrPartitionOp:
             plan=dsl_plan,
             outputs=(out_sp,),
             workspace=ws_sp,
-            target=target,
+            target=eff_target,
             meta=meta,
             _runner=self._exec_plan,
         )
 
     def _exec_plan(self, p: AlgPlan, x: Any, *, out: Any = None, count: Any = None, num: Any = None,
-                   workspace: Workspace | ScanWorkspace | None = None) -> Bounded:
+                   workspace: Workspace | None = None) -> Bounded:
         cnt = count if count is not None else num
         fn = select_if_impl if self._mode == "select" else partition_if_impl
         if p.meta["kind"] == "expr":
@@ -316,8 +301,8 @@ class _SelectOrPartitionOp:
         return Bounded(o, c)
 
     def __call__(self, x: Any, pred: Any = "gt", arg: Any = 0, out: Any = None, num: Any = None, *,
-                 count: Any = None, watchdog: bool = False, workspace: Workspace | ScanWorkspace | None = None,
-                 target: str = "sm_120a"):
+                 count: Any = None, watchdog: bool = False, workspace: Workspace | None = None,
+                 target: str | None = None):
         if _is_graph(x):
             g = x.graph
             p = self.plan(x, pred=pred, arg=arg, watchdog=watchdog, target=target, compile_expr=False)
@@ -336,16 +321,6 @@ class _SelectOrPartitionOp:
 
 select = _SelectOrPartitionOp("select")
 partition = _SelectOrPartitionOp("partition")
-
-
-def select_if(x, pred="gt", arg=0, out=None, num=None, *, watchdog=False, workspace=None):
-    b = select(x, pred=pred, arg=arg, out=out, count=num, watchdog=watchdog, workspace=workspace)
-    return b.data, b.count
-
-
-def partition_if(x, pred="gt", arg=0, out=None, num=None, *, workspace=None):
-    b = partition(x, pred=pred, arg=arg, out=out, count=num, workspace=workspace)
-    return b.data, b.count
 
 
 def select_flagged(x, flags, out=None, num=None, *, count=None, workspace=None) -> Bounded:
@@ -372,15 +347,9 @@ def partition3(x, arg1=0, arg2=0, *, pred1="lt", pred2="gt", first=None, second=
     )
 
 
-partition_three_way = partition3
-
-
 def run_length_encode(keys, unique=None, lengths=None, num=None, *, count=None, watchdog=False, workspace=None):
     return rle_impl(keys, unique=unique, lengths=lengths, num=(count if count is not None else num),
                     watchdog=watchdog, workspace=workspace)
-
-
-rle = run_length_encode
 
 
 def non_trivial_runs(keys, offsets=None, lengths=None, num=None, *, count=None, workspace=None):
@@ -402,7 +371,8 @@ def unique_by_key(keys, vals, keys_out=None, vals_out=None, num=None, *, count=N
 # ---------------------------------------------------------------------------------------------------- 4. histogram (Proposal 4.4 fixed!)
 class _HistogramOp:
     def plan(self, samples: Any, *, bins: int, lower: float | int, upper: float | int,
-             target: str = "sm_120a", num_sms: int | None = None) -> AlgPlan:
+             target: str | None = None, num_sms: int | None = None) -> AlgPlan:
+        eff_target = _resolve_alg_target(target)
         sp = _spec_of(samples)
         dt_tag = _HIST_DT.get(sp.dtype)
         if dt_tag is None:
@@ -413,16 +383,16 @@ class _HistogramOp:
         max_ctas = 0
         if mode == "global":
             # Proposal 4.4: derive max_ctas from explicit num_sms or the target's card SM count (never hardcoded!)
-            sms = int(num_sms) if num_sms is not None else CARDS[default_card_for(target)].num_sms
+            sms = int(num_sms) if num_sms is not None else CARDS[default_card_for(eff_target)].num_sms
             max_ctas = max(1, sms * _HIST_CTAS_PER_SM)
             ws_sp = spec((_align_up(max_ctas * int(bins) * 4, 256),), "uint8", name="ws_hist")
         return AlgPlan(
             op_name="histogram",
             program=prog,
-            plan=_dsl_plan_for(prog, target),
+            plan=_dsl_plan_for(prog, eff_target),
             outputs=(spec((int(bins),), "int32", name="counts"),),
             workspace=ws_sp,
-            target=target,
+            target=eff_target,
             meta={"bins": int(bins), "lower": lower, "upper": upper, "mode": mode, "max_ctas": max_ctas},
             _runner=self._exec_plan,
         )
@@ -431,7 +401,7 @@ class _HistogramOp:
         return histogram_even_impl(samples, p.meta["bins"], p.meta["lower"], p.meta["upper"], out=out, workspace=workspace)
 
     def __call__(self, samples: Any, bins: int | None = None, lower: float | int = 0, upper: float | int = 0, *,
-                 out=None, workspace: Workspace | None = None, target: str = "sm_120a", num_sms: int | None = None):
+                 out=None, workspace: Workspace | None = None, target: str | None = None, num_sms: int | None = None):
         if _is_graph(samples):
             assert bins is not None
             p = self.plan(samples, bins=bins, lower=lower, upper=upper, target=target, num_sms=num_sms)
@@ -441,12 +411,12 @@ class _HistogramOp:
 
 
 histogram = _HistogramOp()
-histogram_even = histogram
 
 
 # ---------------------------------------------------------------------------------------------------- 5. radix_sort, batched_topk, segmented_radix_sort
 class _RadixSortOp:
-    def plan(self, keys: Any, *, values: Any = None, descending: bool = False, target: str = "sm_120a") -> AlgPlan:
+    def plan(self, keys: Any, *, values: Any = None, descending: bool = False, target: str | None = None) -> AlgPlan:
+        eff_target = _resolve_alg_target(target)
         ksp = _spec_of(keys)
         k_tag = _RS_KEY_DT.get(ksp.dtype)
         if k_tag is None:
@@ -466,10 +436,10 @@ class _RadixSortOp:
         return AlgPlan(
             op_name="radix_sort",
             program=prog,
-            plan=_dsl_plan_for(prog, target),
+            plan=_dsl_plan_for(prog, eff_target),
             outputs=tuple(outs),
             workspace=spec((ws_b,), "uint8", name="ws_radix_sort"),
-            target=target,
+            target=eff_target,
             meta={"descending": bool(descending), "v_bytes": v_bytes, "layout": lay},
             _runner=self._exec_plan,
         )
@@ -483,7 +453,7 @@ class _RadixSortOp:
 
     def __call__(self, keys: Any, out: Any = None, *, values=None, values_out=None, descending: bool = False,
                  begin_bit: int = 0, end_bit: int | None = None, workspace: Workspace | None = None,
-                 target: str = "sm_120a"):
+                 target: str | None = None):
         if _is_graph(keys):
             p = self.plan(keys, values=values, descending=descending, target=target)
             ins = (keys.name,) if values is None else (keys.name, values.name)

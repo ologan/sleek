@@ -1065,6 +1065,29 @@ def build_autograd_step(
     )
 
     slab_plan = sg.plan_slabs()
+
+    # Compile-time footgun diagnostics (e.g. unfused large-vocab materialized logits)
+    step_warnings: list[str] = []
+    prod_kind = {o_nm: op.kind for op in builder.ops for o_nm in op.outputs}
+    for op in builder.ops:
+        if op.kind == "cross_entropy" and op.inputs:
+            logits_nm = op.inputs[0]
+            lsp = sg.specs.get(logits_nm)
+            if lsp is not None and len(lsp.shape) >= 2 and int(lsp.shape[-1]) >= 16384:
+                mib = float(lsp.nbytes) / float(1 << 20)
+                if prod_kind.get(logits_nm) in ("matmul", "linear") and not optimize:
+                    step_warnings.append(
+                        f"Materialized cross-entropy logits {logits_nm}:{list(lsp.shape)}[{lsp.dtype}] "
+                        f"({mib:.1f} MiB) with optimize=False — large-vocab logits dominate activation VRAM. "
+                        "Pass optimize=True (auto-fuses matmul+cross_entropy) or call ag.linear_cross_entropy(...) directly."
+                    )
+                else:
+                    step_warnings.append(
+                        f"Large-vocab materialized cross-entropy logits {logits_nm}:{list(lsp.shape)}[{lsp.dtype}] "
+                        f"({mib:.1f} MiB) — consider ag.linear_cross_entropy(hidden, lm_head, targets) to avoid "
+                        "materializing [N, V] logits."
+                    )
+
     return AutogradStep(
         name=name,
         input_specs=tuple(TensorSpec(k, sh, dt, persistent=True) for k, sh, dt in spec_list),
@@ -1076,4 +1099,5 @@ def build_autograd_step(
         unused_wrt_names=unused_wrt_names,
         checkpoint_regions=tuple(region_summaries),
         optimizations=optimizations,
+        warnings=tuple(step_warnings),
     )

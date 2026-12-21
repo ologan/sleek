@@ -24,6 +24,14 @@ import hashlib
 import re
 from collections import Counter, OrderedDict
 
+from ._parse import (
+    LABEL_RE as _LABEL,
+    opcode_of,
+    split_functions,
+    statements,
+    strip_comments,
+)
+
 # (class name, regex on the opcode with predicate guard removed)
 CLASSES = [
     ("mma.sync", r"^mma\.sync\b"),
@@ -42,81 +50,24 @@ CLASSES = [
     ("setmaxnreg", r"^setmaxnreg\b"),
     ("cvt", r"^cvt\b|^cvt\."),
     ("fence", r"^fence\b|^fence\."),
+    ("griddepcontrol", r"^griddepcontrol\b"),
+    ("atom", r"^atom\b|^atom\."),
+    ("trig.2pi", r"^(?:sin|cos)\.approx\.2pi\b"),
+    ("trace.mark", r"^trace\.mark\b"),
+    ("fabric", r"^fabric\."),
+    ("tensormap.query", r"^tensormap\.query\b"),
     ("elect.sync", r"^elect\.sync\b"),
     ("prefetch.tensormap", r"^prefetch\.(tensormap|global\.tensormap)|^prefetch\.[a-z.:]*tensormap"),
     ("bra", r"^bra\b|^bra\."),
     ("call", r"^call\b"),
 ]
 _CLASS_RE = [(n, re.compile(p)) for n, p in CLASSES]
+_SREG_RE = re.compile(
+    r"%(locality_domain_id|locality_domain_supplemental_sm|smid|clusterid(?:\.[xyz])?|cluster_ctarank)\b"
+)
 
-_FUNC_HEAD = re.compile(r"^\s*(?:\.visible\s+|\.weak\s+|\.extern\s+)*\.(entry|func)\s+(?:\([^)]*\)\s*)?([A-Za-z_$][\w$]*)")
-# A label is a bare identifier followed by a single ':' -- not "shared::cta" inside an opcode
-# (an earlier version matched that and silently dropped every instruction with a :: qualifier).
-_LABEL = re.compile(r"^\s*([$\w]+):(?!:)")
 _REG = re.compile(r"%([a-z]+)(\d+)\b")
 _IDENT = re.compile(r"\b([A-Za-z_$][\w$]*)\b")
-
-
-def strip_comments(text):
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    return "\n".join(l.split("//", 1)[0].rstrip() for l in text.splitlines())
-
-
-def split_functions(text):
-    """Yield (kind, name, body_lines) for every .entry/.func; body = text between braces."""
-    lines = text.splitlines()
-    i = 0
-    while i < len(lines):
-        m = _FUNC_HEAD.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        kind, name = m.group(1), m.group(2)
-        # find the opening brace (after the parameter list), then match braces
-        j = i
-        while j < len(lines) and "{" not in lines[j]:
-            if lines[j].strip().endswith(";") and j > i:  # a declaration (prototype), no body
-                break
-            j += 1
-        if j >= len(lines) or "{" not in lines[j]:
-            i = j + 1
-            continue
-        depth, body = 0, []
-        k = j
-        while k < len(lines):
-            depth += lines[k].count("{") - lines[k].count("}")
-            body.append(lines[k])
-            if depth == 0:
-                break
-            k += 1
-        yield kind, name, body
-        i = k + 1
-
-
-def opcode_of(stmt):
-    s = stmt.strip()
-    s = re.sub(r"^@!?%\w+\s+", "", s)  # predicate guard
-    return s.split(None, 1)[0].rstrip(";") if s else ""
-
-
-def statements(body):
-    """Instruction statements (no directives, labels or braces), one per ';'."""
-    out = []
-    for line in body:
-        line = line.strip()
-        if not line or line in ("{", "}"):
-            continue
-        lm = _LABEL.match(line)
-        if lm:
-            line = line[lm.end():].strip()
-            if not line:
-                continue
-        for st in line.split(";"):
-            st = st.strip().strip("{}").strip()
-            if not st or st.startswith("."):
-                continue
-            out.append(st)
-    return out
 
 
 def normalise(body, own_name, global_names):
@@ -195,6 +146,7 @@ def fingerprint(path):
                     counts[cname] += 1
                     break
         mb = Counter(opcode_of(s) for s in stmts if opcode_of(s).startswith("mbarrier."))
+        sregs = Counter(m.group(1) for s in stmts for m in _SREG_RE.finditer(s))
         norm = normalise(body, name, global_names)
         norm_stmts = statements(norm)
         result[name] = OrderedDict(
@@ -202,6 +154,7 @@ def fingerprint(path):
             total=len(stmts),
             classes=OrderedDict((c, counts.get(c, 0)) for c, _ in CLASSES),
             mbarrier_ops=dict(sorted(mb.items())),
+            sregs=dict(sorted(sregs.items())),
             regs=dict(sorted(Counter(re.findall(r"\.reg\s+\.(\w+)\s+%\w+<(\d+)>", "\n".join(body))).items())),
             hash_raw=h([l.strip() for l in body if l.strip()]),
             hash_norm=h(norm),

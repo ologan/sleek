@@ -21,6 +21,7 @@ from ._hosted_launch import (
     _CObject,
     _is_foreign_cuda_tensor,
     _launch_mac,
+    _stream_handle_or_none,
     _torch_current_stream_handle,
     check_arguments,
     extent_refusal,
@@ -32,11 +33,9 @@ _BWD_OBJS_CACHE: dict[str, dict[str, _CObject]] = {}
 
 
 def _resolve_default_target(target: str | None) -> str:
-    if target is not None:
-        return str(target)
-    from . import hosted as _hosted
+    from ._ptx_runtime import resolve_target
 
-    eff = _hosted.resolve_target(None, fallback="sm_100f")
+    eff = resolve_target(target, fallback="sm_100f")
     return str(eff or "sm_100f")
 
 
@@ -108,7 +107,7 @@ def _call_raw_cobject(obj: _CObject, arg_values: list[Any], *, stream: int | Non
             keep.append(cv)
             ptrs.append(ctypes.addressof(cv))
 
-    st_handle = int(stream) if stream is not None else (
+    st_handle = _stream_handle_or_none(stream) if stream is not None else (
         _torch_current_stream_handle() if is_foreign else None
     )
     if st_handle is None:
@@ -485,7 +484,7 @@ class CompiledAttention:
                     else:
                         for i in range(len(dst)):
                             dst[i] = int(st[i]) if i < len(st) - 1 else 1
-        st_handle = int(stream) if stream is not None else (
+        st_handle = _stream_handle_or_none(stream) if stream is not None else (
             _torch_current_stream_handle() if is_foreign else None
         )
         if st_handle is None:
@@ -714,7 +713,23 @@ class CompiledAttention:
         _call_raw_cobject(objs["preprocess"], pre_args, stream=stream, is_foreign=is_foreign)
 
         # Stage 2: main 5-MMA Blackwell backward (sm_12x warp-MMA or sm_10x tcgen05)
-        main_args: list[Any] = [q, k, v, do, lse_log2, delta, dq_accum, dk, dv]
+        # On workstation Blackwell (sm_12x), parallelize GQA backward across all Hq query heads
+        # when not inside CUDAGraph capture and the Hkv grid under-occupies the GPU's SMs.
+        from . import _capture
+
+        n_kv_tiles = (T + bwd_kv_blk - 1) // bwd_kv_blk
+        use_gqa_split = (
+            str(self.target).startswith("sm_12")
+            and Hq > Hkv
+            and (Hq % Hkv) == 0
+            and out is None
+            and _capture.depth == 0
+            and (n_kv_tiles * Hkv * B) < 160
+        )
+        dk_run = _alloc_like(q, (B, Hq, T, D), "bfloat16") if use_gqa_split else dk
+        dv_run = _alloc_like(q, (B, Hq, T, D), "bfloat16") if use_gqa_split else dv
+
+        main_args: list[Any] = [q, k, v, do, lse_log2, delta, dq_accum, dk_run, dv_run]
         if not nondet_dq:
             main_args.append(dq_sem)
         if self.variant.block_mask:
@@ -799,6 +814,28 @@ class CompiledAttention:
         if self.variant.score_bias:
             main_args.extend(sb_scalars)
         _call_raw_cobject(objs["main_bwd"], main_args, stream=stream, is_foreign=is_foreign)
+
+        if use_gqa_split:
+            from ._ptx_runtime import resolve_stream
+            from .autograd._fast_norms import get_gqa_fold_dkv_kernel
+
+            nk_fold = get_gqa_fold_dkv_kernel(self.target, False)
+            bhkv = B * Hkv
+            td4 = (T * D) // 4
+            raw_s = resolve_stream(ref=q, stream=stream)
+            nk_fold.launch(
+                ((td4 + 255) // 256, bhkv, 1),
+                (256, 1, 1),
+                [
+                    ("u64", int(dk_run.data_ptr())),
+                    ("u64", int(dv_run.data_ptr())),
+                    ("u64", int(dk.data_ptr())),
+                    ("u64", int(dv.data_ptr())),
+                    ("u32", td4),
+                    ("u32", Hq // Hkv),
+                ],
+                stream=raw_s,
+            )
 
         # Stage 3: dq_postprocess (FP32 dq_accum * sm_scale -> BF16 dq)
         post_args = [dq_accum, dq, B, T, Hq, eff_scale]

@@ -252,18 +252,14 @@ def collect_toolchain(extra: dict[str, Any] | None = None) -> dict[str, str]:
         info["numpy"] = importlib.metadata.version("numpy")
     except importlib.metadata.PackageNotFoundError:
         pass
-    ptxas = shutil.which("ptxas")
-    if ptxas:
-        try:
-            out = subprocess.check_output([ptxas, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5)
-            m = re.search(r"release\s+([\d.]+),\s*V([\d.]+)", out)
-            if m:
-                info["cuda_version"] = m.group(1)
-                info["ptxas"] = f"{m.group(1)}/{m.group(2)}"
-            else:
-                info["ptxas"] = out.strip().splitlines()[-1]
-        except (OSError, subprocess.SubprocessError):
-            pass
+    from ..._ptx_runtime import parse_ptxas_version
+
+    pv = parse_ptxas_version()
+    if pv["found"]:
+        if pv["release"]:
+            info["cuda_version"] = pv["release"]
+        if pv["short"] and pv["short"] != "unknown":
+            info["ptxas"] = pv["short"]
     smi = shutil.which("nvidia-smi")
     if smi:
         try:

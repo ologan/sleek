@@ -22,7 +22,7 @@ the bodies:
     "pingpong"     -- a TMA producer warp, two math groups that alternate tiles through PipelineOrder
     "cooperative"  -- a TMA producer warp, one math group
 Fenced stage releases throughout ([ev:stage-release-race], [ev:release-fence]); there is no checker, so the printed synchronisation is
-asserted against SYNC_CLASSIC / SYNC_CLASSIC_COOP and the release fences by the fence lint (sleek/dsl/_tools/fence_lint.py).
+asserted against SYNC_CLASSIC / SYNC_CLASSIC_COOP and the release fences by the fence lint (sleek_ptx.fence_lint).
 
 The bodies are the same text under every skeleton (tests/test_skeleton.py).  There is no feature
 flag: a program without residual, tap or quantiser has no such node, so no lowering contributes.
@@ -408,10 +408,6 @@ class _MainLoopBackend:
 
     def emit_host_mma(self, w, mma_l):
         raise NotImplementedError
-
-
-# Backward-compatible alias for legacy tests
-_AccumBackend = _MainLoopBackend
 
 
 class WarpMmaMainLoop(_MainLoopBackend):

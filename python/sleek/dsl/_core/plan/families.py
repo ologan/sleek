@@ -807,6 +807,15 @@ def plan_family_schema(prog, core, overrides=None, *, plan_schema: str | None = 
         PlanField("compile.fmad", legal=BoolDomain(), omit_when_unpinned=True, rules=(DefaultRule(
             "fam_compile_fmad", lambda _f: True, True, "derived", "",
         ),)),
+    ])
+    if not any(f.name == "pdl" for f in fields):
+        fields.append(PlanField(
+            "pdl",
+            legal=BoolDomain(),
+            omit_when_unpinned=True,
+            rules=(DefaultRule("fam_pdl_default", lambda _f: True, False, "derived", "Programmatic Dependent Launch (griddepcontrol.wait / launch_dependents)"),),
+        ))
+    fields.extend([
         PlanField(
             "colred.whole",
             legal=BoolDomain(),

@@ -6,8 +6,10 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .._dtype import by_name as _dtype_by_name
 from ..dsl._core.graph.slabs import Block, StepGraph
 from ..graph.runner import StepGraphRunner
+from ._fast_norms import FAST_NORM_MAX_CTAS
 from ._gpu_kernels import (
     _dsl_type,
     _KernelCache,
@@ -16,7 +18,7 @@ from ._gpu_kernels import (
     _sleek_dt,
     _to_2d,
 )
-from ._gpu_lower import _GpuLowerState, lower_op_to_gpu
+from ._gpu_lower import _can_use_fast_rmsnorm_bwd, _GpuLowerState, lower_op_to_gpu
 from ._gpu_runner import GpuAutogradRunner
 
 __all__ = [
@@ -71,12 +73,19 @@ def _predeclare_scratches(st: _GpuLowerState, block_meta: tuple[dict[str, Any], 
                 bt = meta.get("bwd_targets", ())
                 dw_idx = 2 if kind == "add_rms_norm" else 1
                 if len(bt) > dw_idx and bt[dw_idx] is not None:
-                    sname = f"_dgrow_{bname}"
-                    sg.declare(sname, sx.shape, "float32", persistent=False)
-                    st.dgrow_scratches[bname] = sname
-                    pname = f"_cspart_{bname}"
-                    sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
-                    st.colsum_part_scratches[bname] = pname
+                    has_rstd = bname in st.rms_rstd_scratches
+                    if _can_use_fast_rmsnorm_bwd(sg, meta, has_rstd):
+                        gx = min(m_dim, FAST_NORM_MAX_CTAS)
+                        dpname = f"_dwpart_{bname}"
+                        sg.declare(dpname, (gx, int(sx.shape[1])), "float32", persistent=False)
+                        st.dwpart_scratches[bname] = dpname
+                    else:
+                        sname = f"_dgrow_{bname}"
+                        sg.declare(sname, sx.shape, "float32", persistent=False)
+                        st.dgrow_scratches[bname] = sname
+                        pname = f"_cspart_{bname}"
+                        sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
+                        st.colsum_part_scratches[bname] = pname
         elif kind == "layer_norm":
             sx = sg.specs[meta["inputs"][0]]
             m_dim = int(sx.shape[0])
@@ -194,6 +203,7 @@ def compile_step_gpu(
     allow_spill: bool = False,
     precompile_only: bool = False,
     micro_steps: int = 1,
+    locality_domain: int | None = None,
 ) -> Any:
     """Compile every op in ``step`` into cached Sleek ``@kernel``s and bind into ``StepGraphRunner``."""
     import sleek
@@ -211,7 +221,12 @@ def compile_step_gpu(
     if not precompile_only:
         for tname, sp in sg.specs.items():
             if sp.persistent and tname not in pers_map:
-                pers_map[tname] = sleek.zeros(*sp.shape, dtype=_sleek_dt(sp.dtype), device=device)
+                pers_map[tname] = sleek.zeros(
+                    *sp.shape,
+                    dtype=_sleek_dt(sp.dtype),
+                    device=device,
+                    locality_domain=locality_domain,
+                )
 
     for meta in step.block_meta:
         bname = meta["block_name"]
@@ -299,15 +314,40 @@ def compile_step_gpu(
         return grad_specs
 
     plan = sg.plan_slabs()
-    runner = StepGraphRunner(
-        sg,
-        plan,
-        persistent=pers_map,
-        device=device,
-        strict_ctx=strict_ctx,
-        poison_freed=poison_freed,
-    )
+    if locality_domain is not None and plan.planned_transient_bytes > 0:
+        runner = StepGraphRunner(
+            sg,
+            plan,
+            persistent=None,
+            device=device,
+            materialize_slabs=False,
+            strict_ctx=strict_ctx,
+            poison_freed=poison_freed,
+        )
+
+        def _view(slab, off, shape, dt_name):
+            td = _dtype_by_name(dt_name)
+            nbytes = math.prod(shape) * td.itemsize
+            return slab[off : off + nbytes].view(td).view(*shape)
+
+        runner.slabs, runner.views = sg.allocate_views(
+            plan,
+            alloc_u8=lambda n: sleek.zeros(n, dtype=sleek.uint8, device=device, locality_domain=locality_domain),
+            view_fn=_view,
+        )
+        runner.ctx = dict(runner.views)
+        runner.ctx.update(pers_map)
+    else:
+        runner = StepGraphRunner(
+            sg,
+            plan,
+            persistent=pers_map,
+            device=device,
+            strict_ctx=strict_ctx,
+            poison_freed=poison_freed,
+        )
     out_runner = GpuAutogradRunner(step, runner, compiled_kernels=dict(cache._cache))
     out_runner._target = target
     out_runner._allow_spill = allow_spill
+    out_runner._locality_domain = locality_domain
     return out_runner

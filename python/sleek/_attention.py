@@ -11,9 +11,11 @@ Provides:
     Sleek-native ``(score, q_pos, k_pos, head, h_q[, head_bias])`` / ``(q_pos, k_pos, head, h_q)``
     signatures).
   - ``sleek.create_block_mask(...)``: CSR ``BlockMask`` builder with automatic tile adaptation.
-  - ``sleek.explain(obj, ...)``: human-readable inspection across Sleek ``Program``,
+  - ``sleek.explain(obj, ...)``: human-readable inspection across Sleek ``Program``, ``Target``,
     ``AttentionVariant``, ``CompiledAttention``, ``CompiledKernel``, ``ExternalKernel``,
-    ``BlockMask``, ``AutogradStep``, ``Trainer``, ``CUDAGraph``, ``memory_plan.Plan``, and reports.
+    ``BlockMask``, ``PagedKVCache``, ``AutogradStep``, ``Trainer``, ``AdamW``, ``StaticArenaOptimizer``,
+    ``SegmentedTensorProduct``, ``CUDAGraph``, ``ParameterizedGraph``, ``StepGraphRunner``,
+    ``GreenContext``, ``LocalityTopology``, ``MemoryPool``, ``memory_plan.Plan``, and reports.
 """
 from __future__ import annotations
 
@@ -289,6 +291,8 @@ def attention(
     key_mask: Any = None,
     head_bias: Any = None,
     score_bias: Any = None,
+    page_table: Any = None,
+    kv_lens: Any = None,
     causal: bool | None = None,
     window: int = 0,
     softcap: float = 0.0,
@@ -320,6 +324,54 @@ def attention(
       - Guarantees empty (all-masked) rows return finite ``0.0`` output and ``-inf`` LSE.
       - Auto-builds & caches CSR ``BlockMask`` whenever ``mask_mod`` is given without ``block_mask``.
     """
+    if page_table is not None or kv_lens is not None:
+        if page_table is None or kv_lens is None:
+            raise ValueError(
+                "sleek.attention: paged-KV decode requires BOTH page_table=(B, max_blocks) and kv_lens=(B,)"
+            )
+        unsupported = [
+            nm
+            for nm, val in (
+                ("score_mod", score_mod),
+                ("mask_mod", mask_mod),
+                ("block_mask", block_mask),
+                ("doc_id", doc_id),
+                ("key_mask", key_mask),
+                ("head_bias", head_bias),
+                ("score_bias", score_bias),
+                ("variant", variant),
+            )
+            if val is not None
+        ]
+        if alibi:
+            unsupported.append("alibi=True")
+        if window:
+            unsupported.append("window")
+        if sink_logit is not None:
+            unsupported.append("sink_logit")
+        if unsupported:
+            raise ValueError(
+                f"sleek.attention: paged-KV decode does not support {', '.join(unsupported)}; "
+                "supported modifiers are causal, softcap, scale, out, lse, return_lse"
+            )
+        from .paged_kv import paged_kv_decode
+
+        return paged_kv_decode(
+            q,
+            k,
+            v,
+            page_table=page_table,
+            kv_lens=kv_lens,
+            causal=(True if causal is None else bool(causal)),
+            softcap=float(softcap),
+            scale=scale,
+            return_lse=return_lse,
+            out=out,
+            lse=lse,
+            target=target,
+            stream=stream,
+        )
+
     batched, B, Hq, _Hkv, T, TKV, D = _validate_qkv_layout(q, k, v, caller="sleek.attention")
     eff_causal: bool | None = None
     if variant is None:
@@ -445,9 +497,16 @@ def explain(
     nondet_dq: bool = False,
     **kwargs: Any,
 ) -> str:
-    """Inspect any Sleek ``Program``, ``AttentionVariant``, ``CompiledAttention``, ``CompiledKernel``,
-    ``ExternalKernel``, ``BlockMask``, ``AutogradStep``, ``Trainer``, ``CUDAGraph``, ``ParameterizedGraph``,
-    ``Plan``, or report."""
+    """Inspect any Sleek ``Program``, ``Target``, ``AttentionVariant``, ``CompiledAttention``,
+    ``CompiledKernel``, ``ExternalKernel``, ``BlockMask``, ``PagedKVCache``, ``AutogradStep``,
+    ``Trainer``, ``AdamW``, ``StaticArenaOptimizer``, ``SegmentedTensorProduct``, ``CUDAGraph``, ``ParameterizedGraph``,
+    ``StepGraphRunner``, ``GreenContext``, ``LocalityTopology``, ``MemoryPool``, ``Plan``, or report."""
+    from .dsl._core.base import Target as _DslTarget
+
+    if isinstance(obj, _DslTarget):
+        from .dsl.arch import describe_target
+
+        return describe_target(obj)
     if isinstance(obj, CompiledAttention):
         return obj.explain(block_mask=block_mask, nondet_dq=nondet_dq)
     if isinstance(obj, AttentionVariant):
@@ -455,9 +514,10 @@ def explain(
         return obj.explain(target=eff_t, block_mask=block_mask, nondet_dq=nondet_dq)
     if isinstance(obj, CompiledKernel):
         rep = obj.inspect()
+        pdl_s = f", pdl={rep.pdl_lint}({rep.pdl_wait_count}w/{rep.pdl_launch_count}l)" if rep.pdl_lint != "inactive" else ""
         hdr = (
             f"CompiledKernel: {obj.name}  [target={obj.target}, regs={rep.regs}, "
-            f"stack={rep.stack_bytes} B, fence_lint={rep.fence_lint}]"
+            f"stack={rep.stack_bytes} B, fence_lint={rep.fence_lint}{pdl_s}]"
         )
         if obj.program is not None:
             from .dsl import explain as _dsl_explain

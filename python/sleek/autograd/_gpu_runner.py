@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -88,6 +89,7 @@ class GpuAutogradRunner:
         self._accum_micro_steps: int = 0
         self._target: str | None = None
         self._allow_spill: bool = False
+        self._locality_domain: int | None = None
 
     @property
     def ctx(self) -> dict[str, Any]:
@@ -270,6 +272,58 @@ class GpuAutogradRunner:
             "regions": regions_out,
         }
 
+    def export_chrome_trace(
+        self,
+        path: str | Path,
+        *,
+        profile: bool = True,
+        warmup: int = 2,
+        iters: int = 5,
+    ) -> Path:
+        """Export a zero-PyTorch Perfetto / Chrome trace combining real GPU region timings and
+        the static-slab live-VRAM counter track (``ph='C'``)."""
+        if self.train_graph is not None:
+            g = self.train_graph
+        else:
+            if self.runner.cuda_graph is None:
+                self.runner.capture(warmup=1)
+            g = self.runner.cuda_graph
+
+        prof: dict[str, Any] | None = None
+        reg_timings_us: dict[str, float] | None = None
+        total_us = max(10.0, float(len(self.slab_plan.schedule)) * 10.0)
+        if profile:
+            prof = self.profile_regions(warmup=warmup, iters=iters)
+            reg_timings_us = {r["name"]: float(r["ms"]) * 1000.0 for r in prof["regions"]}
+            if reg_timings_us:
+                total_us = max(1.0, sum(reg_timings_us.values()))
+
+        # Build exact live-slab-bytes counter trajectory across every scheduled step
+        live_rep = self.slab_plan.liveness_report(
+            specs=self.runner.graph.specs,
+            checkpoint_regions=self.step.checkpoint_regions,
+        )
+        n_steps = max(1, len(self.slab_plan.schedule))
+        slab_events: list[tuple[float, int, str]] = []
+        for idx, op in enumerate(self.slab_plan.schedule):
+            live_b = sum(e.nbytes for e in live_rep.entries if e.birth <= idx <= e.death)
+            ts_us = (float(idx) / float(n_steps)) * total_us
+            slab_events.append((ts_us, int(live_b), f"{op.phase}:{op.block.name}"))
+
+        return g.export_chrome_trace(
+            path,
+            region_timings_us=reg_timings_us,
+            slab_events=slab_events,
+            name=f"AutogradStep({self.step.name})",
+            other_data={
+                "step_name": self.step.name,
+                "slab_peak_bytes": int(self.slab_plan.planned_transient_bytes),
+                "slab_naive_bytes": int(self.slab_plan.naive_transient_bytes),
+                "persistent_bytes": int(self.slab_plan.persistent_bytes),
+                "profile": prof,
+            },
+        )
+
     def grads(self) -> dict[str, Any]:
         return {wn: self.runner.ctx[f"d_{wn}"] for wn in self.step.wrt_names}
 
@@ -362,7 +416,12 @@ class GpuAutogradRunner:
         grads = self.grads()
         layout_items = [(wn, tuple(int(d) for d in grads[wn].shape)) for wn in self.step.wrt_names]
         acc_layout = Layout([("accum", layout_items)], align=16)
-        self._accum_arena = Arena(acc_layout, {"acc": sleek.float32}, device="cuda")
+        self._accum_arena = Arena(
+            acc_layout,
+            {"acc": sleek.float32},
+            device="cuda",
+            locality_domain=self._locality_domain,
+        )
         self._accum_arena.storage("acc").fill_(0.0)
         accum_views = {wn: self._accum_arena.view("acc", wn) for wn in self.step.wrt_names}
         self._accum_grads = accum_views

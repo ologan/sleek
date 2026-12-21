@@ -98,7 +98,8 @@ def hosted_lowp_attention_kernel(op_name: str):
     prog_name = f"attn_lowp_dyn_{digest}"
     cat_dir = hosted.store().root / "dyn_catalogs"
     cat_path = cat_dir / f"{prog_name}.py"
-    k = (prog_name, str(cat_path))
+    eff_target = hosted.resolve_target(None)
+    k = (prog_name, str(cat_path), eff_target)
     with hosted._lock:
         already = hosted._KERNELS.get(k)
     if already is not None:

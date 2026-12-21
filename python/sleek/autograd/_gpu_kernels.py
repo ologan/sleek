@@ -5,20 +5,25 @@ import math
 from typing import Any
 
 from .._compile import compile as _sleek_compile
+from .._dtype import by_name as _dtype_by_name
+
+_sleek_dt = _dtype_by_name
 
 
-def _sleek_dt(dt_name: str):
-    import sleek
+def _round_val(expr, dt_out: str):
+    """Apply ``round_to`` for BF16/FP16 output types without wrapping in a store spec."""
+    from ..dsl import dt, round_to
 
-    table = {
-        "bfloat16": sleek.bfloat16,
-        "float16": sleek.float16,
-        "float32": sleek.float32,
-        "int32": sleek.int32,
-        "int64": sleek.int64,
-        "uint8": sleek.uint8,
-    }
-    return table[dt_name]
+    if dt_out == "bfloat16":
+        return round_to(expr, dt.bf16)
+    if dt_out == "float16":
+        return round_to(expr, dt.f16)
+    return expr
+
+
+def _round_out(expr, dt_out: str, TO):
+    """Wrap an FP32 DSL expression with ``round_to`` for BF16/FP16 output types."""
+    return TO(_round_val(expr, dt_out))
 
 
 def _dsl_type(dt_name: str):
@@ -65,7 +70,7 @@ def _make_map_binary(cache: _KernelCache, op: str, dt_a: str, dt_b: str, dt_out:
     narrow = (n % 4) != 0
 
     def _build():
-        from ..dsl import dims, dt, f32, kernel, round_to
+        from ..dsl import dims, f32, kernel
 
         M, N = dims(M=m, N=n)
         TA, TB, TO = _dsl_type(dt_a), _dsl_type(dt_b), _dsl_type(dt_out)
@@ -85,11 +90,7 @@ def _make_map_binary(cache: _KernelCache, op: str, dt_a: str, dt_b: str, dt_out:
                 r = av / bv
             else:
                 raise ValueError(op)
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(r, dt.bf16))}
-            if dt_out == "float16":
-                return {"y": TO(round_to(r, dt.f16))}
-            return {"y": TO(r)}
+            return {"y": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -100,7 +101,7 @@ def _make_cast_2d(cache: _KernelCache, dt_in: str, dt_out: str, m: int, n: int):
     narrow = (n % 4) != 0
 
     def _build():
-        from ..dsl import dims, dt, f32, kernel, round_to
+        from ..dsl import dims, f32, kernel
 
         M, N = dims(M=m, N=n)
         TI, TO = _dsl_type(dt_in), _dsl_type(dt_out)
@@ -109,11 +110,7 @@ def _make_cast_2d(cache: _KernelCache, dt_in: str, dt_out: str, m: int, n: int):
         @kernel(name=f"ag_cast_{dt_in}_{dt_out}{'_s1' if narrow else ''}", pins=pins)
         def fn(x: TI[M, N]):
             r = f32(x)
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(r, dt.bf16))}
-            if dt_out == "float16":
-                return {"y": TO(round_to(r, dt.f16))}
-            return {"y": TO(r)}
+            return {"y": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -124,7 +121,7 @@ def _make_unary_fwd(cache: _KernelCache, op: str, dt_in: str, dt_out: str, m: in
     narrow = (n % 4) != 0
 
     def _build():
-        from ..dsl import dims, dt, ex, f32, gelu, kernel, relu, relu2, round_to, sigmoid, silu
+        from ..dsl import dims, ex, f32, gelu, kernel, relu, relu2, sigmoid, silu
 
         M, N = dims(M=m, N=n)
         TI, TO = _dsl_type(dt_in), _dsl_type(dt_out)
@@ -155,11 +152,7 @@ def _make_unary_fwd(cache: _KernelCache, op: str, dt_in: str, dt_out: str, m: in
                 r = -v
             else:
                 raise NotImplementedError(f"GPU unary fwd not implemented for {op!r}")
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(r, dt.bf16))}
-            if dt_out == "float16":
-                return {"y": TO(round_to(r, dt.f16))}
-            return {"y": TO(r)}
+            return {"y": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -170,7 +163,7 @@ def _make_unary_bwd(cache: _KernelCache, op: str, dt_x: str, dt_dy: str, dt_dx: 
     narrow = (n % 4) != 0
 
     def _build():
-        from ..dsl import dgelu, dims, drelu_sq, dsilu, dt, dtanh, ex, f32, kernel, round_to, sigmoid
+        from ..dsl import dgelu, dims, drelu_sq, dsilu, dtanh, ex, f32, kernel, sigmoid
 
         M, N = dims(M=m, N=n)
         TX, TDY, TDX = _dsl_type(dt_x), _dsl_type(dt_dy), _dsl_type(dt_dx)
@@ -201,9 +194,7 @@ def _make_unary_bwd(cache: _KernelCache, op: str, dt_x: str, dt_dy: str, dt_dx: 
                 r = gv * float(factor)
             else:
                 raise NotImplementedError(f"GPU unary bwd not implemented for {op!r}")
-            if dt_dx == "bfloat16":
-                return {"dx": TDX(round_to(r, dt.bf16))}
-            return {"dx": TDX(r)}
+            return {"dx": _round_out(r, dt_dx, TDX)}
 
         return fn
 
@@ -234,7 +225,7 @@ def _make_broadcast_scalar(cache: _KernelCache, dt_out: str, m: int, n: int):
     narrow = (n % 4) != 0
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, N = dims(M=m, N=n)
         TO = _dsl_type(dt_out)
@@ -244,15 +235,23 @@ def _make_broadcast_scalar(cache: _KernelCache, dt_out: str, m: int, n: int):
         def fn(ref: TO[M, N], s: F32.device_scalar):
             rv = f32(ref)
             r = ex.where(rv == rv, s, s)
-            if dt_out == "bfloat16":
-                return {"dx": TO(round_to(r, dt.bf16))}
-            if dt_out == "float16":
-                return {"dx": TO(round_to(r, dt.f16))}
-            return {"dx": TO(r)}
+            return {"dx": _round_out(r, dt_out, TO)}
 
         return fn
 
     return cache.get_or_compile(("bcast_scalar", dt_out, narrow), _build)
+
+
+def _cta_row_pins(cols: int, *, label: str) -> tuple[list[tuple[dict[str, Any], str]], str]:
+    """Select register-kept warp-per-row (``<=512``) or single-pass CTA-per-row (``1024..8192``) pins."""
+    c = int(cols)
+    if c <= 512:
+        return [({"row.cols": c}, f"register-kept {label}")], str(c)
+    if c <= 8192:
+        for nt in (256, 128) if c >= 2048 else (128,):
+            if c % (8 * nt) == 0:
+                return [({"row.cols": c, "row.threads": nt, "reduce.vec": 8}, f"single-pass CTA-per-row {label}")], f"cta{c}_{nt}"
+    return [], f"dyn{c}"
 
 
 def _make_xent_fwd(
@@ -265,15 +264,15 @@ def _make_xent_fwd(
     save_lse: bool = True,
 ):
     """Fused Blackwell row-kernel computing exact per-row NLL ``lse - x[target]`` (and optional cached ``lse``)."""
-    keep_cols = v <= 512
+    pins, ctag = _cta_row_pins(v, label="xent")
+    key_v = v if pins else 0
 
     def _build():
         from ..dsl import F32, dims, ex, f32, kernel
 
         M, V = dims(M=m, V=v)
         TL, TT = _dsl_type(dt_logits), _dsl_type(dt_targets)
-        pins = [({"row.cols": v}, "register-kept vocab")] if keep_cols else ()
-        tag = f"{v if keep_cols else 'dyn'}{'_lse' if save_lse else ''}"
+        tag = f"{ctag}{'_lse' if save_lse else ''}"
 
         if save_lse:
 
@@ -300,7 +299,7 @@ def _make_xent_fwd(
 
         return fn_nolse
 
-    return cache.get_or_compile(("xent_fwd", dt_logits, dt_targets, v if keep_cols else 0, save_lse), _build)
+    return cache.get_or_compile(("xent_fwd", dt_logits, dt_targets, key_v, save_lse), _build)
 
 
 def _make_xent_bwd(
@@ -318,7 +317,7 @@ def _make_xent_bwd(
         narrow = (v % 4) != 0
 
         def _build_lse():
-            from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+            from ..dsl import F32, dims, ex, f32, kernel
 
             M, V = dims(M=m, V=v)
             TL, TT, TDX = _dsl_type(dt_logits), _dsl_type(dt_targets), _dsl_type(dt_dx)
@@ -329,11 +328,7 @@ def _make_xent_bwd(
                 p = ex.exp(f32(logits) - f32(lse))
                 is_t = ex.where(ex.column() == targets, 1.0, 0.0)
                 dx = (p - is_t) * (d_loss * inv_m)
-                if dt_dx == "bfloat16":
-                    return {"dx": TDX(round_to(dx, dt.bf16))}
-                if dt_dx == "float16":
-                    return {"dx": TDX(round_to(dx, dt.f16))}
-                return {"dx": TDX(dx)}
+                return {"dx": _round_out(dx, dt_dx, TDX)}
 
             return fn
 
@@ -342,7 +337,7 @@ def _make_xent_bwd(
     keep_cols = v <= 512
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, V = dims(M=m, V=v)
         TL, TT, TDX = _dsl_type(dt_logits), _dsl_type(dt_targets), _dsl_type(dt_dx)
@@ -357,11 +352,7 @@ def _make_xent_bwd(
             p = e / s
             is_t = ex.where(ex.column() == targets, 1.0, 0.0)
             dx = (p - is_t) * (d_loss * inv_m)
-            if dt_dx == "bfloat16":
-                return {"dx": TDX(round_to(dx, dt.bf16))}
-            if dt_dx == "float16":
-                return {"dx": TDX(round_to(dx, dt.f16))}
-            return {"dx": TDX(dx)}
+            return {"dx": _round_out(dx, dt_dx, TDX)}
 
         return fn
 
@@ -373,7 +364,7 @@ def _make_softmax_fwd(cache: _KernelCache, dt_x: str, dt_out: str, m: int, n: in
     keep_cols = n <= 512
 
     def _build():
-        from ..dsl import dims, dt, ex, f32, kernel, round_to
+        from ..dsl import dims, ex, f32, kernel
 
         M, N = dims(M=m, N=n)
         TX, TO = _dsl_type(dt_x), _dsl_type(dt_out)
@@ -385,11 +376,7 @@ def _make_softmax_fwd(cache: _KernelCache, dt_x: str, dt_out: str, m: int, n: in
             mx = ex.max(xf)
             e = ex.exp(xf - mx)
             y = e / ex.sum(e)
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(y, dt.bf16))}
-            if dt_out == "float16":
-                return {"y": TO(round_to(y, dt.f16))}
-            return {"y": TO(y)}
+            return {"y": _round_out(y, dt_out, TO)}
 
         return fn
 
@@ -401,7 +388,7 @@ def _make_softmax_bwd(cache: _KernelCache, dt_y: str, dt_dy: str, dt_dx: str, m:
     keep_cols = n <= 512
 
     def _build():
-        from ..dsl import dims, dt, ex, f32, kernel, round_to
+        from ..dsl import dims, ex, f32, kernel
 
         M, N = dims(M=m, N=n)
         TY, TDY, TDX = _dsl_type(dt_y), _dsl_type(dt_dy), _dsl_type(dt_dx)
@@ -413,11 +400,7 @@ def _make_softmax_bwd(cache: _KernelCache, dt_y: str, dt_dy: str, dt_dx: str, m:
             dyf = f32(dy)
             dot = ex.sum(dyf * yf)
             dx = yf * (dyf - dot)
-            if dt_dx == "bfloat16":
-                return {"dx": TDX(round_to(dx, dt.bf16))}
-            if dt_dx == "float16":
-                return {"dx": TDX(round_to(dx, dt.f16))}
-            return {"dx": TDX(dx)}
+            return {"dx": _round_out(dx, dt_dx, TDX)}
 
         return fn
 
@@ -426,7 +409,7 @@ def _make_softmax_bwd(cache: _KernelCache, dt_y: str, dt_dy: str, dt_dx: str, m:
 
 def _make_swiglu_fwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_out: str, m: int, n: int):
     def _build():
-        from ..dsl import dims, dt, f32, kernel, round_to, swiglu
+        from ..dsl import dims, f32, kernel, swiglu
 
         M, N = dims(M=m, N=n)
         TG, TU, TO = _dsl_type(dt_g), _dsl_type(dt_u), _dsl_type(dt_out)
@@ -434,9 +417,7 @@ def _make_swiglu_fwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_out: str, m: 
         @kernel(name=f"ag_swiglu_fwd_{dt_g}_{dt_out}")
         def fn(gate: TG[M, N], up: TU[M, N]):
             r = swiglu(f32(gate), f32(up))
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(r, dt.bf16))}
-            return {"y": TO(r)}
+            return {"y": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -445,7 +426,7 @@ def _make_swiglu_fwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_out: str, m: 
 
 def _make_swiglu_bwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_dy: str, dt_dg: str, dt_du: str, m: int, n: int):
     def _build():
-        from ..dsl import dims, dswiglu, dt, f32, kernel, round_to
+        from ..dsl import dims, dswiglu, f32, kernel
 
         M, N = dims(M=m, N=n)
         TG, TU, TDY = _dsl_type(dt_g), _dsl_type(dt_u), _dsl_type(dt_dy)
@@ -454,8 +435,8 @@ def _make_swiglu_bwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_dy: str, dt_d
         @kernel(name=f"ag_swiglu_bwd_{dt_g}_{dt_dy}")
         def fn(gate: TG[M, N], up: TU[M, N], dy: TDY[M, N]):
             dg, du = dswiglu(f32(dy), f32(gate), f32(up))
-            dg_r = round_to(dg, dt.bf16) if dt_dg == "bfloat16" else dg
-            du_r = round_to(du, dt.bf16) if dt_du == "bfloat16" else du
+            dg_r = _round_val(dg, dt_dg)
+            du_r = _round_val(du, dt_du)
             return {"dg": TDG(dg_r), "du": TDU(du_r)}
 
         return fn
@@ -474,17 +455,16 @@ def _make_rmsnorm_fwd(
     *,
     save_rstd: bool = True,
 ):
-    keep_cols = d <= 512
+    pins, ctag = _cta_row_pins(d, label="rmsnorm")
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TX, TW, TO = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_out)
         inv_d = 1.0 / float(d)
         eps_f = float(eps)
-        pins = [({"row.cols": d}, "register-kept rmsnorm")] if keep_cols else ()
-        tag = f"{d if keep_cols else f'dyn{d}'}{'_rstd' if save_rstd else ''}"
+        tag = f"{ctag}{'_rstd' if save_rstd else ''}"
 
         if save_rstd:
 
@@ -494,10 +474,7 @@ def _make_rmsnorm_fwd(
                 ms = ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d
                 rstd = ex.rsqrt(ms + eps_f)
                 yv = xv * rstd * f32(w)
-                if dt_out == "bfloat16":
-                    yr = round_to(yv, dt.bf16)
-                    return {"y": TO(yr), "rstd": F32(rstd)}
-                return {"y": TO(yv), "rstd": F32(rstd)}
+                return {"y": _round_out(yv, dt_out, TO), "rstd": F32(rstd)}
 
             return fn_rstd
 
@@ -506,9 +483,7 @@ def _make_rmsnorm_fwd(
             xv = f32(x)
             ms = ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d
             y = xv * ex.rsqrt(ms + eps_f) * f32(w)
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(y, dt.bf16))}
-            return {"y": TO(y)}
+            return {"y": _round_out(y, dt_out, TO)}
 
         return fn
 
@@ -531,7 +506,7 @@ def _make_rmsnorm_dx(
     keep_cols = d <= 512
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TX, TW, TDY = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_dy)
@@ -554,10 +529,7 @@ def _make_rmsnorm_dx(
                     dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                     dx = rs * (dyw - xh * dot)
                     dgr = dyv * xh
-                    if dt_dx == "bfloat16":
-                        dxr = round_to(dx, dt.bf16)
-                        return {"dx": TDX(dxr), "dg_row": F32(dgr)}
-                    return {"dx": TDX(dx), "dg_row": F32(dgr)}
+                    return {"dx": _round_out(dx, dt_dx, TDX), "dg_row": F32(dgr)}
 
                 return fn_both_rs
 
@@ -582,9 +554,7 @@ def _make_rmsnorm_dx(
                 dyw = f32(dy) * f32(w)
                 dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                 dx = rs * (dyw - xh * dot)
-                if dt_dx == "bfloat16":
-                    return {"dx": TDX(round_to(dx, dt.bf16))}
-                return {"dx": TDX(dx)}
+                return {"dx": _round_out(dx, dt_dx, TDX)}
 
             return fn_dx_rs
 
@@ -601,10 +571,7 @@ def _make_rmsnorm_dx(
                 dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                 dx = rstd * (dyw - xh * dot)
                 dgr = dyv * xh
-                if dt_dx == "bfloat16":
-                    dxr = round_to(dx, dt.bf16)
-                    return {"dx": TDX(dxr), "dg_row": F32(dgr)}
-                return {"dx": TDX(dx), "dg_row": F32(dgr)}
+                return {"dx": _round_out(dx, dt_dx, TDX), "dg_row": F32(dgr)}
 
             return fn_both
 
@@ -628,9 +595,7 @@ def _make_rmsnorm_dx(
             dyw = f32(dy) * f32(w)
             dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
             dx = rstd * (dyw - xh * dot)
-            if dt_dx == "bfloat16":
-                return {"dx": TDX(round_to(dx, dt.bf16))}
-            return {"dx": TDX(dx)}
+            return {"dx": _round_out(dx, dt_dx, TDX)}
 
         return fn_dx
 
@@ -653,17 +618,16 @@ def _make_add_rmsnorm_fwd(
     save_rstd: bool = True,
 ):
     """Single-pass fused ``h = x + res; y = rms_norm(h, w)`` returning ``(y, h[, rstd])``."""
-    keep_cols = d <= 512
+    pins, ctag = _cta_row_pins(d, label="add_rmsnorm")
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TX, TR, TW, TO = _dsl_type(dt_x), _dsl_type(dt_res), _dsl_type(dt_w), _dsl_type(dt_out)
         inv_d = 1.0 / float(d)
         eps_f = float(eps)
-        pins = [({"row.cols": d}, "register-kept add_rmsnorm")] if keep_cols else ()
-        tag = f"{d if keep_cols else f'dyn{d}'}{'_rstd' if save_rstd else ''}"
+        tag = f"{ctag}{'_rstd' if save_rstd else ''}"
 
         if save_rstd:
 
@@ -673,11 +637,9 @@ def _make_add_rmsnorm_fwd(
                 ms = ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d
                 rstd = ex.rsqrt(ms + eps_f)
                 yv = hv * rstd * f32(w)
-                if dt_out == "bfloat16":
-                    yr = round_to(yv, dt.bf16)
-                    hr = round_to(hv, dt.bf16)
-                    return {"y": TO(yr), "h": TO(hr), "rstd": F32(rstd)}
-                return {"y": TO(yv), "h": TO(hv), "rstd": F32(rstd)}
+                yo = _round_val(yv, dt_out)
+                ho = _round_val(hv, dt_out)
+                return {"y": TO(yo), "h": TO(ho), "rstd": F32(rstd)}
 
             return fn_rs
 
@@ -686,11 +648,9 @@ def _make_add_rmsnorm_fwd(
             hv = f32(x) + f32(res)
             ms = ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d
             yv = hv * ex.rsqrt(ms + eps_f) * f32(w)
-            if dt_out == "bfloat16":
-                yr = round_to(yv, dt.bf16)
-                hr = round_to(hv, dt.bf16)
-                return {"y": TO(yr), "h": TO(hr)}
-            return {"y": TO(yv), "h": TO(hv)}
+            yo = _round_val(yv, dt_out)
+            ho = _round_val(hv, dt_out)
+            return {"y": TO(yo), "h": TO(ho)}
 
         return fn_no
 
@@ -715,7 +675,7 @@ def _make_add_rmsnorm_bwd_fused(
     keep_cols = d <= 512
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TH, TW, TDY, TDH, TDX = (
@@ -743,10 +703,7 @@ def _make_add_rmsnorm_bwd_fused(
                     dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                     dh_out = rs * (dyw - xh * dot) + f32(dh_in)
                     dgr = dyv * xh
-                    if dt_dx == "bfloat16":
-                        dhr = round_to(dh_out, dt.bf16)
-                        return {"dx": TDX(dhr), "dg_row": F32(dgr)}
-                    return {"dx": TDX(dh_out), "dg_row": F32(dgr)}
+                    return {"dx": _round_out(dh_out, dt_dx, TDX), "dg_row": F32(dgr)}
 
                 return fn_rs_dg
 
@@ -758,9 +715,7 @@ def _make_add_rmsnorm_bwd_fused(
                 dyw = f32(dy) * f32(w)
                 dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                 dh_out = rs * (dyw - xh * dot) + f32(dh_in)
-                if dt_dx == "bfloat16":
-                    return {"dx": TDX(round_to(dh_out, dt.bf16))}
-                return {"dx": TDX(dh_out)}
+                return {"dx": _round_out(dh_out, dt_dx, TDX)}
 
             return fn_rs
 
@@ -776,10 +731,7 @@ def _make_add_rmsnorm_bwd_fused(
                 dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                 dh_out = rs * (dyw - xh * dot) + f32(dh_in)
                 dgr = dyv * xh
-                if dt_dx == "bfloat16":
-                    dhr = round_to(dh_out, dt.bf16)
-                    return {"dx": TDX(dhr), "dg_row": F32(dgr)}
-                return {"dx": TDX(dh_out), "dg_row": F32(dgr)}
+                return {"dx": _round_out(dh_out, dt_dx, TDX), "dg_row": F32(dgr)}
 
             return fn_dg
 
@@ -791,9 +743,7 @@ def _make_add_rmsnorm_bwd_fused(
             dyw = f32(dy) * f32(w)
             dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
             dh_out = rs * (dyw - xh * dot) + f32(dh_in)
-            if dt_dx == "bfloat16":
-                return {"dx": TDX(round_to(dh_out, dt.bf16))}
-            return {"dx": TDX(dh_out)}
+            return {"dx": _round_out(dh_out, dt_dx, TDX)}
 
         return fn_plain
 
@@ -818,7 +768,7 @@ def _make_layernorm_fwd(
     keep_cols = d <= 512
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TX, TW, TO = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_out)
@@ -838,10 +788,7 @@ def _make_layernorm_fwd(
                     var = ex.mean(xc * xc)
                     rstd = ex.rsqrt(var + eps_f)
                     r = xc * rstd * f32(w) + f32(b)
-                    if dt_out == "bfloat16":
-                        yr = round_to(r, dt.bf16)
-                        return {"y": TO(yr), "mean": F32(mu), "rstd": F32(rstd)}
-                    return {"y": TO(r), "mean": F32(mu), "rstd": F32(rstd)}
+                    return {"y": _round_out(r, dt_out, TO), "mean": F32(mu), "rstd": F32(rstd)}
 
                 return fn_bs
 
@@ -853,9 +800,7 @@ def _make_layernorm_fwd(
                 var = ex.mean(xc * xc)
                 rstd = ex.rsqrt(var + eps_f)
                 r = xc * rstd * f32(w) + f32(b)
-                if dt_out == "bfloat16":
-                    return {"y": TO(round_to(r, dt.bf16))}
-                return {"y": TO(r)}
+                return {"y": _round_out(r, dt_out, TO)}
 
             return fn_b
 
@@ -869,10 +814,7 @@ def _make_layernorm_fwd(
                 var = ex.mean(xc * xc)
                 rstd = ex.rsqrt(var + eps_f)
                 r = xc * rstd * f32(w)
-                if dt_out == "bfloat16":
-                    yr = round_to(r, dt.bf16)
-                    return {"y": TO(yr), "mean": F32(mu), "rstd": F32(rstd)}
-                return {"y": TO(r), "mean": F32(mu), "rstd": F32(rstd)}
+                return {"y": _round_out(r, dt_out, TO), "mean": F32(mu), "rstd": F32(rstd)}
 
             return fn_s
 
@@ -884,9 +826,7 @@ def _make_layernorm_fwd(
             var = ex.mean(xc * xc)
             rstd = ex.rsqrt(var + eps_f)
             r = xc * rstd * f32(w)
-            if dt_out == "bfloat16":
-                return {"y": TO(round_to(r, dt.bf16))}
-            return {"y": TO(r)}
+            return {"y": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -912,7 +852,7 @@ def _make_layernorm_bwd_row(
     keep_cols = d <= 512
 
     def _build():
-        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, ex, f32, kernel
 
         M, D = dims(M=m, D=d)
         TX, TW, TDY = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_dy)
@@ -936,10 +876,7 @@ def _make_layernorm_bwd_row(
                     c2 = ex.mean(g * xhat)
                     dx_v = rs * (g - c1 - xhat * c2)
                     dw_r = dv * xhat
-                    if dt_dx == "bfloat16":
-                        dxr = round_to(dx_v, dt.bf16)
-                        return {"dx": TDX(dxr), "dw_row": F32(dw_r)}
-                    return {"dx": TDX(dx_v), "dw_row": F32(dw_r)}
+                    return {"dx": _round_out(dx_v, dt_dx, TDX), "dw_row": F32(dw_r)}
 
                 return fn_s_both
 
@@ -957,9 +894,7 @@ def _make_layernorm_bwd_row(
                     c1 = ex.mean(g)
                     c2 = ex.mean(g * xhat)
                     dx_v = rs * (g - c1 - xhat * c2)
-                    if dt_dx == "bfloat16":
-                        return {"dx": TDX(round_to(dx_v, dt.bf16))}
-                    return {"dx": TDX(dx_v)}
+                    return {"dx": _round_out(dx_v, dt_dx, TDX)}
 
                 return fn_s_dx
 
@@ -991,10 +926,7 @@ def _make_layernorm_bwd_row(
                 c2 = ex.mean(g * xhat)
                 dx_v = rstd * (g - c1 - xhat * c2)
                 dw_r = dv * xhat
-                if dt_dx == "bfloat16":
-                    dxr = round_to(dx_v, dt.bf16)
-                    return {"dx": TDX(dxr), "dw_row": F32(dw_r)}
-                return {"dx": TDX(dx_v), "dw_row": F32(dw_r)}
+                return {"dx": _round_out(dx_v, dt_dx, TDX), "dw_row": F32(dw_r)}
 
         elif dt_dx is not None:
             TDX = _dsl_type(dt_dx)
@@ -1013,9 +945,7 @@ def _make_layernorm_bwd_row(
                 c1 = ex.mean(g)
                 c2 = ex.mean(g * xhat)
                 dx_v = rstd * (g - c1 - xhat * c2)
-                if dt_dx == "bfloat16":
-                    return {"dx": TDX(round_to(dx_v, dt.bf16))}
-                return {"dx": TDX(dx_v)}
+                return {"dx": _round_out(dx_v, dt_dx, TDX)}
 
         else:
 
@@ -1042,7 +972,7 @@ def _make_embed_fwd(cache: _KernelCache, dt_table: str, dt_ids: str, v: int, m: 
     narrow = (d % 4) != 0
 
     def _build():
-        from ..dsl import dims, dt, f32, kernel, round_to
+        from ..dsl import dims, f32, kernel
 
         V, M, D = dims(V=v, M=m, D=d)
         TT, TI = _dsl_type(dt_table), _dsl_type(dt_ids)
@@ -1051,11 +981,7 @@ def _make_embed_fwd(cache: _KernelCache, dt_table: str, dt_ids: str, v: int, m: 
         @kernel(name=f"ag_embed_fwd_{dt_table}_{dt_ids}{'_s1' if narrow else ''}", pins=pins)
         def fn(table: TT[V, D].by("ids"), ids: TI[M]):
             r = f32(table)
-            if dt_table == "bfloat16":
-                return {"y": TT(round_to(r, dt.bf16))}
-            if dt_table == "float16":
-                return {"y": TT(round_to(r, dt.f16))}
-            return {"y": TT(r)}
+            return {"y": _round_out(r, dt_table, TT)}
 
         return fn
 
@@ -1066,7 +992,7 @@ def _make_embed_bwd(cache: _KernelCache, dt_dy: str, dt_out: str, v: int, m: int
     narrow = (d % 4) != 0
 
     def _build():
-        from ..dsl import I32, dims, dt, ex, kernel, round_to
+        from ..dsl import I32, dims, ex, kernel
 
         M, V, V1, D = dims(M=m, V=v, V1=v + 1, D=d)
         TDY, TO = _dsl_type(dt_dy), _dsl_type(dt_out)
@@ -1075,9 +1001,7 @@ def _make_embed_bwd(cache: _KernelCache, dt_dy: str, dt_out: str, v: int, m: int
         @kernel(name=f"ag_embed_bwd_{dt_dy}_{dt_out}{'_s1' if narrow else ''}", pins=pins)
         def fn(dy: TDY[M, D].segments("offsets", "pos", rows=V), offsets: I32[V1], pos: I32[M]):
             r = ex.segsum(dy)
-            if dt_out == "bfloat16":
-                return {"d_table": TO(round_to(r, dt.bf16))}
-            return {"d_table": TO(r)}
+            return {"d_table": _round_out(r, dt_out, TO)}
 
         return fn
 
@@ -1105,7 +1029,7 @@ def _make_colsum_2d(cache: _KernelCache, dt_in: str, dt_out: str, m: int, n: int
 
 def _make_div_bwd_db(cache: _KernelCache, dt_dy: str, dt_a: str, dt_b: str, dt_out: str, m: int, n: int):
     def _build():
-        from ..dsl import dims, dt, f32, kernel, round_to
+        from ..dsl import dims, f32, kernel
 
         M, N = dims(M=m, N=n)
         TDY, TA, TB, TO = _dsl_type(dt_dy), _dsl_type(dt_a), _dsl_type(dt_b), _dsl_type(dt_out)
@@ -1114,13 +1038,28 @@ def _make_div_bwd_db(cache: _KernelCache, dt_dy: str, dt_a: str, dt_b: str, dt_o
         def fn(dy: TDY[M, N], a: TA[M, N], b: TB[M, N]):
             bv = f32(b)
             r = (-f32(dy) * f32(a)) / (bv * bv)
-            if dt_out == "bfloat16":
-                return {"db": TO(round_to(r, dt.bf16))}
-            return {"db": TO(r)}
+            return {"db": _round_out(r, dt_out, TO)}
 
         return fn
 
     return cache.get_or_compile(("div_bwd_db", dt_dy, dt_a, dt_b, dt_out), _build)
+
+
+def _make_mse_fwd_row(cache: _KernelCache, dt_p: str, dt_t: str, m: int, n: int):
+    def _build():
+        from ..dsl import F32, dims, ex, f32, kernel
+
+        M, N = dims(M=m, N=n)
+        TP, TT = _dsl_type(dt_p), _dsl_type(dt_t)
+
+        @kernel(name=f"ag_mse_fwd_row_{dt_p}_{dt_t}")
+        def fn(p_in: TP[M, N], t_in: TT[M, N]):
+            d = f32(p_in) - f32(t_in)
+            return {"row_sq": F32(ex.sum(d * d))}
+
+        return fn
+
+    return cache.get_or_compile(("mse_fwd_row", dt_p, dt_t), _build)
 
 
 def _make_mse_bwd(cache: _KernelCache, dt_p: str, dt_t: str, dt_out: str, m: int, n: int):
@@ -1133,7 +1072,8 @@ def _make_mse_bwd(cache: _KernelCache, dt_p: str, dt_t: str, dt_out: str, m: int
 
         @kernel(name=f"ag_mse_bwd_{dt_p}_{dt_out}")
         def fn(p_in: TP[M, N], t_in: TT[M, N]):
-            return {"dp": TO((f32(p_in) - f32(t_in)) * coeff)}
+            g = (f32(p_in) - f32(t_in)) * coeff
+            return {"dp": _round_out(g, dt_out, TO)}
 
         return fn
 
@@ -1150,13 +1090,27 @@ def _make_bf16_gemm(
     n: int,
     k: int,
     dt_bias: str | None = None,
+    accum: bool = False,
 ):
     def _build():
-        from ..dsl import BF16, F32, dims, dt, f32, kernel, round_to
+        from ..dsl import BF16, F32, dims, f32, kernel
 
         M, N, K = dims(M=m, N=n, K=k)
         TA = BF16[M, K] if a_major == "K" else BF16[M, K].major(M)
         TB = BF16[N, K] if b_major == "K" else BF16[N, K].major(N)
+
+        if accum:
+            TC = BF16 if dt_out == "bfloat16" else F32
+
+            @kernel(
+                name=f"ag_gemm_{name_tag}_{a_major}{b_major}_acc_{dt_out}",
+                inplace={"c_out": "c"},
+            )
+            def fn_acc(a: TA, b: TB, c: TC[M, N]):
+                acc = f32(c) + (a @ b.T)
+                return {"c_out": _round_out(acc, dt_out, TC)}
+
+            return fn_acc
 
         if dt_bias is not None:
             TBIAS = _dsl_type(dt_bias)
@@ -1164,22 +1118,20 @@ def _make_bf16_gemm(
             @kernel(name=f"ag_gemm_{name_tag}_{a_major}{b_major}_bias_{dt_bias}_{dt_out}")
             def fn_b(a: TA, b: TB, bias: TBIAS[N]):
                 acc = a @ b.T + f32(bias)
-                if dt_out == "bfloat16":
-                    return {"c": BF16(round_to(acc, dt.bf16))}
-                return {"c": F32(acc)}
+                TC = BF16 if dt_out == "bfloat16" else F32
+                return {"c": _round_out(acc, dt_out, TC)}
 
             return fn_b
 
         @kernel(name=f"ag_gemm_{name_tag}_{a_major}{b_major}_{dt_out}")
         def fn(a: TA, b: TB):
             acc = a @ b.T
-            if dt_out == "bfloat16":
-                return {"c": BF16(round_to(acc, dt.bf16))}
-            return {"c": F32(acc)}
+            TC = BF16 if dt_out == "bfloat16" else F32
+            return {"c": _round_out(acc, dt_out, TC)}
 
         return fn
 
-    return cache.get_or_compile(("gemm", a_major, b_major, dt_out, dt_bias), _build)
+    return cache.get_or_compile(("gemm", a_major, b_major, dt_out, dt_bias, bool(accum)), _build)
 
 
 def _make_rope_kernel(cache: _KernelCache, dt_x: str, dt_out: str, m: int, c: int):

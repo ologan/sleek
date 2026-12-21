@@ -22,6 +22,7 @@ nav:
       - Compiler architecture: guides/architecture.md
       - Static autograd & training: guides/autograd.md
       - Parameterized CUDA graphs: guides/parameterized-graphs.md
+      - CUDA 13.5 locality & PTX 9.5: dsl/CUDA_135_LOCALITY_AND_PTX95.md
       - Custom attention research: guides/custom-attention.md
       - Local & Modal .so iteration: guides/remote-modal.md
       - Verification records: guides/verification-records.md

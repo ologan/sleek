@@ -149,6 +149,34 @@ def _is_foreign_cuda_tensor(t) -> bool:
     return hasattr(t, "data_ptr") and not type(t).__module__.startswith("sleek")
 
 
+_CU_MEMSET_D32_ASYNC = None
+
+
+def _get_cu_memset_d32_async():
+    global _CU_MEMSET_D32_ASYNC
+    if _CU_MEMSET_D32_ASYNC is None:
+        lib = ctypes.CDLL("libcuda.so.1")
+        fn = lib.cuMemsetD32Async
+        fn.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        _CU_MEMSET_D32_ASYNC = fn
+    return _CU_MEMSET_D32_ASYNC
+
+
+def _stream_handle_or_none(stream) -> int | None:
+    if stream is None:
+        return None
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        return int(stream)
+    cs = getattr(stream, "cuda_stream", None)
+    if cs is not None:
+        return int(cs)
+    h = getattr(stream, "handle", None)
+    if h is not None:
+        return int(h)
+    raise TypeError(f"Unsupported stream type: {type(stream).__name__}")
+
+
 def _torch_current_stream_handle() -> int | None:
     """Return the active PyTorch CUDA stream handle if ``torch`` is already loaded, else ``None``."""
     torch_mod = sys.modules.get("torch")
@@ -486,7 +514,7 @@ class Launch:
         """False when the memory of a weakly held tensor has been freed (`hold_weakly`)."""
         return all(r() is not None for r in self._weak)
 
-    def launch(self, stream: int | None = None):
+    def launch(self, stream=None):
         if self._weak and not self.alive:
             raise RuntimeError(f"sleek.hosted: {self.kernel.name}: a tensor of this launch has been freed (hold_weakly): "
                                "prepare it again")
@@ -498,7 +526,7 @@ class Launch:
         if nc is not None and stream is None and not has_foreign:
             r = nc()
         else:
-            st_handle = int(stream) if stream is not None else (
+            st_handle = _stream_handle_or_none(stream) if stream is not None else (
                 _torch_current_stream_handle() if has_foreign else None
             )
             if st_handle is None:
@@ -506,11 +534,7 @@ class Launch:
             for p in self._taps:
                 if has_foreign and st_handle:
                     # Zero tap on the foreign CUDA stream via libcuda to preserve stream/graph ordering.
-                    import ctypes as _ct
-                    _cu = _ct.CDLL("libcuda.so.1")
-                    _cu.cuMemsetD32Async.argtypes = [_ct.c_uint64, _ct.c_uint32, _ct.c_size_t, _ct.c_void_p]
-                    _cu.cuMemsetD32Async.restype = _ct.c_int
-                    _cu.cuMemsetD32Async(int(p), 0, 1, _ct.c_void_p(st_handle))
+                    _get_cu_memset_d32_async()(int(p), 0, 1, ctypes.c_void_p(st_handle))
                 else:
                     _native.memset(p, 0, 4, 1)
             self._stream.value = st_handle

@@ -54,36 +54,50 @@ def _ptxas_version_output() -> str:
     global _PTXAS_VER_RAW
     if _PTXAS_VER_RAW is not None:
         return _PTXAS_VER_RAW
-    import subprocess
-    ptxas = shutil.which("ptxas")
-    if ptxas:
-        try:
-            _PTXAS_VER_RAW = subprocess.check_output(
-                [ptxas, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5
-            ).strip()
-            return _PTXAS_VER_RAW
-        except (OSError, subprocess.SubprocessError):
-            pass
-    _PTXAS_VER_RAW = "unknown"
+    from ..._ptx_runtime import parse_ptxas_version
+
+    info = parse_ptxas_version()
+    _PTXAS_VER_RAW = info["raw"] if info["found"] and info["raw"] else "unknown"
     return _PTXAS_VER_RAW
 
 
+def _active_acf_provenance() -> tuple[str | None, str]:
+    """Return ``(abs_path, sha256[:12])`` when ``SLEEK_PTXAS_ACF`` is configured (fails loud if missing)."""
+    from ..._ptx_runtime import resolve_acf_provenance
+
+    path, full_sha = resolve_acf_provenance()
+    return path, full_sha[:12]
+
+
+def _dsl_compile_options(nofma: bool) -> dict[str, str]:
+    """Build CuTe-DSL ``options`` string combining ``--fmad=false`` and optional CompileIQ ACF."""
+    ptxas_opts: list[str] = []
+    if nofma:
+        ptxas_opts.append("--fmad=false")
+    acf_path, _ = _active_acf_provenance()
+    if acf_path is not None:
+        ptxas_opts.append(f"--apply-controls={acf_path}")
+    if not ptxas_opts:
+        return {}
+    return {"options": f"--ptxas-options={','.join(ptxas_opts)}"}
+
+
 def toolchain_signature() -> str:
-    """Cached compiler toolchain signature (cutlass_dsl + ptxas) for incremental build freshness."""
+    """Cached compiler toolchain signature (cutlass_dsl + ptxas + optional CompileIQ ACF digest)."""
     global _TC_SIG
-    if _TC_SIG is not None:
-        return _TC_SIG
-    import re
-    parts = []
-    cver = _cutlass_dsl_version()
-    if cver != "unknown":
-        parts.append(f"cutlass={cver}")
-    raw_ptxas = _ptxas_version_output()
-    if raw_ptxas != "unknown":
-        m = re.search(r"release\s+([\d.]+),\s*V([\d.]+)", raw_ptxas)
-        parts.append("ptxas=" + (f"{m.group(1)}/{m.group(2)}" if m else raw_ptxas.splitlines()[-1]))
-    _TC_SIG = "|".join(parts) or "unknown"
-    return _TC_SIG
+    if _TC_SIG is None:
+        from ..._ptx_runtime import parse_ptxas_version
+
+        parts = []
+        cver = _cutlass_dsl_version()
+        if cver != "unknown":
+            parts.append(f"cutlass={cver}")
+        pv = parse_ptxas_version()
+        if pv["found"] and pv["short"] and pv["short"] != "unknown":
+            parts.append(f"ptxas={pv['short']}")
+        _TC_SIG = "|".join(parts) or "unknown"
+    _, acf_tag = _active_acf_provenance()
+    return f"{_TC_SIG}|acf={acf_tag}" if acf_tag else _TC_SIG
 
 
 def cubin_cache_disabled() -> bool:
@@ -579,7 +593,7 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
     eff_racy = bool(mod.RACY or control)
     fn = cute.compile[cute.FrontendNext](mod.make_kernel(allow_racy=eff_racy),
                                          *fake_args(prog), *mac, cuda_driver.CUstream(0),
-                                         **({"options": "--ptxas-options=--fmad=false"} if nofma else {}))
+                                         **_dsl_compile_options(nofma))
     dumped = sorted(glob.glob(os.path.join(ptx_dir, "*.ptx")))
     verify_ptx_target(dumped, getattr(prog, "target", None), name=name)
     if control:
@@ -616,14 +630,18 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
     hash the sorted list of all entry `(hash_norm, hash_bag)` values so every kernel in the module is
     covered.
     """
-    from .._tools import fence_lint as fl
-    from .._tools import ptx_fingerprint as pf
+    from sleek_ptx import fence_lint as fl
+    from sleek_ptx import ptx_fingerprint as pf
     files = ptx_files(out, name)
     if not files:
         return None
     entries = []
     lint = []
     is_async_free = True
+    pdl_waits = 0
+    pdl_launches = 0
+    pdl_any_fail = False
+    pdl_any_pass = False
     for ptx in files:
         fps = pf.fingerprint(ptx)
         for ename, f in fps.items():
@@ -632,6 +650,13 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
         ptx_txt = open(ptx).read()
         lint.extend(fl.lint_text(ptx_txt))
         is_async_free = is_async_free and fl.async_free(ptx_txt)
+        pdl_rep = fl.pdl_lint_text(ptx_txt)
+        pdl_waits += int(pdl_rep["wait_count"])
+        pdl_launches += int(pdl_rep["launch_count"])
+        if pdl_rep["verdict"] == "fail":
+            pdl_any_fail = True
+        elif pdl_rep["verdict"] == "pass":
+            pdl_any_pass = True
     if not entries:
         return None
     if len(entries) == 1:
@@ -648,6 +673,7 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
         ctl = fl.verdict(clint)
     else:
         ctl = "not built"
+    pdl_verdict = "fail" if pdl_any_fail else ("pass" if pdl_any_pass else "inactive")
     out_fp = {
         "bag": bag, "norm": norm,
         "entries": len(entries),
@@ -655,6 +681,9 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
         "async_free": is_async_free,
         "releases": sum(r["releases"] for r in lint), "fenced": sum(r["fenced"] for r in lint),
         "fence_and_warp_sync": sum(r["warp_synced"] for r in lint),
+        "pdl_wait_count": pdl_waits,
+        "pdl_launch_count": pdl_launches,
+        "pdl_lint": pdl_verdict,
     }
     tc5_reps = [r["tcgen05"] for r in lint if r.get("tcgen05", {}).get("active")]
     if tc5_reps:
@@ -868,7 +897,7 @@ def _pool_compile_one(task):
         fn = cute.compile[cute.FrontendNext](
             mod.make_kernel(allow_racy=mod.RACY or control),
             *fake_args(prog), *mac, cuda_driver.CUstream(0),
-            **({"options": "--ptxas-options=--fmad=false"} if nofma else {}),
+            **_dsl_compile_options(nofma),
         )
         dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
         if not dumped:

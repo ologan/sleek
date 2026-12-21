@@ -16,7 +16,7 @@ from pathlib import Path
 from . import __version__
 from .fence_lint import lint_text, reasons, verdict
 from .ptx_fingerprint import bag_diff, fingerprint
-from .sass_stats import inspect_object
+from .sass_stats import inspect_object, inspect_symbols
 
 
 def _lint(args):
@@ -71,7 +71,7 @@ def _diff(args):
 
 def _sass(args):
     try:
-        out = {f: inspect_object(f, with_sass=not args.no_sass) for f in args.files}
+        out = {f: inspect_object(f, with_sass=not args.no_sass, with_symbols=args.symbols) for f in args.files}
     except (FileNotFoundError, RuntimeError) as e:
         print(f"sleek-ptx sass: error: {e}", file=sys.stderr)
         return 2
@@ -85,6 +85,22 @@ def _sass(args):
             f"insns={rep['total_instructions']} UTCHMMA={t['UTCHMMA']} UTMALDG={t['UTMALDG']} "
             f"UTMASTG={t['UTMASTG']} LDTM={t['LDTM']} ELECT={t['ELECT']} BAR={t['BAR']} SYNCS={t['SYNCS']} FENCE={t['FENCE']}"
         )
+    return 0
+
+
+def _symbols(args):
+    try:
+        out = {f: inspect_symbols(f) for f in args.files}
+    except (FileNotFoundError, RuntimeError) as e:
+        print(f"sleek-ptx symbols: error: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(out, indent=2))
+        return 0
+    for f, rep in out.items():
+        print(f"{Path(f).name}: elfs={rep['device_elfs']} symbols={rep['symbol_count']} entries={rep['entry_kernels']}")
+        for s in rep["symbols"]:
+            print(f"  {s['type']:7s} {s['bind']:7s} {s['section']:16s} {s['name']}")
     return 0
 
 
@@ -126,7 +142,14 @@ def parser():
     s.add_argument("files", nargs="+", metavar="FILE")
     s.add_argument("--json", action="store_true", help="the whole result as JSON")
     s.add_argument("--no-sass", action="store_true", help="resource usage only; does not need nvdisasm")
+    s.add_argument("--symbols", action="store_true", help="also parse CUDA 13.5 cuobjdump --dump-elf-symbols")
     s.set_defaults(run=_sass)
+
+    s = sub.add_parser("symbols", help="human-readable ELF symbol table of a compiled CUDA object (CUDA 13.5+)",
+                       description="Inspect embedded CUDA device ELF symbols via cuobjdump --dump-elf-symbols.")
+    s.add_argument("files", nargs="+", metavar="FILE")
+    s.add_argument("--json", action="store_true", help="the whole result as JSON")
+    s.set_defaults(run=_symbols)
     return p
 
 

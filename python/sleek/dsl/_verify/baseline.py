@@ -10,8 +10,8 @@
                                              verification over (refused unless bag and norm both equal)
 
 A baseline (``baselines/<name>.json``) holds the PTX fingerprint of the kernel entry (``bag`` and
-``norm``: sleek/dsl/_tools/ptx_fingerprint.py), the plan hash, the fence lint of the kernel and of its
-unfenced control (sleek/dsl/_tools/fence_lint.py), what verified it (the check's text and per-shape
+``norm``: sleek_ptx.ptx_fingerprint), the plan hash, the fence lint of the kernel and of its
+unfenced control (sleek_ptx.fence_lint), what verified it (the check's text and per-shape
 results, the date, the device, the content hash of the generator's source) and why it was written.
 ``check`` fails on a changed fingerprint or a failed lint requirement; the only way to accept a new
 fingerprint is ``update``, which verifies on the GPU first and refuses to write a baseline whose check
@@ -286,7 +286,7 @@ def _lint_record(cur):
 def lint_ok(cur):
     """A kernel ships only if the fence lint passes it and fails its unfenced control (a GEMM kernel), or finds nothing
     to fence in a kernel without a product."""
-    from .._tools.fence_lint import lint_accepts
+    from sleek_ptx import lint_accepts
     return lint_accepts(cur["lint"], cur.get("control_lint"), cur.get("releases", 0), cur.get("family", "gemm"),
                         cur.get("async_free", False))
 

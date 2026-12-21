@@ -480,3 +480,132 @@ def test_gpu_trainer_regions_parity_profile_and_dot(tmp_path):
     assert info["cuda_graph_private_pool_bytes"] == 0
     assert info["graph_nodes"] == tg.nodes
     assert info["total_accounted_bytes"] > 0
+
+from _helpers import has_cuda, to_gpu_bf16 as _to_sleek_bf16  # noqa: E402
+
+from sleek.cuda import TimingReport  # noqa: E402
+from sleek.dsl.attention import AttentionVariant, prefix_lm_block_mask  # noqa: E402
+
+
+def test_r77_polymorphic_explain_and_reports():
+    from sleek.autotune import MultiShapeTuneReport, TuneReport, TuneResult
+    from sleek.dsl.external import ExternalKernel
+    from sleek.memory_plan import device_preset, planning
+    from sleek.remote.tune import AutotuneCandidate, AutotuneReport
+
+    var = AttentionVariant(head_dim=64, causal=False, batched=True, score_bias=True, score_bias_grad=True)
+    v_txt = sleek.explain(var, target="sm_100f")
+    assert v_txt.startswith("Attention:")
+    assert "dBias backward: fused FP32 L2 atomic" in v_txt
+
+    bm = prefix_lm_block_mask(64, 256)
+    bm_txt = sleek.explain(bm)
+    assert bm_txt.startswith("BlockMask:") and bm_txt == str(bm) and "sparsity" in bm_txt
+
+    ek = ExternalKernel(
+        "demo_ext",
+        lambda _d, _t: {},
+        target="sm_100f",
+        default_dims={"N": 1024},
+        default_scalars={"scale": 1.0},
+    )
+    ek_txt = sleek.explain(ek)
+    assert ek_txt.startswith("ExternalKernel: demo_ext") and ek_txt == str(ek)
+
+    step = ag.value_and_grad(
+        lambda x, w: ag.mean_all(ag.linear(x, w)),
+        specs={"x": ((4, 8), "float32"), "w": ((4, 8), "float32")},
+        argnums=(1,),
+    )
+    assert "AutogradStep" in sleek.explain(step) or "step" in sleek.explain(step).lower()
+
+    with planning(device_preset("b200")) as plan:
+        _t = sleek.empty((16, 16), dtype=sleek.bfloat16, device="cuda")
+    assert "peak" in sleek.explain(plan).lower()
+
+    tr = TuneReport(
+        program="demo",
+        target="sm_120a",
+        card="rtx5070ti",
+        driver="13.2",
+        dsl_version="0.1",
+        source_hash="abc",
+        shape=(64, 64, 64),
+        dims={"M": 64},
+        results=(
+            TuneResult(
+                label="default",
+                pins={},
+                plan_hash="h1",
+                program_hash="p1",
+                target="sm_120a",
+                card="rtx5070ti",
+                compile_s=0.1,
+                lint="pass",
+                regs=64,
+                lmem_bytes=0,
+                smem_bytes=1024,
+                correct=True,
+                max_abs_err=0.0,
+                digest="d1",
+                median_us=12.5,
+                ci95_low_us=12.0,
+                ci95_high_us=13.0,
+            ),
+        ),
+    )
+    assert "WINNER: default" in sleek.explain(tr) and sleek.explain(tr) == str(tr)
+    msr = MultiShapeTuneReport(program="demo", target="sm_120a", card="rtx5070ti", reports=(tr,))
+    assert "[tune_shapes]" in sleek.explain(msr) and sleek.explain(msr) == str(msr)
+    ar = AutotuneReport(
+        program="demo",
+        backend="local",
+        target="sm_120a",
+        dry_run=False,
+        best_label="default",
+        best_pins={},
+        best_median_us=12.5,
+        speedup_vs_default=1.0,
+        candidates=(AutotuneCandidate("default", {}, "h1", "ptx1", 64, 0, median_us=12.5, status="ok"),),
+    )
+    assert "WINNER: default" in sleek.explain(ar) and sleek.explain(ar) == str(ar)
+
+
+def test_r78_timing_report_explain_and_dict():
+    rep = TimingReport(
+        median_us=12.5,
+        min_us=12.1,
+        max_us=14.0,
+        p95_us=13.2,
+        iqr_us=0.4,
+        reps=30,
+        graph_iters=1,
+        graph_nodes=4,
+        flush_l2_mb=64,
+        label="demo_k",
+    )
+    assert abs(rep.median_ms - 0.0125) < 1e-9
+    d = rep.to_dict()
+    assert d["flush_l2_mb"] == 64 and d["graph_nodes"] == 4
+    s = sleek.explain(rep)
+    assert "demo_k" in s and "64 MiB" in s
+
+
+@pytest.mark.gpu
+def test_r78_time_graph_gpu():
+    if not has_cuda():
+        pytest.skip("local Blackwell GPU unavailable")
+    from sleek.autograd._gpu_kernels import _KernelCache, _make_rmsnorm_fwd
+
+    M, D = 512, 256
+    rng = np.random.default_rng(7803)
+    x = _to_sleek_bf16(rng.standard_normal((M, D)).astype(np.float32))
+    w = sleek.from_numpy(np.ones((D,), dtype=np.float32)).to("cuda")
+    y = sleek.empty((M, D), dtype=sleek.bfloat16, device="cuda")
+    rstd = sleek.empty((M,), dtype=sleek.float32, device="cuda")
+    fk = _make_rmsnorm_fwd(_KernelCache(target=None, allow_spill=False), "bfloat16", "float32", "bfloat16", M, D, 1e-5)
+
+    rep_cold = sleek.cuda.time_graph(lambda: fk(x=x, w=w, y=y, rstd=rstd), warmup=4, reps=10, flush_l2_mb=16, label="rms_cold")
+    rep_hot = sleek.cuda.time_graph(lambda: fk(x=x, w=w, y=y, rstd=rstd), warmup=4, reps=10, flush_l2_mb=0, label="rms_hot")
+    assert rep_cold.median_us > 0.0 and rep_cold.graph_iters == 1 and rep_cold.flush_l2_mb == 16
+    assert rep_hot.median_us > 0.0 and rep_hot.graph_iters == 5

@@ -993,7 +993,7 @@ def cross_entropy(logits: Var, targets: Var) -> Var:
     if logits._producer_op in ("softmax", "sigmoid"):
         raise ValueError(
             f"cross_entropy expects raw unnormalized logits, not probabilities produced by {logits._producer_op}(); "
-            "pass raw logits directly into cross_entropy (or cross_entropy_from_logits)"
+            "pass raw logits directly into cross_entropy"
         )
     builder = _active_trace()
     ln, tn = logits.name, targets.name
@@ -1033,7 +1033,112 @@ def cross_entropy(logits: Var, targets: Var) -> Var:
     return out
 
 
-cross_entropy_from_logits = cross_entropy
+def linear_cross_entropy(
+    hidden: Var,
+    weight: Var,
+    targets: Var,
+    *,
+    chunk_size: int | str = "auto",
+    ignore_index: int = -100,
+    label_smoothing: float = 0.0,
+    z_loss: float = 0.0,
+    softcap: float = 0.0,
+) -> Var:
+    """Fused chunked Linear + Cross-Entropy without materializing ``[M, V]`` logits or ``d_logits``.
+
+    Args:
+        hidden: ``[M, D]`` hidden states.
+        weight: ``[V, D]`` LM-head projection matrix.
+        targets: ``[M]`` ``int32``/``int64`` target class indices (``ignore_index`` rows are masked out).
+        chunk_size: Token chunk size ``B_c`` or ``"auto"`` (keeps ``[B_c, V]`` BF16 scratch ``<= 16 MiB``).
+        ignore_index: Target value excluded from loss and gradients (default ``-100``).
+        label_smoothing: Label smoothing factor in ``[0, 1)`` (default ``0.0``).
+        z_loss: PaLM/Chameleon auxiliary ``z_loss * lse^2`` coefficient (default ``0.0``).
+        softcap: Gemma/Grok logit softcapping ``cap * tanh(z / cap)`` when ``> 0`` (default ``0.0``).
+    """
+    if hidden.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
+        raise ValueError(
+            f"linear_cross_entropy expects hidden:[M, D], weight:[V, D], targets:[M], "
+            f"got {hidden.shape}, {weight.shape}, {targets.shape}"
+        )
+    if hidden.shape[1] != weight.shape[1] or hidden.shape[0] != targets.shape[0]:
+        raise ValueError(
+            f"linear_cross_entropy shape mismatch: hidden={hidden.shape}, weight={weight.shape}, targets={targets.shape}"
+        )
+    ls = float(label_smoothing)
+    if not (0.0 <= ls < 1.0):
+        raise ValueError(f"label_smoothing must be in [0, 1), got {ls}")
+    zl = float(z_loss)
+    sc = float(softcap)
+    if zl < 0.0 or sc < 0.0:
+        raise ValueError(f"z_loss and softcap must be >= 0, got z_loss={zl}, softcap={sc}")
+
+    from ._linear_xent import (
+        choose_chunk_size,
+        linear_cross_entropy_bwd_numpy,
+        linear_cross_entropy_fwd_numpy,
+    )
+
+    m, v = int(hidden.shape[0]), int(weight.shape[0])
+    bc = choose_chunk_size(m, v, chunk_size)
+    ign = int(ignore_index)
+    builder = _active_trace()
+    hn, wn, tn = hidden.name, weight.name, targets.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        mean_l, _lse, _val, _iv = linear_cross_entropy_fwd_numpy(
+            ctx[hn],
+            ctx[wn],
+            ctx[tn],
+            ignore_index=ign,
+            label_smoothing=ls,
+            z_loss=zl,
+            softcap=sc,
+        )
+        ctx[on][0] = mean_l
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        need_dh = dins[0] is not None
+        need_dw = dins[1] is not None
+        if not (need_dh or need_dw):
+            return
+        dl = float(ctx[douts[0]].reshape(-1)[0])
+        dh, dw = linear_cross_entropy_bwd_numpy(
+            ctx[hn],
+            ctx[wn],
+            ctx[tn],
+            dl,
+            ignore_index=ign,
+            label_smoothing=ls,
+            z_loss=zl,
+            softcap=sc,
+            need_dh=need_dh,
+            need_dw=need_dw,
+        )
+        if need_dh and dh is not None:
+            ctx[dins[0]][...] = dh.astype(ctx[dins[0]].dtype)
+        if need_dw and dw is not None:
+            ctx[dins[1]][...] = dw.astype(ctx[dins[1]].dtype)
+
+    (out,) = builder.emit(
+        "linear_cross_entropy",
+        inputs=(hidden, weight, targets),
+        out_specs=(("lin_xent", (1,), "float32"),),
+        saved=(hn, wn, tn),
+        attrs={
+            "chunk_size": bc,
+            "ignore_index": ign,
+            "label_smoothing": ls,
+            "z_loss": zl,
+            "softcap": sc,
+        },
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
 
 
 def rope_cos_sin(seq_len: int, head_dim: int, *, theta: float = 10000.0) -> tuple[np.ndarray, np.ndarray]:

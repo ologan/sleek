@@ -95,25 +95,15 @@ def resolve_target(target=None, fallback=None):
          ``sm_120a`` -> ``sm_120a``.
       4. ``fallback`` (e.g. ``prog.target``) when no CUDA device is active / CPU-only.
     """
-    if target is not None:
-        return str(target)
-    env_target = os.environ.get("SLEEK_TARGET", "").strip()
-    if env_target:
-        return env_target
+    from ._ptx_runtime import resolve_target as _resolve_target
     from .dsl._verify import records as _rec
-    dev_arch = _rec.active_device_arch()
-    if dev_arch in ("sm_100a", "sm_103a"):
-        return "sm_100f"
-    if dev_arch == "sm_120a":
-        return "sm_120a"
-    if dev_arch:
-        try:
-            maj, _, _ = _rec.parse_arch_cc(dev_arch)
-            if maj == 10:
-                return "sm_100f"
-        except ValueError:
-            pass
-    return fallback
+
+    return _resolve_target(
+        target,
+        fallback=fallback,
+        sm10_family=True,
+        device_arch_fn=_rec.active_device_arch,
+    )
 
 
 def identity(program, catalog=None, target=None):
@@ -297,7 +287,7 @@ def _ptx_module_norm_bag(ptx_path) -> tuple[str, str]:
     Single-entry PTX returns the entry's ``(hash_norm, hash_bag)`` unchanged; multi-entry PTX hashes
     the sorted list of all entry hashes so every kernel in a multi-kernel module is covered.
     """
-    from .dsl._tools import ptx_fingerprint as pf
+    from sleek_ptx import ptx_fingerprint as pf
     fps = pf.fingerprint(str(ptx_path))
     entries = [f for f in fps.values() if f["kind"] == "entry"]
     if not entries:
@@ -318,8 +308,7 @@ def verify_local_kernel(program, catalog, *, target=None, check_fn=None, check_s
     ``(norm, bag, target)``.
     """
     from . import CaptureError, _capture
-    from .dsl._tools import fence_lint as fl
-    from .dsl._tools import ptx_fingerprint as pf
+    from sleek_ptx import fence_lint as fl
     from .dsl._verify import records as _rec
     from .dsl._verify import verify_one as _vo
 
@@ -384,8 +373,7 @@ def _verdict_full(name, ptx_path, manifest, catalog=None, *, check_device=True):
     """
     from sleek.dsl._core.catalog import load_catalog
     from sleek.dsl._core.paths import BASELINES, baselines_of
-    from .dsl._tools import fence_lint as fl
-    from .dsl._tools import ptx_fingerprint as pf
+    from sleek_ptx import fence_lint as fl
     from .dsl._verify import records as _rec
     target = manifest.get("target")
     if not target:

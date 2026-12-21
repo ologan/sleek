@@ -316,19 +316,24 @@ def names():
 '''
 
 
-def pred_program_and_catalog(mode: str, dtype: str, pred_hash: str, pred_node: Node, target: str = "sm_120a"):
+def pred_program_and_catalog(
+    mode: str, dtype: str, pred_hash: str, pred_node: Node, target: str | None = None
+):
     """Build a content-addressed one-program catalog file for a general ``ex`` predicate and return ``(prog_name, prog, catalog_path)``."""
     from sleek.dsl._core.catalog import load_catalog
     from .. import hosted as _hosted
+    from .._ptx_runtime import resolve_target
+
+    eff_target = str(resolve_target(target, fallback="sm_100f") or "sm_100f")
     dt_tag = {"float32": "f32", "int32": "i32", "uint32": "u32"}[dtype]
     prog_name = f"{mode}_{dt_tag}_ex_{pred_hash}"
     expr_src = _serialize_expr_node(pred_node)
     cat_dir = _hosted.store().root / "alg_pred_catalogs"
-    cat_path = cat_dir / f"{prog_name}_{target}.py"
+    cat_path = cat_dir / f"{prog_name}_{eff_target}.py"
     if not cat_path.exists():
         cat_dir.mkdir(parents=True, exist_ok=True)
         txt = _PRED_CATALOG_TEMPLATE.format(
-            dtype=dtype, name=prog_name, expr_src=expr_src, mode=mode, target=target,
+            dtype=dtype, name=prog_name, expr_src=expr_src, mode=mode, target=eff_target,
         )
         tmp = cat_path.with_name(f"{cat_path.name}.{os.getpid()}.{threading.get_ident()}")
         tmp.write_text(txt, encoding="utf-8")
@@ -359,13 +364,15 @@ def compile_pred_kernel(prog_name: str, catalog_path: str):
     )
 
 
-def _dsl_plan_for(program: str, target: str = "sm_120a"):
+def _dsl_plan_for(program: str, target: str | None = None):
     from sleek.dsl._core.catalog import load_catalog
     from sleek.dsl._core.plan.core import make_plan
+    from .._ptx_runtime import resolve_target
+
+    eff_target = str(resolve_target(target, fallback="sm_100f") or "sm_100f")
     cat = load_catalog(None)
     prog = cat.program(program)
-    if target != "sm_120a":
-        prog.target = target
+    prog.target = eff_target
     return make_plan(prog)
 
 

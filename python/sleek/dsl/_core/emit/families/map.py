@@ -53,6 +53,8 @@ def emit_map_cols(w, prog, plan, tensors, scalars):
             w("tidx, _, _ = cute.arch.thread_idx()")
             w("bidx, _, _ = cute.arch.block_idx()")
             w("idx = bidx * THREADS + tidx")
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_wait()")
             for g in scalars:
                 if g.kind == "dscalar":
                     w(f"{g.name}_dv = {g.name}[0]  # a device scalar: one FP32 read when the kernel runs")
@@ -134,13 +136,16 @@ def emit_map_cols(w, prog, plan, tensors, scalars):
                             w("mn = cg * 8 + e")
                             w(f"{sf.name}[((mn // 128) * rk + rb // 4) * 512 + (mn % 32) * 16 + ((mn // 32) % 4) * 4 + rb % 4] = "
                               f"sb_{n}[e].to(cutlass.Uint8)")
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
         with w.block():
             w(f"total = (cute.size({first.name}, mode=[0]) // 32) * (cute.size({first.name}, mode=[1]) // 8) * LANES")
+            pdl_kw = ", use_pdl=True" if plan.get("pdl") else ""
             w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.ceil_div(total, THREADS), 1, 1], "
-              "block=[THREADS, 1, 1], stream=stream)")
+              f"block=[THREADS, 1, 1], stream=stream{pdl_kw})")
         w("")
         w("return host")
     w("")
@@ -182,6 +187,8 @@ def emit_map(w, prog, plan, tensors, scalars):
             w("tidx, _, _ = cute.arch.thread_idx()")
             w("bidx, _, _ = cute.arch.block_idx()")
             w("idx = bidx * THREADS + tidx")
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_wait()")
             for g in scalars:
                 if g.kind == "dscalar":
                     w(f"{g.name}_dv = {g.name}[0]  # a device scalar: one FP32 read when the kernel runs")
@@ -252,13 +259,16 @@ def emit_map(w, prog, plan, tensors, scalars):
                         emit_mx8_block(w, o, sf, val, st.node)
                 if skip is not None:
                     w.ind -= 1
+            if plan.get("pdl"):
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
         with w.block():
             w(f"total = {rows_x} * ({cols_x} // ELEMS)")
+            pdl_kw = ", use_pdl=True" if plan.get("pdl") else ""
             w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.ceil_div(total, THREADS), 1, 1], "
-              "block=[THREADS, 1, 1], stream=stream)")
+              f"block=[THREADS, 1, 1], stream=stream{pdl_kw})")
         w("")
         w("return host")
     w("")

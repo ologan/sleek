@@ -20,9 +20,10 @@ import types
 from dataclasses import dataclass
 
 from ._dtype import dtype as _dtype, parse_device
+from ._native import VmmArena
 from ._tensor import Tensor, zeros
 
-__all__ = ["Layout", "Region", "Arena"]
+__all__ = ["Layout", "Region", "Arena", "VmmArena"]
 
 _VECTOR = 16  # bytes: every region of every role starts on a 16-byte boundary (vector access)
 
@@ -144,11 +145,13 @@ class Arena:
     `layout`, `roles` (role -> dtype), `device`, `storage(role)`, `view(role, name)` (alias-resolved), `views(role)`
     (the role's table itself: region and alias names -> views; `validate` checks it), `validate()`."""
 
-    def __init__(self, layout, roles, device="meta"):
+    def __init__(self, layout, roles, device="meta", *, locality_domain=None):
         if not isinstance(layout, Layout):
             raise TypeError(f"layout must be a sleek.arena.Layout, got {type(layout).__name__}")
         if not hasattr(roles, "items") or not roles:
             raise ValueError("roles must be a non-empty mapping of role name -> dtype")
+        if locality_domain is not None and (not isinstance(locality_domain, int) or isinstance(locality_domain, bool) or not (0 <= locality_domain <= 255)):
+            raise ValueError(f"locality_domain must be an int in 0..255 or None, got {locality_domain!r}")
         roles = dict(roles)
         for role, dt in roles.items():
             if not isinstance(role, str) or not role:
@@ -162,9 +165,11 @@ class Arena:
         self.layout = layout
         self.roles = types.MappingProxyType(roles)
         self.device = parse_device(device)
+        self.locality_domain = locality_domain
         self._storage, self._views = {}, {}
         for role, dt in roles.items():
-            arena = self._storage[role] = zeros(layout.total, dtype=dt, device=self.device)
+            arena = self._storage[role] = zeros(layout.total, dtype=dt, device=self.device,
+                                                locality_domain=locality_domain)
             table = {r.name: arena[r.offset:r.offset + r.numel].view(r.shape) for r in layout.regions}
             for alias, owner in layout.aliases.items():
                 table[alias] = table[owner]

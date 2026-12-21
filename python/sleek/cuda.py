@@ -14,8 +14,25 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import _capture, _native
+from ._cuda_locality import (
+    GreenContext,
+    LocalityTopology,
+    MemoryPool,
+    audit_locality,
+    discover_sm_split,
+    fork_join,
+    locality_info,
+    localized_mempool,
+    partition_by_locality,
+    split_sms,
+)
+from ._cuda_trace import ChromeTraceBuilder
+from ._errors import LocalityMismatchError
 
-__all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "GraphBuilder", "BuiltGraph",
+__all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "GraphBuilder", "BuiltGraph", "VmmArena",
+           "GreenContext", "MemoryPool", "LocalityTopology", "LocalityMismatchError",
+           "locality_info", "localized_mempool", "discover_sm_split", "split_sms", "partition_by_locality",
+           "audit_locality", "fork_join",
            "graph", "graph_region", "current_graph_region", "time_graph", "nvtx_range", "stream",
            "current_stream", "current_stream_handle", "default_stream", "current_device", "set_device",
            "is_capturing", "synchronize", "is_available", "is_initialized", "driver_version",
@@ -73,12 +90,15 @@ def nvtx_range(name: str):
 
 @dataclass(frozen=True)
 class GraphRegion:
-    """One named region recorded inside a captured ``CUDAGraph`` with exact CUDA node range."""
+    """One named region recorded inside a captured ``CUDAGraph`` with exact CUDA node range & locality metadata."""
 
     name: str
     depth: int
     start_node: int
     end_node: int
+    green_ctx_id: int | None = None
+    sm_count: int | None = None
+    locality_domain: int | None = None
 
     @property
     def node_count(self) -> int:
@@ -99,7 +119,7 @@ def graph_region(name: str):
 
     Outside graph capture this makes zero CUDA driver calls, so it is safe on CPU-only machines and
     inside ``sleek.memory_plan.planning(...)``. Inside ``with sleek.cuda.graph(g):``, it records exact
-    ``[start_node, end_node)`` CUDA graph node spans into ``g.regions`` via ``cuStreamGetCaptureInfo_v2``.
+    ``[start_node, end_node)`` CUDA graph node spans and active Green Context metadata into ``g.regions``.
     """
     label = str(name)
     stack = getattr(_REGION_TLS, "region_stack", None)
@@ -112,14 +132,25 @@ def graph_region(name: str):
     active_g = getattr(_REGION_TLS, "active_graph", None)
     slot: int | None = None
     start_n = 0
+    gc_id: int | None = None
+    sm_cnt: int | None = None
+    loc_dom: int | None = None
+    nvtx_label = label
     if active_g is not None and _capture.depth > 0:
         cur = _native.capturing_node_count()
         start_n = int(cur) if cur is not None else 0
         slot = len(active_g._regions)
         active_g._regions.append(None)
+        cs = _native.current_stream()
+        gc_id = cs.green_ctx_id
+        sm_cnt = cs.sm_count
+        loc_dom = cs.locality_domain
+        if gc_id is not None:
+            dom_tag = f",dom={loc_dom}" if loc_dom is not None else ""
+            nvtx_label = f"{label} [gc={gc_id},{sm_cnt}SM{dom_tag}]"
 
     try:
-        with nvtx_range(label):
+        with nvtx_range(nvtx_label):
             yield
     finally:
         if active_g is not None and slot is not None:
@@ -130,6 +161,9 @@ def graph_region(name: str):
                 depth=depth,
                 start_node=start_n,
                 end_node=max(start_n, end_n),
+                green_ctx_id=gc_id,
+                sm_count=sm_cnt,
+                locality_domain=loc_dom,
             )
         stack.pop()
 
@@ -153,8 +187,26 @@ class Stream:
         """The CUstream handle as an integer (0: the legacy default stream), as torch's."""
         return self._s.handle
 
+    @property
+    def green_ctx_id(self) -> int | None:
+        """Unique green-context ID if this stream is bound to a CUDA Green Context, else ``None``."""
+        return getattr(self._s, "green_ctx_id", None)
+
+    @property
+    def sm_count(self) -> int | None:
+        """SM count of this stream's Green Context, or ``None`` for regular primary-context streams."""
+        return getattr(self._s, "sm_count", None)
+
+    @property
+    def locality_domain(self) -> int | None:
+        """Locality domain ID of this stream's Green Context, if localized, else ``None``."""
+        return getattr(self._s, "locality_domain", None)
+
     def wait_stream(self, other):
         self._s.wait_stream(other._s)
+
+    def wait_event(self, event):
+        event.wait(self)
 
     def synchronize(self):
         self._s.synchronize()
@@ -166,7 +218,46 @@ class Stream:
         return hash(self._s.handle)
 
     def __repr__(self):
+        gc = self.green_ctx_id
+        if gc is not None:
+            return (
+                f"sleek.cuda.Stream(handle={self._s.handle:#x}, green_ctx_id={gc}, "
+                f"sm_count={self.sm_count}, locality_domain={self.locality_domain})"
+            )
         return f"sleek.cuda.Stream(handle={self._s.handle:#x})"
+
+
+def _raw_stream_handle(stream) -> int | None:
+    """Extract an integer CUstream handle from a ``Stream``, ``int``, foreign stream, or ``None``."""
+    if stream is None:
+        return None
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        return int(stream)
+    cs = getattr(stream, "cuda_stream", None)
+    if cs is not None:
+        return int(cs)
+    h = getattr(stream, "handle", None)
+    if h is not None:
+        return int(h)
+    raise TypeError(f"Expected Stream, int, or None, got {type(stream).__name__}")
+
+
+def _native_stream(stream):
+    """Normalize a ``Stream``, ``_native.Stream``, ``int``, foreign stream, or ``None`` for native calls."""
+    if stream is None:
+        return None
+    if isinstance(stream, Stream):
+        return stream._s
+    if isinstance(stream, _native.Stream):
+        return stream
+    if isinstance(stream, int) and not isinstance(stream, bool):
+        h = int(stream)
+        return None if h == 0 else _native.Stream.external(h)
+    cs = getattr(stream, "cuda_stream", None)
+    if cs is not None:
+        h = int(cs)
+        return None if h == 0 else _native.Stream.external(h)
+    raise TypeError(f"Expected Stream, int, or None, got {type(stream).__name__}")
 
 
 def current_stream(device=None):
@@ -286,14 +377,15 @@ class CUDAGraph:
 
     def upload(self, stream=None):
         """Pre-upload the instantiated graph executable to the GPU (eliminates first-replay cold spike)."""
-        self._g.upload(None if stream is None else stream._s)
+        self._g.upload(_native_stream(stream))
 
-    def replay(self):
-        self._g.replay(None)
+    def replay(self, stream=None):
+        """Launch the instantiated graph on ``stream`` (or the current stream when ``None``)."""
+        self._g.replay(_native_stream(stream))
 
     def replay_n(self, count: int, stream=None):
         """Launch the instantiated graph ``count`` times back-to-back in tight Rust (zero per-replay Python overhead)."""
-        self._g.replay_n(int(count), None if stream is None else stream._s)
+        self._g.replay_n(int(count), _native_stream(stream))
 
     @property
     def nodes(self):
@@ -370,26 +462,123 @@ class CUDAGraph:
                     "start_node": r.start_node,
                     "end_node": r.end_node,
                     "node_count": r.node_count,
+                    "green_ctx_id": r.green_ctx_id,
+                    "sm_count": r.sm_count,
+                    "locality_domain": r.locality_domain,
                 }
                 for r in self.regions
             ],
         }
 
     def explain(self) -> str:
-        """Human- and agent-readable explanation of captured nodes, PDL edges, zero private-pool bytes, and regions."""
+        """Human- and agent-readable explanation of captured nodes, PDL edges, Green Context partitions, and regions."""
         d = self.to_dict()
         regs = self.regions
         nt = d["node_types"]
         nt_s = (", types=" + ",".join(f"{k}:{v}" for k, v in sorted(nt.items()))) if nt else ""
         pdl_s = f", pdl_edges={d['pdl_edges']}" if d["pdl_edges"] else ""
+        gc_ids = sorted({r.green_ctx_id for r in regs if r.green_ctx_id is not None})
+        gc_s = f", green_contexts={len(gc_ids)}" if gc_ids else ""
         lines = [
-            f"CUDAGraph(nodes={self.nodes}{nt_s}{pdl_s}, kept_objects={self._g.kept}, "
+            f"CUDAGraph(nodes={self.nodes}{nt_s}{pdl_s}{gc_s}, kept_objects={self._g.kept}, "
             f"private_pool_bytes=0, regions={len(regs)})"
         ]
         for r in regs:
             indent = "  " * (r.depth + 1)
-            lines.append(f"{indent}- {r.name:<28s} nodes={r.node_count} ([{r.start_node}..{r.end_node}))")
+            loc_s = ""
+            if r.green_ctx_id is not None:
+                dom_s = f", domain={r.locality_domain}" if r.locality_domain is not None else ""
+                loc_s = f"  [green_ctx={r.green_ctx_id}, {r.sm_count} SMs{dom_s}]"
+            lines.append(f"{indent}- {r.name:<28s} nodes={r.node_count} ([{r.start_node}..{r.end_node})){loc_s}")
         return "\n".join(lines)
+
+    def export_chrome_trace(
+        self,
+        path,
+        *,
+        region_timings_us: dict[str, float] | None = None,
+        slab_events: list[tuple[float, int, str]] | None = None,
+        name: str = "CUDAGraph",
+        other_data: dict | None = None,
+    ) -> Path:
+        """Export this captured CUDA graph's semantic regions, per-Green-Context spatial lanes, and
+        optional static-slab VRAM timeline to a Perfetto / ``chrome://tracing`` JSON file (zero PyTorch).
+        """
+        d = self.to_dict()
+        tb = ChromeTraceBuilder(f"Sleek {name}")
+        tb.add_thread(1, "GPU Graph Regions")
+        regs = self.regions
+        if regs:
+            cursor_us = 0.0
+            for idx, r in enumerate(regs):
+                if r.green_ctx_id is not None:
+                    tid = tb.ensure_green_ctx_lane(
+                        r.green_ctx_id,
+                        sm_count=r.sm_count,
+                        locality_domain=r.locality_domain,
+                    )
+                else:
+                    tid = 1
+                if region_timings_us is not None and r.name in region_timings_us:
+                    dur = max(0.01, float(region_timings_us[r.name]))
+                    if r.green_ctx_id is not None:
+                        ts = tb.advance_green_ctx_cursor(r.green_ctx_id, dur)
+                    else:
+                        ts = cursor_us
+                        cursor_us += dur
+                    timed = True
+                else:
+                    ts = float(r.start_node) * 10.0
+                    dur = max(1.0, float(r.node_count) * 10.0)
+                    timed = False
+                tb.add_duration(
+                    r.name,
+                    cat=(r.name.split("/", 1)[0] if "/" in r.name else "graph_region"),
+                    tid=tid,
+                    ts_us=ts,
+                    dur_us=dur,
+                    args={
+                        "index": idx,
+                        "depth": r.depth,
+                        "start_node": r.start_node,
+                        "end_node": r.end_node,
+                        "node_count": r.node_count,
+                        "timed_us": timed,
+                        "pdl_edges": d["pdl_edges"],
+                        "green_ctx_id": r.green_ctx_id,
+                        "sm_count": r.sm_count,
+                        "locality_domain": r.locality_domain,
+                        "private_pool_bytes": 0,
+                    },
+                )
+        else:
+            dur = (
+                max(0.01, sum(float(v) for v in region_timings_us.values()))
+                if region_timings_us
+                else max(1.0, float(d["nodes"]) * 10.0)
+            )
+            tb.add_duration(
+                name,
+                cat="cuda_graph",
+                tid=1,
+                ts_us=0.0,
+                dur_us=dur,
+                args={
+                    "nodes": d["nodes"],
+                    "node_types": d["node_types"],
+                    "pdl_edges": d["pdl_edges"],
+                    "kept_objects": d["kept_objects"],
+                    "private_pool_bytes": 0,
+                },
+            )
+        if slab_events:
+            tb.add_thread(2, "Static Slab VRAM")
+            for ts_us, live_bytes, op_label in slab_events:
+                tb.add_vram_counter(tid=2, ts_us=ts_us, live_bytes=live_bytes, op=op_label)
+        tb.set_other_data("graph", d)
+        if other_data:
+            tb.update_other_data(other_data)
+        return tb.write(path)
 
 
 @contextlib.contextmanager
@@ -455,12 +644,13 @@ def memcpy_batch(dsts, srcs, sizes, *, stream=None) -> None:
     sz_list = [int(x) for x in sizes]
     if _capture.depth and keep:
         _capture.keep(*keep)
-    raw_stream = None if stream is None else int(stream.cuda_stream)
+    raw_stream = _raw_stream_handle(stream)
     _native.memcpy_batch(dst_ptrs, src_ptrs, sz_list, raw_stream)
 
 
 GraphBuilder = _native.GraphBuilder
 BuiltGraph = _native.BuiltGraph
+VmmArena = _native.VmmArena
 
 
 @functools.cache
@@ -574,7 +764,7 @@ def l2_persist_window(ptr: int, num_bytes: int, *, hit_ratio: float = 1.0, strea
     if num_bytes <= 0 or hit_ratio <= 0.0:
         yield
         return
-    raw = None if stream is None else int(stream.cuda_stream)
+    raw = _raw_stream_handle(stream)
     _native.set_l2_persist_window(int(ptr), int(num_bytes), float(min(1.0, hit_ratio)), raw)
     try:
         yield

@@ -576,7 +576,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
 
     def _run_sl_xent():
         logits.grad = None
-        st.cross_entropy_from_logits(logits, targets).backward()
+        st.cross_entropy(logits, targets).backward()
 
     pt_us = _time_torch_us(_run_pt_xent)
     sl_us = _time_torch_us(_run_sl_xent)

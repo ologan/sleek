@@ -17,7 +17,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["extension-module", "abi3-py311"] }
-# dlopen/dlsym for the CUDA driver (driver.rs: no CUDA headers or bindings at build time); pread, O_DIRECT, mmap,
+# dlopen/dlsym for the CUDA driver (driver/: no CUDA headers or bindings at build time); pread, O_DIRECT, mmap,
 # mincore and posix_fadvise for the weight loader (files.rs)
 libc = "0.2"
 

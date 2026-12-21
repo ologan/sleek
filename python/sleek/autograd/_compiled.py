@@ -95,6 +95,7 @@ class AutogradStep:
         unused_wrt_names: tuple[str, ...] = (),
         checkpoint_regions: tuple[CheckpointRegionSummary, ...] = (),
         optimizations: tuple[Any, ...] = (),
+        warnings: tuple[str, ...] = (),
     ) -> None:
         self.name = name
         self.input_specs = input_specs
@@ -106,6 +107,7 @@ class AutogradStep:
         self.unused_wrt_names = tuple(unused_wrt_names)
         self.checkpoint_regions = tuple(checkpoint_regions)
         self.optimizations = tuple(optimizations)
+        self.warnings = tuple(warnings)
 
     def liveness_report(self) -> LivenessReport:
         """Pure-CPU plan-time report explaining why each transient tensor is alive and what drives peak VRAM."""
@@ -138,6 +140,8 @@ class AutogradStep:
             )
             for opt_rec in self.optimizations:
                 lines.append(f"    - {opt_rec.format_line()}")
+        for w in self.warnings:
+            lines.append(f"  WARN        : {w}")
         if self.checkpoint_regions:
             reg_s = ", ".join(
                 f"{r.name}[{'recompute' if r.recompute else 'save'}]" for r in self.checkpoint_regions
@@ -259,6 +263,7 @@ class AutogradStep:
         strict_ctx: bool = True,
         poison_freed: bool = False,
         allow_spill: bool = False,
+        locality_domain: int | None = None,
     ):
         """Compile Sleek GPU kernels and bind them into a static-slab ``StepGraphRunner`` (zero PyTorch)."""
         from ._gpu import compile_step_gpu
@@ -271,6 +276,7 @@ class AutogradStep:
             strict_ctx=strict_ctx,
             poison_freed=poison_freed,
             allow_spill=allow_spill,
+            locality_domain=locality_domain,
         )
 
     def precompile(

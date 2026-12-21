@@ -25,7 +25,7 @@ from ...base import EmitError, Where
 from ...softmax_order import LOG2_E_F32
 from .gemm import HEADER, _W
 
-GEN = "sleek.dsl.sm12x_attn_bwd v1"
+GEN = "sleek.dsl.sm12x_attn_bwd v3"
 SM12X_BWD_Q_TILE = 64
 SM12X_BWD_KV_TILE = 64
 SM12X_BWD_VALID_HEAD_DIMS = frozenset({64, 128})
@@ -53,6 +53,17 @@ def _emit_bwd_sm12x_ptx_helpers(
     w("def _st_cg_f32(gmem_u64: Uint64, val: Float32):")
     with w.block():
         w("cute.arch.inline_ptx('st.global.cg.f32 [{$r0}], {$r1};', write_only_types=[], read_only_args=[gmem_u64, val])")
+    w("")
+    w("@cute.jit")
+    w("def _add_cg_v2_f32(gmem_u64: Uint64, v0: Float32, v1: Float32):")
+    with w.block():
+        w(
+            "cute.arch.inline_ptx("
+            "'{ .reg .f32 a0, a1; ld.global.cg.v2.f32 {a0, a1}, [{$r0}]; "
+            "add.f32 a0, a0, {$r1}; add.f32 a1, a1, {$r2}; "
+            "st.global.cg.v2.f32 [{$r0}], {a0, a1}; }', "
+            "write_only_types=[], read_only_args=[gmem_u64, v0, v1])"
+        )
     w("")
     if not nondet_dq:
         w("@cute.jit")
@@ -537,7 +548,11 @@ def emit_sm12x_attn_bwd_module(
             if key_mask:
                 w("U8 = Uint8")
             w("tid, _, _ = cute.arch.thread_idx()")
-            w("kb, h_kv_idx, b_idx = cute.arch.block_idx()")
+            w("h_blk, b_idx, kb = cute.arch.block_idx()")
+            w("dk_h = cute.size(dk, mode=[1])")
+            w("gqa_ratio = h_q // h_kv")
+            w("is_hq_split = dk_h == h_q and h_q > h_kv")
+            w("h_kv_idx = (h_blk // gqa_ratio) if is_hq_split else h_blk")
             w("atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), BF16, num_bits_per_copy=128)")
             w("allocator = cutlass.utils.SmemAllocator()")
             w(f"sK = allocator.allocate_tensor(BF16, _shared_layout(64, {d_val}), byte_alignment=128)")
@@ -545,7 +560,9 @@ def emit_sm12x_attn_bwd_module(
             w(f"sQ = allocator.allocate_tensor(BF16, _shared_layout(64, {d_val}), byte_alignment=128)")
             w(f"sdO = allocator.allocate_tensor(BF16, _shared_layout(64, {d_val}), byte_alignment=128)")
             w("sW = allocator.allocate_tensor(BF16, _shared_layout(64, 64), byte_alignment=128)")
-            w("sPf = allocator.allocate_tensor(F32, cute.make_layout((64, 64), stride=(64, 1)), byte_alignment=128)")
+            needs_spf = (sc_val > 0.0) or (not sm_diff_is_one)
+            if needs_spf:
+                w("sPf = allocator.allocate_tensor(F32, cute.make_layout((64, 64), stride=(64, 1)), byte_alignment=128)")
             w("sLSE = allocator.allocate_tensor(F32, cute.make_layout((64,)), byte_alignment=16)")
             w("sDel = allocator.allocate_tensor(F32, cute.make_layout((64,)), byte_alignment=16)")
             if doc_mask:
@@ -590,9 +607,8 @@ def emit_sm12x_attn_bwd_module(
             w("cute.arch.cp_async_wait_group(0)")
             w("cute.arch.barrier()")
 
-            w("gqa_ratio = h_q // h_kv")
-            w("h_cur = h_kv_idx * gqa_ratio")
-            w("h_cur_end = h_cur + gqa_ratio")
+            w("h_cur = h_blk if is_hq_split else (h_kv_idx * gqa_ratio)")
+            w("h_cur_end = (h_blk + I32(1)) if is_hq_split else (h_cur + gqa_ratio)")
             if score_bias:
                 w("sb_b = b_idx // sb_b_div")
                 w("sb_b_off = I64(sb_b) * I64(sb_b_stride)")
@@ -770,23 +786,24 @@ def emit_sm12x_attn_bwd_module(
 
                             w("p_val = cutlass.select_(ok_e, _ex2_hw(s_v * F32(LOG2_E) - lse_r), F32(0.0))")
                             w("sW[qr_loc, kc_loc] = BF16(p_val)")
-                            if has_df:
-                                w("sPf[qr_loc, kc_loc] = cutlass.select_(ok_e, p_val * df_v, F32(0.0))")
-                            else:
-                                w("sPf[qr_loc, kc_loc] = p_val")
+                            if needs_spf:
+                                if has_df:
+                                    w("sPf[qr_loc, kc_loc] = cutlass.select_(ok_e, p_val * df_v, F32(0.0))")
+                                else:
+                                    w("sPf[qr_loc, kc_loc] = p_val")
 
                     # MMA 3: dV += P^T @ dO (using sW == P)
                     w("cute.arch.barrier()")
                     w("_mma_ss(_transposed(sW), _transposed(sdO), acc_dv, mma32, True, True)")
-                    w("cute.arch.barrier()")
 
-                    # MMA 2: dP = dO @ V^T  (64 x 64; reuses acc_s registers!)
+                    # MMA 2: dP = dO @ V^T (64 x 64; reads sdO & sV only, overlaps with MMA 3!)
                     w("acc_dp = cute.make_rmem_tensor(s_shape, F32)")
                     w("acc_dp.fill(F32(0.0))")
                     w("_mma_ss(sdO, sV, acc_dp, mma32, False, False)")
                     w("dp_mat = _mn_view(acc_dp)")
+                    w("cute.arch.barrier()")
 
-                    # Phase B: dS = sPf * (dP - delta) -> stage BF16(dS) -> sW (+ optional fused FP32 dBias)
+                    # Phase B: dS = P * df * (dP - delta) -> stage BF16(dS) -> sW (+ optional fused FP32 dBias)
                     w("for r in cutlass.range_constexpr(row_count):")
                     with w.block():
                         w("qr_loc = s_coord[r, 0][0]")
@@ -797,7 +814,10 @@ def emit_sm12x_attn_bwd_module(
                         w("for c in cutlass.range_constexpr(col_count):")
                         with w.block():
                             w("kc_loc = s_coord[r, c][1]")
-                            w("pf_v = sPf[qr_loc, kc_loc]")
+                            if needs_spf:
+                                w("pf_v = sPf[qr_loc, kc_loc]")
+                            else:
+                                w("pf_v = F32(sW[qr_loc, kc_loc])")
                             w("ds_val = pf_v * (dp_mat[r, c] - del_r)")
                             if score_bias_grad:
                                 w("kj_sb = kb * I32(64) + kc_loc")
@@ -828,10 +848,10 @@ def emit_sm12x_attn_bwd_module(
                             w("if qi_g < t_len:")
                             with w.block():
                                 w("dq_row_b = dq_acc_base + (dq_bh_off + I64(qi_g) * dq_s2) * I64(4)")
-                                w("for dc in cutlass.range_constexpr(d_col_count):")
+                                w("for dc in cutlass.range_constexpr(0, d_col_count, 2):")
                                 with w.block():
                                     w("dq_ptr = U64(dq_row_b + I64(d_coord[dr, dc][1]) * I64(4))")
-                                    w("_st_cg_f32(dq_ptr, _ld_cg_f32(dq_ptr) + dq_mat[dr, dc])")
+                                    w("_add_cg_v2_f32(dq_ptr, dq_mat[dr, dc], dq_mat[dr, dc + 1])")
                         w("cute.arch.barrier()")
                         w("if tid == I32(0):")
                         with w.block():
@@ -870,8 +890,8 @@ def emit_sm12x_attn_bwd_module(
                     w("for dc in cutlass.range_constexpr(d_col_count):")
                     with w.block():
                         w("dd_e = d_coord[dr, dc][1]")
-                        w("dk[b_idx, h_kv_idx, kj_g, dd_e] = BF16(dk_mat[dr, dc] * sm_scale)")
-                        w("dv[b_idx, h_kv_idx, kj_g, dd_e] = BF16(dv_mat[dr, dc])")
+                        w("dk[b_idx, h_blk, kj_g, dd_e] = BF16(dk_mat[dr, dc] * sm_scale)")
+                        w("dv[b_idx, h_blk, kj_g, dd_e] = BF16(dv_mat[dr, dc])")
         w("")
         w("@cute.jit")
         w(f"def host({host_params_str}, stream: cuda.CUstream):")
@@ -882,9 +902,10 @@ def emit_sm12x_attn_bwd_module(
             w("    permutation_mnk=(64, 32, 16),")
             w(")")
             w("n_kv = (t_len + Int32(63)) // Int32(64)")
-            w("if n_kv > Int32(0) and h_kv > Int32(0) and batch_size > Int32(0):")
+            w("h_grid = cute.size(dk, mode=[1])")
+            w("if n_kv > Int32(0) and h_grid > Int32(0) and batch_size > Int32(0):")
             with w.block():
-                w(f"kernel({call_args_str}, mma32).launch(grid=[n_kv, h_kv, batch_size], block=[256, 1, 1], stream=stream)")
+                w(f"kernel({call_args_str}, mma32).launch(grid=[h_grid, batch_size, n_kv], block=[256, 1, 1], stream=stream)")
         w("")
         w("return host")
     w("")

@@ -78,80 +78,102 @@ def cmd_run(args) -> int:
     return 0 if res.status == "ok" else 1
 
 
+def _run_attention_pipeline_cli(args, ex, dims: dict[str, int] | None, *, bench_mode: bool) -> int | None:
+    """Shared ``--fwd-bwd`` / ``--backward`` dispatch and terminal formatting for ``verify`` & ``bench``."""
+    is_fwd_bwd = bool(getattr(args, "fwd_bwd", False))
+    is_bwd = bool(getattr(args, "backward", False))
+    if not (is_fwd_bwd or is_bwd):
+        return None
+    bench_dims = _parse_kv_dims(getattr(args, "bench_dims", None))
+    kw: dict[str, object] = {
+        "dims": dims,
+        "bench_dims": bench_dims,
+        "cta_group": getattr(args, "cta_group", None),
+        "nondet_dq": bool(getattr(args, "nondet_dq", False)),
+        "dry_run": args.dry_run,
+        "fresh": args.fresh,
+    }
+    if bench_mode:
+        kw.update(
+            reps=args.reps,
+            warmup=args.warmup,
+            input_mode=args.input_mode,
+            cuda_graph=not bool(getattr(args, "no_cuda_graph", False)),
+        )
+    res = (
+        ex.verify_attention_fwd_bwd(args.program, **kw)
+        if is_fwd_bwd
+        else ex.verify_attention_bwd(args.program, **kw)
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return 0 if (res.get("dry_run") or res.get("passed")) else 1
+
+    cmd_tag = "bench" if bench_mode else "verify"
+    flag_tag = "--fwd-bwd" if is_fwd_bwd else "--backward"
+    art = res["bwd_artifact"] if is_fwd_bwd else res["artifact"]
+    if res.get("dry_run"):
+        est = res["estimate"]
+        if bench_mode:
+            print(
+                f"[{cmd_tag} {flag_tag} dry-run] {art['name']} on {est['backend']} (target={art['target']}): "
+                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, reps={args.reps}, typical~${est.get('typical_est_usd', 0.0):.4f}"
+            )
+        else:
+            pf = res.get("preflight") or {}
+            res_info = f" (regs={art.get('regs')}, stack={art.get('stack_bytes')}B)" if not is_fwd_bwd else ""
+            print(
+                f"[{cmd_tag} {flag_tag} dry-run] {art['name']} on {est['backend']} "
+                f"(target={art['target']}, cg={art['cta_group']}): "
+                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, preflight={'OK' if pf.get('ok', True) else 'FAIL'}"
+                f"{res_info}, typical~${est.get('typical_est_usd', 0.0):.4f}, worst_case=${est['worst_case_usd']:.4f}"
+            )
+        return 0
+
+    verdict = res["verdict"]
+    kv = verdict["kernels"][0] if verdict.get("kernels") else {}
+    if bench_mode:
+        if is_fwd_bwd:
+            ph = (kv.get("stage_metrics") or {}).get("phases_us") or {}
+            extra = f" (fwd={ph.get('fwd')}us, bwd={ph.get('bwd')}us)" if ph else ""
+        else:
+            extra = (
+                f" ci95=[{kv['ci95_low_us']:.2f},{kv['ci95_high_us']:.2f}]"
+                if kv.get("ci95_low_us") is not None
+                else ""
+            )
+        print(
+            f"[{cmd_tag} {flag_tag}] {kv['name']} on {res['backend']} ({res['target']}): "
+            f"median={kv['median_us']:.2f} us{extra} mode={kv['timing_mode']} status={kv['status']} "
+            f"regs={kv['regs']} lmem={kv['lmem_bytes']}B"
+        )
+    elif is_fwd_bwd:
+        ph = (kv.get("stage_metrics") or {}).get("phases_us") or {}
+        ph_s = f", fwd={ph.get('fwd')}us, bwd={ph.get('bwd')}us" if ph else ""
+        print(
+            f"[verify --fwd-bwd] {args.program} on {res['backend']} ({res['target']}): "
+            f"{'PASS' if res['passed'] else 'FAIL'} "
+            f"(oracle_pass={kv.get('oracle_pass')}, rel_l2_err={kv.get('rel_l2_err')}, "
+            f"total={kv.get('median_us')}us{ph_s})"
+        )
+    else:
+        hit_s = " [VERDICT CACHE HIT $0.00]" if res.get("verdict_cache_hit") else ""
+        med_s = f", median={kv.get('median_us')}us" if kv.get("median_us") is not None else ""
+        print(
+            f"[verify --backward] {args.program} on {res['backend']} ({res['target']}): "
+            f"{'PASS' if res['passed'] else 'FAIL'}{hit_s} "
+            f"(oracle_pass={kv.get('oracle_pass')}, rel_l2_err={kv.get('rel_l2_err')}, "
+            f"max_abs_err={kv.get('max_abs_err')}{med_s})"
+        )
+    return 0 if res.get("passed") else 1
+
+
 def cmd_verify(args) -> int:
     ex = _build_executor(args)
     dims = _parse_kv_dims(args.dims)
-    if getattr(args, "fwd_bwd", False):
-        bench_dims = _parse_kv_dims(getattr(args, "bench_dims", None))
-        res = ex.verify_attention_fwd_bwd(
-            args.program,
-            dims=dims,
-            bench_dims=bench_dims,
-            cta_group=getattr(args, "cta_group", None),
-            nondet_dq=bool(getattr(args, "nondet_dq", False)),
-            dry_run=args.dry_run,
-            fresh=args.fresh,
-        )
-        if args.json:
-            print(json.dumps(res, indent=2))
-        elif res.get("dry_run"):
-            est = res["estimate"]
-            art = res["bwd_artifact"]
-            pf = res.get("preflight") or {}
-            print(
-                f"[verify --fwd-bwd dry-run] {art['name']} on {est['backend']} (target={art['target']}, cg={art['cta_group']}): "
-                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, preflight={'OK' if pf.get('ok', True) else 'FAIL'}, "
-                f"typical~${est.get('typical_est_usd', 0.0):.4f}, worst_case=${est['worst_case_usd']:.4f}"
-            )
-            return 0
-        else:
-            verdict = res["verdict"]
-            kv = verdict["kernels"][0] if verdict.get("kernels") else {}
-            ph = (kv.get("stage_metrics") or {}).get("phases_us") or {}
-            ph_s = f", fwd={ph.get('fwd')}us, bwd={ph.get('bwd')}us" if ph else ""
-            print(
-                f"[verify --fwd-bwd] {args.program} on {res['backend']} ({res['target']}): "
-                f"{'PASS' if res['passed'] else 'FAIL'} "
-                f"(oracle_pass={kv.get('oracle_pass')}, rel_l2_err={kv.get('rel_l2_err')}, "
-                f"total={kv.get('median_us')}us{ph_s})"
-            )
-        return 0 if res.get("dry_run") or res.get("passed") else 1
-    if getattr(args, "backward", False):
-        bench_dims = _parse_kv_dims(getattr(args, "bench_dims", None))
-        res = ex.verify_attention_bwd(
-            args.program,
-            dims=dims,
-            bench_dims=bench_dims,
-            cta_group=getattr(args, "cta_group", None),
-            nondet_dq=bool(getattr(args, "nondet_dq", False)),
-            dry_run=args.dry_run,
-            fresh=args.fresh,
-        )
-        if args.json:
-            print(json.dumps(res, indent=2))
-        elif res.get("dry_run"):
-            est = res["estimate"]
-            art = res["artifact"]
-            pf = res.get("preflight") or {}
-            print(
-                f"[verify --backward dry-run] {art['name']} on {est['backend']} (target={art['target']}, cg={art['cta_group']}): "
-                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, preflight={'OK' if pf.get('ok', True) else 'FAIL'} "
-                f"(regs={art.get('regs')}, stack={art.get('stack_bytes')}B), "
-                f"typical~${est.get('typical_est_usd', 0.0):.4f}, worst_case=${est['worst_case_usd']:.4f}"
-            )
-            return 0
-        else:
-            verdict = res["verdict"]
-            kv = verdict["kernels"][0] if verdict.get("kernels") else {}
-            hit_s = " [VERDICT CACHE HIT $0.00]" if res.get("verdict_cache_hit") else ""
-            med_s = f", median={kv.get('median_us')}us" if kv.get("median_us") is not None else ""
-            print(
-                f"[verify --backward] {args.program} on {res['backend']} ({res['target']}): "
-                f"{'PASS' if res['passed'] else 'FAIL'}{hit_s} "
-                f"(oracle_pass={kv.get('oracle_pass')}, rel_l2_err={kv.get('rel_l2_err')}, "
-                f"max_abs_err={kv.get('max_abs_err')}{med_s})"
-            )
-        return 0 if res.get("dry_run") or res.get("passed") else 1
+    attn_rc = _run_attention_pipeline_cli(args, ex, dims, bench_mode=False)
+    if attn_rc is not None:
+        return attn_rc
     scalars = _parse_kv_scalars(args.scalars)
     pins = _parse_pins(getattr(args, "pin", None))
     res = ex.verify(
@@ -196,75 +218,9 @@ def cmd_verify(args) -> int:
 def cmd_bench(args) -> int:
     ex = _build_executor(args)
     dims = _parse_kv_dims(args.dims)
-    if getattr(args, "fwd_bwd", False):
-        bench_dims = _parse_kv_dims(getattr(args, "bench_dims", None))
-        res = ex.verify_attention_fwd_bwd(
-            args.program,
-            dims=dims,
-            bench_dims=bench_dims,
-            cta_group=getattr(args, "cta_group", None),
-            nondet_dq=bool(getattr(args, "nondet_dq", False)),
-            reps=args.reps,
-            warmup=args.warmup,
-            input_mode=args.input_mode,
-            dry_run=args.dry_run,
-            fresh=args.fresh,
-            cuda_graph=not bool(getattr(args, "no_cuda_graph", False)),
-        )
-        if getattr(args, "json", False):
-            print(json.dumps(res, indent=2))
-            return 0 if (res.get("dry_run") or res.get("passed")) else 1
-        if res.get("dry_run"):
-            est = res["estimate"]
-            art = res["bwd_artifact"]
-            print(
-                f"[bench --fwd-bwd dry-run] {art['name']} on {est['backend']} (target={art['target']}): "
-                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, reps={args.reps}, typical~${est.get('typical_est_usd', 0.0):.4f}"
-            )
-            return 0
-        kv = res["verdict"]["kernels"][0]
-        ph = (kv.get("stage_metrics") or {}).get("phases_us") or {}
-        ph_s = f" (fwd={ph.get('fwd')}us, bwd={ph.get('bwd')}us)" if ph else ""
-        print(
-            f"[bench --fwd-bwd] {kv['name']} on {res['backend']} ({res['target']}): "
-            f"median={kv['median_us']:.2f} us{ph_s} mode={kv['timing_mode']} status={kv['status']} "
-            f"regs={kv['regs']} lmem={kv['lmem_bytes']}B"
-        )
-        return 0 if res.get("passed") else 1
-    if getattr(args, "backward", False):
-        bench_dims = _parse_kv_dims(getattr(args, "bench_dims", None))
-        res = ex.verify_attention_bwd(
-            args.program,
-            dims=dims,
-            bench_dims=bench_dims,
-            cta_group=getattr(args, "cta_group", None),
-            nondet_dq=bool(getattr(args, "nondet_dq", False)),
-            reps=args.reps,
-            warmup=args.warmup,
-            input_mode=args.input_mode,
-            dry_run=args.dry_run,
-            fresh=args.fresh,
-            cuda_graph=not bool(getattr(args, "no_cuda_graph", False)),
-        )
-        if getattr(args, "json", False):
-            print(json.dumps(res, indent=2))
-            return 0 if (res.get("dry_run") or res.get("passed")) else 1
-        if res.get("dry_run"):
-            est = res["estimate"]
-            art = res["artifact"]
-            print(
-                f"[bench --backward dry-run] {art['name']} on {est['backend']} (target={art['target']}): "
-                f"bundle={res['bundle_bytes'] / 1024:.1f} KiB, reps={args.reps}, typical~${est.get('typical_est_usd', 0.0):.4f}"
-            )
-            return 0
-        kv = res["verdict"]["kernels"][0]
-        ci = f" ci95=[{kv['ci95_low_us']:.2f},{kv['ci95_high_us']:.2f}]" if kv.get("ci95_low_us") is not None else ""
-        print(
-            f"[bench --backward] {kv['name']} on {res['backend']} ({res['target']}): "
-            f"median={kv['median_us']:.2f} us{ci} mode={kv['timing_mode']} status={kv['status']} "
-            f"regs={kv['regs']} lmem={kv['lmem_bytes']}B"
-        )
-        return 0 if res.get("passed") else 1
+    attn_rc = _run_attention_pipeline_cli(args, ex, dims, bench_mode=True)
+    if attn_rc is not None:
+        return attn_rc
     scalars = _parse_kv_scalars(args.scalars)
     pins = _parse_pins(getattr(args, "pin", None))
     res = ex.bench(

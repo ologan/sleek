@@ -37,9 +37,12 @@ Sleek installs two command-line tools:
 | `SLEEK_CPU_LIMIT` | Optional ceiling on parallel CPU worker processes during multi-program checks. |
 | `SLEEK_ROOT` | Overrides the catalog/locks/baselines root directory. |
 | `SLEEK_AOT_OFFLINE` | Set to `1` to load precompiled relocatable `.so` artifacts from `$SLEEK_HOME/cache/aot/<target>/` by `(program_hash, plan_hash)` with zero compiler/CUDA toolkit required (raises an error on cache miss). |
+| `SLEEK_PTX_CUBIN_CACHE` | Directory path for caching precompiled pure-PTX `.cubin` + stats `.json` files used by `sleek.compile_ptx_to_cubin`. |
+| `SLEEK_PTX_OFFLINE` | Set to `1` to load pure-PTX cubins exclusively from `SLEEK_PTX_CUBIN_CACHE` without invoking `ptxas` (raises on cache miss). |
+| `SLEEK_PTXAS_ACF` | Path to a CompileIQ Advanced Controls File (`.acf`) forwarded to `ptxas --apply-controls=...`; its SHA-256 is folded into cache keys and toolchain provenance (missing paths fail loudly). |
 | `SLEEK_LINEINFO` | Set to `1` during kernel compilation to forward `CUTE_DSL_LINEINFO=1` for Nsight Compute (`ncu`) SASS/PTX source-line correlation. |
 | `SLEEK_DSL_BLOCK` | Optional comma-separated module names blocked from import (for example `SLEEK_DSL_BLOCK=torch` to assert zero PyTorch imports in CI or showcases). |
 
 ## `sleek-ptx`
 
-See [PTX checks](../ptx/index.md) for `sleek-ptx lint`, `sleek-ptx fingerprint`, `sleek-ptx diff`, and `sleek-ptx sass`.
+See [PTX checks](../ptx/index.md) for `sleek-ptx lint`, `sleek-ptx fingerprint`, `sleek-ptx diff`, `sleek-ptx sass` (including `--symbols`), and `sleek-ptx symbols`.

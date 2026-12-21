@@ -113,7 +113,6 @@ fn check(a: &DriverApi, r: CUresult, what: &str) -> Result<(), String> {
 }
 
 pub struct CudaContext {
-    pub device: CUdevice,
     pub device_count: i32,
     pub sm_count: i32,
 }
@@ -141,7 +140,6 @@ impl CudaContext {
                 "cuDeviceGetAttribute(SM)",
             )?;
             Ok(CudaContext {
-                device: dev,
                 device_count: count,
                 sm_count: sms,
             })
@@ -162,8 +160,20 @@ impl DeviceBuf {
         Ok(DeviceBuf { ptr, len: bytes })
     }
 
+    #[inline]
+    fn check_copy_len(&self, transfer_len: usize) {
+        assert!(
+            transfer_len <= self.len,
+            "transfer length ({transfer_len} B) exceeds DeviceBuf capacity ({} B)",
+            self.len
+        );
+    }
+
     pub fn copy_from_host(&self, src: &[u8]) -> Result<(), String> {
-        assert_eq!(src.len(), self.len);
+        self.check_copy_len(src.len());
+        if src.is_empty() {
+            return Ok(());
+        }
         let a = api()?;
         unsafe {
             check(
@@ -175,7 +185,10 @@ impl DeviceBuf {
     }
 
     pub fn copy_to_host(&self, dst: &mut [u8]) -> Result<(), String> {
-        assert_eq!(dst.len(), self.len);
+        self.check_copy_len(dst.len());
+        if dst.is_empty() {
+            return Ok(());
+        }
         let a = api()?;
         unsafe {
             check(
@@ -284,5 +297,37 @@ impl Drop for GraphExec {
                 let _ = (a.cuGraphExecDestroy)(self.raw);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceBuf;
+
+    #[test]
+    fn small_tensor_under_16b_copy_bounds_accepted() {
+        // Tensors < 16 B are allocated as `bytes.len().max(16)` so `DeviceBuf.len == 16`
+        // while `src.len()` / `dst.len()` is 0..16.
+        let buf = DeviceBuf { ptr: 0, len: 16 };
+        for n in [0usize, 1, 2, 4, 8, 12, 15, 16] {
+            buf.check_copy_len(n);
+        }
+        assert!(buf.copy_from_host(&[]).is_ok());
+        assert!(buf.copy_to_host(&mut []).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds DeviceBuf capacity")]
+    fn copy_from_host_rejects_oversized_slice() {
+        let buf = DeviceBuf { ptr: 0, len: 16 };
+        let _ = buf.copy_from_host(&[0u8; 17]);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds DeviceBuf capacity")]
+    fn copy_to_host_rejects_oversized_slice() {
+        let buf = DeviceBuf { ptr: 0, len: 16 };
+        let mut dst = [0u8; 17];
+        let _ = buf.copy_to_host(&mut dst);
     }
 }

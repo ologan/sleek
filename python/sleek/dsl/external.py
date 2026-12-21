@@ -289,6 +289,9 @@ class ExternalBuild:
     fenced: int
     async_free: bool
     control_lint: str = "not built"
+    pdl_wait_count: int = 0
+    pdl_launch_count: int = 0
+    pdl_lint: str = "inactive"
     obj_path: Path | None = None
     hdr_path: Path | None = None
     so_path: Path | None = None
@@ -303,6 +306,9 @@ class ExternalBuild:
             "releases": self.releases,
             "fenced": self.fenced,
             "async_free": self.async_free,
+            "pdl_wait_count": self.pdl_wait_count,
+            "pdl_launch_count": self.pdl_launch_count,
+            "pdl_lint": self.pdl_lint,
         }
 
 
@@ -313,8 +319,8 @@ def inspect_ptx(
     control_ptx_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Fingerprint and fence-lint a compiled external PTX file (works on CPU for ANY target, e.g. sm_100a)."""
-    from ._tools import fence_lint as fl
-    from ._tools import ptx_fingerprint as pf
+    from sleek_ptx import fence_lint as fl
+    from sleek_ptx import ptx_fingerprint as pf
 
     p = Path(ptx_path)
     fps = pf.fingerprint(str(p))
@@ -333,6 +339,7 @@ def inspect_ptx(
     releases = sum(r["releases"] for r in reports)
     fenced = sum(r["fenced"] for r in reports)
     async_free = fl.async_free(text)
+    pdl_rep = fl.pdl_lint_text(text)
 
     ctl_lint = "not built"
     if control_ptx_path is not None and Path(control_ptx_path).exists():
@@ -348,6 +355,9 @@ def inspect_ptx(
         "releases": releases,
         "fenced": fenced,
         "async_free": async_free,
+        "pdl_wait_count": int(pdl_rep["wait_count"]),
+        "pdl_launch_count": int(pdl_rep["launch_count"]),
+        "pdl_lint": str(pdl_rep["verdict"]),
     }
 
 
@@ -721,6 +731,9 @@ class ExternalKernel:
             releases=info["releases"],
             fenced=info["fenced"],
             async_free=info["async_free"],
+            pdl_wait_count=int(info.get("pdl_wait_count", 0) or 0),
+            pdl_launch_count=int(info.get("pdl_launch_count", 0) or 0),
+            pdl_lint=str(info.get("pdl_lint", "inactive") or "inactive"),
             obj_path=Path(res["obj"]) if res.get("obj") else None,
             hdr_path=Path(res["hdr"]) if res.get("hdr") else None,
             so_path=Path(res["so"]) if res.get("so") else None,
@@ -752,7 +765,7 @@ class ExternalKernel:
             )
         b = self.build(out_dir)
         if require_lint:
-            from ._tools import fence_lint as fl
+            from sleek_ptx import fence_lint as fl
             if not fl.lint_accepts(b.lint, b.control_lint, b.releases, self.family, b.async_free):
                 raise VerificationError(
                     f"ExternalKernel({self.name!r}): fence_lint refused (lint={b.lint!r}, control={b.control_lint!r}, "

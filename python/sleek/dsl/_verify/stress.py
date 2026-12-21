@@ -17,7 +17,7 @@ light epilogue race).  Every byte of every output is compared with a reference: 
 run of kernel N at that K, which the quiet run of kernel M must equal too (the order moves tiles between
 CTAs, never an element's arithmetic).  Outputs are refilled with 0xA5 (taps with 0) before every run.
 
-Verdict per program.  A kernel ships when the fence lint (sleek/dsl/_tools/fence_lint.py) passes kernels N and
+Verdict per program.  A kernel ships when the fence lint (sleek_ptx.fence_lint) passes kernels N and
 M and fails both unfenced controls, and neither kernel had a bad run: SHIP.  The gate's runs are
 supporting evidence, recorded with the controls' failure counts -- "race seen in the controls" when a
 control failed, "race not seen" when neither did (the gate's power to see a race moves with epilogue
@@ -110,7 +110,7 @@ def build(args):
 def lint_all(manifest, names):
     """The fence lint on every variant's PTX -- the kernels must pass, the controls fail."""
     import glob
-    from .._tools import fence_lint as fl
+    from sleek_ptx import fence_lint as fl
     for spec in names:
         for v, e in manifest[spec].items():
             ptx = sorted(glob.glob(os.path.join(OUT, e["prefix"] + ".ptx.d", "*.ptx")))

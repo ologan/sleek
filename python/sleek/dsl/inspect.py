@@ -16,9 +16,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ._tools import fence_lint as _fl
-from ._tools import ptx_fingerprint as _pf
-from ._tools import sass_stats as _ss
+from sleek_ptx import fence_lint as _fl
+from sleek_ptx import ptx_fingerprint as _pf
+from sleek_ptx import sass_stats as _ss
 
 
 def _check_glibc_symbol_ceiling(binary_path: Path, max_ver: tuple[int, int] = (2, 39)) -> tuple[str, bool, str]:
@@ -57,6 +57,9 @@ class InspectionReport:
     fence_releases: int = 0
     fence_fenced: int = 0
     async_free: bool = False
+    pdl_wait_count: int = 0
+    pdl_launch_count: int = 0
+    pdl_lint: str = "inactive"
     max_glibc: str = ""
     glibc_ok: bool = True
     warnings: tuple[str, ...] = ()
@@ -80,8 +83,13 @@ def _ptx_arch_from_text(txt: str) -> str:
 
 
 def _inspect_ptx_with_ptxas(ptx_path: Path, arch: str) -> tuple[int | None, int | None, str]:
-    ptxas = shutil.which("ptxas")
-    if not ptxas or not arch:
+    from .._ptx_runtime import find_ptxas, parse_ptxas_verbose
+
+    if not arch:
+        return (None, None, "ptxas not in PATH or target arch unspecified; skipped REG/STACK ptxas probe")
+    try:
+        ptxas = find_ptxas()
+    except RuntimeError:
         return (None, None, "ptxas not in PATH or target arch unspecified; skipped REG/STACK ptxas probe")
     with tempfile.NamedTemporaryFile(suffix=".cubin", delete=True) as tmp:
         proc = subprocess.run(
@@ -94,12 +102,14 @@ def _inspect_ptx_with_ptxas(ptx_path: Path, arch: str) -> tuple[int | None, int 
     if proc.returncode != 0:
         err_line = next((ln.strip() for ln in out.splitlines() if "error" in ln.lower()), out.strip()[:160])
         return (None, None, f"ptxas --gpu-name={arch} failed: {err_line}")
-    regs_found = [int(m) for m in re.findall(r"Used\s+(\d+)\s+registers", out)]
-    stack_found = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+stack\s+frame", out)]
-    spill_st = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+stores", out)]
-    spill_ld = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+loads", out)]
+    blocks = re.split(r"(?=ptxas info\s*:\s*Function properties for\b)", out)
+    parsed = [parse_ptxas_verbose(blk) for blk in blocks]
+    regs_found = [s["regs"] for s in parsed if s["regs"] > 0]
     max_reg = max(regs_found) if regs_found else None
-    max_stack = max([0, *stack_found, *spill_st, *spill_ld]) if (regs_found or stack_found or spill_st or spill_ld) else None
+    if regs_found or any(s["stack_bytes"] or s["spill_stores"] or s["spill_loads"] for s in parsed):
+        max_stack = max(max(s["stack_bytes"], s["spill_stores"], s["spill_loads"]) for s in parsed)
+    else:
+        max_stack = None
     return (max_reg, max_stack, "")
 
 
@@ -188,6 +198,9 @@ def inspect_artifact(
     fl_rel = 0
     fl_fenced = 0
     fl_async_free = False
+    pdl_waits = 0
+    pdl_launches = 0
+    pdl_status = "inactive"
 
     if ptx_path is not None and Path(ptx_path).is_file():
         pp = Path(ptx_path)
@@ -202,11 +215,25 @@ def inspect_artifact(
         fl_rel = sum(int(r.get("releases", 0)) for r in reps)
         fl_fenced = sum(int(r.get("fenced", 0)) for r in reps)
         fl_async_free = bool(_fl.async_free(txt))
+        pdl_rep = _fl.pdl_lint_text(txt)
+        pdl_waits = int(pdl_rep["wait_count"])
+        pdl_launches = int(pdl_rep["launch_count"])
+        pdl_status = str(pdl_rep["verdict"])
+        if pdl_status == "fail":
+            errors.append(
+                f"sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches}): "
+                + "; ".join(v["reason"] for v in pdl_rep["violations"][:3])
+            )
     elif isinstance(lint_info, dict) and lint_info:
         fl_verdict = str(lint_info.get("lint", lint_info.get("kernel", "not_checked")))
         fl_rel = int(lint_info.get("releases", 0) or 0)
         fl_fenced = int(lint_info.get("fenced", 0) or 0)
         fl_async_free = bool(lint_info.get("async_free", False))
+        pdl_waits = int(lint_info.get("pdl_wait_count", 0) or 0)
+        pdl_launches = int(lint_info.get("pdl_launch_count", 0) or 0)
+        pdl_status = str(lint_info.get("pdl_lint", "inactive") or "inactive")
+        if pdl_status == "fail":
+            errors.append(f"sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches})")
 
     if fl_verdict == "fail":
         errors.append(
@@ -238,6 +265,9 @@ def inspect_artifact(
         fence_releases=fl_rel,
         fence_fenced=fl_fenced,
         async_free=fl_async_free,
+        pdl_wait_count=pdl_waits,
+        pdl_launch_count=pdl_launches,
+        pdl_lint=pdl_status,
         max_glibc=glibc_str,
         glibc_ok=glibc_ok,
         warnings=tuple(warnings),
@@ -255,6 +285,7 @@ def format_inspection_report(rep: InspectionReport) -> str:
         f"  REG={reg_s} | STACK={stk_s} | insns={rep.total_instructions} | "
         f"glibc={rep.max_glibc or 'n/a'} | ptx_norm={rep.ptx_norm[:16] or 'n/a'}",
         f"  fence_lint={rep.fence_lint} (fenced={rep.fence_fenced}/{rep.fence_releases}, async_free={rep.async_free})",
+        f"  pdl_lint={rep.pdl_lint} (waits={rep.pdl_wait_count}, launches={rep.pdl_launch_count})",
     ]
     if rep.tracked:
         hot = [
