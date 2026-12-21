@@ -10,8 +10,8 @@ import pytest
 from _helpers import bf16_cuda_to_f32, bf16_u16_to_f32, f32_to_bf16_u16, has_cuda, to_bf16_cuda
 
 import sleek
-from sleek._ptx_runtime import compile_ptx_to_cubin
 from sleek.paged_kv import PagedKVCache, paged_kv_decode_ptx, paged_kv_write_ptx
+from sleek.ptx import compile_ptx_to_cubin
 
 
 def _ref_paged_decode_f64(

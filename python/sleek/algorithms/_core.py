@@ -322,7 +322,7 @@ def pred_program_and_catalog(
     """Build a content-addressed one-program catalog file for a general ``ex`` predicate and return ``(prog_name, prog, catalog_path)``."""
     from sleek.dsl._core.catalog import load_catalog
     from .. import hosted as _hosted
-    from .._ptx_runtime import resolve_target
+    from ..ptx import resolve_target
 
     eff_target = str(resolve_target(target, fallback="sm_100f") or "sm_100f")
     dt_tag = {"float32": "f32", "int32": "i32", "uint32": "u32"}[dtype]
@@ -367,7 +367,7 @@ def compile_pred_kernel(prog_name: str, catalog_path: str):
 def _dsl_plan_for(program: str, target: str | None = None):
     from sleek.dsl._core.catalog import load_catalog
     from sleek.dsl._core.plan.core import make_plan
-    from .._ptx_runtime import resolve_target
+    from ..ptx import resolve_target
 
     eff_target = str(resolve_target(target, fallback="sm_100f") or "sm_100f")
     cat = load_catalog(None)

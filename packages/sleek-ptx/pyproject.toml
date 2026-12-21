@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sleek-ptx"
-version = "0.1.3"
+version = "0.1.4"
 description = "PTX checks for GPU kernels: fence and barrier order, and a structural fingerprint"
 readme = "README.md"
 license = "BSD-3-Clause"

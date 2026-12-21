@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .._compile import compile as _sleek_compile
-from .._ptx_runtime import resolve_target
 from ..dsl._core.graph.slabs import StepGraph
+from ..ptx import resolve_target
 from ._fast_norms import (
     FAST_NORM_MAX_CTAS,
     compile_partial_dw_reduce_cubin,

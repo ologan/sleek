@@ -16,8 +16,8 @@ import numpy as np
 
 from .. import cuda
 from .._dtype import int32 as _int32
-from .._ptx_runtime import NativeKernel, resolve_stream
 from .._tensor import Tensor, from_numpy, zeros
+from ..ptx import NativeKernel, resolve_stream
 
 
 def _raw_stream(stream: cuda.Stream | int | Any | None):

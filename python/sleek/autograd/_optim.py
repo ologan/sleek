@@ -9,8 +9,8 @@ import numpy as np
 
 from .._compile import compile as _sleek_compile
 from .._dtype import bf16_u16_to_f32, f32_to_bf16_u16
-from .._ptx_runtime import get_native_kernel, resolve_target
 from ..arena import Arena, Layout
+from ..ptx import get_native_kernel, resolve_target
 from ..quant import lowbias32_np, sr_f32_to_bf16_u16_np
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._optim_base import (

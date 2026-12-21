@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 from typing import Any
 
-from .._ptx_runtime import (
+from ..ptx import (
     compile_ptx_to_cubin,
     emit_cta_reduce_sum_256,
     get_native_kernel,

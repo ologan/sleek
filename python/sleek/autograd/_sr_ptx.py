@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import functools
 
-from .._ptx_runtime import compile_ptx_to_cubin
+from ..ptx import compile_ptx_to_cubin
 from ..quant import (
     emit_ptx_load_elem,
     emit_ptx_lowbias32,

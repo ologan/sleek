@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Tests: CUDA 13.4/13.5 Locality Domains, Green Contexts, Retained-Locality Fork/Join Graphs,
+"""CUDA 13.4/13.5 Locality Domains, Green Contexts, Retained-Locality Fork/Join Graphs,
 Unified In-Place Node Updates, PTX ISA 9.5 execution, and CompileIQ ACF provenance (100% PyTorch-free).
 """
 from __future__ import annotations
@@ -15,11 +15,11 @@ import numpy as np
 import pytest
 
 import sleek
-from sleek._ptx_runtime import compile_ptx_to_cubin, resolve_acf_provenance as _resolve_acf_provenance
 from sleek.arena import Arena, Layout
 from sleek.dsl import arch as dsl_arch
 from sleek.dsl._device import compile as dsl_compile
 from sleek.graph import NativeKernel, ParameterizedGraph
+from sleek.ptx import compile_ptx_to_cubin, resolve_acf_provenance as _resolve_acf_provenance
 
 # ------------------------------------------------------------------------------ PTX 9.5 test kernels
 

@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Shared Layer-2 PTX compilation, cubin caching, target/stream resolution, and PTX emitter helpers.
+"""Public Layer-2 PTX compilation, cubin caching, target/stream resolution, tensor helpers, and PTX emitters.
 
 Centralizes:
   - ``resolve_target``: unified CUDA SM target resolution (explicit -> ``SLEEK_TARGET`` -> live GPU -> fallback).
   - ``resolve_stream``: zero-``import torch`` stream normalization accepting ``sleek.cuda.Stream``, raw ``int``
     handles, objects with ``.cuda_stream``, and automatic foreign PyTorch current-stream inheritance.
+  - ``dtype_name`` & ``alloc_like``: zero-``import torch`` canonical dtype resolution and framework-preserving
+    CUDA allocation across ``sleek.Tensor`` and ``torch.Tensor``.
   - ``NativeKernel``: direct PTX/cubin Tier-1 kernel handle integrating with ``ParameterizedGraph`` and eager launch.
   - ``find_ptxas``, ``parse_ptxas_version``, ``parse_ptxas_verbose``, ``resolve_acf_provenance``.
   - ``compile_ptx_to_cubin``: thread-safe ``ptxas -v`` compiler with ``0 B`` local-memory stack enforcement,
@@ -24,17 +26,22 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
+
+from . import _dtype
 
 if TYPE_CHECKING:
     from . import cuda
 
 __all__ = [
     "NativeKernel",
+    "alloc_like",
     "compile_ptx_to_cubin",
+    "dtype_name",
     "emit_cta_reduce_sum_256",
     "emit_ld_elem",
     "emit_st_elem",
@@ -56,6 +63,43 @@ _CUBIN_LOCK = threading.RLock()
 
 _NATIVE_KERNEL_CACHE: dict[tuple[str, tuple[Any, ...]], "NativeKernel"] = {}
 _NATIVE_KERNEL_LOCK = threading.RLock()
+
+
+# ------------------------------------------------------------------------------ Dtype & Framework Allocation Helpers
+
+
+def dtype_name(obj: Any) -> str:
+    """Resolve canonical Sleek dtype name from a tensor, dtype object, or string without importing ``torch``."""
+    raw = getattr(obj, "dtype", obj)
+    if isinstance(raw, _dtype.dtype):
+        return raw.name
+    s = str(raw).strip()
+    if s.startswith("torch."):
+        s = s[6:]
+    elif s.startswith("sleek."):
+        s = s[6:]
+    try:
+        return _dtype.by_name(s).name
+    except ValueError as exc:
+        raise TypeError(f"sleek.ptx.dtype_name: unsupported dtype {raw!r}") from exc
+
+
+def alloc_like(ref_tensor: Any, shape: tuple[int, ...], dtype: Any = None):
+    """Allocate a CUDA tensor matching ``ref_tensor``'s framework (``sleek.Tensor`` or ``torch.Tensor``).
+
+    Never imports ``torch`` when ``ref_tensor`` is a ``sleek.Tensor``. When ``ref_tensor`` is already
+    a foreign CUDA ``torch.Tensor``, allocates on ``ref_tensor.device`` via ``sys.modules['torch']``.
+    """
+    dt_str = dtype_name(ref_tensor if dtype is None else dtype)
+    if hasattr(ref_tensor, "data_ptr") and not type(ref_tensor).__module__.startswith("sleek"):
+        torch = sys.modules["torch"]
+        dt_obj = getattr(torch, dt_str, None)
+        if dt_obj is None:
+            raise TypeError(f"sleek.ptx.alloc_like: unsupported torch dtype {dt_str!r}")
+        return torch.empty(shape, dtype=dt_obj, device=ref_tensor.device)
+    from ._tensor import empty as _sleek_empty
+
+    return _sleek_empty(shape, dtype=_dtype.by_name(dt_str), device="cuda")
 
 
 # ------------------------------------------------------------------------------ Target & Stream Resolution

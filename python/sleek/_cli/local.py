@@ -163,7 +163,7 @@ def cmd_doctor(args) -> int:
     else:
         cuda_drv = "skipped (--no-gpu)"
 
-    from sleek._ptx_runtime import parse_ptxas_version
+    from sleek.ptx import parse_ptxas_version
 
     ptxas_v = parse_ptxas_version()["display"]
     nvdisasm_v = _cli_tool_version("nvdisasm")

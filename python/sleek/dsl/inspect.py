@@ -83,7 +83,7 @@ def _ptx_arch_from_text(txt: str) -> str:
 
 
 def _inspect_ptx_with_ptxas(ptx_path: Path, arch: str) -> tuple[int | None, int | None, str]:
-    from .._ptx_runtime import find_ptxas, parse_ptxas_verbose
+    from ..ptx import find_ptxas, parse_ptxas_verbose
 
     if not arch:
         return (None, None, "ptxas not in PATH or target arch unspecified; skipped REG/STACK ptxas probe")

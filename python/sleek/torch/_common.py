@@ -15,7 +15,7 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 from .._compile import _resolve_default_target
-from .._ptx_runtime import resolve_stream
+from ..ptx import resolve_stream
 
 _assume_const = getattr(getattr(torch, "compiler", None), "assume_constant_result", lambda fn: fn)
 
@@ -43,7 +43,7 @@ def _torch_dt_name(dt: torch.dtype) -> str:
 
 
 def _resolve_torch_stream(ref: Any = None, stream: Any = None):
-    """Normalize a PyTorch stream (or active ``torch.cuda.current_stream()``) via ``sleek._ptx_runtime.resolve_stream``."""
+    """Normalize a PyTorch stream (or active ``torch.cuda.current_stream()``) via ``sleek.ptx.resolve_stream``."""
     if stream is not None:
         return resolve_stream(ref=ref, stream=stream)
     if ref is not None:

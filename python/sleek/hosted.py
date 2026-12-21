@@ -95,7 +95,7 @@ def resolve_target(target=None, fallback=None):
          ``sm_120a`` -> ``sm_120a``.
       4. ``fallback`` (e.g. ``prog.target``) when no CUDA device is active / CPU-only.
     """
-    from ._ptx_runtime import resolve_target as _resolve_target
+    from .ptx import resolve_target as _resolve_target
     from .dsl._verify import records as _rec
 
     return _resolve_target(

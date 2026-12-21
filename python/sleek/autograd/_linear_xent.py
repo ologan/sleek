@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from .._ptx_runtime import (
+from ..ptx import (
     compile_ptx_to_cubin,
     emit_warp_reduce_sum,
     get_native_kernel,

@@ -26,8 +26,8 @@ from typing import Any
 
 from .. import _native, cuda
 from .._cuda_trace import ChromeTraceBuilder
-from .._ptx_runtime import NativeKernel, resolve_stream
 from .._tensor import Tensor, _bits, _contig_strides, empty
+from ..ptx import NativeKernel, resolve_stream
 from ._planners import ArenaLayout, plan_liveness_arena, plan_progressive_chunks
 from .sym import (
     GUARD_EQ,

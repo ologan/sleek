@@ -21,8 +21,8 @@ import numpy as np
 
 from .._compile import compile as _sleek_compile
 from .._dtype import bf16_u16_to_f32
-from .._ptx_runtime import get_native_kernel
 from ..arena import Arena, Layout
+from ..ptx import get_native_kernel
 from ._sr_ptx import compile_tick_u32_cubin
 
 _SCALAR_ITEMS: tuple[tuple[str, tuple[int, ...]], ...] = (

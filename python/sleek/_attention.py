@@ -14,7 +14,7 @@ Provides:
   - ``sleek.explain(obj, ...)``: human-readable inspection across Sleek ``Program``, ``Target``,
     ``AttentionVariant``, ``CompiledAttention``, ``CompiledKernel``, ``ExternalKernel``,
     ``BlockMask``, ``PagedKVCache``, ``AutogradStep``, ``Trainer``, ``AdamW``, ``StaticArenaOptimizer``,
-    ``SegmentedTensorProduct``, ``CUDAGraph``, ``ParameterizedGraph``, ``StepGraphRunner``,
+    ``CUDAGraph``, ``ParameterizedGraph``, ``StepGraphRunner``,
     ``GreenContext``, ``LocalityTopology``, ``MemoryPool``, ``memory_plan.Plan``, and reports.
 """
 from __future__ import annotations
@@ -499,7 +499,7 @@ def explain(
 ) -> str:
     """Inspect any Sleek ``Program``, ``Target``, ``AttentionVariant``, ``CompiledAttention``,
     ``CompiledKernel``, ``ExternalKernel``, ``BlockMask``, ``PagedKVCache``, ``AutogradStep``,
-    ``Trainer``, ``AdamW``, ``StaticArenaOptimizer``, ``SegmentedTensorProduct``, ``CUDAGraph``, ``ParameterizedGraph``,
+    ``Trainer``, ``AdamW``, ``StaticArenaOptimizer``, ``CUDAGraph``, ``ParameterizedGraph``,
     ``StepGraphRunner``, ``GreenContext``, ``LocalityTopology``, ``MemoryPool``, ``Plan``, or report."""
     from .dsl._core.base import Target as _DslTarget
 

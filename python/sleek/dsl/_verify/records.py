@@ -252,7 +252,7 @@ def collect_toolchain(extra: dict[str, Any] | None = None) -> dict[str, str]:
         info["numpy"] = importlib.metadata.version("numpy")
     except importlib.metadata.PackageNotFoundError:
         pass
-    from ..._ptx_runtime import parse_ptxas_version
+    from ...ptx import parse_ptxas_version
 
     pv = parse_ptxas_version()
     if pv["found"]:

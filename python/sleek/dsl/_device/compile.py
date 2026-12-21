@@ -54,7 +54,7 @@ def _ptxas_version_output() -> str:
     global _PTXAS_VER_RAW
     if _PTXAS_VER_RAW is not None:
         return _PTXAS_VER_RAW
-    from ..._ptx_runtime import parse_ptxas_version
+    from ...ptx import parse_ptxas_version
 
     info = parse_ptxas_version()
     _PTXAS_VER_RAW = info["raw"] if info["found"] and info["raw"] else "unknown"
@@ -63,7 +63,7 @@ def _ptxas_version_output() -> str:
 
 def _active_acf_provenance() -> tuple[str | None, str]:
     """Return ``(abs_path, sha256[:12])`` when ``SLEEK_PTXAS_ACF`` is configured (fails loud if missing)."""
-    from ..._ptx_runtime import resolve_acf_provenance
+    from ...ptx import resolve_acf_provenance
 
     path, full_sha = resolve_acf_provenance()
     return path, full_sha[:12]
@@ -86,7 +86,7 @@ def toolchain_signature() -> str:
     """Cached compiler toolchain signature (cutlass_dsl + ptxas + optional CompileIQ ACF digest)."""
     global _TC_SIG
     if _TC_SIG is None:
-        from ..._ptx_runtime import parse_ptxas_version
+        from ...ptx import parse_ptxas_version
 
         parts = []
         cver = _cutlass_dsl_version()

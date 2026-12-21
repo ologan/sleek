@@ -17,9 +17,6 @@ Provides:
     hardware ``cvt.rs.bf16x2.f32`` on datacenter Blackwell (B200/B300).
   - ``sleek.torch.wrap_kernel(...)``: wrap any ``@sleek.dsl.kernel`` or ``CompiledKernel`` as a
     differentiable ``torch.library.custom_op`` in one line.
-  - All 4 equivariance ops (``spherical_harmonics``, ``segmented_tensor_product``,
-    ``triangle_multiplicative_update``, ``attention_pair_bias``) registered as fullgraph
-    ``torch.library.custom_op``s.
   - ``BlockMask`` / ``create_block_mask`` / ``causal_block_mask`` / ``sliding_window_block_mask`` /
     ``prefix_lm_block_mask`` / ``document_block_mask`` / ``strided_block_mask`` re-exports.
 """
@@ -37,12 +34,6 @@ from ._attention import (
     strided_block_mask,
 )
 from ._common import from_sleek_tensor, to_sleek_tensor
-from ._equivariance import (
-    attention_pair_bias,
-    segmented_tensor_product,
-    spherical_harmonics,
-    triangle_multiplicative_update,
-)
 from ._fused import (
     add_rms_norm,
     cross_entropy,
@@ -62,10 +53,6 @@ __all__ = [
     "cross_entropy",
     "linear_cross_entropy",
     "AdamW",
-    "spherical_harmonics",
-    "segmented_tensor_product",
-    "triangle_multiplicative_update",
-    "attention_pair_bias",
     "wrap_kernel",
     "to_sleek_tensor",
     "from_sleek_tensor",

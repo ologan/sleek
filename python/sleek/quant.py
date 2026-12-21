@@ -21,8 +21,8 @@ from collections.abc import Sequence
 
 import numpy as np
 
-from ._dtype import f32_to_bf16_u16
-from ._ptx_runtime import f32_hex
+from ._dtype import bf16_u16_to_f32, f32_to_bf16_u16
+from .ptx import f32_hex
 
 # Standard symmetric/zero-inclusive 16-level 4-bit NormalFloat (NF4) codebook on [-1, 1].
 NF4_CODEBOOK: tuple[float, ...] = (
@@ -316,6 +316,8 @@ def emit_ptx_store_param(
 
 __all__ = [
     "NF4_CODEBOOK",
+    "bf16_u16_to_f32",
+    "f32_to_bf16_u16",
     "supports_hw_bf16_sr",
     "lowbias32_np",
     "sr_f32_to_bf16_u16_np",

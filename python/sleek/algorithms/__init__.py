@@ -20,7 +20,7 @@ from typing import Any
 
 from sleek.dsl._core.base import CARDS, default_card_for
 from sleek.dsl._core.plan.core import make_plan as _make_dsl_plan
-from .._ptx_runtime import resolve_target as _resolve_target
+from ..ptx import resolve_target as _resolve_target
 from ..graph import TensorSpec
 from ._core import (
     AlgPlan,

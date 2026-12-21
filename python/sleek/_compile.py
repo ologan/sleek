@@ -33,7 +33,7 @@ _BWD_OBJS_CACHE: dict[str, dict[str, _CObject]] = {}
 
 
 def _resolve_default_target(target: str | None) -> str:
-    from ._ptx_runtime import resolve_target
+    from .ptx import resolve_target
 
     eff = resolve_target(target, fallback="sm_100f")
     return str(eff or "sm_100f")
@@ -41,20 +41,9 @@ def _resolve_default_target(target: str | None) -> str:
 
 def _alloc_like(ref_tensor: Any, shape: tuple[int, ...], dtype_name: str):
     """Allocate a CUDA tensor matching ``ref_tensor``'s framework (``sleek.Tensor`` or ``torch.Tensor``)."""
-    if _is_foreign_cuda_tensor(ref_tensor):
-        torch = sys.modules["torch"]
-        dt_map = {
-            "bfloat16": torch.bfloat16,
-            "float16": torch.float16,
-            "float32": torch.float32,
-            "int32": torch.int32,
-            "uint8": torch.uint8,
-        }
-        return torch.empty(shape, dtype=dt_map[dtype_name], device=ref_tensor.device)
-    import sleek
+    from .ptx import alloc_like
 
-    dt_obj = getattr(sleek, dtype_name)
-    return sleek.empty(shape, dtype=dt_obj, device="cuda")
+    return alloc_like(ref_tensor, shape, dtype_name)
 
 
 def _to_device_like(ref_tensor: Any, np_arr: Any):
@@ -816,8 +805,8 @@ class CompiledAttention:
         _call_raw_cobject(objs["main_bwd"], main_args, stream=stream, is_foreign=is_foreign)
 
         if use_gqa_split:
-            from ._ptx_runtime import resolve_stream
             from .autograd._fast_norms import get_gqa_fold_dkv_kernel
+            from .ptx import resolve_stream
 
             nk_fold = get_gqa_fold_dkv_kernel(self.target, False)
             bhkv = B * Hkv

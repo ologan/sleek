@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Live RTX 5070 Ti (CUDA 13.5) GPU tests for CUDA 13.5 upgrade checks + Phases 1–3 Parameterized Graphs."""
+"""Live RTX 5070 Ti (CUDA 13.5) GPU tests for CUDA 13.5 upgrade checks and Parameterized Graphs."""
 
 import json
 import shutil
@@ -172,7 +172,7 @@ DONE_PDL:
 """
 
 
-# ------------------------------------------------------------------------------------------- Section: CUDA 13.5 Upgrade Checks
+# ------------------------------------------------------------------------------------------- CUDA 13.5 Upgrade Checks
 
 def test_cuda_135_upgrade_driver_caps_and_doctor():
     assert cuda.is_available()
@@ -685,7 +685,7 @@ def test_phase3_tier3_opaque_dual_capture_and_loud_refusal():
 from _helpers import has_cuda  # noqa: E402
 
 import sleek_ptx  # noqa: E402
-from sleek._ptx_runtime import compile_ptx_to_cubin, resolve_target  # noqa: E402
+from sleek.ptx import compile_ptx_to_cubin, resolve_target  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # 4. Live GPU End-to-End PDL ParameterizedGraph Parity & Edge Upgrade

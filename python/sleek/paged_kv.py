@@ -16,9 +16,11 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from ._ptx_runtime import (
+from .ptx import (
     NativeKernel,
+    alloc_like,
     compile_ptx_to_cubin,
+    dtype_name,
     get_native_kernel,
     resolve_stream,
     resolve_target,
@@ -600,20 +602,11 @@ def _get_write_kernel(target: str, head_dim: int, block_size: int) -> NativeKern
 
 
 def _dtype_str(t: Any) -> str:
-    d = getattr(t, "dtype", None)
-    return str(getattr(d, "name", d)).replace("torch.", "")
-
-
-def _is_torch_tensor(t: Any) -> bool:
-    return type(t).__module__.startswith("torch")
+    return dtype_name(t)
 
 
 def _alloc_like(q: Any, shape: tuple[int, ...], *, fp32: bool = False):
-    if _is_torch_tensor(q):
-        return q.new_empty(shape, dtype=(q.dtype if not fp32 else q.new_empty((), dtype=q.dtype).float().dtype))
-    import sleek
-
-    return sleek.empty(shape, dtype=(sleek.float32 if fp32 else q.dtype), device="cuda")
+    return alloc_like(q, shape, dtype=("float32" if fp32 else None))
 
 
 def paged_kv_decode(

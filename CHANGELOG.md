@@ -5,6 +5,20 @@ All notable changes to Sleek will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-21
+
+### Added
+
+- **Public Layer-2 `sleek.ptx` Runtime & `sleek.quant` BF16 Helpers (`python/sleek/ptx.py`, `python/sleek/quant.py`):**
+  - Promoted `sleek._ptx_runtime` to public Layer-2 `sleek.ptx` (`NativeKernel`, `compile_ptx_to_cubin`, `get_native_kernel`, `resolve_target`, `resolve_stream`, `find_ptxas`, `parse_ptxas_version`, `parse_ptxas_verbose`, `resolve_acf_provenance`, and reusable zero-spill PTX 8.8+ codegen helpers `f32_hex`, `emit_ld_elem`, `emit_st_elem`, `emit_warp_reduce_sum`, `emit_cta_reduce_sum_256`).
+  - Added framework-preserving zero-`import torch` helpers `sleek.ptx.alloc_like` and `sleek.ptx.dtype_name` (deduplicating internal `_alloc_like` implementations in `_compile.py` and `paged_kv.py`) and re-exported `f32_to_bf16_u16` / `bf16_u16_to_f32` from `sleek.quant`.
+
+### Changed
+
+- **Extracted Domain-Specific `cuEquivariance` Suite Out of Core Sleek (`-5,983 LOC`):**
+  - Removed `sleek.equivariance`, `sleek.torch.{spherical_harmonics, segmented_tensor_product, triangle_multiplicative_update, attention_pair_bias}`, and `showcases/09-cuequivariance-blackwell/` from core `ologan-sleek` (cutting `sleek.torch` by 33% and keeping core focused on general-purpose Blackwell compilation, runtime, attention, and static-slab autograd).
+  - Extracted the full clean-room Blackwell `cuEquivariance` suite (`spherical_harmonics`, `o3_clebsch_gordan`, `SegmentedTensorProduct` / `ChannelWiseTensorProduct`, `triangle_multiplicative_update`, `attention_pair_bias`, and optional `torch.library.custom_op` bindings) into standalone `ologan/sleek-experiments/cuequivariance/` built strictly on public `sleek.ptx` + `sleek.compile` APIs with zero private `sleek._*` imports.
+
 ## [0.1.3] - 2026-12-21
 
 ### Added

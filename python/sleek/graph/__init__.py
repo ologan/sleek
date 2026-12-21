@@ -34,7 +34,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "sym_max": (".sym", "sym_max"),
     "ArenaLayout": ("._planners", "ArenaLayout"),
     "GraphTrace": (".parameterized", "GraphTrace"),
-    "NativeKernel": (".._ptx_runtime", "NativeKernel"),
+    "NativeKernel": ("..ptx", "NativeKernel"),
     "ParameterizedGraph": (".parameterized", "ParameterizedGraph"),
     "plan_liveness_arena": ("._planners", "plan_liveness_arena"),
     "plan_progressive_chunks": ("._planners", "plan_progressive_chunks"),

@@ -15,12 +15,12 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from .._ptx_runtime import get_native_kernel, resolve_target
 from ..autograd._optim import _make_adamw_kernel
 from ..autograd._sr_ptx import (
     compile_adamw_bf16_sr_cubin,
     compile_tick_u32_cubin,
 )
+from ..ptx import get_native_kernel, resolve_target
 from ._common import _resolve_torch_stream, torch
 
 _OPT_DT_MAP: dict[torch.dtype, str] = {

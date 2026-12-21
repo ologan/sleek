@@ -7,11 +7,11 @@ Enforces the layered DAG documented in ``docs/ARCHITECTURE.md`` (complementing `
   Layer 0 (pure leaves):          _dtype, _skills, envlock
   Layer 1 (runtime core):         _native, _errors, _capture, _cuda_locality, _cuda_trace, cuda, memory_plan,
                                   _tensor, arena, io, timing
-  Layer 2 (compile/DSL/host/PTX): __init__, _ptx_runtime, quant, _kernel_store, _kernel_audit, _kernel_precompile,
+  Layer 2 (compile/DSL/host/PTX): __init__, ptx, quant, _kernel_store, _kernel_audit, _kernel_precompile,
                                   _prepared, kernels, runlog, dsl, graph, hosted, _hosted_launch, kernel_handle
   Layer 3 (feature libraries):    algorithms, models, fuse, paged_kv (mutually acyclic; may import Layers 0..2 only)
   Layer 4 (tooling/engines):      autotune, remote, testing (mutually acyclic; may import Layers 0..2 only)
-  Layer 5 (compiled ops/models):  _compile, autograd, _attention, equivariance (may import Layers 0..5; never L6)
+  Layer 5 (compiled ops/models):  _compile, autograd, _attention (may import Layers 0..5; never L6)
   Layer 6 (top-level surfaces):   torch, _cli, __main__ (top-level leaves; never imported by Layers 0..5)
 """
 from __future__ import annotations
@@ -52,7 +52,7 @@ LAYER_OF = {
     "timing": 1,
     # Layer 2: compile / DSL / host / shared PTX runtime
     "__init__": 2,
-    "_ptx_runtime": 2,
+    "ptx": 2,
     "quant": 2,
     "_kernel_store": 2,
     "_kernel_audit": 2,
@@ -74,11 +74,10 @@ LAYER_OF = {
     "autotune": 4,
     "remote": 4,
     "testing": 4,
-    # Layer 5: compiled execution, attention, autograd & equivariance
+    # Layer 5: compiled execution, attention & autograd
     "_compile": 5,
     "autograd": 5,
     "_attention": 5,
-    "equivariance": 5,
     # Layer 6: top-level user surfaces (PyTorch interop & CLI)
     "torch": 6,
     "_cli": 6,
@@ -147,9 +146,6 @@ def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
         # Layer 4 tooling leaves (autotune, remote, testing) must not cross-import each other.
         if src_layer == 4 and dst_layer == 4:
             pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 4 cross-import {top!r} -> {target!r} is forbidden")
-        # equivariance stays decoupled from autograd internals.
-        if top == "equivariance" and target == "autograd":
-            pytest.fail(f"python/sleek/{rel}:{lineno}: equivariance must not import autograd")
         # Strict one-way layering: no module may import a higher layer.
         assert dst_layer <= src_layer, (
             f"python/sleek/{rel}:{lineno}: upward import {top!r} (L{src_layer}) -> {target!r} (L{dst_layer})"

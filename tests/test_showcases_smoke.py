@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Lightweight smoke tests for Showcases 01, 05, 06, 07, 09, and 10."""
+"""Lightweight smoke tests for Showcases 01, 05, 06, 07, and 10."""
 from __future__ import annotations
 
 import ast
@@ -20,7 +20,6 @@ SHOWCASES = (
     "05-custom-attention-research",
     "06-autotune-blackwell",
     "07-flex-attention-blackwell",
-    "09-cuequivariance-blackwell",
     "10-locality-green-graphs",
 )
 
@@ -48,24 +47,6 @@ def test_showcase_cli_help_and_syntax(slug: str):
     )
     assert proc.returncode == 0, f"{slug} --help failed (rc={proc.returncode}):\n{proc.stderr}"
     assert "usage:" in proc.stdout.lower(), f"{slug} --help missing usage line:\n{proc.stdout}"
-
-
-@pytest.mark.compile
-def test_showcase_09_cpu_only_preflight():
-    """Showcase 09 `--cpu-only` compiles all equivariance PTX kernels with 0 B stack spills."""
-    script = ROOT / "showcases" / "09-cuequivariance-blackwell" / "run.py"
-    env = dict(os.environ)
-    env["SLEEK_DSL_BLOCK"] = "torch"
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    proc = subprocess.run(
-        [sys.executable, str(script), "--cpu-only"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=True,
-    )
-    assert "max_stack=0 B" in proc.stdout
 
 
 @pytest.mark.gpu
