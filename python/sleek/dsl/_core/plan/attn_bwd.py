@@ -54,7 +54,10 @@ ATTN_BWD_FIELD_EFFECT_DECLS: tuple[FieldEffectDecl, ...] = (
     FieldEffectDecl("attn.block_mask", "bits"),
     FieldEffectDecl("attn.mask_mod", "bits"),
     FieldEffectDecl("attn.doc_mask", "bits"),
+    FieldEffectDecl("attn.key_mask", "bits"),
     FieldEffectDecl("attn.head_bias", "bits"),
+    FieldEffectDecl("attn.score_bias", "bits"),
+    FieldEffectDecl("attn.score_bias_grad", "bits"),
     FieldEffectDecl("attn.bwd_dq_transposed", "code"),
     FieldEffectDecl("attn.bwd_lse_base", "code"),
     FieldEffectDecl("attn.bwd_pack_factor", "code"),
@@ -475,9 +478,21 @@ def build_attn_bwd_schema(facts: AttnBwdFacts) -> PlanSchema:
             DefaultRule("attn_bwd_doc_mask_default", lambda _f: True, False, "derived",
                         "enable exact unaligned multi-document doc_id[b, q] == doc_id[b, k] masking in backward"),
         )),
+        PlanField("attn.key_mask", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+            DefaultRule("attn_bwd_key_mask_default", lambda _f: True, False, "derived",
+                        "enable zero-copy per-batch boolean/uint8 key_mask[B, T] key padding mask in backward"),
+        )),
         PlanField("attn.head_bias", legal=BoolDomain(), omit_when_unpinned=True, rules=(
             DefaultRule("attn_bwd_head_bias_default", lambda _f: True, False, "derived",
                         "enable 1-D per-head float32 bias tensor head_bias[H_q] in backward score reconstruction"),
+        )),
+        PlanField("attn.score_bias", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+            DefaultRule("attn_bwd_score_bias_default", lambda _f: True, False, "derived",
+                        "enable broadcastable float32 additive score_bias tensor in backward score reconstruction"),
+        )),
+        PlanField("attn.score_bias_grad", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+            DefaultRule("attn_bwd_score_bias_grad_default", lambda _f: True, False, "derived",
+                        "enable fused zero-copy FP32 L2 reduction of dL/d(score_bias) in main_bwd"),
         )),
     ])
 
@@ -656,7 +671,10 @@ def plan_attn_bwd(
     block_mask: bool = False,
     mask_mod: Any = None,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
     contracts: tuple[str, ...] = (),
     pins: dict[str, tuple[Any, str]] | None = None,
     name: str | None = None,
@@ -706,6 +724,12 @@ def plan_attn_bwd(
             ov["attn.mask_mod"] = (mm_cond.to_canonical_json(), "caller override")
     if doc_mask:
         ov["attn.doc_mask"] = (True, "caller override")
+    if key_mask:
+        ov["attn.key_mask"] = (True, "caller override")
     if head_bias:
         ov["attn.head_bias"] = (True, "caller override")
+    if score_bias:
+        ov["attn.score_bias"] = (True, "caller override")
+    if score_bias_grad:
+        ov["attn.score_bias_grad"] = (True, "caller override")
     return plan_attn_bwd_schema(prog, None, tgt, ov, card_key, card_name, head_dim=head_dim)

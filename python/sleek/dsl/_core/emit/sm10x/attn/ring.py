@@ -94,11 +94,13 @@ def emit_ring_attn(
         MASK_MOD = None
         MM_OPS = frozenset()
     DOC_MASK = bool(plan.get("attn.doc_mask", False))
+    KEY_MASK = bool(plan.get("attn.key_mask", False))
     HEAD_BIAS = bool(plan.get("attn.head_bias", False))
-    if BATCHED_4D or BLOCK_MASK or DOC_MASK or HEAD_BIAS:
+    SCORE_BIAS = bool(plan.get("attn.score_bias", False))
+    if BATCHED_4D or BLOCK_MASK or DOC_MASK or KEY_MASK or HEAD_BIAS or SCORE_BIAS:
         PACK_GQA_4D = False
         GQA_PACK = 1
-    HAS_SCORE_MOD = (SOFTCAP > 0.0) or ALIBI or (SCORE_MOD is not None)
+    HAS_SCORE_MOD = (SOFTCAP > 0.0) or ALIBI or (SCORE_MOD is not None) or SCORE_BIAS
     HAS_SINK = SINK_LOGIT is not None
     OVERRIDE_LOG2 = HAS_SCORE_MOD or HAS_SINK
     FIXED_SHIFT = bool(plan.get("attn.fixed_shift", False))
@@ -113,8 +115,10 @@ def emit_ring_attn(
         and (SOFTCAP == 0.0)
         and (not ALIBI)
         and (SCORE_MOD is None)
+        and (not SCORE_BIAS)
         and (not HAS_SINK)
         and (not BLOCK_MASK)
+        and (not KEY_MASK)
         and (BS in (64, 128))
     )
     EX2_CHECKERBOARD = bool(plan.get("attn.ex2_checkerboard", False)) and (order.exp in ("fma_emu_f32x2", "fma_emu_f32x2_25", "fma_emu_f32x2_fast"))
@@ -392,7 +396,8 @@ def emit_ring_attn(
         n_sm_chunks=n_sm_chunks, n_first_chunks=n_first_chunks,
         mbar_arrive_fn=mbar_arrive_fn, order=order,
         SOFTCAP=SOFTCAP, ALIBI=ALIBI, ALIBI_SCALE=ALIBI_SCALE, SINK_LOGIT=SINK_LOGIT, SCORE_MOD=SCORE_MOD,
-        BATCHED_4D=BATCHED_4D, BLOCK_MASK=BLOCK_MASK, MASK_MOD=MASK_MOD, DOC_MASK=DOC_MASK, HEAD_BIAS=HEAD_BIAS,
+        BATCHED_4D=BATCHED_4D, BLOCK_MASK=BLOCK_MASK, MASK_MOD=MASK_MOD, DOC_MASK=DOC_MASK,
+        KEY_MASK=KEY_MASK, HEAD_BIAS=HEAD_BIAS, SCORE_BIAS=SCORE_BIAS,
     ))
     _emit_tile_decode_v5 = _roles["tile_decode"]
     _emit_unified_softmax_wgs_v5 = _roles["unified_softmax_wgs"]
@@ -415,8 +420,12 @@ def emit_ring_attn(
                 w("kv_indices: cute.Tensor,")
             if DOC_MASK:
                 w("doc_id: cute.Tensor,")
+            if KEY_MASK:
+                w("key_mask: cute.Tensor,")
             if HEAD_BIAS:
                 w("head_bias: cute.Tensor,")
+            if SCORE_BIAS:
+                w("score_bias: cute.Tensor,")
             w("lay_q: cute.ComposedLayout,")
             w("lay_k: cute.ComposedLayout,")
             w("lay_v: cute.ComposedLayout,")
@@ -431,6 +440,8 @@ def emit_ring_attn(
                 w("batch_size: cutlass.Int32,")
             if BLOCK_MASK:
                 w("bm_b_stride: cutlass.Int32, bm_h_stride: cutlass.Int32, n_q_blocks: cutlass.Int32,")
+            if SCORE_BIAS:
+                w("sb_b_div: cutlass.Int32, sb_b_stride: cutlass.Int32, sb_h_stride: cutlass.Int32, sb_q_stride: cutlass.Int32,")
             if USE_CLC:
                 w("tile_sched_params: TileGrid,")
         w("):")
@@ -1044,8 +1055,12 @@ def emit_ring_attn(
                     k_args.append("kv_num_blocks, kv_indices")
                 if DOC_MASK:
                     k_args.append("doc_id")
+                if KEY_MASK:
+                    k_args.append("key_mask")
                 if HEAD_BIAS:
                     k_args.append("head_bias")
+                if SCORE_BIAS:
+                    k_args.append("score_bias")
                 k_args.extend([
                     "sQ_layout, sK_layout, sV_layout, sO_layout",
                     f"mma_qk, mma_pv, t_len, tkv, h_q, h_kv, {qo_n}, {win_n}, {sc_n}",
@@ -1054,6 +1069,8 @@ def emit_ring_attn(
                     k_args.append("batch_size")
                 if BLOCK_MASK:
                     k_args.append("bm_b_stride, bm_h_stride, n_q_blocks")
+                if SCORE_BIAS:
+                    k_args.append("sb_b_div, sb_b_stride, sb_h_stride, sb_q_stride")
                 cl_tuple = "(2, 1, 1)" if IS_2CTA else "(1, 1, 1)"
                 if USE_CLC:
                     if IS_2CTA:

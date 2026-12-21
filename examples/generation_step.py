@@ -16,6 +16,7 @@ import functools
 import numpy as np
 
 import sleek
+import sleek.kernels
 
 V = 256         # columns of the toy "logits"
 K_MAX = 64      # capacity of the generated-token buffer
@@ -69,9 +70,10 @@ def kernels():
     def fake(dt, n):
         return cute.runtime.make_fake_tensor(dt, (n,), stride=(1,), assumed_align=4)
 
-    lg = cute.compile(Logits(), fake(Int32, 1), fake(Int32, 1), fake(Float32, V), Int32(0), stream, options="--enable-tvm-ffi")
-    pk = cute.compile(Pick(), fake(Float32, V), fake(Int32, 1), fake(Int32, 1), fake(Int32, K_MAX), stream,
-                      options="--enable-tvm-ffi")
+    lg = sleek.kernels.compile(Logits(), fake(Int32, 1), fake(Int32, 1), fake(Float32, V), Int32(0), stream,
+                               options="--enable-tvm-ffi")
+    pk = sleek.kernels.compile(Pick(), fake(Float32, V), fake(Int32, 1), fake(Int32, 1), fake(Int32, K_MAX), stream,
+                               options="--enable-tvm-ffi")
     return lg, pk
 
 
@@ -112,8 +114,28 @@ def graphed(k, first_token=7, seed=1234):
     return d.out.cpu().numpy()[:k].copy()  # one read of a small buffer
 
 
+def graphed_while(k, first_token=7, seed=1234):
+    """Single-launch CUDA 12.4+/13.5 WHILE loop executing all k steps on GPU (0 nvcc, 1 cuGraphLaunch)."""
+    from sleek.graph import build_while_graph
+
+    d = Decoder(first_token, seed)
+    g = sleek.cuda.CUDAGraph()
+    s = sleek.cuda.Stream()
+    s.wait_stream(sleek.cuda.current_stream())
+    with sleek.cuda.graph(g, stream=s):
+        d.step()
+    w = build_while_graph(g, stream=s)
+    w.run(k, stream=s)                   # ONE single cuGraphLaunch runs all k iterations on GPU
+    sleek.cuda.current_stream().wait_stream(s)
+    return d.out.cpu().numpy()[:k].copy()
+
+
 if __name__ == "__main__":
     a, b = eager(32), graphed(32)
-    print("eager  ", a.tolist())
-    print("graphed", b.tolist())
-    print("bitwise equal:", np.array_equal(a, b))
+    print("eager        ", a.tolist())
+    print("graphed      ", b.tolist())
+    print("bitwise equal (k-replay):", np.array_equal(a, b))
+    if sleek.cuda.graph_capabilities().get("conditional_nodes"):
+        c = graphed_while(32)
+        print("graphed_while", c.tolist())
+        print("bitwise equal (1-launch WHILE):", np.array_equal(a, c))

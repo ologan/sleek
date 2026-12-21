@@ -142,6 +142,8 @@ class Trainer:
         poison_freed: bool = False,
         allow_spill: bool = False,
         allow_unused_params: bool = False,
+        optimize: bool = True,
+        post_step_fn: Callable[[], None] | None = None,
         name: str | None = None,
     ) -> None:
         if not params:
@@ -184,6 +186,7 @@ class Trainer:
             specs=specs,
             argnums=argnums,
             name=name or getattr(loss_fn, "__name__", "train_step"),
+            optimize=optimize,
         )
         if self.compiled.unused_wrt_names and not allow_unused_params:
             raise ValueError(
@@ -205,11 +208,26 @@ class Trainer:
 
         self.batch_slots: dict[str, Any] = {}
         self.runner: Any = None
+        if post_step_fn is not None:
+            n_pos = sum(
+                1
+                for p in inspect.signature(post_step_fn).parameters.values()
+                if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                and p.default is inspect.Parameter.empty
+            )
+            self._post_step_fn: Callable[[], None] | None = (
+                (lambda _fn=post_step_fn: _fn(self)) if n_pos == 1 else post_step_fn
+            )
+        else:
+            self._post_step_fn = None
+        self._can_memcpy_batch: bool = False
+        self._memcpy_batch_loads: int = 0
         if self.is_gpu:
             import sleek
 
             from ._gpu_kernels import _sleek_dt
 
+            self._can_memcpy_batch = bool(sleek.cuda.graph_capabilities().get("memcpy_batch", False))
             dev = device or "cuda"
             for bk, (sh, dt_name) in self.batch_specs.items():
                 self.batch_slots[bk] = sleek.zeros(sh, dtype=_sleek_dt(dt_name), device=dev)
@@ -227,9 +245,11 @@ class Trainer:
                 allow_spill=allow_spill,
             )
             if self.micro_steps == 1:
-                self.runner.capture_train_step(self.optimizer)
+                self.runner.capture_train_step(self.optimizer, post_step_fn=self._post_step_fn)
             else:
-                self.runner.capture_accum_step(self.optimizer, micro_steps=self.micro_steps)
+                self.runner.capture_accum_step(
+                    self.optimizer, micro_steps=self.micro_steps, post_step_fn=self._post_step_fn
+                )
 
     @property
     def step_count(self) -> int:
@@ -257,8 +277,41 @@ class Trainer:
             missing = sorted(set(self.batch_specs) - set(batch))
             extra = sorted(set(batch) - set(self.batch_specs))
             raise ValueError(f"batch keys mismatch (missing={missing}, unexpected={extra})")
+        import sleek
+
+        batch_dsts: list[Any] = []
+        batch_srcs: list[Any] = []
+        batch_sizes: list[int] = []
+        fallback_items: list[tuple[Any, Any, str]] = []
         for bk, (_, dt_name) in self.batch_specs.items():
-            _copy_into_gpu_slot(self.batch_slots[bk], batch[bk], dt_name)
+            slot = self.batch_slots[bk]
+            src = batch[bk]
+            if (
+                self._can_memcpy_batch
+                and isinstance(src, sleek.Tensor)
+                and src.is_cuda
+                and src.is_contiguous()
+                and slot.is_contiguous()
+                and tuple(src.shape) == tuple(slot.shape)
+                and src.dtype == slot.dtype
+            ):
+                if src.data_ptr() != slot.data_ptr():
+                    nbytes = int(slot.numel()) * int(slot.dtype.itemsize)
+                    if nbytes > 0:
+                        batch_dsts.append(slot)
+                        batch_srcs.append(src)
+                        batch_sizes.append(nbytes)
+            else:
+                fallback_items.append((slot, src, dt_name))
+
+        if len(batch_dsts) >= 2:
+            sleek.cuda.memcpy_batch(batch_dsts, batch_srcs, batch_sizes)
+            self._memcpy_batch_loads += 1
+        elif len(batch_dsts) == 1:
+            batch_dsts[0].copy_(batch_srcs[0])
+
+        for slot, src, dt_name in fallback_items:
+            _copy_into_gpu_slot(slot, src, dt_name)
 
     def step(self, batch: dict[str, Any] | Sequence[dict[str, Any]] | None = None) -> float:
         """Execute one full optimizer step (``micro_steps=1`` or ``micro_steps>1``) and return scalar loss."""
@@ -275,6 +328,8 @@ class Trainer:
             inputs = {**self.params, **self.static_inputs, **batch}
             loss, grads = self.compiled.run_numpy(inputs)
             self.optimizer.step(grads)
+            if self._post_step_fn is not None:
+                self._post_step_fn()
             return float(loss)
 
         # micro_steps > 1
@@ -305,6 +360,8 @@ class Trainer:
         avg_grads = {wn: (g * inv_k).astype(self.params[wn].dtype) for wn, g in acc_grads.items()}
         self._update_scheduled_lr()
         self.optimizer.step(avg_grads)
+        if self._post_step_fn is not None:
+            self._post_step_fn()
         return total_loss / float(self.micro_steps)
 
     def save(self, path: str | Path, *, meta: dict[str, Any] | None = None) -> Path:
@@ -350,6 +407,7 @@ class Trainer:
         max_grad_norm: float | None = None,
         micro_steps: int = 1,
         allow_unused_params: bool = False,
+        optimize: bool = True,
         reserve_bytes: int = 512 << 20,
         name: str | None = None,
     ) -> dict[str, Any]:
@@ -382,6 +440,7 @@ class Trainer:
             specs=specs,
             argnums=argnums,
             name=name or getattr(loss_fn, "__name__", "train_step"),
+            optimize=optimize,
         )
         if compiled.unused_wrt_names and not allow_unused_params:
             raise ValueError(

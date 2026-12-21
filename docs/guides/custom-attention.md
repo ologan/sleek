@@ -15,11 +15,12 @@ flowchart TB
 
 ## Tier 1: Declarative Attention Variants (~6 Lines — Forward + Backward)
 
-If your variant modifies logits, masking, or softmax normalization — such as **Logit Softcap** (`cap * tanh(s / cap)`), **ALiBi** geometric per-head slopes, **Attention Sinks** (virtual sink logit folded into the online-softmax denominator with zero extra KV tiles or TMEM), **Sliding Window**, **Bidirectional (`causal=False`)**, or arbitrary pure-Python **`score_mod`** expressions (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, `+ - * / abs < <= > >=`) — use `sleek.dsl.attention.AttentionVariant`.
+If your variant modifies logits, masking, or softmax normalization — such as **Logit Softcap** (`cap * tanh(s / cap)`), **ALiBi** geometric per-head slopes, **Attention Sinks** (virtual sink logit folded into the online-softmax denominator with zero extra KV tiles or TMEM), **Sliding Window**, **Bidirectional (`causal=False`)**, **zero-copy 5-D `score_bias` (+ fused FP32 L2 `score_bias_grad`) & `key_mask`** (e.g. AlphaFold / Triangle Attention), **document masks & CSR `BlockMask`**, or arbitrary pure-Python **`score_mod` / `mask_mod`** expressions (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, `+ - * / abs < <= > >=`) — call `sleek.attention(q, k, v, ...)` directly (or `sleek.torch.attention` inside PyTorch, `sleek.autograd.attention` inside static-slab training, or `sleek.dsl.attention.AttentionVariant` for explicit AOT compilation and `sleek.explain(variant)` inspection).
 
-You inherit the entire `sm_120a` warp-MMA emitter, the `sm_100f`/`sm_103f` `tcgen05` unified-ring forward emitter (512-col TMEM, `sQ[2]`/`sKV[3]`/`sO[2]`, 192/192/72/56 regs, CLC + LPT, `0 B` stack), **SM10x 3-kernel `tcgen05` backward emission with symbolic autodiff** (`variant.backward_module(...)` + `variant.backward_oracle(...)`), Peled POR schedule proofs, and matching pure-NumPy float64 oracles:
+You inherit the entire `sm_120a`/`sm_121a` warp-MMA forward **and** deterministic 3-kernel backward emitter (`Br=64, Bc=64`, arbitrary `T`, `0 B` stack, `fence_lint=pass`, full feature parity), the `sm_100f`/`sm_103f` `tcgen05` unified-ring forward emitter (512-col TMEM, `sQ[2]`/`sKV[3]`/`sO[2]`, 192/192/72/56 regs, CLC + LPT, `0 B` stack), **SM10x 3-kernel `tcgen05` backward emission**, algebraic `ScoreExpr` simplification + joint forward/backward CSE (`simplify_score_expr` / `emit_cute_expr_pair`, visible in `sleek.explain(variant)`), Peled POR schedule proofs, and matching pure-NumPy float64 oracles:
 
 ```python
+import sleek
 from sleek.dsl import make_plan
 from sleek.dsl.attention import AttentionVariant, attention_shape, log2, tanh
 
@@ -33,7 +34,9 @@ dims, scalars = attention_shape(seq=2048, heads=8, kv_heads=2, head_dim=128)
 
 prog_b200 = variant.program(target="sm_100f")
 prog_desk = variant.program(target="sm_120a")
-bwd_src, bwd_spec, _ = variant.backward_module(target="sm_100f")  # exact symbolic diff_score()!
+bwd_desk, _, _ = variant.backward_module(target="sm_120a")          # local GeForce Blackwell backward!
+bwd_src, bwd_spec, _ = variant.backward_module(target="sm_100f")    # B200/B300 tcgen05 backward + joint-CSE diff_score()!
+print(sleek.explain(variant))
 print("sm_100f plan:", make_plan(prog_b200).hash()[:12], "bwd tmem:", bwd_spec.tmem_cols)
 ```
 

@@ -79,9 +79,6 @@ variant = AttentionVariant(
     alibi=False,        # True enables geometric per-head ALiBi slopes
     sink_logit=0.5,     # Virtual attention-sink logit folded into softmax (None disables)
 )
-
-# Export a Program (defaulting to sm_100f; Sleek CLI overrides --target cleanly)
-program = variant.program(target="sm_100f")
 '''
 
 EXTERNAL_TEMPLATE = '''\

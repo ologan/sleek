@@ -12,9 +12,10 @@ Importing ``sleek`` loads nothing beyond the standard library: the names below a
 """
 import importlib
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = ["Tensor", "dtype", "device", "empty", "empty_like", "zeros", "full", "tensor",
-           "from_numpy", "from_dlpack", "compile", "kernel", "autograd", "cuda", "io", "arena", "graph", "algorithms", "models", "autotune", "remote",
+           "from_numpy", "from_dlpack", "compile", "explain", "attention", "create_block_mask",
+           "kernel", "autograd", "cuda", "io", "arena", "graph", "algorithms", "models", "autotune", "remote",
            "PreparedCall", "NoKernelError", "CudaError", "OutOfMemoryError", "CaptureError",
            "bool", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "bfloat16",
            "float32", "float64", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu", "float8_e4m3fnuz",
@@ -23,8 +24,9 @@ __all__ = ["Tensor", "dtype", "device", "empty", "empty_like", "zeros", "full", 
 # name -> its module (a literal dict of strings, so that scripts/testsel.py's closure follows the import below to each
 # module, exactly the set the eager imports named)
 _HOME = {
-    "algorithms": "algorithms", "arena": "arena", "autograd": "autograd", "autotune": "autotune", "compile": "_compile",
-    "cuda": "cuda", "graph": "graph", "io": "io", "kernel": "kernel_handle",
+    "algorithms": "algorithms", "arena": "arena", "attention": "_attention", "autograd": "autograd",
+    "autotune": "autotune", "compile": "_compile", "create_block_mask": "_attention", "cuda": "cuda",
+    "explain": "_attention", "graph": "graph", "io": "io", "kernel": "kernel_handle",
     "models": "models", "remote": "remote", "bfloat16": "_dtype", "bool": "_dtype", "device": "_dtype",
     "dtype": "_dtype", "float4_e2m1fn_x2": "_dtype", "float8_e4m3fn": "_dtype", "float8_e4m3fnuz": "_dtype",
     "float8_e5m2": "_dtype", "float8_e5m2fnuz": "_dtype", "float8_e8m0fnu": "_dtype", "float16": "_dtype",

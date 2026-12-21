@@ -152,6 +152,8 @@ class CompiledKernel:
         *,
         program: Any = None,
         allow_spill: bool = False,
+        tuned_source: str | None = None,
+        tuned_pins: dict[str, Any] | None = None,
     ) -> None:
         self.artifact = artifact
         self.program = program
@@ -159,6 +161,8 @@ class CompiledKernel:
         self.target = str(artifact.target)
         self.manifest = known_manifest(artifact.load_manifest())
         self._allow_spill = bool(allow_spill)
+        self.tuned_source = tuned_source
+        self.tuned_pins = dict(tuned_pins) if tuned_pins is not None else None
         self._obj: _CObject | None = None
         self._obj_lock = threading.Lock()
         self._raster = any(a["name"] == "raster_m" for a in self.manifest.get("launch_arguments", ()))
@@ -198,14 +202,15 @@ class CompiledKernel:
         self.prepare(raster, **tensors)(stream=stream)
 
     def __repr__(self) -> str:
+        ts = f", tuned={self.tuned_source!r}" if self.tuned_source else ""
         return (
             f"CompiledKernel({self.name!r}, target={self.target!r}, "
-            f"regs={self.artifact.regs}, stack={self.artifact.stack_bytes}B)"
+            f"regs={self.artifact.regs}, stack={self.artifact.stack_bytes}B{ts})"
         )
 
 
 class CompiledAttention:
-    """Directly callable 4-D / 3-D FlashAttention + FlexAttention kernel with lazy ``tcgen05`` backward."""
+    """Directly callable 4-D / 3-D Blackwell attention kernel with lazy 3-kernel backward (``sm_12x`` & ``sm_10x``)."""
 
     def __init__(
         self,
@@ -225,8 +230,12 @@ class CompiledAttention:
         self.name = str(fwd_kernel.name)
         self._allow_spill = bool(allow_spill)
         self._cache_dir = cache_dir
+        self.tuned_source = fwd_kernel.tuned_source
+        self.tuned_pins = fwd_kernel.tuned_pins
         self._bwd_cache: dict[tuple[bool, int | None], tuple[Any, dict[str, _CObject]]] = {}
         self._bwd_lock = threading.Lock()
+        self._fast_tls = threading.local()
+        self._fast_schema: list[tuple[str, str, Any, bool, bool]] | None = None
 
         # Resolve physical forward tile geometry for BlockMask adaptation
         br, bc, _ = plan["attn.tile_qkv"]
@@ -243,6 +252,22 @@ class CompiledAttention:
 
     def inspect(self):
         return self.fwd_kernel.inspect()
+
+    def explain(self, *, block_mask: Any = None, nondet_dq: bool = False) -> str:
+        """Render the full attention algebraic, schedule, sparsity, and static-preflight summary."""
+        base = self.variant.explain(target=self.target, block_mask=block_mask, nondet_dq=nondet_dq)
+        rep = self.inspect()
+        tuned_s = (
+            f"\n  autotune      : match={self.tuned_source}, pins={self.tuned_pins}"
+            if self.tuned_source
+            else ""
+        )
+        return (
+            base
+            + f"\n  compiled .so  : regs={rep.regs}, stack={rep.stack_bytes} B, "
+            + f"fence_lint={rep.fence_lint}, target={self.target}"
+            + tuned_s
+        )
 
     def _prepare_block_mask_fwd(self, block_mask: Any, *, B: int, Hq: int, T: int, TKV: int, doc_id: Any, ref: Any):
         from .dsl.block_mask import BlockMask, create_block_mask, document_block_mask
@@ -277,17 +302,200 @@ class CompiledAttention:
         bm_adapted = bm.adapt(self.q_block_size, self.kv_block_size)
         bm_b, bm_h, n_qb = bm_adapted.kv_num_blocks.shape
         mkv = bm_adapted.kv_indices.shape[-1]
-        nb_flat = bm_adapted.kv_num_blocks.reshape(-1)
-        idx_2d = bm_adapted.kv_indices.reshape(-1, mkv)
         bm_b_stride = bm_h if bm_b > 1 else 0
         bm_h_stride = 1 if bm_h > 1 else 0
+        is_foreign = _is_foreign_cuda_tensor(ref)
+        dev_key = ("torch", str(ref.device)) if is_foreign else ("sleek", 0)
+        dev_cache = getattr(bm_adapted, "_dev_fwd_cache", None)
+        if dev_cache is None:
+            dev_cache = {}
+            bm_adapted._dev_fwd_cache = dev_cache
+        hit = dev_cache.get(dev_key)
+        if hit is not None:
+            nb_d, idx_d = hit
+        else:
+            nb_flat = bm_adapted.kv_num_blocks.reshape(-1)
+            idx_2d = bm_adapted.kv_indices.reshape(-1, mkv)
+            nb_d = _to_device_like(ref, nb_flat)
+            idx_d = _to_device_like(ref, idx_2d)
+            dev_cache[dev_key] = (nb_d, idx_d)
         return (
-            _to_device_like(ref, nb_flat),
-            _to_device_like(ref, idx_2d),
+            nb_d,
+            idx_d,
             int(bm_b_stride),
             int(bm_h_stride),
             int(n_qb),
         )
+
+    def _prepare_score_bias(self, score_bias: Any, *, B: int, Hq: int, T: int, TKV: int, ref: Any):
+        from .dsl._oracle.model_oracles import resolve_score_bias_strides
+
+        if score_bias is None:
+            raise ValueError(f"{self.name}: score_bias=True requires score_bias tensor")
+        sb_shape = tuple(int(x) for x in score_bias.shape)
+        sb_b_div, sb_b_stride, sb_h_stride, sb_q_stride = resolve_score_bias_strides(sb_shape, B, Hq, T, TKV)
+        if _is_foreign_cuda_tensor(score_bias):
+            torch = sys.modules["torch"]
+            sb_dev = score_bias.to(dtype=torch.float32).contiguous().reshape((-1,))
+        elif hasattr(score_bias, "is_cuda") and score_bias.is_cuda:
+            dt_str = str(getattr(score_bias, "dtype", ""))
+            if "float32" not in dt_str:
+                raise TypeError(f"{self.name}: CUDA sleek.Tensor score_bias must be float32, got {dt_str}")
+            sb_dev = score_bias.reshape((-1,))
+        else:
+            import numpy as np
+
+            sb_arr = np.ascontiguousarray(score_bias, dtype=np.float32).reshape(-1)
+            sb_dev = _to_device_like(ref, sb_arr)
+        return sb_dev, sb_b_div, sb_b_stride, sb_h_stride, sb_q_stride
+
+    def _prepare_key_mask(self, key_mask: Any, *, B: int, TKV: int, ref: Any):
+        if key_mask is None:
+            raise ValueError(f"{self.name}: key_mask=True requires key_mask tensor")
+        km_shape = tuple(int(x) for x in key_mask.shape)
+        if _is_foreign_cuda_tensor(key_mask):
+            torch = sys.modules["torch"]
+            t = key_mask
+            if t.dtype == torch.bool:
+                t = t.view(torch.uint8)
+            elif t.dtype != torch.uint8:
+                t = (t != 0).to(dtype=torch.uint8)
+            if len(km_shape) == 5 and km_shape[2] == 1 and km_shape[3] == 1 and km_shape[4] == TKV:
+                b_in = km_shape[0] * km_shape[1]
+            elif len(km_shape) == 4 and km_shape[1] == 1 and km_shape[2] == 1 and km_shape[3] == TKV:
+                b_in = km_shape[0]
+            elif len(km_shape) == 3 and km_shape[2] == TKV:
+                b_in = km_shape[0] * km_shape[1]
+            elif len(km_shape) == 2 and km_shape[1] == TKV:
+                b_in = km_shape[0]
+            elif len(km_shape) == 1 and km_shape[0] == TKV:
+                b_in = 1
+            else:
+                raise ValueError(f"{self.name}: incompatible key_mask shape {km_shape} for B={B}, TKV={TKV}")
+            if b_in not in (1, B):
+                raise ValueError(f"{self.name}: key_mask batch product {b_in} incompatible with B={B}; shape={km_shape}")
+            t2 = t.contiguous().reshape((b_in, TKV))
+            return t2 if b_in == B else t2.expand((B, TKV)).contiguous()
+        if hasattr(key_mask, "is_cuda") and key_mask.is_cuda:
+            dt_str = str(getattr(key_mask, "dtype", ""))
+            if "uint8" not in dt_str:
+                raise TypeError(f"{self.name}: CUDA sleek.Tensor key_mask must be uint8, got {dt_str}")
+            if len(km_shape) == 5 and km_shape[2] == 1 and km_shape[3] == 1 and km_shape[4] == TKV and (km_shape[0] * km_shape[1]) == B:
+                return key_mask.reshape((B, TKV))
+            if len(km_shape) == 4 and km_shape[1] == 1 and km_shape[2] == 1 and km_shape[3] == TKV and km_shape[0] == B:
+                return key_mask.reshape((B, TKV))
+            if len(km_shape) == 3 and km_shape[2] == TKV and (km_shape[0] * km_shape[1]) == B:
+                return key_mask.reshape((B, TKV))
+            if len(km_shape) == 2 and km_shape == (B, TKV):
+                return key_mask
+            if len(km_shape) == 1 and km_shape == (TKV,) and B == 1:
+                return key_mask.reshape((1, TKV))
+            raise ValueError(f"{self.name}: CUDA sleek.Tensor key_mask shape {km_shape} cannot zero-copy reshape to ({B}, {TKV})")
+        from .dsl._oracle.model_oracles import normalize_key_mask_2d
+
+        km_arr = normalize_key_mask_2d(key_mask, B, TKV)
+        return _to_device_like(ref, km_arr)
+
+    def _fast_fwd_call(self, kwargs: dict[str, Any], *, stream: int | None, is_foreign: bool) -> bool:
+        """Zero-allocation thread-local eager launcher (30x lower Python dispatch overhead than full prepare())."""
+        from . import _capture, _native
+        from ._hosted_launch import _struct_type
+
+        if _capture.depth > 0:
+            return False
+        if is_foreign:
+            _torch = sys.modules.get("torch")
+            if _torch is not None and _torch.cuda.is_current_stream_capturing():
+                return False
+        obj = self.fwd_kernel._ensure_loaded()
+        schema = self._fast_schema
+        if schema is None:
+            _num_ct = {"float": ctypes.c_float, "int32_t": ctypes.c_int32, "uint32_t": ctypes.c_uint32, "int64_t": ctypes.c_int64}
+            parsed: list[tuple[str, str, Any, bool, bool]] = []
+            # Header params end with `(stream, ret)` -> match kwargs against all leading params
+            n_kw = len(kwargs)
+            if len(obj.params) < n_kw:
+                return False
+            for p in obj.params[:n_kw]:
+                parts = p.split()
+                tname, pname = parts[0], parts[-1].lstrip("*")
+                if pname not in kwargs:
+                    return False
+                if "_Tensor_" in p:
+                    fields = obj.structs[tname]
+                    fnames = {f[1] for f in fields}
+                    parsed.append((pname, "tensor", _struct_type(fields), "dynamic_shapes" in fnames, "dynamic_strides" in fnames))
+                else:
+                    ct = _num_ct.get(tname)
+                    if ct is None:
+                        return False
+                    parsed.append((pname, "scalar", ct, False, False))
+            self._fast_schema = parsed
+            schema = parsed
+
+        # Check all tensor inputs are contiguous CUDA tensors (fall back to full manifest checker otherwise)
+        for pname, kind, _ct, _has_sh, _has_st in schema:
+            if kind == "tensor":
+                t = kwargs[pname]
+                if not getattr(t, "is_cuda", False):
+                    return False
+                if hasattr(t, "is_contiguous") and callable(t.is_contiguous) and not t.is_contiguous():
+                    return False
+
+        tls_state = getattr(self._fast_tls, "state", None)
+        if tls_state is None:
+            slots = []
+            ptrs = []
+            for _pname, kind, ct, has_sh, has_st in schema:
+                buf = ct()
+                slots.append((buf, kind, has_sh, has_st))
+                ptrs.append(ctypes.addressof(buf))
+            c_stream = ctypes.c_void_p(0)
+            c_ret = ctypes.c_int32(0)
+            ptrs.append(ctypes.addressof(c_stream))
+            ptrs.append(ctypes.addressof(c_ret))
+            arr = (ctypes.c_void_p * len(ptrs))(*ptrs)
+            tls_state = (slots, c_stream, c_ret, arr, ctypes.addressof(arr), len(ptrs))
+            self._fast_tls.state = tls_state
+
+        slots, c_stream, c_ret, _arr, arr_addr, n_ptrs = tls_state
+        for (pname, _k, _ct, _hs, _hst), (buf, kind, has_sh, has_st) in zip(schema, slots, strict=True):
+            val = kwargs[pname]
+            if kind == "scalar":
+                buf.value = val
+            else:
+                buf.data = int(val.data_ptr())
+                if has_sh:
+                    shp = val.shape
+                    ndim = len(shp)
+                    ds = buf.dynamic_shapes
+                    for i in range(len(ds)):
+                        ds[i] = int(shp[i]) if i < ndim else 1
+                if has_st:
+                    st = val.stride()
+                    dst = buf.dynamic_strides
+                    # Contiguous row-major (leading_dim = ndim - 1): outer strides precede the unit innermost stride
+                    if len(st) == 1 and len(dst) == 1:
+                        dst[0] = int(val.shape[0])
+                    elif len(st) == 2:
+                        s0 = int(st[0])
+                        dst[0] = s0
+                        if len(dst) >= 2:
+                            dst[1] = int(val.shape[0]) * int(val.shape[1])
+                    else:
+                        for i in range(len(dst)):
+                            dst[i] = int(st[i]) if i < len(st) - 1 else 1
+        st_handle = int(stream) if stream is not None else (
+            _torch_current_stream_handle() if is_foreign else None
+        )
+        if st_handle is None:
+            st_handle = _native.current_stream_handle()
+        c_stream.value = st_handle
+        c_ret.value = 0
+        obj.entry(arr_addr, n_ptrs)
+        if c_ret.value:
+            raise RuntimeError(f"sleek.compile: {self.name}: kernel launch failed with status {c_ret.value}")
+        return True
 
     def __call__(
         self,
@@ -300,7 +508,9 @@ class CompiledAttention:
         q_offset: int = 0,
         block_mask: Any = None,
         doc_id: Any = None,
+        key_mask: Any = None,
         head_bias: Any = None,
+        score_bias: Any = None,
         out: Any = None,
         lse: Any = None,
         return_lse: bool = False,
@@ -377,24 +587,27 @@ class CompiledAttention:
                 raise ValueError(f"{self.name}: doc_mask=True requires doc_id tensor (shape {(B, T)})")
             did = _to_device_like(q, doc_id)
             kwargs["doc_id"] = did.reshape((B, T)) if did.dim() == 1 else did
+        if self.variant.key_mask:
+            kwargs["key_mask"] = self._prepare_key_mask(key_mask, B=B, TKV=TKV, ref=q)
         if self.variant.head_bias:
             if head_bias is None:
                 raise ValueError(f"{self.name}: head_bias=True requires head_bias tensor (shape {(Hq,)})")
             kwargs["head_bias"] = _to_device_like(q, head_bias).reshape((Hq,))
+        if self.variant.score_bias:
+            sb_dev, sb_div, sb_bs, sb_hs, sb_qs = self._prepare_score_bias(
+                score_bias, B=B, Hq=Hq, T=T, TKV=TKV, ref=q,
+            )
+            kwargs["score_bias"] = sb_dev
+            kwargs["sb_b_div"] = sb_div
+            kwargs["sb_b_stride"] = sb_bs
+            kwargs["sb_h_stride"] = sb_hs
+            kwargs["sb_q_stride"] = sb_qs
 
-        self.fwd_kernel(stream=stream, **kwargs)
+        if not self._fast_fwd_call(kwargs, stream=stream, is_foreign=_is_foreign_cuda_tensor(q)):
+            self.fwd_kernel(stream=stream, **kwargs)
         return (o_t, lse_t) if return_lse else o_t
 
     def _ensure_bwd(self, *, nondet_dq: bool = False, cta_group: int | None = None, load_objects: bool = True):
-        from .dsl._core.base import EmitError, Where
-
-        if self.target.startswith("sm_12"):
-            raise EmitError(
-                "E-TARGET",
-                f"{self.name}: tcgen05 attention backward requires datacenter Blackwell (sm_100f/sm_103f), not {self.target}",
-                Where.here(),
-                "run backward on B200 (sm_100f) or B300 (sm_103f), or via sleek.remote.Executor('modal:B200')",
-            )
         key = (bool(nondet_dq), cta_group)
         got = self._bwd_cache.get(key)
         if got is not None and (not load_objects or got[1] is not None):
@@ -442,18 +655,26 @@ class CompiledAttention:
         scale: float | None = None,
         block_mask: Any = None,
         doc_id: Any = None,
+        key_mask: Any = None,
         head_bias: Any = None,
+        score_bias: Any = None,
+        d_score_bias: Any = None,
+        return_d_score_bias: bool = False,
         nondet_dq: bool = False,
         cta_group: int | None = None,
         out: tuple[Any, Any, Any] | None = None,
         scratch: tuple[Any, Any, Any, Any] | None = None,
         stream: int | None = None,
     ):
-        """Run verified 3-kernel ``tcgen05`` backward on 4-D ``(B, H, T, D)`` tensors -> ``(dq, dk, dv)``.
+        """Run verified 3-kernel Blackwell backward on 4-D ``(B, H, T, D)`` tensors -> ``(dq, dk, dv)`` (or ``+ d_score_bias``).
 
         Pass pre-allocated ``out=(dq, dk, dv)`` and ``scratch=(lse_log2, delta, dq_accum, dq_sem)``
         for zero-allocation static-slab / CUDA-graph execution.
         """
+        if return_d_score_bias and not self.variant.score_bias_grad:
+            raise ValueError(
+                f"{self.name} backward: return_d_score_bias=True requires AttentionVariant(..., score_bias=True, score_bias_grad=True)"
+            )
         bwd_art, objs = self._ensure_bwd(nondet_dq=nondet_dq, cta_group=cta_group)
         B, Hq, T, D = (int(x) for x in q.shape)
         _, Hkv, TKV, _ = (int(x) for x in k.shape)
@@ -462,13 +683,16 @@ class CompiledAttention:
         eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(D)))
         is_foreign = _is_foreign_cuda_tensor(q)
 
+        bwd_q_blk = int(getattr(bwd_art, "q_block_size", 128))
+        bwd_kv_blk = int(getattr(bwd_art, "kv_block_size", 256 if bwd_art.cta_group == 2 else 128))
+
         if scratch is not None:
             lse_log2, delta, dq_accum, dq_sem = scratch
         else:
             lse_log2 = _alloc_like(q, (B, Hq, T), "float32")
             delta = _alloc_like(q, (B, Hq, T), "float32")
             dq_accum = _alloc_like(q, (B, Hq, T, D), "float32")
-            qb = (T + 127) // 128
+            qb = (T + bwd_q_blk - 1) // bwd_q_blk
             dq_sem = None
             if not nondet_dq:
                 sem_shape = (B, Hq, qb, 2) if bwd_art.cta_group == 2 else (B, Hq, qb)
@@ -489,14 +713,13 @@ class CompiledAttention:
         pre_args.extend([B, T, Hq, Hkv])
         _call_raw_cobject(objs["preprocess"], pre_args, stream=stream, is_foreign=is_foreign)
 
-        # Stage 2: main 5-MMA tcgen05 backward
+        # Stage 2: main 5-MMA Blackwell backward (sm_12x warp-MMA or sm_10x tcgen05)
         main_args: list[Any] = [q, k, v, do, lse_log2, delta, dq_accum, dk, dv]
         if not nondet_dq:
             main_args.append(dq_sem)
         if self.variant.block_mask:
             from .dsl.block_mask import BlockMask, create_block_mask, document_block_mask
 
-            bwd_kv_blk = 256 if bwd_art.cta_group == 2 else 128
             bm = block_mask
             if bm is None:
                 if self.variant.doc_mask and doc_id is not None:
@@ -505,7 +728,7 @@ class CompiledAttention:
                         doc_id=doc_np,
                         causal=self.variant.causal,
                         window=int(self.variant.window),
-                        q_block_size=128,
+                        q_block_size=bwd_q_blk,
                         kv_block_size=bwd_kv_blk,
                     )
                 elif self.variant.mask_mod is not None:
@@ -515,40 +738,73 @@ class CompiledAttention:
                         H=Hq,
                         Q_LEN=T,
                         KV_LEN=T,
-                        q_block_size=128,
+                        q_block_size=bwd_q_blk,
                         kv_block_size=bwd_kv_blk,
                     )
                 else:
                     raise ValueError(f"{self.name} backward: block_mask=True requires block_mask=...")
             if not isinstance(bm, BlockMask):
                 raise TypeError(f"Expected BlockMask, got {type(bm).__name__}")
-            bm_bwd = bm.adapt(128, bwd_kv_blk, h_kv=Hkv)
+            bm_bwd = bm.adapt(bwd_q_blk, bwd_kv_blk, h_kv=Hkv)
             bm_b, bm_h, n_kvb = bm_bwd.q_num_blocks.shape
             mqb = bm_bwd.q_indices.shape[-1]
-            q_nb_d = _to_device_like(q, bm_bwd.q_num_blocks.reshape(-1))
-            q_idx_d = _to_device_like(q, bm_bwd.q_indices.reshape(-1, mqb))
+            dev_key = ("torch", str(q.device), bool(nondet_dq)) if is_foreign else ("sleek", 0, bool(nondet_dq))
+            dev_cache = getattr(bm_bwd, "_dev_bwd_cache", None)
+            if dev_cache is None:
+                dev_cache = {}
+                bm_bwd._dev_bwd_cache = dev_cache
+            hit = dev_cache.get(dev_key)
+            if hit is not None:
+                q_nb_d, q_idx_d, q_sem_d = hit
+            else:
+                q_nb_d = _to_device_like(q, bm_bwd.q_num_blocks.reshape(-1))
+                q_idx_d = _to_device_like(q, bm_bwd.q_indices.reshape(-1, mqb))
+                q_sem_d = None if nondet_dq else _to_device_like(q, bm_bwd.q_sem_ranks.reshape(-1, mqb))
+                dev_cache[dev_key] = (q_nb_d, q_idx_d, q_sem_d)
             main_args.extend([q_nb_d, q_idx_d])
             if not nondet_dq:
-                q_sem_d = _to_device_like(q, bm_bwd.q_sem_ranks.reshape(-1, mqb))
                 main_args.append(q_sem_d)
         if self.variant.doc_mask:
             if doc_id is None:
                 raise ValueError(f"{self.name} backward: doc_mask=True requires doc_id")
             did = _to_device_like(q, doc_id)
             main_args.append(did.reshape((B, T)) if did.dim() == 1 else did)
+        if self.variant.key_mask:
+            main_args.append(self._prepare_key_mask(key_mask, B=B, TKV=T, ref=q))
         if self.variant.head_bias:
             if head_bias is None:
                 raise ValueError(f"{self.name} backward: head_bias=True requires head_bias")
             main_args.append(_to_device_like(q, head_bias).reshape((Hq,)))
+        sb_scalars: list[int] = []
+        dsb_out: Any = None
+        if self.variant.score_bias:
+            sb_dev, sb_div, sb_bs, sb_hs, sb_qs = self._prepare_score_bias(
+                score_bias, B=B, Hq=Hq, T=T, TKV=T, ref=q,
+            )
+            main_args.append(sb_dev)
+            sb_scalars = [sb_div, sb_bs, sb_hs, sb_qs]
+            if self.variant.score_bias_grad:
+                if d_score_bias is not None:
+                    dsb_out = d_score_bias
+                    dsb_out.zero_()
+                else:
+                    sb_orig_shape = tuple(int(x) for x in score_bias.shape)
+                    dsb_out = _alloc_like(q, sb_orig_shape, "float32")
+                    dsb_out.zero_()
+                main_args.append(dsb_out.reshape((-1,)))
         main_args.extend([B, T, Hq, Hkv, eff_scale])
         if self.variant.block_mask:
             bm_b, bm_h, n_kvb = bm_bwd.q_num_blocks.shape
             main_args.extend([bm_h if bm_b > 1 else 0, 1 if bm_h > 1 else 0, int(n_kvb)])
+        if self.variant.score_bias:
+            main_args.extend(sb_scalars)
         _call_raw_cobject(objs["main_bwd"], main_args, stream=stream, is_foreign=is_foreign)
 
         # Stage 3: dq_postprocess (FP32 dq_accum * sm_scale -> BF16 dq)
         post_args = [dq_accum, dq, B, T, Hq, eff_scale]
         _call_raw_cobject(objs["dq_postprocess"], post_args, stream=stream, is_foreign=is_foreign)
+        if return_d_score_bias:
+            return dq, dk, dv, dsb_out
         return dq, dk, dv
 
     def __repr__(self) -> str:
@@ -593,11 +849,22 @@ def compile(
 
     eff_target = _resolve_default_target(target)
     eff_pins: dict[str, Any] | None = dict(pins) if pins else None
+    tuned_source: str | None = None
+    applied_tuned_pins: dict[str, Any] | None = None
     if use_tuned:
         from .dsl._core.plan.core import make_plan as _mp
-        from .remote.tune import TuneCache
+        from .dsl._verify.autotune_core import TuneCache
+        from .remote.aot_cache import resolve_program as _resolve_prog
 
-        probe_prog = obj.program(target=eff_target) if isinstance(obj, AttentionVariant) else obj
+        if isinstance(obj, AttentionVariant):
+            probe_prog = obj.program(target=eff_target)
+        elif isinstance(obj, str):
+            try:
+                probe_prog, _ = _resolve_prog(obj, catalog=catalog, target=eff_target)
+            except Exception:
+                probe_prog = obj
+        else:
+            probe_prog = obj
         if hasattr(probe_prog, "graph"):
             try:
                 old_t = getattr(probe_prog, "target", None)
@@ -610,9 +877,14 @@ def compile(
                     probe_prog.target = old_t
             if core_h:
                 rec = TuneCache(tune_cache_dir).find_best(
-                    core_hash=core_h, target=eff_target, dims=tuned_dims
+                    core_hash=core_h,
+                    target=eff_target,
+                    dims=tuned_dims,
+                    nearest=(tuned_dims is not None),
                 )
                 if rec and isinstance(rec.get("best_pins"), dict):
+                    tuned_source = str(rec.get("_match_kind", "exact"))
+                    applied_tuned_pins = dict(rec["best_pins"])
                     merged = dict(rec["best_pins"])
                     if eff_pins:
                         merged.update(eff_pins)
@@ -634,7 +906,13 @@ def compile(
         from .dsl._core.plan.core import make_plan
 
         plan = make_plan(prog)
-        fk = CompiledKernel(art, program=prog, allow_spill=allow_spill)
+        fk = CompiledKernel(
+            art,
+            program=prog,
+            allow_spill=allow_spill,
+            tuned_source=tuned_source,
+            tuned_pins=applied_tuned_pins,
+        )
         return CompiledAttention(
             obj,
             target=eff_target,
@@ -655,4 +933,10 @@ def compile(
     rep = inspect_artifact(art, max_stack_bytes=(-1 if allow_spill else 0))
     if not rep.preflight_ok:
         raise RuntimeError(f"sleek.compile: preflight failed for {art.name}: {'; '.join(rep.errors)}")
-    return CompiledKernel(art, program=(obj if not isinstance(obj, str) else None), allow_spill=allow_spill)
+    return CompiledKernel(
+        art,
+        program=(obj if not isinstance(obj, str) else None),
+        allow_spill=allow_spill,
+        tuned_source=tuned_source,
+        tuned_pins=applied_tuned_pins,
+    )

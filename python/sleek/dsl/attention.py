@@ -18,11 +18,14 @@ from typing import Any
 
 from ._core.base import EmitError, Where
 from ._core.score_mod import (
+    BATCH,
     HEAD_BIAS,
     ScoreCond,
     ScoreExpr,
     clamp,
     exp2,
+    format_score_cond,
+    format_score_expr,
     log2,
     maximum,
     minimum,
@@ -67,18 +70,22 @@ def _build_prefill_tc_program(
     batched: bool = False,
     block_mask: bool = False,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
 ):
     """Build a standalone data-flow prefill attention Program (used for D=256 or FlexAttention variants)."""
     import inspect as _inspect
     import math
     from ._core.base import dt
-    from ._core.lang import BF16, F32, I32, ex, round_to
+    from ._core.lang import BF16, F32, I32, U8, ex, round_to
     from ._core.mathform import dims, kernel
     from ._core.softmax_order import SoftmaxOrder
 
     T, TKV, HQ, HKV, D = dims(T=None, TKV=None, HQ=None, HKV=None, D=head_dim)
-    BMQ, MKV, BDOC, TDOC = dims(BMQ=None, MKV=None, BDOC=None, TDOC=None)
+    BMQ, MKV, BDOC, TDOC, BKM, TKM, SB_LEN = dims(
+        BMQ=None, MKV=None, BDOC=None, TDOC=None, BKM=None, TKM=None, SB_LEN=None,
+    )
     order = SoftmaxOrder(block=block)
 
     def f(q, k, v, q_offset, window, scale, *_extra):
@@ -101,14 +108,23 @@ def _build_prefill_tc_program(
         ann["kv_indices"] = I32[BMQ, MKV]
     if doc_mask:
         ann["doc_id"] = I32[BDOC, TDOC]
+    if key_mask:
+        ann["key_mask"] = U8[BKM, TKM]
     if head_bias:
         ann["head_bias"] = F32[HQ]
+    if score_bias:
+        ann["score_bias"] = F32[SB_LEN]
     if batched:
         ann["batch_size"] = I32.scalar
     if block_mask:
         ann["bm_b_stride"] = I32.scalar
         ann["bm_h_stride"] = I32.scalar
         ann["n_q_blocks"] = I32.scalar
+    if score_bias:
+        ann["sb_b_div"] = I32.scalar
+        ann["sb_b_stride"] = I32.scalar
+        ann["sb_h_stride"] = I32.scalar
+        ann["sb_q_stride"] = I32.scalar
 
     f.__annotations__ = ann
     f.__signature__ = _inspect.Signature(
@@ -141,7 +157,10 @@ class AttentionVariant:
     batched: bool = False
     block_mask: bool = False
     doc_mask: bool = False
+    key_mask: bool = False
     head_bias: bool = False
+    score_bias: bool = False
+    score_bias_grad: bool = False
     fast_softmax: bool = False
     extra_pins: dict[str, Any] = field(default_factory=dict)
     name: str = ""
@@ -194,6 +213,13 @@ class AttentionVariant:
             object.__setattr__(self, "block_mask", True)
         if self.doc_mask:
             object.__setattr__(self, "block_mask", True)
+        if self.score_bias_grad and not self.score_bias:
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                "AttentionVariant.score_bias_grad=True requires score_bias=True",
+                Where.here(),
+                "pass score_bias=True alongside score_bias_grad=True",
+            )
 
     def resolved_block_kv(self, target: str) -> int:
         if self.block_kv is not None:
@@ -229,8 +255,12 @@ class AttentionVariant:
             out["attn.mask_mod"] = self.mask_mod.to_canonical_json()
         if self.doc_mask:
             out["attn.doc_mask"] = True
+        if self.key_mask:
+            out["attn.key_mask"] = True
         if self.head_bias:
             out["attn.head_bias"] = True
+        if self.score_bias:
+            out["attn.score_bias"] = True
         if self.fast_softmax and target.startswith(("sm_100", "sm_103")):
             out["attn.fast_softmax"] = True
         if self.extra_pins:
@@ -260,12 +290,21 @@ class AttentionVariant:
             parts.append("bmask")
         if self.doc_mask:
             parts.append("doc")
+        if self.key_mask:
+            parts.append("kmask")
         if self.head_bias:
             parts.append("hbias")
+        if self.score_bias:
+            parts.append("sbias")
+        if self.score_bias_grad:
+            parts.append("sbgrad")
         return "_".join(parts)
 
     def _uses_flex_abi(self) -> bool:
-        return bool(self.batched or self.block_mask or self.doc_mask or self.head_bias)
+        return bool(
+            self.batched or self.block_mask or self.doc_mask or self.key_mask
+            or self.head_bias or self.score_bias
+        )
 
     def program(
         self,
@@ -294,7 +333,9 @@ class AttentionVariant:
                 batched=self.batched,
                 block_mask=self.block_mask,
                 doc_mask=self.doc_mask,
+                key_mask=self.key_mask,
                 head_bias=self.head_bias,
+                score_bias=self.score_bias,
             )
         elif self._uses_flex_abi():
             prog = _build_prefill_tc_program(
@@ -305,7 +346,9 @@ class AttentionVariant:
                 batched=self.batched,
                 block_mask=self.block_mask,
                 doc_mask=self.doc_mask,
+                key_mask=self.key_mask,
                 head_bias=self.head_bias,
+                score_bias=self.score_bias,
             )
         else:
             cat = load_catalog(catalog)
@@ -345,6 +388,126 @@ class AttentionVariant:
             cache_dir=cache_dir,
         )
 
+    def explain(
+        self,
+        *,
+        target: str = "sm_100f",
+        block_mask: Any = None,
+        nondet_dq: bool = False,
+    ) -> str:
+        """Render a clear, inspectable explanation of score/mask algebra, symbolic backward derivative,
+        target schedule, ``BlockMask`` sparsity, and empty-row / preflight guarantees."""
+        from ._core.plan.core import make_plan
+
+        prog = self.program(target=target)
+        plan = make_plan(prog)
+        br, bc, bd = plan["attn.tile_qkv"]
+        is_tc = str(plan.get("mma_op", "")).startswith("tcgen05.")
+        is_ring = bool(plan.get("tcgen05.attn_ring_pipeline", False))
+        cta_group = int(plan.get("tcgen05.attn_cta_group", 1)) if is_tc else 1
+        q_blk = (512 if cta_group == 2 else 256) if (is_tc and is_ring) else int(br)
+        kv_blk = int(bc)
+        sched_label = (
+            f"tcgen05 unified-ring ({cta_group}-CTA, {plan['threads']} threads, kv_stages={plan.get('tcgen05.kv_stages', 3)})"
+            if (is_tc and is_ring) else (
+                f"tcgen05 1-q-stage ({plan['threads']} threads)"
+                if is_tc else
+                f"sm_12x warp-MMA ({plan['threads']} threads, 4 warps)"
+            )
+        )
+
+        # Build human-readable score pipeline & symbolic derivative d(f)/d(score)
+        score_steps: list[str] = ["s = (Q @ K^T) * scale"]
+        deriv_terms: list[str] = []
+        if self.score_bias:
+            score_steps.append("s = s + score_bias[b // sb_b_div, h, q, k]  (broadcast zero-copy)")
+        if float(self.softcap) > 0.0:
+            cap_s = f"{float(self.softcap):g}"
+            score_steps.append(f"s = {cap_s} * tanh(s / {cap_s})")
+            deriv_terms.append(f"(1 - tanh(s / {cap_s})^2)")
+        if self.alibi:
+            sc_s = f"{float(self.alibi_scale):g} * " if float(self.alibi_scale) != 1.0 else ""
+            score_steps.append(f"s = s - {sc_s}2^(-8*(h+1)/H_q) * |q_pos - k_pos|")
+        if self.score_mod is not None:
+            from ._core.score_mod import shared_score_subexprs, simplify_score_expr
+
+            sm_opt, sm_rules = simplify_score_expr(self.score_mod)
+            raw_sm_s = format_score_expr(self.score_mod)
+            opt_sm_s = format_score_expr(sm_opt)
+            if sm_rules and opt_sm_s != raw_sm_s:
+                score_steps.append(f"s = {opt_sm_s}  [simplified from {raw_sm_s}: {', '.join(sm_rules)}]")
+            else:
+                score_steps.append(f"s = {opt_sm_s}")
+            raw_diff = sm_opt.diff_score()
+            diff_expr, diff_rules = simplify_score_expr(raw_diff)
+            diff_str = format_score_expr(diff_expr)
+            if diff_str != "1.0":
+                shared = shared_score_subexprs(sm_opt, diff_expr)
+                notes: list[str] = []
+                if diff_rules and format_score_expr(raw_diff) != diff_str:
+                    notes.append(f"simplified: {', '.join(diff_rules)}")
+                if shared:
+                    notes.append(f"CSE shared: {', '.join(shared)}")
+                suffix = f"  [{'; '.join(notes)}]" if notes else ""
+                deriv_terms.append(f"({diff_str}){suffix}")
+        if self.sink_logit is not None:
+            score_steps.append(f"denom += exp({float(self.sink_logit):g} - max)  (virtual sink)")
+        deriv_str = " * ".join(deriv_terms) if deriv_terms else "1.0  (pure additive / identity derivative)"
+
+        # Masking semantics
+        mask_parts: list[str] = []
+        if self.mask_mod is not None:
+            mask_parts.append(f"mask_mod: {format_score_cond(self.mask_mod)}")
+        elif self.causal:
+            mask_parts.append("causal (k_pos <= q_pos)")
+        else:
+            mask_parts.append("bidirectional (all valid k_pos)")
+        if int(self.window) > 0:
+            mask_parts.append(f"window={int(self.window)} (k_pos >= q_pos - {int(self.window) - 1})")
+        if self.doc_mask:
+            mask_parts.append("doc_mask (doc_id[b, q] == doc_id[b, k])")
+        if self.key_mask:
+            mask_parts.append("key_mask (key_mask[b, k] != 0, zero-copy uint8)")
+        if self.block_mask:
+            mask_parts.append("CSR BlockMask O(1) tile skip + branchless FULL fast path")
+
+        lines = [
+            f"Attention: {self.default_name()}  [target={target}, layout={'4-D (B,H,T,D)' if self.batched else '3-D (T,H,D)'}]",
+            f"  schedule      : {sched_label}",
+            f"  physical tiles: Br={q_blk}, Bc={kv_blk}, D={bd}  (plan_hash={plan.hash()[:12]})",
+            f"  score pipeline: {' -> '.join(score_steps)}",
+            f"  d(f)/d(score) : {deriv_str}",
+            f"  masking       : {' ; '.join(mask_parts)}",
+            "  empty rows    : guaranteed finite O = 0.0, LSE = -inf, dQ = dK = dV = 0.0 (zero NaN)",
+        ]
+        if self.score_bias_grad:
+            lines.append("  dBias backward: fused FP32 L2 atomic (red.global.add.f32), +0.0 MiB extra VRAM")
+        if block_mask is not None:
+            bm_ad = block_mask.adapt(q_blk, kv_blk)
+            total_blk = int(bm_ad.block_state.size)
+            active_blk = int((bm_ad.block_state > 0).sum())
+            full_blk = int((bm_ad.block_state == 2).sum())
+            skip_pct = bm_ad.sparsity * 100.0
+            full_pct = bm_ad.full_fraction * 100.0
+            flop_mult = (float(total_blk) / float(active_blk)) if active_blk > 0 else float("inf")
+            lines.append(
+                f"  block mask    : {active_blk}/{total_blk} tiles active ({skip_pct:.1f}% skipped, "
+                f"{full_pct:.1f}% FULL branchless fast-path, {flop_mult:.2f}x theoretical FLOP reduction)"
+            )
+        bwd_mode = "nondet_red (OPT_CONTRACT)" if nondet_dq else "deterministic (semaphore-ordered)"
+        if target.startswith("sm_12"):
+            lines.append(
+                f"  backward      : 3-kernel sm_12x warp-MMA 5-MMA ({bwd_mode}, Br=64/Bc=64, symbolic diff_score())"
+            )
+        else:
+            lines.append(f"  backward      : 3-kernel tcgen05 5-MMA ({bwd_mode}, symbolic diff_score())")
+        if self.score_bias_grad:
+            lines.append(
+                "  dBias grad    : fused zero-copy FP32 L2 red.global.add across sb_b_div (dQ/dK/dV bit-deterministic)"
+            )
+        lines.append("  preflight     : enforced 0 B local-memory stack + sleek-ptx fence_lint on compile()")
+        return "\n".join(lines)
+
     def oracle(
         self,
         q,
@@ -358,7 +521,9 @@ class AttentionVariant:
         scale: float | None = None,
         block_mask: Any = None,
         doc_id: Any = None,
+        key_mask: Any = None,
         head_bias: Any = None,
+        score_bias: Any = None,
     ):
         """Pure-NumPy float64 reference oracle matching this variant's exact mathematical semantics."""
         from ._oracle.model_oracles import attention_prefill_oracle
@@ -383,7 +548,9 @@ class AttentionVariant:
             block_mask=block_mask,
             mask_mod=self.mask_mod,
             doc_id=doc_id,
+            key_mask=key_mask,
             head_bias=head_bias,
+            score_bias=score_bias,
         )
 
     def backward_module(
@@ -396,13 +563,37 @@ class AttentionVariant:
         pack_factor: int = 0,
         use_spt: bool | None = None,
         persistent: bool | None = None,
+        score_bias_grad: bool | None = None,
         contracts: tuple[str, ...] = (),
         name: str | None = None,
     ):
-        """Emit a Peled-POR-verified SM10x ``tcgen05`` backward CuTe DSL module for this variant.
+        """Emit a verified Blackwell backward CuTe DSL module for this variant (``sm_10x`` ``tcgen05`` or ``sm_12x`` warp-MMA).
 
-        Returns ``(module_source, tcgen05_spec, plan)``.
+        Returns ``(module_source, tcgen05_spec_or_none, plan)``.
         """
+        eff_sbg = self.score_bias_grad if score_bias_grad is None else bool(score_bias_grad)
+        if str(target).startswith("sm_12"):
+            from ._core.emit.sm12x.attn_bwd import emit_sm12x_attn_bwd_module
+
+            return emit_sm12x_attn_bwd_module(
+                head_dim=self.head_dim,
+                nondet_dq=nondet_dq,
+                causal=self.causal,
+                window=int(self.window),
+                softcap=float(self.softcap),
+                alibi=self.alibi,
+                alibi_scale=float(self.alibi_scale),
+                score_mod=self.score_mod,
+                block_mask=self.block_mask,
+                mask_mod=self.mask_mod,
+                doc_mask=self.doc_mask,
+                key_mask=self.key_mask,
+                head_bias=self.head_bias,
+                score_bias=self.score_bias,
+                score_bias_grad=eff_sbg,
+                target=str(target),
+                name=name or f"{self.default_name()}_bwd",
+            )
         from ._core.emit.sm10x.attn_bwd import emit_tcgen05_attn_bwd_module
         from ._core.ws.tcgen05_attn_bwd import ATTN_BWD_NONDET_CONTRACT
 
@@ -425,7 +616,10 @@ class AttentionVariant:
             block_mask=self.block_mask,
             mask_mod=self.mask_mod,
             doc_mask=self.doc_mask,
+            key_mask=self.key_mask,
             head_bias=self.head_bias,
+            score_bias=self.score_bias,
+            score_bias_grad=eff_sbg,
             persistent=persistent,
             contracts=eff_contracts,
             target=target,
@@ -443,11 +637,14 @@ class AttentionVariant:
         window: int | None = None,
         block_mask: Any = None,
         doc_id: Any = None,
+        key_mask: Any = None,
         head_bias: Any = None,
+        score_bias: Any = None,
+        return_d_score_bias: bool = False,
         lse=None,
         o=None,
     ):
-        """Pure-NumPy float64 backward oracle returning ``(dq, dk, dv, delta)`` for 4-D ``(B, H, T, D)`` tensors."""
+        """Pure-NumPy float64 backward oracle returning ``(dq, dk, dv, delta)`` (or ``+ d_score_bias``)."""
         from ._oracle.model_oracles import attn_bwd_gqa_f64
 
         eff_win = int(self.window if window is None else window)
@@ -467,7 +664,10 @@ class AttentionVariant:
             block_mask=block_mask,
             mask_mod=self.mask_mod,
             doc_id=doc_id,
+            key_mask=key_mask,
             head_bias=head_bias,
+            score_bias=score_bias,
+            return_d_score_bias=return_d_score_bias,
             lse=lse,
             o=o,
         )
@@ -486,6 +686,14 @@ def attention_program(
     alibi_scale: float = 1.0,
     sink_logit: float | None = None,
     score_mod: Any = None,
+    mask_mod: Any = None,
+    batched: bool = False,
+    block_mask: bool = False,
+    doc_mask: bool = False,
+    key_mask: bool = False,
+    head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
     fast_softmax: bool = False,
     extra_pins: dict[str, Any] | None = None,
 ):
@@ -500,6 +708,14 @@ def attention_program(
         alibi_scale=alibi_scale,
         sink_logit=sink_logit,
         score_mod=score_mod,
+        mask_mod=mask_mod,
+        batched=batched,
+        block_mask=block_mask,
+        doc_mask=doc_mask,
+        key_mask=key_mask,
+        head_bias=head_bias,
+        score_bias=score_bias,
+        score_bias_grad=score_bias_grad,
         fast_softmax=fast_softmax,
         extra_pins=dict(extra_pins or {}),
         name=name or "",
@@ -543,6 +759,7 @@ def attention_shape(
 
 __all__ = [
     "AttentionVariant",
+    "BATCH",
     "BlockMask",
     "HEAD_BIAS",
     "ScoreCond",
@@ -554,6 +771,8 @@ __all__ = [
     "create_block_mask",
     "document_block_mask",
     "exp2",
+    "format_score_cond",
+    "format_score_expr",
     "log2",
     "maximum",
     "minimum",

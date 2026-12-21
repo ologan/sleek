@@ -19,7 +19,7 @@
 use crate::driver::{self, Res, Stream};
 use crate::streams::StreamOwner;
 use pyo3::prelude::*;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +37,21 @@ struct Deferred {
 static DEFERRED: Mutex<Vec<Deferred>> = Mutex::new(Vec::new());
 /// Page-locked host blocks dropped during a capture: `cuMemFreeHost` synchronises, which would invalidate it.
 static DEFERRED_HOST: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Synchronising CUDA teardowns (`cuModuleUnload`, `cuCtxSynchronize`, `cuGraphExecDestroy`, VMM unmap)
+/// deferred while any CUDA graph capture is active so Python GC during capture never invalidates it.
+static DEFERRED_CLEANUPS: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+
+/// Run `f` immediately when no graph capture is active, or defer it until `flush_deferred()` once
+/// all captures have ended.
+pub fn run_or_defer<F: FnOnce() + Send + 'static>(f: F) {
+    if CAPTURES.load(Ordering::SeqCst) > 0
+        && let Ok(mut q) = DEFERRED_CLEANUPS.lock()
+    {
+        q.push(Box::new(f));
+        return;
+    }
+    f();
+}
 
 pub enum Kind {
     Empty,
@@ -58,7 +73,14 @@ pub struct Storage {
     #[pyo3(get)]
     pub nbytes: usize,
     pub kind: Kind,
+    /// When `true` (`StaticAddress` / `AddressPinned`), this buffer's device address is pinned for
+    /// NCCL / NVSHMEM / RDMA registration and must never be rewritten by a parameterized CUDA graph.
+    pub address_pinned: AtomicBool,
 }
+
+/// Minimum guaranteed base alignment in bytes for every Sleek device allocation (exceeds 16 B TMA
+/// and 32 B Blackwell/Rubin vector requirements).
+pub const BASE_ALIGNMENT: usize = 256;
 
 pub enum AllocError {
     Capture,
@@ -78,17 +100,27 @@ pub(crate) fn round_alloc_size(nbytes: usize) -> Option<usize> {
 
 impl Storage {
     pub fn device(nbytes: usize, stream: Stream, owner: Option<Arc<StreamOwner>>) -> Result<Storage, AllocError> {
+        Self::device_with_pin(nbytes, stream, owner, false)
+    }
+
+    pub fn device_with_pin(
+        nbytes: usize,
+        stream: Stream,
+        owner: Option<Arc<StreamOwner>>,
+        address_pinned: bool,
+    ) -> Result<Storage, AllocError> {
         if nbytes == 0 {
             return Ok(Storage {
                 ptr: 0,
                 nbytes: 0,
                 kind: Kind::Empty,
+                address_pinned: AtomicBool::new(address_pinned),
             });
         }
         if CAPTURES.load(Ordering::SeqCst) > 0 {
             return Err(AllocError::Capture);
         }
-        // Round up so every allocation is 256-byte aligned and sized like torch's smallest block (512 B).
+        // Round up so every allocation is >= 256-byte aligned and sized like torch's smallest block (512 B).
         let rounded = round_alloc_size(nbytes).ok_or_else(|| {
             AllocError::Cuda(driver::CuError {
                 code: driver::ERROR_OUT_OF_MEMORY,
@@ -104,6 +136,7 @@ impl Storage {
             ptr,
             nbytes,
             kind: Kind::Device { stream, owner },
+            address_pinned: AtomicBool::new(address_pinned),
         })
     }
 
@@ -114,6 +147,7 @@ impl Storage {
             ptr,
             nbytes,
             kind: Kind::Pinned,
+            address_pinned: AtomicBool::new(true),
         })
     }
 
@@ -122,11 +156,20 @@ impl Storage {
             ptr,
             nbytes,
             kind: Kind::Foreign { keep },
+            address_pinned: AtomicBool::new(false),
         }
     }
 
     pub fn is_device(&self) -> bool {
         matches!(self.kind, Kind::Device { .. })
+    }
+
+    pub fn is_address_pinned(&self) -> bool {
+        self.address_pinned.load(Ordering::Acquire)
+    }
+
+    pub fn mark_address_pinned(&self) {
+        self.address_pinned.store(true, Ordering::Release);
     }
 }
 
@@ -170,6 +213,19 @@ impl Drop for Storage {
 pub fn flush_deferred() {
     if CAPTURES.load(Ordering::SeqCst) > 0 {
         return;
+    }
+    // Run deferred graph/module teardowns first (which may release Python keep-alive storage refs).
+    loop {
+        let cleanups: Vec<Box<dyn FnOnce() + Send>> = match DEFERRED_CLEANUPS.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => break,
+        };
+        if cleanups.is_empty() {
+            break;
+        }
+        for f in cleanups {
+            f();
+        }
     }
     let items: Vec<Deferred> = match DEFERRED.lock() {
         Ok(mut d) => std::mem::take(&mut *d),

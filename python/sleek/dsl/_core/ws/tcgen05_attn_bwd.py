@@ -93,6 +93,7 @@ def attn_bwd_reg_budget(
     nondet_dq: bool,
     head_dim: int = 128,
     has_score_mod: bool = False,
+    has_score_bias: bool = False,
 ) -> tuple[int, int, int, int]:
     """Return ``(regs_dq_reduce, regs_compute_0, regs_compute_1, regs_wg3_active)``.
 
@@ -103,11 +104,16 @@ def attn_bwd_reg_budget(
     cg = int(cta_group)
     d = int(head_dim)
     _ = nondet_dq
+    if has_score_bias:
+        # Exact 65,536-reg CTAPOOL (88+184+184+56=512): 64-bit score_bias / d_score_bias pointer
+        # arithmetic in compute_0/1 requires 184 regs to compile with 0 B local stack spills.
+        return (88, 184, 184, 56)
+    if has_score_mod:
+        # Exact 65,536-reg CTAPOOL (128+144+144+96=512): keeps dq_reduce at default 128 regs and
+        # wg3 at 96 regs while giving compute_0/1 144 regs so softcap/ALiBi/score_mod/mask_mod/
+        # head_bias compile with 0 B local stack spills under ptxas 13.5+.
+        return (128, 144, 144, 96)
     if cg == 2 or d == 128:
-        if has_score_mod:
-            # Shift 16 regs (8 from dq_reduce, 8 from wg3) to compute_0/1 (+8 each) so softcap/ALiBi/score_mod
-            # Phase-1 derivative folding compiles with 0 B local stack spill (128+144+144+96=512).
-            return (128, 144, 144, 96)
         return (136, 136, 136, 104)
     return (136, 144, 144, 88)
 
@@ -222,6 +228,7 @@ def build_tcgen05_attn_bwd_spec(
     name: str | None = None,
     smem_cap: int | None = None,
     has_score_mod: bool = False,
+    has_score_bias: bool = False,
 ) -> Tcgen05Spec:
     """Build the declarative ``Tcgen05Spec`` for 5-MMA KV-outer ``tcgen05`` causal GQA backward.
 
@@ -269,7 +276,11 @@ def build_tcgen05_attn_bwd_spec(
     )
 
     regs_dq, regs_c0, regs_c1, regs_wg3 = attn_bwd_reg_budget(
-        head_dim=bd, cta_group=cg, nondet_dq=nondet_dq, has_score_mod=has_score_mod
+        head_dim=bd,
+        cta_group=cg,
+        nondet_dq=nondet_dq,
+        has_score_mod=has_score_mod,
+        has_score_bias=has_score_bias,
     )
 
     # 16 warps (512 threads), exact 65,536-register CTAPOOL split across 4 warpgroups:

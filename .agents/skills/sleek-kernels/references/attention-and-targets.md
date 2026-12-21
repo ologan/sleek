@@ -4,13 +4,14 @@
 
 | Target | Silicon | Execution / Instructions | Portability & Notes |
 |---|---|---|---|
-| `sm_120a` | GeForce Blackwell (RTX 50xx, RTX PRO 6000, Spark) | Warp MMA (`mma.sync`), no `tcgen05`/TMEM | Local workstation development & oracle verification (`$0.00`). |
+| `sm_120a` | GeForce Blackwell (RTX 50xx, RTX PRO 6000, Spark) | Warp MMA (`mma.sync`), no `tcgen05`/TMEM | Local workstation development, full attention forward **and** deterministic 3-kernel backward (`D=64/128`, arbitrary `T`, `0 B` stack, `fence_lint=pass`), & oracle verification (`$0.00`). |
 | `sm_100f` | Datacenter Blackwell (B200 & B300) | 2-CTA `tcgen05` + 512-col TMEM + async TMA | **Portable default** for cloud: compiles once on CPU (`CUDA_VISIBLE_DEVICES=""`) and runs zero-recompile on both B200 (`sm_100a`) and B300 (`sm_103a`). |
 | `sm_103f` | Native NVIDIA B300 | `tcgen05` + native `tcgen05.ld.red` max reductions | Compare against `sm_100f` in one B300 container via `--targets sm_100f,sm_103f`. For block-scaled FP4/MXFP8 (`nvfp4_gemm`, `mx8_gemm`, `grouped_mx8_gemm`), Sleek resolves `sm_103f -> sm_103a` under CUTLASS 4.9.0. |
 
 ## Tier 1: Declarative `AttentionVariant` (Forward + Symbolic Backward)
 
 ```python
+import sleek
 from sleek.dsl import make_plan
 from sleek.dsl.attention import AttentionVariant, attention_shape, log2, tanh
 
@@ -22,11 +23,13 @@ variant = AttentionVariant(
 )
 dims, scalars = attention_shape(seq=2048, heads=8, kv_heads=2, head_dim=128)
 prog_b200 = variant.program(target="sm_100f")
-bwd_src, bwd_spec, _ = variant.backward_module(target="sm_100f")  # symbolic diff_score()
+bwd_desk, _, _ = variant.backward_module(target="sm_120a")       # local sm_120a warp-MMA backward
+bwd_src, bwd_spec, _ = variant.backward_module(target="sm_100f") # B200/B300 tcgen05 backward + simplified joint-CSE diff_score()
+print(sleek.explain(variant))                                    # shows simplified expr & CSE-shared subexprs
 print("plan:", make_plan(prog_b200).hash()[:12], "bwd tmem:", bwd_spec.tmem_cols)
 ```
 
-Supported built-in features: causal/bidirectional, GQA/MHA, Logit Softcap, ALiBi, Attention Sinks (virtual sink logit folded into online softmax), Sliding Window, `BlockMask` (`document_block_mask`), and arbitrary pure-Python `score_mod` (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, arithmetic, comparisons).
+Supported built-in features: causal/bidirectional, GQA/MHA, Logit Softcap, ALiBi, Attention Sinks (virtual sink logit folded into online softmax), Sliding Window, `BlockMask` (`document_block_mask`, `prefix_lm_block_mask`, `sliding_window_block_mask`, `strided_block_mask`), zero-copy 5-D `key_mask` (`uint8`/`bool`) and `score_bias` (+ fused FP32 L2 `score_bias_grad` `dBias`), `head_bias`, and arbitrary pure-Python `score_mod` / `mask_mod` (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, arithmetic, comparisons). Call directly via `sleek.attention(q, k, v, ...)` (zero PyTorch), `sleek.torch.attention(q, k, v, ...)` (PyTorch autograd + `torch.compile`), or `sleek.autograd.attention(q, k, v, ...)` (static-slab autograd).
 
 Backward & end-to-end verification CLI flags:
 - `sleek verify my_attn.py --backward --backend modal:B200 --bench-dims T=2048 --max-usd 0.50`

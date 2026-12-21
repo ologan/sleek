@@ -86,9 +86,11 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
         else:
             mask_mod_cond = None
         doc_mask = bool(plan.get("attn.doc_mask", False))
+        key_mask = bool(plan.get("attn.key_mask", False))
         head_bias = bool(plan.get("attn.head_bias", False))
-        has_score_mod = (softcap > 0.0) or alibi or (score_mod_expr is not None)
-        pure_softcap = (softcap > 0.0) and (not alibi) and (score_mod_expr is None)
+        score_bias = bool(plan.get("attn.score_bias", False))
+        has_score_mod = (softcap > 0.0) or alibi or (score_mod_expr is not None) or score_bias
+        pure_softcap = (softcap > 0.0) and (not alibi) and (score_mod_expr is None) and (not score_bias)
         has_sink = sink_logit is not None
         scale_in_exp = False if (has_score_mod or has_sink) else (order.scale == "exponent")
         w("from cutlass.cute.nvgpu import cpasync, warp")
@@ -127,6 +129,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             with w.block():
                 w("tid, _, _ = cute.arch.thread_idx()")
                 w("I32 = cutlass.Int32")
+                if key_mask:
+                    w("U8 = cutlass.Uint8")
                 w("I64 = cutlass.Int64")
                 w("src_base = src.iterator.toint()")
                 if batched_4d:
@@ -163,6 +167,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             with w.block():
                 w("tid, _, _ = cute.arch.thread_idx()")
                 w("I32 = cutlass.Int32")
+                if key_mask:
+                    w("U8 = cutlass.Uint8")
                 w("F32 = cutlass.Float32")
                 w("F16 = cutlass.Float16")
                 w(f"c_idx = tid & I32({col_mask})")
@@ -227,6 +233,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                 if use_f16_p:
                     w("F16 = cutlass.Float16")
                 w("I32 = cutlass.Int32")
+                if key_mask:
+                    w("U8 = cutlass.Uint8")
                 w("tid, _, _ = cute.arch.thread_idx()")
                 w("bx, h, _ = cute.arch.block_idx()")
                 w("atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), BF16, num_bits_per_copy=128)")
@@ -247,6 +255,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                     w(f"sQ = allocator.allocate_tensor(BF16, _shared_layout(64, {D}), byte_alignment=128)")
                 if doc_mask:
                     w(f"sDocK = allocator.allocate_tensor(I32, cute.make_layout(({Bc},)), byte_alignment=16)")
+                if key_mask:
+                    w(f"sKeyM = allocator.allocate_tensor(U8, cute.make_layout(({Bc},)), byte_alignment=16)")
                 w("th = mma32.get_slice(tid)")
                 w(f"s_shape = th.partition_shape_C((64, {Bc}))")
                 w(f"o_shape = th.partition_shape_C((64, {D}))")
@@ -284,6 +294,11 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                 if head_bias:
                     h_hb = "h_local" if batched_4d else "h"
                     w(f"hb_sm = head_bias[{h_hb}]")
+                if score_bias:
+                    sb_b = "(b_idx // sb_b_div)" if batched_4d else "I32(0)"
+                    sb_h = "h_local" if batched_4d else "h"
+                    w(f"sb_b_u = cute.arch.make_warp_uniform({sb_b})")
+                    w(f"sb_bh_off = cutlass.Int64(sb_b_u) * cutlass.Int64(sb_b_stride) + cutlass.Int64({sb_h}) * cutlass.Int64(sb_h_stride)")
                 if Bc < 64:
                     w(f"_load_q_tile({q_n}, sQ, owned, h, t_len, atom_g2s)")
                     w("cute.arch.cp_async_commit_group()")
@@ -369,11 +384,19 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                 with w.block():
                                     w(f"kj_dl = cutlass.min(kb * I32({Bc}) + tid, tkv - I32(1))")
                                     w(f"sDocK[tid] = doc_id[{doc_b}, kj_dl]")
+                            if key_mask:
+                                km_b = "b_idx" if batched_4d else "I32(0)"
+                                w(f"if tid < I32({Bc}):")
+                                with w.block():
+                                    w(f"kj_km = cutlass.min(kb * I32({Bc}) + tid, tkv - I32(1))")
+                                    w(f"sKeyM[tid] = key_mask[{km_b}, kj_km]")
                             w(f"cute.arch.cp_async_wait_group({kv_stages - 1})")
                             w("cute.arch.barrier()")
                             w("scores.fill(F32(0.0))")
                             w(f"_mma_rs(rq, {sk_cur}, scores, mma32, False, BF16)")
-                            if block_mask:
+                            if key_mask:
+                                w("edge = True")
+                            elif block_mask:
                                 w("edge = (kb_raw >= I32(0))")
                             elif causal:
                                 w("edge = (")
@@ -390,12 +413,21 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                 w(")")
                             w("for r in cutlass.range_constexpr(row_count):")
                             with w.block():
+                                if score_bias:
+                                    w("qi_sb = owned * I32(64) + s_coord[r, 0][0]")
+                                    w(f"sb_ptr_r = score_bias.iterator.toint() + (sb_bh_off + cutlass.Int64(cutlass.min(qi_sb, t_len - I32(1))) * cutlass.Int64(sb_q_stride) + cutlass.Int64(kb * I32({Bc}))) * cutlass.Int64(4)")
+                                    w(f"gSB = cute.make_tensor(cute.make_ptr(F32, sb_ptr_r, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout(({Bc},)))")
                                 w("for c in cutlass.range_constexpr(col_count):")
                                 with w.block():
                                     if pure_softcap:
                                         w("val = _mul_rn(cap_log2, _tanh_approx(_mul_rn(s[r, c], scale_inv_cap)))")
                                     elif has_score_mod:
                                         w(f"val = _mul_rn(s[r, c], {sc_n})")
+                                        if score_bias:
+                                            w(f"kj_sb = kb * I32({Bc}) + s_coord[r, c][1]")
+                                            w("if (qi_sb < t_len) and (kj_sb < tkv):")
+                                            with w.block():
+                                                w("val = _add_rn(val, gSB[s_coord[r, c][1]])")
                                         if softcap > 0.0:
                                             w(f"val = _mul_rn(F32({softcap!r}), _tanh_approx(_mul_rn(val, F32({(1.0 / softcap)!r}))))")
                                         if alibi:
@@ -419,6 +451,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                                     "head": "F32(h_local)" if batched_4d else "F32(h)",
                                                     "h_q": "F32(h_q)",
                                                     "head_bias": "hb_sm",
+                                                    "batch": "F32(b_idx)" if batched_4d else "F32(0.0)",
                                                 },
                                                 float_type="F32",
                                                 prefix="_smod",
@@ -437,7 +470,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                         w("qi = owned * I32(64) + s_coord[r, c][0]")
                                         w(f"kj = kb * I32({Bc}) + s_coord[r, c][1]")
                                         w(f"q_pos = {qo_n} + qi")
-                                        if mask_mod_cond is None and not doc_mask and not block_mask:
+                                        if mask_mod_cond is None and not doc_mask and not block_mask and not key_mask:
                                             if causal:
                                                 w(f"if qi >= t_len or kj >= tkv or kj > q_pos or ({win_n} > I32(0) and kj < q_pos - {win_n} + I32(1)):")
                                             else:
@@ -457,6 +490,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                                         "head": "F32(h_local)" if batched_4d else "F32(h)",
                                                         "h_q": "F32(h_q)",
                                                         "head_bias": "hb_sm",
+                                                        "batch": "F32(b_idx)" if batched_4d else "F32(0.0)",
                                                     },
                                                     float_type="F32",
                                                     prefix="_mmod",
@@ -471,6 +505,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                                 w(f"ok_e = (qi < t_len) & (kj < tkv) & (({win_n} <= I32(0)) | (kj >= q_pos - {win_n} + I32(1)))")
                                             if doc_mask:
                                                 w("ok_e = ok_e & (q_doc[r] == sDocK[s_coord[r, c][1]])")
+                                            if key_mask:
+                                                w("ok_e = ok_e & (sKeyM[s_coord[r, c][1]] != U8(0))")
                                             w("val = cutlass.select_(ok_e, val, -F32.inf)")
                                     w("s[r, c] = val")
                             w("for r in cutlass.range_constexpr(row_count):")
@@ -605,6 +641,8 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
             with w.block():
                 w("I32 = cutlass.Int32")
+                if key_mask:
+                    w("U8 = cutlass.Uint8")
                 w("mma32 = cute.make_tiled_mma(")
                 w("    warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),")
                 w(f"    ({warps}, 1, 1),")

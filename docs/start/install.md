@@ -37,7 +37,7 @@ Tagged releases and rolling `dev` wheels from `main` are also published as GitHu
 
 ```bash
 # Tagged release:
-pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.1.1 ologan-sleek
+pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.1.2 ologan-sleek
 
 # Rolling dev wheels from main:
 pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded_assets/dev ologan-sleek

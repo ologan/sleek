@@ -267,16 +267,18 @@ def emit_attn_bwd_preprocess_module(
                     w("q_lse = qb * Int32(64) + (tidx >> Int32(1))")
                     w("h_lse = h_q_idx * Int32(2) + (tidx & Int32(1))")
                     w("lse_flat = ((Int64(batch) * Int64(h_grid) + Int64(h_q_idx)) * Int64(qb_end) + Int64(qb)) * Int64(128) + Int64(tidx)")
-                    w("lse_val = (lse[batch, h_lse, q_lse] * Float32(LOG2_E)) if q_lse < t_len else Float32(0.0)")
+                    w("lse_raw = lse[batch, h_lse, q_lse] if q_lse < t_len else Float32(0.0)")
+                    w("lse_val = (lse_raw * Float32(LOG2_E)) if (q_lse < t_len and (lse_raw > -Float32.inf)) else Float32(0.0)")
                     w("cute.make_tensor(lse_log2.iterator + lse_flat, cute.make_layout((1,)))[0] = lse_val")
                 else:
                     w("q_lse = qb * Int32(128) + tidx")
                     w("if q_lse < t_len:")
                     with w.block():
                         if from_thd:
-                            w("lse_log2[batch, h_q_idx, q_lse] = lse[q_lse, h_q_idx] * Float32(LOG2_E)")
+                            w("lse_raw = lse[q_lse, h_q_idx]")
                         else:
-                            w("lse_log2[batch, h_q_idx, q_lse] = lse[batch, h_q_idx, q_lse] * Float32(LOG2_E)")
+                            w("lse_raw = lse[batch, h_q_idx, q_lse]")
+                        w("lse_log2[batch, h_q_idx, q_lse] = (lse_raw * Float32(LOG2_E)) if (lse_raw > -Float32.inf) else Float32(0.0)")
                     w("else:")
                     with w.block():
                         w("lse_log2[batch, h_q_idx, q_lse] = Float32(0.0)")

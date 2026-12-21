@@ -62,13 +62,16 @@ class _KernelCache:
 
 
 def _make_map_binary(cache: _KernelCache, op: str, dt_a: str, dt_b: str, dt_out: str, m: int, n: int):
+    narrow = (n % 4) != 0
+
     def _build():
         from ..dsl import dims, dt, f32, kernel, round_to
 
         M, N = dims(M=m, N=n)
         TA, TB, TO = _dsl_type(dt_a), _dsl_type(dt_b), _dsl_type(dt_out)
+        pins = [({"elems_per_thread": 1}, "narrow width")] if narrow else ()
 
-        @kernel(name=f"ag_{op}_{dt_a}_{dt_b}_{dt_out}")
+        @kernel(name=f"ag_{op}_{dt_a}_{dt_b}_{dt_out}{'_s1' if narrow else ''}", pins=pins)
         def fn(a: TA[M, N], b: TB[M, N]):
             av = f32(a)
             bv = f32(b)
@@ -90,17 +93,20 @@ def _make_map_binary(cache: _KernelCache, op: str, dt_a: str, dt_b: str, dt_out:
 
         return fn
 
-    return cache.get_or_compile(("map2", op, dt_a, dt_b, dt_out), _build)
+    return cache.get_or_compile(("map2", op, dt_a, dt_b, dt_out, narrow), _build)
 
 
 def _make_cast_2d(cache: _KernelCache, dt_in: str, dt_out: str, m: int, n: int):
+    narrow = (n % 4) != 0
+
     def _build():
         from ..dsl import dims, dt, f32, kernel, round_to
 
         M, N = dims(M=m, N=n)
         TI, TO = _dsl_type(dt_in), _dsl_type(dt_out)
+        pins = [({"elems_per_thread": 1}, "narrow width")] if narrow else ()
 
-        @kernel(name=f"ag_cast_{dt_in}_{dt_out}")
+        @kernel(name=f"ag_cast_{dt_in}_{dt_out}{'_s1' if narrow else ''}", pins=pins)
         def fn(x: TI[M, N]):
             r = f32(x)
             if dt_out == "bfloat16":
@@ -111,7 +117,7 @@ def _make_cast_2d(cache: _KernelCache, dt_in: str, dt_out: str, m: int, n: int):
 
         return fn
 
-    return cache.get_or_compile(("cast2d", dt_in, dt_out), _build)
+    return cache.get_or_compile(("cast2d", dt_in, dt_out, narrow), _build)
 
 
 def _make_unary_fwd(cache: _KernelCache, op: str, dt_in: str, dt_out: str, m: int, n: int, factor: float = 1.0):
@@ -249,8 +255,16 @@ def _make_broadcast_scalar(cache: _KernelCache, dt_out: str, m: int, n: int):
     return cache.get_or_compile(("bcast_scalar", dt_out, narrow), _build)
 
 
-def _make_xent_fwd(cache: _KernelCache, dt_logits: str, dt_targets: str, m: int, v: int):
-    """Fused Blackwell row-kernel computing exact per-row NLL ``log(sum(exp(x-mx))) + mx - x[target]``."""
+def _make_xent_fwd(
+    cache: _KernelCache,
+    dt_logits: str,
+    dt_targets: str,
+    m: int,
+    v: int,
+    *,
+    save_lse: bool = True,
+):
+    """Fused Blackwell row-kernel computing exact per-row NLL ``lse - x[target]`` (and optional cached ``lse``)."""
     keep_cols = v <= 512
 
     def _build():
@@ -259,9 +273,24 @@ def _make_xent_fwd(cache: _KernelCache, dt_logits: str, dt_targets: str, m: int,
         M, V = dims(M=m, V=v)
         TL, TT = _dsl_type(dt_logits), _dsl_type(dt_targets)
         pins = [({"row.cols": v}, "register-kept vocab")] if keep_cols else ()
+        tag = f"{v if keep_cols else 'dyn'}{'_lse' if save_lse else ''}"
 
-        @kernel(name=f"ag_xent_fwd_{dt_logits}_{dt_targets}_{v if keep_cols else 'dyn'}", pins=pins)
-        def fn(logits: TL[M, V], targets: TT[M]):
+        if save_lse:
+
+            @kernel(name=f"ag_xent_fwd_{dt_logits}_{dt_targets}_{tag}", pins=pins)
+            def fn(logits: TL[M, V], targets: TT[M]):
+                x = f32(logits)
+                mx = ex.max(x)
+                e = ex.exp(x - mx)
+                s = ex.sum(e)
+                lse = ex.log(s) + mx
+                nll = lse - ex.at(logits, targets)
+                return {"row_loss": F32(nll), "lse": F32(lse)}
+
+            return fn
+
+        @kernel(name=f"ag_xent_fwd_{dt_logits}_{dt_targets}_{tag}", pins=pins)
+        def fn_nolse(logits: TL[M, V], targets: TT[M]):
             x = f32(logits)
             mx = ex.max(x)
             e = ex.exp(x - mx)
@@ -269,13 +298,47 @@ def _make_xent_fwd(cache: _KernelCache, dt_logits: str, dt_targets: str, m: int,
             nll = ex.log(s) + mx - ex.at(logits, targets)
             return {"row_loss": F32(nll)}
 
-        return fn
+        return fn_nolse
 
-    return cache.get_or_compile(("xent_fwd", dt_logits, dt_targets, v if keep_cols else 0), _build)
+    return cache.get_or_compile(("xent_fwd", dt_logits, dt_targets, v if keep_cols else 0, save_lse), _build)
 
 
-def _make_xent_bwd(cache: _KernelCache, dt_logits: str, dt_targets: str, dt_dx: str, m: int, v: int):
-    """Fused Blackwell row-kernel computing ``d_logits = (softmax(logits) - one_hot(targets)) * (d_loss / M)``."""
+def _make_xent_bwd(
+    cache: _KernelCache,
+    dt_logits: str,
+    dt_targets: str,
+    dt_dx: str,
+    m: int,
+    v: int,
+    *,
+    use_saved_lse: bool = True,
+):
+    """Fused Blackwell cross-entropy backward: zero-reduction single-pass ``map`` when ``lse`` is cached."""
+    if use_saved_lse:
+        narrow = (v % 4) != 0
+
+        def _build_lse():
+            from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+
+            M, V = dims(M=m, V=v)
+            TL, TT, TDX = _dsl_type(dt_logits), _dsl_type(dt_targets), _dsl_type(dt_dx)
+            pins = [({"elems_per_thread": 1}, "narrow vocab")] if narrow else ()
+
+            @kernel(name=f"ag_xent_bwd_lse_{dt_logits}_{dt_targets}_{dt_dx}{'_s1' if narrow else ''}", pins=pins)
+            def fn(logits: TL[M, V], targets: TT[M], lse: F32[M], d_loss: F32.device_scalar, inv_m: F32.scalar):
+                p = ex.exp(f32(logits) - f32(lse))
+                is_t = ex.where(ex.column() == targets, 1.0, 0.0)
+                dx = (p - is_t) * (d_loss * inv_m)
+                if dt_dx == "bfloat16":
+                    return {"dx": TDX(round_to(dx, dt.bf16))}
+                if dt_dx == "float16":
+                    return {"dx": TDX(round_to(dx, dt.f16))}
+                return {"dx": TDX(dx)}
+
+            return fn
+
+        return cache.get_or_compile(("xent_bwd_lse", dt_logits, dt_targets, dt_dx, narrow), _build_lse)
+
     keep_cols = v <= 512
 
     def _build():
@@ -283,11 +346,10 @@ def _make_xent_bwd(cache: _KernelCache, dt_logits: str, dt_targets: str, dt_dx: 
 
         M, V = dims(M=m, V=v)
         TL, TT, TDX = _dsl_type(dt_logits), _dsl_type(dt_targets), _dsl_type(dt_dx)
-        inv_m = 1.0 / float(m)
         pins = [({"row.cols": v}, "register-kept vocab")] if keep_cols else ()
 
         @kernel(name=f"ag_xent_bwd_{dt_logits}_{dt_targets}_{dt_dx}_{v if keep_cols else 'dyn'}", pins=pins)
-        def fn(logits: TL[M, V], targets: TT[M], d_loss: F32.device_scalar):
+        def fn(logits: TL[M, V], targets: TT[M], d_loss: F32.device_scalar, inv_m: F32.scalar):
             x = f32(logits)
             mx = ex.max(x)
             e = ex.exp(x - mx)
@@ -303,7 +365,7 @@ def _make_xent_bwd(cache: _KernelCache, dt_logits: str, dt_targets: str, dt_dx: 
 
         return fn
 
-    return cache.get_or_compile(("xent_bwd", dt_logits, dt_targets, dt_dx, m, v if keep_cols else 0), _build)
+    return cache.get_or_compile(("xent_bwd", dt_logits, dt_targets, dt_dx, v if keep_cols else 0), _build)
 
 
 def _make_softmax_fwd(cache: _KernelCache, dt_x: str, dt_out: str, m: int, n: int):
@@ -392,25 +454,54 @@ def _make_swiglu_bwd(cache: _KernelCache, dt_g: str, dt_u: str, dt_dy: str, dt_d
         @kernel(name=f"ag_swiglu_bwd_{dt_g}_{dt_dy}")
         def fn(gate: TG[M, N], up: TU[M, N], dy: TDY[M, N]):
             dg, du = dswiglu(f32(dy), f32(gate), f32(up))
-            out_dg = TDG(round_to(dg, dt.bf16)) if dt_dg == "bfloat16" else TDG(dg)
-            out_du = TDU(round_to(du, dt.bf16)) if dt_du == "bfloat16" else TDU(du)
-            return {"dg": out_dg, "du": out_du}
+            dg_r = round_to(dg, dt.bf16) if dt_dg == "bfloat16" else dg
+            du_r = round_to(du, dt.bf16) if dt_du == "bfloat16" else du
+            return {"dg": TDG(dg_r), "du": TDU(du_r)}
 
         return fn
 
     return cache.get_or_compile(("swiglu_bwd", dt_g, dt_u, dt_dy, dt_dg, dt_du), _build)
 
 
-def _make_rmsnorm_fwd(cache: _KernelCache, dt_x: str, dt_w: str, dt_out: str, m: int, d: int, eps: float):
+def _make_rmsnorm_fwd(
+    cache: _KernelCache,
+    dt_x: str,
+    dt_w: str,
+    dt_out: str,
+    m: int,
+    d: int,
+    eps: float,
+    *,
+    save_rstd: bool = True,
+):
+    keep_cols = d <= 512
+
     def _build():
-        from ..dsl import dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
 
         M, D = dims(M=m, D=d)
         TX, TW, TO = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_out)
         inv_d = 1.0 / float(d)
         eps_f = float(eps)
+        pins = [({"row.cols": d}, "register-kept rmsnorm")] if keep_cols else ()
+        tag = f"{d if keep_cols else f'dyn{d}'}{'_rstd' if save_rstd else ''}"
 
-        @kernel(name=f"ag_rmsnorm_fwd_{dt_x}_{dt_out}")
+        if save_rstd:
+
+            @kernel(name=f"ag_rmsnorm_fwd_{dt_x}_{dt_out}_{tag}", pins=pins)
+            def fn_rstd(x: TX[M, D], w: TW[D]):
+                xv = f32(x)
+                ms = ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d
+                rstd = ex.rsqrt(ms + eps_f)
+                yv = xv * rstd * f32(w)
+                if dt_out == "bfloat16":
+                    yr = round_to(yv, dt.bf16)
+                    return {"y": TO(yr), "rstd": F32(rstd)}
+                return {"y": TO(yv), "rstd": F32(rstd)}
+
+            return fn_rstd
+
+        @kernel(name=f"ag_rmsnorm_fwd_{dt_x}_{dt_out}_{tag}", pins=pins)
         def fn(x: TX[M, D], w: TW[D]):
             xv = f32(x)
             ms = ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d
@@ -421,7 +512,7 @@ def _make_rmsnorm_fwd(cache: _KernelCache, dt_x: str, dt_w: str, dt_out: str, m:
 
         return fn
 
-    return cache.get_or_compile(("rmsnorm_fwd", dt_x, dt_w, dt_out, d, round(eps, 12)), _build)
+    return cache.get_or_compile(("rmsnorm_fwd", dt_x, dt_w, dt_out, d, round(eps, 12), save_rstd), _build)
 
 
 def _make_rmsnorm_dx(
@@ -435,7 +526,10 @@ def _make_rmsnorm_dx(
     eps: float,
     *,
     need_dg_row: bool = False,
+    use_saved_rstd: bool = True,
 ):
+    keep_cols = d <= 512
+
     def _build():
         from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
 
@@ -443,11 +537,61 @@ def _make_rmsnorm_dx(
         TX, TW, TDY = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_dy)
         inv_d = 1.0 / float(d)
         eps_f = float(eps)
+        pins = [({"row.cols": d}, "register-kept rmsnorm bwd")] if keep_cols else ()
+        tag = f"{d if keep_cols else f'dyn{d}'}"
+
+        if use_saved_rstd:
+            if dt_dx is not None and need_dg_row:
+                TDX = _dsl_type(dt_dx)
+
+                @kernel(name=f"ag_rmsnorm_dxdg_rs_{dt_x}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+                def fn_both_rs(x: TX[M, D], w: TW[D], dy: TDY[M, D], rstd: F32[M]):
+                    xv = f32(x)
+                    rs = f32(rstd)
+                    xh = xv * rs
+                    dyv = f32(dy)
+                    dyw = dyv * f32(w)
+                    dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+                    dx = rs * (dyw - xh * dot)
+                    dgr = dyv * xh
+                    if dt_dx == "bfloat16":
+                        dxr = round_to(dx, dt.bf16)
+                        return {"dx": TDX(dxr), "dg_row": F32(dgr)}
+                    return {"dx": TDX(dx), "dg_row": F32(dgr)}
+
+                return fn_both_rs
+
+            if need_dg_row:
+                narrow = (d % 4) != 0
+                mpins = [({"elems_per_thread": 1}, "narrow width")] if narrow else ()
+
+                @kernel(name=f"ag_rmsnorm_dgrow_rs_{dt_x}_{dt_dy}{'_s1' if narrow else ''}", pins=mpins)
+                def fn_dg_rs(x: TX[M, D], dy: TDY[M, D], rstd: F32[M]):
+                    dgr = f32(dy) * f32(x) * f32(rstd)
+                    return {"dg_row": F32(dgr)}
+
+                return fn_dg_rs
+
+            TDX = _dsl_type(dt_dx or "float32")
+
+            @kernel(name=f"ag_rmsnorm_dx_rs_{dt_x}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+            def fn_dx_rs(x: TX[M, D], w: TW[D], dy: TDY[M, D], rstd: F32[M]):
+                xv = f32(x)
+                rs = f32(rstd)
+                xh = xv * rs
+                dyw = f32(dy) * f32(w)
+                dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+                dx = rs * (dyw - xh * dot)
+                if dt_dx == "bfloat16":
+                    return {"dx": TDX(round_to(dx, dt.bf16))}
+                return {"dx": TDX(dx)}
+
+            return fn_dx_rs
 
         if dt_dx is not None and need_dg_row:
             TDX = _dsl_type(dt_dx)
 
-            @kernel(name=f"ag_rmsnorm_dxdg_{dt_x}_{dt_dy}_{dt_dx}")
+            @kernel(name=f"ag_rmsnorm_dxdg_{dt_x}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
             def fn_both(x: TX[M, D], w: TW[D], dy: TDY[M, D]):
                 xv = f32(x)
                 rstd = ex.rsqrt(ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d + eps_f)
@@ -456,13 +600,17 @@ def _make_rmsnorm_dx(
                 dyw = dyv * f32(w)
                 dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
                 dx = rstd * (dyw - xh * dot)
-                out_dx = TDX(round_to(dx, dt.bf16)) if dt_dx == "bfloat16" else TDX(dx)
-                return {"dx": out_dx, "dg_row": F32(dyv * xh)}
+                dgr = dyv * xh
+                if dt_dx == "bfloat16":
+                    dxr = round_to(dx, dt.bf16)
+                    return {"dx": TDX(dxr), "dg_row": F32(dgr)}
+                return {"dx": TDX(dx), "dg_row": F32(dgr)}
 
             return fn_both
 
         if need_dg_row:
-            @kernel(name=f"ag_rmsnorm_dgrow_{dt_x}_{dt_dy}")
+
+            @kernel(name=f"ag_rmsnorm_dgrow_{dt_x}_{dt_dy}_{tag}", pins=pins)
             def fn_dg(x: TX[M, D], dy: TDY[M, D]):
                 xv = f32(x)
                 rstd = ex.rsqrt(ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d + eps_f)
@@ -472,7 +620,7 @@ def _make_rmsnorm_dx(
 
         TDX = _dsl_type(dt_dx or "float32")
 
-        @kernel(name=f"ag_rmsnorm_dx_{dt_x}_{dt_dy}_{dt_dx}")
+        @kernel(name=f"ag_rmsnorm_dx_{dt_x}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
         def fn_dx(x: TX[M, D], w: TW[D], dy: TDY[M, D]):
             xv = f32(x)
             rstd = ex.rsqrt(ex.sum(xv * xv, axis=-1, keepdims=True) * inv_d + eps_f)
@@ -486,25 +634,219 @@ def _make_rmsnorm_dx(
 
         return fn_dx
 
-    return cache.get_or_compile(("rmsnorm_dx", dt_x, dt_w, dt_dy, dt_dx, d, round(eps, 12), need_dg_row), _build)
+    return cache.get_or_compile(
+        ("rmsnorm_dx", dt_x, dt_w, dt_dy, dt_dx, d, round(eps, 12), need_dg_row, use_saved_rstd),
+        _build,
+    )
 
 
-def _make_layernorm_fwd(cache: _KernelCache, dt_x: str, dt_w: str, dt_b: str | None, dt_out: str, m: int, d: int, eps: float):
+def _make_add_rmsnorm_fwd(
+    cache: _KernelCache,
+    dt_x: str,
+    dt_res: str,
+    dt_w: str,
+    dt_out: str,
+    m: int,
+    d: int,
+    eps: float,
+    *,
+    save_rstd: bool = True,
+):
+    """Single-pass fused ``h = x + res; y = rms_norm(h, w)`` returning ``(y, h[, rstd])``."""
     keep_cols = d <= 512
 
     def _build():
-        from ..dsl import dims, dt, ex, f32, kernel, round_to
+        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+
+        M, D = dims(M=m, D=d)
+        TX, TR, TW, TO = _dsl_type(dt_x), _dsl_type(dt_res), _dsl_type(dt_w), _dsl_type(dt_out)
+        inv_d = 1.0 / float(d)
+        eps_f = float(eps)
+        pins = [({"row.cols": d}, "register-kept add_rmsnorm")] if keep_cols else ()
+        tag = f"{d if keep_cols else f'dyn{d}'}{'_rstd' if save_rstd else ''}"
+
+        if save_rstd:
+
+            @kernel(name=f"ag_add_rmsnorm_fwd_{dt_x}_{dt_res}_{dt_out}_{tag}", pins=pins)
+            def fn_rs(x: TX[M, D], res: TR[M, D], w: TW[D]):
+                hv = f32(x) + f32(res)
+                ms = ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d
+                rstd = ex.rsqrt(ms + eps_f)
+                yv = hv * rstd * f32(w)
+                if dt_out == "bfloat16":
+                    yr = round_to(yv, dt.bf16)
+                    hr = round_to(hv, dt.bf16)
+                    return {"y": TO(yr), "h": TO(hr), "rstd": F32(rstd)}
+                return {"y": TO(yv), "h": TO(hv), "rstd": F32(rstd)}
+
+            return fn_rs
+
+        @kernel(name=f"ag_add_rmsnorm_fwd_{dt_x}_{dt_res}_{dt_out}_{tag}", pins=pins)
+        def fn_no(x: TX[M, D], res: TR[M, D], w: TW[D]):
+            hv = f32(x) + f32(res)
+            ms = ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d
+            yv = hv * ex.rsqrt(ms + eps_f) * f32(w)
+            if dt_out == "bfloat16":
+                yr = round_to(yv, dt.bf16)
+                hr = round_to(hv, dt.bf16)
+                return {"y": TO(yr), "h": TO(hr)}
+            return {"y": TO(yv), "h": TO(hv)}
+
+        return fn_no
+
+    return cache.get_or_compile(("add_rmsnorm_fwd", dt_x, dt_res, dt_w, dt_out, d, round(eps, 12), save_rstd), _build)
+
+
+def _make_add_rmsnorm_bwd_fused(
+    cache: _KernelCache,
+    dt_h: str,
+    dt_w: str,
+    dt_dy: str,
+    dt_dh_in: str,
+    dt_dx: str,
+    m: int,
+    d: int,
+    eps: float,
+    *,
+    need_dg_row: bool,
+    use_saved_rstd: bool = True,
+):
+    """Single-pass fused ``dh_out = rmsnorm_dx(h, w, dy) + dh_in`` (+ optional ``dg_row``)."""
+    keep_cols = d <= 512
+
+    def _build():
+        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
+
+        M, D = dims(M=m, D=d)
+        TH, TW, TDY, TDH, TDX = (
+            _dsl_type(dt_h),
+            _dsl_type(dt_w),
+            _dsl_type(dt_dy),
+            _dsl_type(dt_dh_in),
+            _dsl_type(dt_dx),
+        )
+        inv_d = 1.0 / float(d)
+        eps_f = float(eps)
+        pins = [({"row.cols": d}, "register-kept add_rmsnorm bwd")] if keep_cols else ()
+        tag = f"{d if keep_cols else f'dyn{d}'}"
+
+        if use_saved_rstd:
+            if need_dg_row:
+
+                @kernel(name=f"ag_add_rms_bwd_rs_dg_{dt_h}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+                def fn_rs_dg(h: TH[M, D], w: TW[D], dy: TDY[M, D], dh_in: TDH[M, D], rstd: F32[M]):
+                    hv = f32(h)
+                    rs = f32(rstd)
+                    xh = hv * rs
+                    dyv = f32(dy)
+                    dyw = dyv * f32(w)
+                    dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+                    dh_out = rs * (dyw - xh * dot) + f32(dh_in)
+                    dgr = dyv * xh
+                    if dt_dx == "bfloat16":
+                        dhr = round_to(dh_out, dt.bf16)
+                        return {"dx": TDX(dhr), "dg_row": F32(dgr)}
+                    return {"dx": TDX(dh_out), "dg_row": F32(dgr)}
+
+                return fn_rs_dg
+
+            @kernel(name=f"ag_add_rms_bwd_rs_{dt_h}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+            def fn_rs(h: TH[M, D], w: TW[D], dy: TDY[M, D], dh_in: TDH[M, D], rstd: F32[M]):
+                hv = f32(h)
+                rs = f32(rstd)
+                xh = hv * rs
+                dyw = f32(dy) * f32(w)
+                dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+                dh_out = rs * (dyw - xh * dot) + f32(dh_in)
+                if dt_dx == "bfloat16":
+                    return {"dx": TDX(round_to(dh_out, dt.bf16))}
+                return {"dx": TDX(dh_out)}
+
+            return fn_rs
+
+        if need_dg_row:
+
+            @kernel(name=f"ag_add_rms_bwd_dg_{dt_h}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+            def fn_dg(h: TH[M, D], w: TW[D], dy: TDY[M, D], dh_in: TDH[M, D]):
+                hv = f32(h)
+                rs = ex.rsqrt(ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d + eps_f)
+                xh = hv * rs
+                dyv = f32(dy)
+                dyw = dyv * f32(w)
+                dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+                dh_out = rs * (dyw - xh * dot) + f32(dh_in)
+                dgr = dyv * xh
+                if dt_dx == "bfloat16":
+                    dhr = round_to(dh_out, dt.bf16)
+                    return {"dx": TDX(dhr), "dg_row": F32(dgr)}
+                return {"dx": TDX(dh_out), "dg_row": F32(dgr)}
+
+            return fn_dg
+
+        @kernel(name=f"ag_add_rms_bwd_{dt_h}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+        def fn_plain(h: TH[M, D], w: TW[D], dy: TDY[M, D], dh_in: TDH[M, D]):
+            hv = f32(h)
+            rs = ex.rsqrt(ex.sum(hv * hv, axis=-1, keepdims=True) * inv_d + eps_f)
+            xh = hv * rs
+            dyw = f32(dy) * f32(w)
+            dot = ex.sum(dyw * xh, axis=-1, keepdims=True) * inv_d
+            dh_out = rs * (dyw - xh * dot) + f32(dh_in)
+            if dt_dx == "bfloat16":
+                return {"dx": TDX(round_to(dh_out, dt.bf16))}
+            return {"dx": TDX(dh_out)}
+
+        return fn_plain
+
+    return cache.get_or_compile(
+        ("add_rmsnorm_bwd", dt_h, dt_w, dt_dy, dt_dh_in, dt_dx, d, round(eps, 12), need_dg_row, use_saved_rstd),
+        _build,
+    )
+
+
+def _make_layernorm_fwd(
+    cache: _KernelCache,
+    dt_x: str,
+    dt_w: str,
+    dt_b: str | None,
+    dt_out: str,
+    m: int,
+    d: int,
+    eps: float,
+    *,
+    save_stats: bool = True,
+):
+    keep_cols = d <= 512
+
+    def _build():
+        from ..dsl import F32, dims, dt, ex, f32, kernel, round_to
 
         M, D = dims(M=m, D=d)
         TX, TW, TO = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_out)
         pins = [({"row.cols": d}, "register-kept layernorm")] if keep_cols else ()
         eps_f = float(eps)
+        tag = f"{d if keep_cols else 'dyn'}{'_st' if save_stats else ''}"
 
         if dt_b is not None:
             TB = _dsl_type(dt_b)
+            if save_stats:
 
-            @kernel(name=f"ag_ln_fwd_b_{dt_x}_{dt_w}_{dt_b}_{dt_out}_{d if keep_cols else 'dyn'}", pins=pins)
-            def fn(x: TX[M, D], w: TW[D], b: TB[D]):
+                @kernel(name=f"ag_ln_fwd_b_{dt_x}_{dt_w}_{dt_b}_{dt_out}_{tag}", pins=pins)
+                def fn_bs(x: TX[M, D], w: TW[D], b: TB[D]):
+                    xv = f32(x)
+                    mu = ex.mean(xv)
+                    xc = xv - mu
+                    var = ex.mean(xc * xc)
+                    rstd = ex.rsqrt(var + eps_f)
+                    r = xc * rstd * f32(w) + f32(b)
+                    if dt_out == "bfloat16":
+                        yr = round_to(r, dt.bf16)
+                        return {"y": TO(yr), "mean": F32(mu), "rstd": F32(rstd)}
+                    return {"y": TO(r), "mean": F32(mu), "rstd": F32(rstd)}
+
+                return fn_bs
+
+            @kernel(name=f"ag_ln_fwd_b_{dt_x}_{dt_w}_{dt_b}_{dt_out}_{tag}", pins=pins)
+            def fn_b(x: TX[M, D], w: TW[D], b: TB[D]):
                 xv = f32(x)
                 mu = ex.mean(xv)
                 xc = xv - mu
@@ -515,10 +857,12 @@ def _make_layernorm_fwd(cache: _KernelCache, dt_x: str, dt_w: str, dt_b: str | N
                     return {"y": TO(round_to(r, dt.bf16))}
                 return {"y": TO(r)}
 
-        else:
+            return fn_b
 
-            @kernel(name=f"ag_ln_fwd_{dt_x}_{dt_w}_{dt_out}_{d if keep_cols else 'dyn'}", pins=pins)
-            def fn(x: TX[M, D], w: TW[D]):
+        if save_stats:
+
+            @kernel(name=f"ag_ln_fwd_{dt_x}_{dt_w}_{dt_out}_{tag}", pins=pins)
+            def fn_s(x: TX[M, D], w: TW[D]):
                 xv = f32(x)
                 mu = ex.mean(xv)
                 xc = xv - mu
@@ -526,12 +870,30 @@ def _make_layernorm_fwd(cache: _KernelCache, dt_x: str, dt_w: str, dt_b: str | N
                 rstd = ex.rsqrt(var + eps_f)
                 r = xc * rstd * f32(w)
                 if dt_out == "bfloat16":
-                    return {"y": TO(round_to(r, dt.bf16))}
-                return {"y": TO(r)}
+                    yr = round_to(r, dt.bf16)
+                    return {"y": TO(yr), "mean": F32(mu), "rstd": F32(rstd)}
+                return {"y": TO(r), "mean": F32(mu), "rstd": F32(rstd)}
+
+            return fn_s
+
+        @kernel(name=f"ag_ln_fwd_{dt_x}_{dt_w}_{dt_out}_{tag}", pins=pins)
+        def fn(x: TX[M, D], w: TW[D]):
+            xv = f32(x)
+            mu = ex.mean(xv)
+            xc = xv - mu
+            var = ex.mean(xc * xc)
+            rstd = ex.rsqrt(var + eps_f)
+            r = xc * rstd * f32(w)
+            if dt_out == "bfloat16":
+                return {"y": TO(round_to(r, dt.bf16))}
+            return {"y": TO(r)}
 
         return fn
 
-    return cache.get_or_compile(("ln_fwd", dt_x, dt_w, dt_b, dt_out, d if keep_cols else 0, round(eps, 12)), _build)
+    return cache.get_or_compile(
+        ("ln_fwd", dt_x, dt_w, dt_b, dt_out, d if keep_cols else 0, round(eps, 12), save_stats),
+        _build,
+    )
 
 
 def _make_layernorm_bwd_row(
@@ -545,6 +907,7 @@ def _make_layernorm_bwd_row(
     eps: float,
     *,
     need_dw_row: bool,
+    use_saved_stats: bool = True,
 ):
     keep_cols = d <= 512
 
@@ -555,11 +918,65 @@ def _make_layernorm_bwd_row(
         TX, TW, TDY = _dsl_type(dt_x), _dsl_type(dt_w), _dsl_type(dt_dy)
         pins = [({"row.cols": d}, "register-kept layernorm bwd")] if keep_cols else ()
         eps_f = float(eps)
+        tag = f"{d if keep_cols else 'dyn'}"
+
+        if use_saved_stats:
+            if dt_dx is not None and need_dw_row:
+                TDX = _dsl_type(dt_dx)
+
+                @kernel(name=f"ag_ln_bwd_both_st_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+                def fn_s_both(x: TX[M, D], w: TW[D], dy: TDY[M, D], mean: F32[M], rstd: F32[M]):
+                    xv = f32(x)
+                    wv = f32(w)
+                    dv = f32(dy)
+                    rs = f32(rstd)
+                    xhat = (xv - f32(mean)) * rs
+                    g = dv * wv
+                    c1 = ex.mean(g)
+                    c2 = ex.mean(g * xhat)
+                    dx_v = rs * (g - c1 - xhat * c2)
+                    dw_r = dv * xhat
+                    if dt_dx == "bfloat16":
+                        dxr = round_to(dx_v, dt.bf16)
+                        return {"dx": TDX(dxr), "dw_row": F32(dw_r)}
+                    return {"dx": TDX(dx_v), "dw_row": F32(dw_r)}
+
+                return fn_s_both
+
+            if dt_dx is not None:
+                TDX = _dsl_type(dt_dx)
+
+                @kernel(name=f"ag_ln_bwd_dx_st_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
+                def fn_s_dx(x: TX[M, D], w: TW[D], dy: TDY[M, D], mean: F32[M], rstd: F32[M]):
+                    xv = f32(x)
+                    wv = f32(w)
+                    dv = f32(dy)
+                    rs = f32(rstd)
+                    xhat = (xv - f32(mean)) * rs
+                    g = dv * wv
+                    c1 = ex.mean(g)
+                    c2 = ex.mean(g * xhat)
+                    dx_v = rs * (g - c1 - xhat * c2)
+                    if dt_dx == "bfloat16":
+                        return {"dx": TDX(round_to(dx_v, dt.bf16))}
+                    return {"dx": TDX(dx_v)}
+
+                return fn_s_dx
+
+            narrow = (d % 4) != 0
+            mpins = [({"elems_per_thread": 1}, "narrow width")] if narrow else ()
+
+            @kernel(name=f"ag_ln_bwd_dw_st_{dt_x}_{dt_dy}{'_s1' if narrow else ''}", pins=mpins)
+            def fn_s_dw(x: TX[M, D], dy: TDY[M, D], mean: F32[M], rstd: F32[M]):
+                dw_r = f32(dy) * (f32(x) - f32(mean)) * f32(rstd)
+                return {"dw_row": F32(dw_r)}
+
+            return fn_s_dw
 
         if dt_dx is not None and need_dw_row:
             TDX = _dsl_type(dt_dx)
 
-            @kernel(name=f"ag_ln_bwd_both_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{d if keep_cols else 'dyn'}", pins=pins)
+            @kernel(name=f"ag_ln_bwd_both_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
             def fn(x: TX[M, D], w: TW[D], dy: TDY[M, D]):
                 xv = f32(x)
                 wv = f32(w)
@@ -575,13 +992,14 @@ def _make_layernorm_bwd_row(
                 dx_v = rstd * (g - c1 - xhat * c2)
                 dw_r = dv * xhat
                 if dt_dx == "bfloat16":
-                    return {"dx": TDX(round_to(dx_v, dt.bf16)), "dw_row": F32(dw_r)}
+                    dxr = round_to(dx_v, dt.bf16)
+                    return {"dx": TDX(dxr), "dw_row": F32(dw_r)}
                 return {"dx": TDX(dx_v), "dw_row": F32(dw_r)}
 
         elif dt_dx is not None:
             TDX = _dsl_type(dt_dx)
 
-            @kernel(name=f"ag_ln_bwd_dx_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{d if keep_cols else 'dyn'}", pins=pins)
+            @kernel(name=f"ag_ln_bwd_dx_{dt_x}_{dt_w}_{dt_dy}_{dt_dx}_{tag}", pins=pins)
             def fn(x: TX[M, D], w: TW[D], dy: TDY[M, D]):
                 xv = f32(x)
                 wv = f32(w)
@@ -601,7 +1019,7 @@ def _make_layernorm_bwd_row(
 
         else:
 
-            @kernel(name=f"ag_ln_bwd_dw_{dt_x}_{dt_dy}_{d if keep_cols else 'dyn'}", pins=pins)
+            @kernel(name=f"ag_ln_bwd_dw_{dt_x}_{dt_dy}_{tag}", pins=pins)
             def fn(x: TX[M, D], dy: TDY[M, D]):
                 xv = f32(x)
                 dv = f32(dy)
@@ -615,7 +1033,7 @@ def _make_layernorm_bwd_row(
         return fn
 
     return cache.get_or_compile(
-        ("ln_bwd_row", dt_x, dt_w, dt_dy, dt_dx, d if keep_cols else 0, round(eps, 12), need_dw_row),
+        ("ln_bwd_row", dt_x, dt_w, dt_dy, dt_dx, d if keep_cols else 0, round(eps, 12), need_dw_row, use_saved_stats),
         _build,
     )
 

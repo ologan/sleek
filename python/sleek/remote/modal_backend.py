@@ -24,7 +24,7 @@ from .budget import BudgetLedger, estimate_cost_usd
 from .bundle import Bundle
 from .runner import Verdict
 
-DEFAULT_BASE_IMAGE = "nvidia/cuda:13.0.2-base-ubuntu24.04"
+DEFAULT_BASE_IMAGE = "nvidia/cuda:13.5.1-base-ubuntu24.04"
 DEFAULT_IMAGE_NUMPY = "numpy>=2.0,<3"
 PINNED_IMAGE_NUMPY = "2.5.3"
 BOOT_EST_S = 60.0

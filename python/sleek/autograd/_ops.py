@@ -506,13 +506,13 @@ def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
     def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
         dy = ctx[douts[0]].astype(np.float64)
         xv = ctx[xn].astype(np.float64)
-        wv = ctx[wn].astype(np.float64)
         d = float(xv.shape[-1])
         rstd = 1.0 / np.sqrt(np.mean(xv * xv, axis=-1, keepdims=True) + eps_f)
         x_hat = xv * rstd
         if dins[1] is not None:
             ctx[dins[1]][...] = np.sum(dy * x_hat, axis=0).astype(ctx[dins[1]].dtype)
         if dins[0] is not None:
+            wv = ctx[wn].astype(np.float64)
             dy_w = dy * wv[None, :]
             dot = np.sum(dy_w * x_hat, axis=-1, keepdims=True) / d
             ctx[dins[0]][...] = (rstd * (dy_w - x_hat * dot)).astype(ctx[dins[0]].dtype)
@@ -528,6 +528,78 @@ def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
     )
     out_ref.append(out.name)
     return out
+
+
+def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tuple[Var, Var]:
+    """Fused residual add + RMSNorm returning ``(y, h)`` where ``h = x + residual`` and ``y = rms_norm(h, weight)``.
+
+    Saves ``h`` (plus cached ``rstd[M]`` on GPU) rather than both ``x`` and ``residual``, avoiding
+    two full HBM round-trips per Transformer block in both forward and backward.
+    """
+    if x.ndim != 2 or residual.shape != x.shape or weight.ndim != 1 or x.shape[1] != weight.shape[0]:
+        raise ValueError(
+            f"add_rms_norm expects x:[M, D], residual:[M, D], weight:[D], "
+            f"got {x.shape}, {residual.shape}, {weight.shape}"
+        )
+    builder = _active_trace()
+    h_dt = _promote_dtype(x.dtype, residual.dtype)
+    xn, rn, wn = x.name, residual.name, weight.name
+    eps_f = float(eps)
+    out_refs: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        yn, hn = out_refs[0], out_refs[1]
+        hv = ctx[xn].astype(np.float64) + ctx[rn].astype(np.float64)
+        ctx[hn][...] = hv.astype(ctx[hn].dtype)
+        # Match GPU semantics: norm runs on the stored h tensor's precision/values
+        h_f64 = ctx[hn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        rstd = 1.0 / np.sqrt(np.mean(h_f64 * h_f64, axis=-1, keepdims=True) + eps_f)
+        ctx[yn][...] = (h_f64 * rstd * wv[None, :]).astype(ctx[yn].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        yn, hn = out_refs[0], out_refs[1]
+        dy_key = f"d_{yn}" if f"d_{yn}" in douts else None
+        dh_key = f"d_{hn}" if f"d_{hn}" in douts else None
+        hv = ctx[hn].astype(np.float64)
+        d = float(hv.shape[-1])
+        rstd = 1.0 / np.sqrt(np.mean(hv * hv, axis=-1, keepdims=True) + eps_f)
+        x_hat = hv * rstd
+
+        if dins[2] is not None:
+            if dy_key is not None:
+                dy = ctx[dy_key].astype(np.float64)
+                ctx[dins[2]][...] = np.sum(dy * x_hat, axis=0).astype(ctx[dins[2]].dtype)
+            else:
+                ctx[dins[2]].fill(0.0)
+
+        if dins[0] is not None or dins[1] is not None:
+            dh_total = np.zeros_like(hv, dtype=np.float64)
+            if dy_key is not None:
+                dy = ctx[dy_key].astype(np.float64)
+                wv = ctx[wn].astype(np.float64)
+                dy_w = dy * wv[None, :]
+                dot = np.sum(dy_w * x_hat, axis=-1, keepdims=True) / d
+                dh_total += rstd * (dy_w - x_hat * dot)
+            if dh_key is not None:
+                dh_total += ctx[dh_key].astype(np.float64)
+            if dins[0] is not None:
+                ctx[dins[0]][...] = dh_total.astype(ctx[dins[0]].dtype)
+            if dins[1] is not None:
+                ctx[dins[1]][...] = dh_total.astype(ctx[dins[1]].dtype)
+
+    out_y, out_h = builder.emit(
+        "add_rms_norm",
+        inputs=(x, residual, weight),
+        out_specs=(("add_rmsnorm_y", x.shape, h_dt), ("add_rmsnorm_h", x.shape, h_dt)),
+        saved=(wn,),
+        saved_output_indices=(1,),
+        attrs={"eps": eps_f},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_refs.extend((out_y.name, out_h.name))
+    return out_y, out_h
 
 
 def layer_norm(x: Var, weight: Var, bias: Var | None = None, *, eps: float = 1e-5) -> Var:
@@ -558,12 +630,12 @@ def layer_norm(x: Var, weight: Var, bias: Var | None = None, *, eps: float = 1e-
     def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
         dy = ctx[douts[0]].astype(np.float64)
         xv = ctx[xn].astype(np.float64)
-        wv = ctx[wn].astype(np.float64)
         mu = np.mean(xv, axis=-1, keepdims=True)
         xc = xv - mu
         rstd = 1.0 / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + eps_f)
         xhat = xc * rstd
         if dins[0] is not None:
+            wv = ctx[wn].astype(np.float64)
             g = dy * wv[None, :]
             c1 = np.mean(g, axis=-1, keepdims=True)
             c2 = np.mean(g * xhat, axis=-1, keepdims=True)
@@ -683,76 +755,98 @@ def attention(
     k: Var,
     v: Var,
     *,
-    causal: bool = True,
+    causal: bool | None = None,
+    window: int = 0,
     softcap: float = 0.0,
+    alibi: bool = False,
+    alibi_scale: float = 1.0,
+    sink_logit: float | None = None,
+    score_mod: object | None = None,
+    mask_mod: object | None = None,
+    block_mask: object | None = None,
     scale: float | None = None,
 ) -> Var:
-    """4-D ``(B, H, T, D)`` scaled dot-product attention (GQA-capable) with exact analytical backward."""
+    """Unified 4-D ``(B, H, T, D)`` Blackwell attention op inside ``sleek.autograd``.
+
+    Supports plain causal/GQA attention, sliding window, softcap, ALiBi, attention sinks,
+    symbolic ``score_mod`` / ``mask_mod``, and CSR ``BlockMask`` with exact float64 oracle
+    backward, ``check_grad``, ``ag.checkpoint`` / ``ag.region``, and single-``CUDAGraph`` GPU lowering.
+    """
+    from ..dsl._core.base import EmitError, Where
+    from ..dsl._core.score_mod import ScoreCond, trace_mask_mod, trace_score_mod
+    from ..dsl._oracle.model_oracles import attention_prefill_oracle, attn_bwd_gqa_f64
+
+    if causal is True and (mask_mod is not None or block_mask is not None):
+        raise EmitError(
+            "E-ATTN-CONFLICT",
+            "autograd.attention: combining causal=True with mask_mod or block_mask is ambiguous",
+            Where.here(),
+            "omit causal (defaults to False with mask_mod/block_mask) or include `k <= q` in mask_mod",
+        )
+    eff_causal = (False if (mask_mod is not None or block_mask is not None) else True) if causal is None else bool(causal)
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError(f"attention expects 4-D (B, H, T, D) inputs, got {q.shape}, {k.shape}, {v.shape}")
     b, h_q, t, d = q.shape
     bk, h_kv, tkv, dk = k.shape
     if (bk, tkv, dk) != (b, t, d) or v.shape != k.shape or (h_q % h_kv != 0):
         raise ValueError(f"attention shape mismatch: q={q.shape}, k={k.shape}, v={v.shape}")
+
+    traced_sm = trace_score_mod(score_mod) if score_mod is not None else None
+    traced_mm = trace_mask_mod(mask_mod) if mask_mod is not None else None
+    if traced_mm is None and block_mask is not None and isinstance(getattr(block_mask, "mask_mod", None), ScoreCond):
+        traced_mm = block_mask.mask_mod
+
     builder = _active_trace()
     qn, kn, vn = q.name, k.name, v.name
     eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(d)))
     cap = float(softcap)
-    rep = h_q // h_kv
+    win = int(window)
+    alibi_b = bool(alibi)
+    alibi_sc = float(alibi_scale)
+    sink_v = float(sink_logit) if sink_logit is not None else None
     out_ref: list[str] = []
-
-    def _compute_p(qf: np.ndarray, kf: np.ndarray):
-        kf_exp = np.repeat(kf, rep, axis=1) if rep > 1 else kf
-        raw = np.einsum("bhtd,bhsd->bhts", qf, kf_exp) * eff_scale
-        if cap > 0.0:
-            scores = cap * np.tanh(raw / cap)
-        else:
-            scores = raw
-        if causal:
-            mask = np.triu(np.ones((t, tkv), dtype=bool), k=1)
-            scores = np.where(mask[None, None, :, :], -np.inf, scores)
-        m = np.max(scores, axis=-1, keepdims=True)
-        e = np.exp(scores - m)
-        p = e / np.sum(e, axis=-1, keepdims=True)
-        return raw, p
 
     def _fwd(ctx: dict[str, np.ndarray]) -> None:
         on = out_ref[0]
-        qf = ctx[qn].astype(np.float64)
-        kf = ctx[kn].astype(np.float64)
-        vf = ctx[vn].astype(np.float64)
-        _, p = _compute_p(qf, kf)
-        vf_exp = np.repeat(vf, rep, axis=1) if rep > 1 else vf
-        out_f = np.einsum("bhts,bhsd->bhtd", p, vf_exp)
-        ctx[on][...] = out_f.astype(ctx[on].dtype)
+        o_f64, _lse = attention_prefill_oracle(
+            ctx[qn],
+            ctx[kn],
+            ctx[vn],
+            window=win,
+            scale=eff_scale,
+            causal=eff_causal,
+            softcap=cap,
+            alibi=alibi_b,
+            alibi_scale=alibi_sc,
+            sink_logit=sink_v,
+            score_mod=traced_sm,
+            block_mask=block_mask,
+            mask_mod=traced_mm,
+        )
+        ctx[on][...] = o_f64.astype(ctx[on].dtype)
 
     def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
-        do = ctx[douts[0]].astype(np.float64)
-        qf = ctx[qn].astype(np.float64)
-        kf = ctx[kn].astype(np.float64)
-        vf = ctx[vn].astype(np.float64)
-        raw, p = _compute_p(qf, kf)
-        kf_exp = np.repeat(kf, rep, axis=1) if rep > 1 else kf
-        vf_exp = np.repeat(vf, rep, axis=1) if rep > 1 else vf
-
-        dp = np.einsum("bhtd,bhsd->bhts", do, vf_exp)
-        d_dot = np.sum(p * dp, axis=-1, keepdims=True)
-        ds = p * (dp - d_dot)
-        if cap > 0.0:
-            th = np.tanh(raw / cap)
-            ds = ds * (1.0 - th * th)
-        ds_scaled = ds * eff_scale
-
+        dq, dk, dv, _delta = attn_bwd_gqa_f64(
+            ctx[qn],
+            ctx[kn],
+            ctx[vn],
+            ctx[douts[0]],
+            scale=eff_scale,
+            causal=eff_causal,
+            window=win,
+            softcap=cap,
+            alibi=alibi_b,
+            alibi_scale=alibi_sc,
+            sink_logit=sink_v,
+            score_mod=traced_sm,
+            block_mask=block_mask,
+            mask_mod=traced_mm,
+        )
         if dins[0] is not None:
-            dq = np.einsum("bhts,bhsd->bhtd", ds_scaled, kf_exp)
             ctx[dins[0]][...] = dq.astype(ctx[dins[0]].dtype)
         if dins[1] is not None:
-            dk_exp = np.einsum("bhts,bhtd->bhsd", ds_scaled, qf)
-            dk = dk_exp.reshape(b, h_kv, rep, tkv, d).sum(axis=2) if rep > 1 else dk_exp
             ctx[dins[1]][...] = dk.astype(ctx[dins[1]].dtype)
         if dins[2] is not None:
-            dv_exp = np.einsum("bhts,bhtd->bhsd", p, do)
-            dv = dv_exp.reshape(b, h_kv, rep, tkv, d).sum(axis=2) if rep > 1 else dv_exp
             ctx[dins[2]][...] = dv.astype(ctx[dins[2]].dtype)
 
     (out,) = builder.emit(
@@ -760,7 +854,18 @@ def attention(
         inputs=(q, k, v),
         out_specs=(("attn_o", q.shape, q.dtype),),
         saved=(qn, kn, vn),
-        attrs={"causal": bool(causal), "softcap": cap, "scale": eff_scale},
+        attrs={
+            "causal": eff_causal,
+            "window": win,
+            "softcap": cap,
+            "alibi": alibi_b,
+            "alibi_scale": alibi_sc,
+            "sink_logit": sink_v,
+            "score_mod": traced_sm.to_canonical_json() if traced_sm is not None else None,
+            "mask_mod": traced_mm.to_canonical_json() if traced_mm is not None else None,
+            "block_mask": block_mask,
+            "scale": eff_scale,
+        },
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
     )

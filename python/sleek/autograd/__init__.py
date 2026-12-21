@@ -17,6 +17,7 @@ from ._gpu import GpuAutogradRunner
 from ._gpu_runner import GraphParityReport
 from ._ops import (
     add,
+    add_rms_norm,
     attention,
     cosine_lr,
     cross_entropy,
@@ -50,6 +51,7 @@ from ._ops import (
     tanh,
     transpose,
 )
+from ._opt import OptimizationRecord
 from ._optim import AdamW, load_checkpoint, save_checkpoint
 from ._tracer import (
     Var,
@@ -73,6 +75,7 @@ def value_and_grad(
     specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
     argnums: tuple[int, ...] | list[int] | None = None,
     name: str | None = None,
+    optimize: bool = True,
 ) -> AutogradStep:
     """Lower ``fn`` into a static ``AutogradStep`` (``StepGraph`` + ``SlabPlan``) for forward value & gradients."""
     return build_autograd_step(
@@ -80,6 +83,7 @@ def value_and_grad(
         specs=specs,
         argnums=argnums,
         name=name or getattr(fn, "__name__", "autograd_step"),
+        optimize=optimize,
     )
 
 
@@ -89,13 +93,15 @@ def grad(
     specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
     argnums: tuple[int, ...] | list[int] | None = None,
     name: str | None = None,
+    optimize: bool = True,
 ) -> AutogradStep:
     """Alias for ``value_and_grad`` returning a static ``AutogradStep``."""
-    return value_and_grad(fn, specs=specs, argnums=argnums, name=name)
+    return value_and_grad(fn, specs=specs, argnums=argnums, name=name, optimize=optimize)
 
 
 __all__ = [
     "AutogradStep",
+    "OptimizationRecord",
     "AdamW",
     "Trainer",
     "save_checkpoint",
@@ -120,6 +126,7 @@ __all__ = [
     "grad",
     "custom_vjp",
     "add",
+    "add_rms_norm",
     "sub",
     "mul",
     "div",

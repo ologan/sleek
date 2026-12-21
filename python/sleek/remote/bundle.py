@@ -221,7 +221,9 @@ def _extract_attn_variant_params(program: Any) -> dict[str, Any]:
         "batched_4d": False,
         "block_mask": False,
         "doc_mask": False,
+        "key_mask": False,
         "head_bias": False,
+        "score_bias": False,
     }
     if program is None:
         return out
@@ -247,8 +249,12 @@ def _extract_attn_variant_params(program: Any) -> dict[str, Any]:
         out["block_mask"] = bool(pins["attn.block_mask"])
     if "attn.doc_mask" in pins:
         out["doc_mask"] = bool(pins["attn.doc_mask"])
+    if "attn.key_mask" in pins:
+        out["key_mask"] = bool(pins["attn.key_mask"])
     if "attn.head_bias" in pins:
         out["head_bias"] = bool(pins["attn.head_bias"])
+    if "attn.score_bias" in pins:
+        out["score_bias"] = bool(pins["attn.score_bias"])
     return out
 
 
@@ -434,7 +440,9 @@ def build_inputs_and_oracle(
                 block_mask=bm_obj,
                 mask_mod=vparams["mask_mod"],
                 doc_id=inputs.get("doc_id"),
+                key_mask=inputs.get("key_mask"),
                 head_bias=inputs.get("head_bias"),
+                score_bias=inputs.get("score_bias"),
             )
             ref_o = ref_o4.reshape(B * H_q * T_q, D)
             ref_lse = ref_lse3.reshape(B * H_q, T_q)
@@ -450,7 +458,9 @@ def build_inputs_and_oracle(
                 score_mod=vparams["score_mod"],
                 mask_mod=vparams["mask_mod"],
                 doc_id=inputs.get("doc_id"),
+                key_mask=inputs.get("key_mask"),
                 head_bias=inputs.get("head_bias"),
+                score_bias=inputs.get("score_bias"),
             )
         expected["o"] = ref_o.astype(np.float32)
         tol = 5e-3

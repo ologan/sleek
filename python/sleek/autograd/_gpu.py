@@ -30,8 +30,13 @@ __all__ = [
 
 
 def _predeclare_scratches(st: _GpuLowerState, block_meta: tuple[dict[str, Any], ...]) -> None:
-    """Declare auxiliary transient scratches (FP32->BF16 casts, norm colsum, xent row, attention LSE/dQ)."""
+    """Declare auxiliary transient scratches (FP32->BF16 casts, norm stats/colsum, xent row/lse, attention LSE/dQ)."""
     sg = st.sg
+    recomp_consumers: set[str] = {
+        m["recompute_block_name"]
+        for m in block_meta
+        if m.get("phase_mode") == "bwd_only" and m.get("recompute_block_name") and m.get("bwd_outputs")
+    }
     for meta in block_meta:
         kind = meta["kind"]
         phase_mode = meta.get("phase_mode", "both")
@@ -47,29 +52,60 @@ def _predeclare_scratches(st: _GpuLowerState, block_meta: tuple[dict[str, Any], 
                     pname = f"_cspart_{bname}"
                     sg.declare(pname, ((sdy.shape[0] + 3) // 4, sdy.shape[1]), "float32", persistent=False)
                     st.colsum_part_scratches[bname] = pname
-        elif kind == "rms_norm" and meta["bwd_outputs"]:
-            bt = meta.get("bwd_targets", ())
-            if len(bt) > 1 and bt[1] is not None:
-                sx = sg.specs[meta["inputs"][0]]
-                sname = f"_dgrow_{bname}"
-                sg.declare(sname, sx.shape, "float32", persistent=False)
-                st.dgrow_scratches[bname] = sname
-                pname = f"_cspart_{bname}"
-                sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
-                st.colsum_part_scratches[bname] = pname
-        elif kind == "layer_norm" and meta["bwd_outputs"]:
-            bt = meta.get("bwd_targets", ())
-            need_dw = len(bt) > 1 and bt[1] is not None
-            need_db = len(bt) > 2 and bt[2] is not None
+        elif kind in ("rms_norm", "add_rms_norm"):
             sx = sg.specs[meta["inputs"][0]]
-            if need_dw:
-                sname = f"_dgrow_{bname}"
-                sg.declare(sname, sx.shape, "float32", persistent=False)
-                st.dgrow_scratches[bname] = sname
-            if need_dw or need_db:
-                pname = f"_cspart_{bname}"
-                sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
-                st.colsum_part_scratches[bname] = pname
+            m_dim = int(sx.shape[0])
+            if phase_mode == "both" and meta["bwd_outputs"]:
+                rname = f"_rms_rstd_{bname}"
+                sg.declare(rname, (m_dim,), "float32", persistent=False)
+                st.rms_rstd_scratches[bname] = rname
+            elif phase_mode == "recompute" and bname in recomp_consumers:
+                rname = f"_rms_rstd_{bname}"
+                sg.declare(rname, (m_dim,), "float32", persistent=False)
+                st.rms_rstd_scratches[bname] = rname
+            elif phase_mode == "bwd_only" and meta["bwd_outputs"]:
+                recomp_bn = meta.get("recompute_block_name")
+                if recomp_bn and recomp_bn in recomp_consumers:
+                    st.rms_rstd_scratches[bname] = f"_rms_rstd_{recomp_bn}"
+            if meta["bwd_outputs"]:
+                bt = meta.get("bwd_targets", ())
+                dw_idx = 2 if kind == "add_rms_norm" else 1
+                if len(bt) > dw_idx and bt[dw_idx] is not None:
+                    sname = f"_dgrow_{bname}"
+                    sg.declare(sname, sx.shape, "float32", persistent=False)
+                    st.dgrow_scratches[bname] = sname
+                    pname = f"_cspart_{bname}"
+                    sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
+                    st.colsum_part_scratches[bname] = pname
+        elif kind == "layer_norm":
+            sx = sg.specs[meta["inputs"][0]]
+            m_dim = int(sx.shape[0])
+            if phase_mode == "both" and meta["bwd_outputs"]:
+                mn_n, rs_n = f"_ln_mean_{bname}", f"_ln_rstd_{bname}"
+                sg.declare(mn_n, (m_dim,), "float32", persistent=False)
+                sg.declare(rs_n, (m_dim,), "float32", persistent=False)
+                st.ln_stats_scratches[bname] = (mn_n, rs_n)
+            elif phase_mode == "recompute" and bname in recomp_consumers:
+                mn_n, rs_n = f"_ln_mean_{bname}", f"_ln_rstd_{bname}"
+                sg.declare(mn_n, (m_dim,), "float32", persistent=False)
+                sg.declare(rs_n, (m_dim,), "float32", persistent=False)
+                st.ln_stats_scratches[bname] = (mn_n, rs_n)
+            elif phase_mode == "bwd_only" and meta["bwd_outputs"]:
+                recomp_bn = meta.get("recompute_block_name")
+                if recomp_bn and recomp_bn in recomp_consumers:
+                    st.ln_stats_scratches[bname] = (f"_ln_mean_{recomp_bn}", f"_ln_rstd_{recomp_bn}")
+            if meta["bwd_outputs"]:
+                bt = meta.get("bwd_targets", ())
+                need_dw = len(bt) > 1 and bt[1] is not None
+                need_db = len(bt) > 2 and bt[2] is not None
+                if need_dw:
+                    sname = f"_dgrow_{bname}"
+                    sg.declare(sname, sx.shape, "float32", persistent=False)
+                    st.dgrow_scratches[bname] = sname
+                if need_dw or need_db:
+                    pname = f"_cspart_{bname}"
+                    sg.declare(pname, ((sx.shape[0] + 3) // 4, sx.shape[1]), "float32", persistent=False)
+                    st.colsum_part_scratches[bname] = pname
         elif kind == "sum_all" and phase_mode != "bwd_only":
             sx = sg.specs[meta["inputs"][0]]
             rows = int(math.prod(sx.shape[:-1])) if len(sx.shape) > 1 else 1
@@ -81,11 +117,25 @@ def _predeclare_scratches(st: _GpuLowerState, block_meta: tuple[dict[str, Any], 
                 sg.declare(pname, ((rows + 3) // 4, cols), "float32", persistent=False)
                 st.sum_col_scratches[bname] = cname
                 st.colsum_part_scratches[bname] = pname
-        elif kind == "cross_entropy" and phase_mode != "bwd_only":
+        elif kind == "cross_entropy":
             sl = sg.specs[meta["inputs"][0]]
-            rname = f"_xent_row_{bname}"
-            sg.declare(rname, (int(sl.shape[0]),), "float32", persistent=False)
-            st.xent_row_scratches[bname] = rname
+            m_dim = int(sl.shape[0])
+            if phase_mode != "bwd_only":
+                rname = f"_xent_row_{bname}"
+                sg.declare(rname, (m_dim,), "float32", persistent=False)
+                st.xent_row_scratches[bname] = rname
+            if phase_mode == "both" and meta["bwd_outputs"]:
+                lname = f"_xent_lse_{bname}"
+                sg.declare(lname, (m_dim,), "float32", persistent=False)
+                st.xent_lse_scratches[bname] = lname
+            elif phase_mode == "recompute" and bname in recomp_consumers:
+                lname = f"_xent_lse_{bname}"
+                sg.declare(lname, (m_dim,), "float32", persistent=False)
+                st.xent_lse_scratches[bname] = lname
+            elif phase_mode == "bwd_only" and meta["bwd_outputs"]:
+                recomp_bn = meta.get("recompute_block_name")
+                if recomp_bn and recomp_bn in recomp_consumers:
+                    st.xent_lse_scratches[bname] = f"_xent_lse_{recomp_bn}"
         elif kind == "attention":
             sq = sg.specs[meta["inputs"][0]]
             b_dim, hq_dim, t_dim, d_dim = (int(x) for x in sq.shape)
@@ -104,25 +154,32 @@ def _predeclare_scratches(st: _GpuLowerState, block_meta: tuple[dict[str, Any], 
                 lse2_n = f"_attn_lse2_{bname}"
                 delta_n = f"_attn_delta_{bname}"
                 dqa_n = f"_attn_dqa_{bname}"
-                dq16_n = f"_attn_dq16_{bname}"
-                dk16_n = f"_attn_dk16_{bname}"
-                dv16_n = f"_attn_dv16_{bname}"
                 sk = sg.specs[meta["inputs"][1]]
                 hkv_dim = int(sk.shape[1])
                 sg.declare(lse2_n, (b_dim, hq_dim, t_dim), "float32", persistent=False)
                 sg.declare(delta_n, (b_dim, hq_dim, t_dim), "float32", persistent=False)
                 sg.declare(dqa_n, (b_dim, hq_dim, t_dim, d_dim), "float32", persistent=False)
-                sg.declare(dq16_n, (b_dim, hq_dim, t_dim, d_dim), "bfloat16", persistent=False)
-                sg.declare(dk16_n, (b_dim, hkv_dim, t_dim, d_dim), "bfloat16", persistent=False)
-                sg.declare(dv16_n, (b_dim, hkv_dim, t_dim, d_dim), "bfloat16", persistent=False)
                 asc.update({
                     "lse_log2": lse2_n,
                     "delta": delta_n,
                     "dq_accum": dqa_n,
-                    "dq16": dq16_n,
-                    "dk16": dk16_n,
-                    "dv16": dv16_n,
                 })
+                bt = meta.get("bwd_targets", ())
+                dq_t = bt[0] if len(bt) > 0 else None
+                dk_t = bt[1] if len(bt) > 1 else None
+                dv_t = bt[2] if len(bt) > 2 else None
+                if dq_t is not None and sg.specs[dq_t].dtype != "bfloat16":
+                    dq16_n = f"_attn_dq16_{bname}"
+                    sg.declare(dq16_n, (b_dim, hq_dim, t_dim, d_dim), "bfloat16", persistent=False)
+                    asc["dq16"] = dq16_n
+                if dk_t is not None and sg.specs[dk_t].dtype != "bfloat16":
+                    dk16_n = f"_attn_dk16_{bname}"
+                    sg.declare(dk16_n, (b_dim, hkv_dim, t_dim, d_dim), "bfloat16", persistent=False)
+                    asc["dk16"] = dk16_n
+                if dv_t is not None and sg.specs[dv_t].dtype != "bfloat16":
+                    dv16_n = f"_attn_dv16_{bname}"
+                    sg.declare(dv16_n, (b_dim, hkv_dim, t_dim, d_dim), "bfloat16", persistent=False)
+                    asc["dv16"] = dv16_n
             st.attn_scratches[bname] = asc
 
 

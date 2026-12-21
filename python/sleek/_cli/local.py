@@ -90,6 +90,25 @@ def _parse_pins(raw_list: list[str] | None) -> dict[str, Any] | None:
     return out or None
 
 
+def _cli_tool_version(name: str) -> str:
+    import re
+    import shutil
+    import subprocess
+
+    path = shutil.which(name)
+    if not path:
+        return "not found"
+    try:
+        out = subprocess.check_output([path, "--version"], text=True, stderr=subprocess.STDOUT, timeout=5)
+        m = re.search(r"release\s+([\d.]+),\s*V([\d.]+)", out)
+        if m:
+            return f"{m.group(1)} (V{m.group(2)})"
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        return lines[-1] if lines else "unknown"
+    except Exception:
+        return "unknown"
+
+
 def cmd_doctor(args) -> int:
     import numpy as np
 
@@ -127,6 +146,23 @@ def cmd_doctor(args) -> int:
 
     dev_arch = None if args.no_gpu else R.active_device_arch()
     dev_name = "skipped (--no-gpu)" if args.no_gpu else "none (CPU-only)"
+    cuda_drv: str = "unavailable"
+    graph_caps: dict[str, bool] = {}
+    if not args.no_gpu:
+        try:
+            drv_maj, drv_min = sleek.cuda.driver_version()
+            cuda_drv = f"{drv_maj}.{drv_min}"
+            graph_caps = sleek.cuda.graph_capabilities()
+        except Exception:
+            cuda_drv = "unavailable"
+            graph_caps = {}
+    else:
+        cuda_drv = "skipped (--no-gpu)"
+
+    ptxas_v = _cli_tool_version("ptxas")
+    nvdisasm_v = _cli_tool_version("nvdisasm")
+    cuobjdump_v = _cli_tool_version("cuobjdump")
+
     if dev_arch is not None:
         try:
             import importlib
@@ -174,6 +210,11 @@ def cmd_doctor(args) -> int:
             "sleek_ptx": ptx_v,
             "cutlass_dsl": cutlass_v,
             "modal": modal_v,
+            "cuda_driver_api": cuda_drv,
+            "ptxas": ptxas_v,
+            "cuobjdump": cuobjdump_v,
+            "nvdisasm": nvdisasm_v,
+            "graph_capabilities": graph_caps,
             "device": dev_name,
             "target": dev_arch,
             "catalog_programs": shipped,
@@ -194,6 +235,14 @@ def cmd_doctor(args) -> int:
         f"  python:     {platform.python_version()} | numpy: {np.__version__} | "
         f"sleek-ptx: {ptx_v} | cutlass-dsl: {cutlass_v} | modal: {modal_v}"
     )
+    print(f"  cuda tools: driver={cuda_drv} | ptxas={ptxas_v} | cuobjdump={cuobjdump_v} | nvdisasm={nvdisasm_v}")
+    if graph_caps:
+        enabled = [k for k, v in sorted(graph_caps.items()) if v]
+        disabled = [k for k, v in sorted(graph_caps.items()) if not v]
+        cap_s = f"{len(enabled)}/{len(graph_caps)} active"
+        if disabled:
+            cap_s += f" (missing: {', '.join(disabled)})"
+        print(f"  graphs 13+: {cap_s}")
     print(f"  device:     {dev_name} (target: {dev_arch or 'none'})")
     print(f"  catalog:    {shipped} shipped site programs")
     print(f"  records:    {per_target or 'none'}" + (f" ({matching_records} apply to {dev_arch})" if dev_arch else ""))
@@ -242,11 +291,30 @@ def cmd_catalog(args) -> int:
 
 
 def cmd_explain(args) -> int:
-    from sleek.dsl._core.explain import explain
-    from sleek.remote.aot_cache import _is_program_obj, resolve_program
+    import sleek
+    from sleek.dsl._core.explain import explain as dsl_explain
+    from sleek.remote.aot_cache import (
+        _is_attention_variant_obj,
+        _is_external_kernel_obj,
+        _is_program_obj,
+        _load_program_from_file,
+        parse_program_spec,
+        resolve_program,
+    )
 
+    raw_variant = None
+    fspec = parse_program_spec(args.program) if isinstance(args.program, str) else None
     try:
-        prog, _ = resolve_program(args.program, catalog=args.catalog, target=args.target)
+        if fspec is not None:
+            fpath, sym = fspec
+            loaded = _load_program_from_file(fpath, sym)
+            if _is_attention_variant_obj(loaded):
+                raw_variant = loaded
+                prog = loaded.program(target=args.target or "sm_100f", catalog=args.catalog)
+            else:
+                prog = loaded
+        else:
+            prog, _ = resolve_program(args.program, catalog=args.catalog, target=args.target)
     except KeyError:
         print(
             f"[explain] unknown catalog program {args.program!r} (run `sleek catalog` to list shipped programs, "
@@ -254,15 +322,23 @@ def cmd_explain(args) -> int:
             file=sys.stderr,
         )
         return 2
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, AttributeError, TypeError) as exc:
         print(f"[explain] {exc}", file=sys.stderr)
         return 2
+
+    if _is_external_kernel_obj(prog):
+        print(sleek.explain(prog))
+        return 0
     if args.target and _is_program_obj(prog):
         prog.target = args.target
     pins = _parse_pins(getattr(args, "pin", None))
     if pins and _is_program_obj(prog):
         prog.pin(pins, "sleek explain --pin")
-    print(explain(prog))
+    if raw_variant is not None:
+        eff_t = args.target or getattr(prog, "target", "sm_100f")
+        print(raw_variant.explain(target=eff_t))
+        print()
+    print(dsl_explain(prog))
     return 0
 
 

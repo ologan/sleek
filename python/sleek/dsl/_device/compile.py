@@ -1071,6 +1071,8 @@ def make_cute_fake_args(arg_specs: list[dict[str, Any]], default_scalars: dict[s
         "uint8": cutlass.Uint8,
         "float8_e4m3fn": cutlass.Float8E4M3FN,
         "float8_e5m2": cutlass.Float8E5M2,
+        "float8_e8m0fnu": cutlass.Float8E8M0FNU,
+        "float4_e2m1fn": cutlass.Float4E2M1FN,
     }
     sc_defaults = dict(default_scalars or {})
     sym_dims: dict[str, Any] = {}
@@ -1088,12 +1090,18 @@ def make_cute_fake_args(arg_specs: list[dict[str, Any]], default_scalars: dict[s
                 shape.append(d)
             else:
                 if d not in sym_dims:
-                    div = 4 if (idx == len(dims_list) - 1 and spec["dtype"] in ("float32", "bfloat16", "float16")) else 1
+                    if idx == len(dims_list) - 1 and spec["dtype"] == "float4_e2m1fn":
+                        div = 32
+                    elif idx == len(dims_list) - 1 and spec["dtype"] in ("float32", "bfloat16", "float16"):
+                        div = 4
+                    else:
+                        div = 1
                     sym_dims[d] = cute.sym_int32(divisibility=div) if div > 1 else cute.sym_int32()
                 shape.append(sym_dims[d])
         ndim = len(shape)
         stride_order = tuple(reversed(range(ndim)))
-        out.append(make_fake_compact_tensor(dt, tuple(shape), stride_order=stride_order, assumed_align=16))
+        align = 1 if spec["name"] == "key_mask" else 16
+        out.append(make_fake_compact_tensor(dt, tuple(shape), stride_order=stride_order, assumed_align=align))
     out.append(cuda_driver.CUstream(0))
     return tuple(out)
 

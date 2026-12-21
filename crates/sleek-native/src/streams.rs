@@ -377,6 +377,131 @@ impl Graph {
     fn capturing(&self) -> PyResult<bool> {
         Ok(graph_state(self)?.capturing.is_some())
     }
+
+    #[getter]
+    fn graph_handle(&self) -> PyResult<u64> {
+        Ok(graph_state(self)?.graph)
+    }
+
+    #[getter]
+    fn exec_handle(&self) -> PyResult<u64> {
+        Ok(graph_state(self)?.exec)
+    }
+
+    /// Return counts of captured nodes grouped by CUDA node type (`kernel`, `memcpy`, `memcpy_batch`, `conditional`, ...).
+    fn node_summary(&self) -> PyResult<std::collections::HashMap<String, usize>> {
+        let st = graph_state(self)?;
+        if st.graph == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
+        }
+        let nodes = driver::graph_get_nodes(st.graph).map_err(crate::err)?;
+        let mut counts = std::collections::HashMap::new();
+        for n in nodes {
+            let ty = driver::graph_node_type(n).map_err(crate::err)?;
+            *counts.entry(driver::graph_node_type_name(ty).to_string()).or_insert(0) += 1;
+        }
+        Ok(counts)
+    }
+
+    /// Return captured graph edges as `(from_node, to_node, from_port, to_port, edge_type)` via `cuGraphGetEdges_v2`.
+    #[allow(clippy::type_complexity)]
+    fn edges(&self) -> PyResult<Vec<(u64, u64, u8, u8, u8)>> {
+        let st = graph_state(self)?;
+        if st.graph == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
+        }
+        let raw = driver::graph_get_edges(st.graph).map_err(crate::err)?;
+        Ok(raw
+            .into_iter()
+            .map(|(f, t, m)| (f, t, m.from_port, m.to_port, m.edge_type))
+            .collect())
+    }
+
+    /// Upgrade default kernel->kernel dependency edges in this captured graph to Programmatic Dependent Launch (PDL)
+    /// edge metadata (`CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`), re-instantiating the executable graph.
+    /// Returns the number of upgraded edges.
+    fn upgrade_pdl_edges(&self) -> PyResult<usize> {
+        let mut st = graph_state(self)?;
+        if st.graph == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
+        }
+        let raw = driver::graph_get_edges(st.graph).map_err(crate::err)?;
+        let mut from_v = Vec::new();
+        let mut to_v = Vec::new();
+        let mut old_meta = Vec::new();
+        for (f, t, m) in raw {
+            if !m.is_pdl() {
+                let ft = driver::graph_node_type(f).map_err(crate::err)?;
+                let tt = driver::graph_node_type(t).map_err(crate::err)?;
+                if ft == 0 && tt == 0 {
+                    from_v.push(f);
+                    to_v.push(t);
+                    old_meta.push(m);
+                }
+            }
+        }
+        if from_v.is_empty() {
+            return Ok(0);
+        }
+        driver::graph_remove_dependencies(st.graph, &from_v, &to_v, Some(&old_meta)).map_err(crate::err)?;
+        let pdl_meta = vec![driver::GraphEdgeMeta::PDL; from_v.len()];
+        driver::graph_add_dependencies(st.graph, &from_v, &to_v, Some(&pdl_meta)).map_err(crate::err)?;
+        if st.exec != 0 {
+            driver::graph_exec_destroy(st.exec).map_err(crate::err)?;
+            st.exec = 0;
+        }
+        st.exec = driver::graph_instantiate(st.graph).map_err(crate::err)?;
+        Ok(from_v.len())
+    }
+
+    /// Update this graph's executable in-place from another captured `Graph` with identical topology (`cuGraphExecUpdate_v2`).
+    /// Returns the driver `CUgraphExecUpdateResult` code (`0` = success).
+    fn exec_update_from(&self, other: &Graph) -> PyResult<u32> {
+        let st = graph_state(self)?;
+        if st.exec == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err("graph has not been captured"));
+        }
+        let ost = graph_state(other)?;
+        if ost.graph == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "source graph has not been captured",
+            ));
+        }
+        driver::graph_exec_update(st.exec, ost.graph).map_err(crate::err)
+    }
+}
+
+impl Graph {
+    /// Internal Rust helper returning `(CUgraph, CUgraphExec)` handles.
+    pub(crate) fn raw_handles(&self) -> PyResult<(u64, u64)> {
+        let st = graph_state(self)?;
+        Ok((st.graph, st.exec))
+    }
+
+    /// Clone Python keep-alive references held by this captured `Graph` (e.g. when embedded as a child graph).
+    pub(crate) fn clone_keep(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let st = graph_state(self)?;
+        Ok(st.keep.iter().map(|o| o.clone_ref(py)).collect())
+    }
+
+    /// Take ownership of `(CUgraph, CUgraphExec, keep)` out of this `Graph` (leaving it empty) so
+    /// `NativePatchExecutor` can own the graph handles and keep-alive objects directly.
+    pub(crate) fn take_owned(&self) -> PyResult<(u64, u64, Vec<Py<PyAny>>)> {
+        let mut st = graph_state(self)?;
+        if st.capturing.is_some() || st.graph == 0 || st.exec == 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "graph must be captured and instantiated before taking ownership",
+            ));
+        }
+        let g = st.graph;
+        let e = st.exec;
+        let keep = std::mem::take(&mut st.keep);
+        st.graph = 0;
+        st.exec = 0;
+        st.nodes = 0;
+        st.replayed = false;
+        Ok((g, e, keep))
+    }
 }
 
 /// If `stream` (default: current) is actively capturing a CUDA graph, return its current node count.
@@ -387,36 +512,46 @@ pub fn capturing_node_count(stream: Option<&Stream>) -> PyResult<Option<usize>> 
     driver::stream_capturing_node_count(s).map_err(crate::err)
 }
 
-fn destroy(st: &mut GraphState) -> PyResult<()> {
-    if st.exec != 0 {
-        driver::graph_exec_destroy(st.exec).map_err(crate::err)?;
-        st.exec = 0;
-    }
-    if st.graph != 0 {
-        driver::graph_destroy(st.graph).map_err(crate::err)?;
-        st.graph = 0;
-    }
-    st.nodes = 0;
-    Ok(())
-}
-
 impl Drop for Graph {
     fn drop(&mut self) {
+        let mut ended_capture = false;
+        let mut cleanup: Option<(bool, u64, u64, Vec<Py<PyAny>>)> = None;
         if let Ok(mut st) = self.st.lock() {
             if st.capturing.take().is_some() {
                 memory::CAPTURES.fetch_sub(1, Ordering::SeqCst);
+                ended_capture = true;
                 // only the beginning thread's list is this capture's: elsewhere it may be another graph's
                 if st.thread.take() == Some(std::thread::current().id()) {
                     CAPTURE_KEEP.with(|k| k.borrow_mut().take());
                 }
             }
-            // A replay may still be running on any stream: wait for the device before the kept storage is
-            // released (its frees are ordered on the streams that allocated it, not on the replay's stream).
-            if st.replayed && !st.keep.is_empty() {
-                let _ = driver::synchronize();
+            let exec = std::mem::replace(&mut st.exec, 0);
+            let graph = std::mem::replace(&mut st.graph, 0);
+            st.nodes = 0;
+            let replayed = std::mem::replace(&mut st.replayed, false);
+            let keep = std::mem::take(&mut st.keep);
+            if exec != 0 || graph != 0 || !keep.is_empty() {
+                cleanup = Some((replayed, exec, graph, keep));
             }
-            let _ = destroy(&mut st);
-            st.keep.clear();
+        }
+        if let Some((replayed, exec, graph, keep)) = cleanup {
+            memory::run_or_defer(move || {
+                // A replay may still be running on any stream: wait for the device before the kept storage is
+                // released (its frees are ordered on the streams that allocated it, not on the replay's stream).
+                if replayed && !keep.is_empty() {
+                    let _ = driver::synchronize();
+                }
+                if exec != 0 {
+                    let _ = driver::graph_exec_destroy(exec);
+                }
+                if graph != 0 {
+                    let _ = driver::graph_destroy(graph);
+                }
+                drop(keep);
+            });
+        }
+        if ended_capture {
+            memory::flush_deferred();
         }
     }
 }

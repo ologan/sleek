@@ -14,19 +14,17 @@ L2 tile swizzle, split-QK, and family ``code``-class knobs) while minimizing Mod
 """
 from __future__ import annotations
 
-import hashlib
-import json
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sleek.dsl._core.paths import sleek_home
 from sleek.dsl._core.plan.core import make_plan
 from sleek.dsl._verify.autotune_core import (
+    TuneCache,
     canonical_schedule_candidates,
     clone_program_with_pins as _clone_program_with_pins,
+    default_tune_cache_dir,
     format_pin_recommendation,
 )
 
@@ -40,116 +38,6 @@ from .aot_cache import (
     resolve_program,
 )
 from .preflight import preflight_artifact
-
-
-def default_tune_cache_dir() -> Path:
-    """Default local directory for persisted autotune winning pins (``$SLEEK_HOME/cache/tune/``)."""
-    return Path(sleek_home()) / "cache" / "tune"
-
-
-class TuneCache:
-    """Persistent local cache mapping ``(program_core, target, backend, dims)`` to winning schedule pins.
-
-    Opt-in on execution (``use_tuned=True`` / ``--use-tuned``); never mutates committed locks.
-    """
-
-    def __init__(self, cache_dir: str | Path | None = None):
-        self.root = Path(cache_dir) if cache_dir is not None else default_tune_cache_dir()
-
-    @staticmethod
-    def make_key(*, core_hash: str, target: str, backend: str, dims: dict[str, int]) -> str:
-        payload = json.dumps(
-            {
-                "v": 1,
-                "core": str(core_hash),
-                "target": str(target),
-                "backend": str(backend),
-                "dims": {k: int(v) for k, v in sorted((dims or {}).items())},
-            },
-            sort_keys=True,
-        )
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
-
-    def _entry_path(self, key: str) -> Path:
-        return self.root / f"{key}.json"
-
-    def lookup(self, key: str) -> dict[str, Any] | None:
-        p = self._entry_path(key)
-        if not p.is_file():
-            return None
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("best_pins"), dict):
-                return data
-        except Exception:
-            return None
-        return None
-
-    def find_best(
-        self,
-        *,
-        core_hash: str,
-        target: str,
-        dims: dict[str, int] | None = None,
-        backend: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Look up saved winning pins matching ``(core_hash, target)`` (preferring exact ``dims``/``backend``)."""
-        if not self.root.is_dir():
-            return None
-        if dims is not None and backend is not None:
-            exact = self.lookup(self.make_key(core_hash=core_hash, target=target, backend=backend, dims=dims))
-            if exact is not None:
-                return exact
-        best: dict[str, Any] | None = None
-        best_mtime = -1.0
-        for p in self.root.glob("*.json"):
-            try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(data, dict) or not isinstance(data.get("best_pins"), dict):
-                continue
-            if str(data.get("core_hash", data.get("core", ""))) != str(core_hash):
-                continue
-            if str(data.get("target", "")) != str(target):
-                continue
-            if backend is not None and str(data.get("backend", "")) != str(backend):
-                continue
-            if dims is not None and data.get("dims") != {k: int(v) for k, v in dims.items()}:
-                continue
-            mt = p.stat().st_mtime
-            if mt > best_mtime:
-                best_mtime = mt
-                best = data
-        return best
-
-    def store(self, key: str, record: dict[str, Any]) -> Path:
-        import tempfile
-
-        self.root.mkdir(parents=True, exist_ok=True)
-        dst = self._entry_path(key)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.root, prefix=f".{key}.", suffix=".tmp", delete=False
-            ) as f:
-                tmp_path = Path(f.name)
-                f.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
-            os.replace(tmp_path, dst)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-        return dst
-
-    def clear(self) -> int:
-        if not self.root.is_dir():
-            return 0
-        removed = 0
-        for p in self.root.glob("*.json"):
-            p.unlink(missing_ok=True)
-            removed += 1
-        return removed
 
 
 def _program_core_hash(prog: Any, target: str) -> str:
@@ -168,6 +56,7 @@ def resolve_tuned_pins(
     pins: dict[str, Any] | None = None,
     catalog: str | Path | None = None,
     tune_cache: TuneCache | None = None,
+    nearest: bool = True,
 ) -> dict[str, Any] | None:
     """Look up cached winning schedule pins for ``prog_or_name`` and merge explicit ``pins`` on top."""
     prog, _ = resolve_program(prog_or_name, catalog=catalog, target=target)
@@ -175,13 +64,13 @@ def resolve_tuned_pins(
         return dict(pins) if pins else None
     r_dims = dict(dims) if dims else default_dims_for(prog)
     tc = tune_cache if tune_cache is not None else TuneCache()
-    key = TuneCache.make_key(
+    hit = tc.find_best(
         core_hash=_program_core_hash(prog, target),
         target=target,
         backend=backend,
         dims=r_dims,
+        nearest=nearest,
     )
-    hit = tc.lookup(key)
     if hit is None:
         return dict(pins) if pins else None
     merged = dict(hit.get("best_pins") or {})
@@ -313,6 +202,12 @@ class AutotuneReport:
         for p in self.pruned:
             lines.append(f"  [pruned CPU $0.00] {p.label:<18s}: {p.pruned_reason}")
         return "\n".join(lines)
+
+    def explain(self) -> str:
+        return self.format_table()
+
+    def __str__(self) -> str:
+        return self.format_table()
 
 
 def autotune_program(
@@ -801,8 +696,9 @@ def autotune_attention_bwd(
     saved_path = ""
     if save and valid:
         tc = tune_cache if tune_cache is not None else getattr(executor, "tune_cache", None) or TuneCache()
+        bwd_core = f"attn_bwd:{variant.default_name()}:D{variant.head_dim}:nondet{int(nondet_dq)}"
         tkey = TuneCache.make_key(
-            core_hash=f"attn_bwd:{variant.default_name()}:D{variant.head_dim}:nondet{int(nondet_dq)}",
+            core_hash=bwd_core,
             target=executor.target,
             backend=executor.backend_label,
             dims=t_dims,
@@ -810,6 +706,7 @@ def autotune_attention_bwd(
         p_saved = tc.store(
             tkey,
             {
+                "core_hash": bwd_core,
                 "program": v_name,
                 "target": executor.target,
                 "backend": executor.backend_label,

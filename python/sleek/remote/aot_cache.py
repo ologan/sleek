@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -246,6 +247,7 @@ def default_dims_for(prog, *, manifest: dict[str, Any] | None = None) -> dict[st
             "MKV": 4,
             "BDOC": b,
             "TDOC": t,
+            "SB_LEN": b * hq * t * t,
         }
         return {d: flex_defaults.get(d, 128) for d in dim_names}
 
@@ -477,9 +479,11 @@ def _compile_external_aot(
         card = default_card_for(target)
         sh = source_hash()
         entry_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(so_src, so_file)
-        shutil.copy2(hdr_src, hdr_file)
-        shutil.copy2(man_src, man_file)
+        tid_tag = f"{os.getpid()}.{threading.get_ident()}"
+        for _src, _dst in ((so_src, so_file), (hdr_src, hdr_file), (man_src, man_file)):
+            _tmp = _dst.parent / f"{_dst.name}.tmp.{tid_tag}"
+            shutil.copy2(_src, _tmp)
+            os.replace(_tmp, _dst)
         meta = {
             "schema": "sleek.aot.v1",
             "kind": "external",
@@ -500,7 +504,7 @@ def _compile_external_aot(
             "stack_bytes": stack_bytes,
             "insn_counts": insn_counts,
         }
-        tmp_meta = entry_dir / f"aot_meta.json.tmp.{os.getpid()}"
+        tmp_meta = entry_dir / f"aot_meta.json.tmp.{tid_tag}"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp_meta, meta_file)
         elapsed = round(time.perf_counter() - t0, 3)
@@ -551,9 +555,14 @@ def compile_program_aot(
     if _is_external_kernel_obj(prog):
         return _compile_external_aot(prog, target=requested_target, cache_dir=cache_dir, fresh=fresh, max_glibc=max_glibc)
     target = resolve_compile_target(prog, requested_target)
-    prog.target = target
-    if pins:
-        prog.pin(pins, "sleek.remote pin")
+    if _is_program_obj(prog):
+        from sleek.dsl._verify.autotune_core import clone_program_with_pins
+
+        prog = clone_program_with_pins(prog, target, dict(pins) if pins else {})
+    else:
+        prog.target = target
+        if pins:
+            prog.pin(pins, "sleek.remote pin")
     plan = make_plan(prog)
     pname = prog.name
     prog_hash = str(plan["program.core"])
@@ -701,7 +710,7 @@ def compile_program_aot(
             "stack_bytes": stack_bytes,
             "insn_counts": insn_counts,
         }
-        tmp_meta = entry_dir / f"aot_meta.json.tmp.{os.getpid()}"
+        tmp_meta = entry_dir / f"aot_meta.json.tmp.{os.getpid()}.{threading.get_ident()}"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp_meta, meta_file)
         elapsed = round(time.perf_counter() - t0, 3)
@@ -1087,8 +1096,10 @@ def build_program_bundle(
 ) -> tuple[AotArtifact, Bundle]:
     """Compile (or reuse cached) ``.so`` for ``prog_or_name`` and pack a ``Bundle``."""
     prog, _ = resolve_program(prog_or_name, catalog=catalog, target=target)
-    if pins and _is_program_obj(prog):
-        prog.pin(pins, "sleek.remote pin")
+    if _is_program_obj(prog):
+        from sleek.dsl._verify.autotune_core import clone_program_with_pins
+
+        prog = clone_program_with_pins(prog, target, dict(pins) if pins else {})
     art = compile_program_aot(
         prog_or_name,
         target=target,

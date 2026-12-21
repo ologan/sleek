@@ -579,6 +579,39 @@ class ExternalKernel:
         self.default_scalars = dict(default_scalars) if default_scalars else None
         self.checks = dict(checks) if checks else None
 
+    def explain(self) -> str:
+        """Render a human-readable summary of this external kernel's target, contract, and oracle."""
+        lines = [
+            f"ExternalKernel: {self.name}  [target={self.target}, family={self.family}]",
+        ]
+        if self.symbol:
+            lines.append(f"  symbol : {self.symbol}")
+        if self.contract is not None:
+            if self.contract.note:
+                lines.append(f"  note   : {self.contract.note}")
+            if self.contract.arguments:
+                lines.append("  args   :")
+                for a in self.contract.arguments:
+                    dims_s = f"[{', '.join(str(d) for d in a.dims)}]" if a.dims else " (scalar)"
+                    dt_s = "/".join(str(x) for x in a.dtypes)
+                    note_s = f"  # {a.note}" if a.note else ""
+                    lines.append(f"    - {a.name}: {dt_s}{dims_s} ({a.role}){note_s}")
+            if self.contract.extents:
+                ext_s = ", ".join(
+                    f"{e.dim} {e.rule}" + (f"={e.value}" if e.value is not None else "")
+                    for e in self.contract.extents
+                )
+                lines.append(f"  extents: {ext_s}")
+        if self.default_dims:
+            lines.append(f"  dims   : {self.default_dims}")
+        if self.default_scalars:
+            lines.append(f"  scalars: {self.default_scalars}")
+        lines.append(f"  oracle : {'configured' if self.oracle_fn is not None else 'none'}")
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.explain()
+
     @classmethod
     def from_cute(
         cls,

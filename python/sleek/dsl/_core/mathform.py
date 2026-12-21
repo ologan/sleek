@@ -852,7 +852,7 @@ def _build_gqa_prefill_attention(f, target, name, pins, where, params, tr, out, 
     scalar_params = [x for x in params if x.node.op == "param"]
     for idx, sp in enumerate(scalar_params):
         sp.node.attr = idx
-    _FLEX_AUX_TENSORS = frozenset({"kv_num_blocks", "kv_indices", "doc_id", "head_bias"})
+    _FLEX_AUX_TENSORS = frozenset({"kv_num_blocks", "kv_indices", "doc_id", "key_mask", "head_bias", "score_bias"})
     extra_tensor_params = []
     for x in params:
         if x is not q_p and x is not k_p and x is not v_p and x.node.op != "param":

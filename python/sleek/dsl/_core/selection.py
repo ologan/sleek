@@ -73,8 +73,11 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
     )
 
     # 1. Exact input tensor declarations: 3 core inputs (Q, K, V) + optional FlexAttention inputs
-    _FLEX_TENSORS = frozenset({"kv_num_blocks", "kv_indices", "doc_id", "head_bias"})
-    _FLEX_SCALARS = frozenset({"batch_size", "bm_b_stride", "bm_h_stride", "n_q_blocks"})
+    _FLEX_TENSORS = frozenset({"kv_num_blocks", "kv_indices", "doc_id", "key_mask", "head_bias", "score_bias"})
+    _FLEX_SCALARS = frozenset({
+        "batch_size", "bm_b_stride", "bm_h_stride", "n_q_blocks",
+        "sb_b_div", "sb_b_stride", "sb_h_stride", "sb_q_stride",
+    })
     core_tensor_ins = [d for d in tensor_ins if d.name not in _FLEX_TENSORS]
     flex_tensor_names = {d.name for d in tensor_ins if d.name in _FLEX_TENSORS}
     core_scalar_ins = [s for s in scalar_ins if s.name not in _FLEX_SCALARS]
@@ -100,7 +103,9 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
     has_batched = "batch_size" in flex_scalar_names
     has_block_mask = {"kv_num_blocks", "kv_indices"}.issubset(flex_tensor_names)
     has_doc_mask = "doc_id" in flex_tensor_names
+    has_key_mask = "key_mask" in flex_tensor_names
     has_head_bias = "head_bias" in flex_tensor_names
+    has_score_bias = "score_bias" in flex_tensor_names
     if (flex_tensor_names & {"kv_num_blocks", "kv_indices"}) and not has_block_mask:
         return None, "decls: block_mask requires both kv_num_blocks and kv_indices"
 
@@ -272,7 +277,9 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
             batched=has_batched,
             has_block_mask=has_block_mask,
             has_doc_mask=has_doc_mask,
+            has_key_mask=has_key_mask,
             has_head_bias=has_head_bias,
+            has_score_bias=has_score_bias,
         ),
         None,
     )

@@ -19,6 +19,7 @@ mod centry;
 mod driver;
 mod ffi;
 mod files;
+mod graph_ops;
 mod memory;
 mod streams;
 
@@ -57,7 +58,7 @@ pub(crate) fn err(e: driver::CuError) -> PyErr {
     }
 }
 
-fn alloc_err(e: AllocError) -> PyErr {
+pub(crate) fn alloc_err(e: AllocError) -> PyErr {
     match e {
         AllocError::Capture => {
             CaptureError::new_err("device allocation during CUDA graph capture (allocate before capturing)")
@@ -71,10 +72,13 @@ fn stream_or_current(stream: Option<u64>) -> u64 {
 }
 
 /// Device memory of `nbytes`, allocated on the current stream (freed on it when the last view goes).
+/// Set `address_pinned=True` (`StaticAddress`) for NCCL/NVSHMEM/RDMA-registered buffers so parameterized
+/// CUDA graphs never rewrite their device pointer.
 #[pyfunction]
-fn device_storage(nbytes: usize) -> PyResult<Storage> {
+#[pyo3(signature = (nbytes, address_pinned = false))]
+fn device_storage(nbytes: usize, address_pinned: bool) -> PyResult<Storage> {
     let (s, owner) = streams::current();
-    Storage::device(nbytes, s, owner).map_err(alloc_err)
+    Storage::device_with_pin(nbytes, s, owner, address_pinned).map_err(alloc_err)
 }
 
 /// Page-locked host memory of `nbytes` (portable).
@@ -93,6 +97,31 @@ fn memcpy(py: Python<'_>, dst: u64, src: u64, nbytes: usize, sync: bool, stream:
         py.detach(|| driver::stream_synchronize(s)).map_err(err)?;
     }
     Ok(())
+}
+
+/// CUDA 13.5 batched 1D copies (`cuMemcpyBatchAsync_v2`) on `stream` (default: current).
+/// Captures natively into a `CU_GRAPH_NODE_TYPE_MEMCPY_BATCH` node inside stream capture.
+#[pyfunction]
+#[pyo3(signature = (dsts, srcs, sizes, stream = None))]
+fn memcpy_batch(dsts: Vec<u64>, srcs: Vec<u64>, sizes: Vec<usize>, stream: Option<u64>) -> PyResult<()> {
+    let s = stream_or_current(stream);
+    driver::memcpy_batch_async(&dsts, &srcs, &sizes, s).map_err(err)
+}
+
+/// CUDA driver API version as `(major, minor)` (e.g., `(13, 5)`).
+#[pyfunction]
+fn driver_version() -> PyResult<(i32, i32)> {
+    driver::driver_version_tuple().map_err(err)
+}
+
+/// Runtime capability map for CUDA 12.x/13.5 graph features dynamically resolved from `libcuda.so.1`.
+#[pyfunction]
+fn graph_capabilities(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    for (k, v) in driver::graph_capabilities() {
+        d.set_item(k, v)?;
+    }
+    Ok(d)
 }
 
 /// 2-D copy: `height` rows of `width` bytes; pitches in bytes; `*_host`: pageable host memory.
@@ -350,6 +379,21 @@ impl Storage {
         self.is_device()
     }
 
+    #[getter]
+    fn address_pinned(&self) -> bool {
+        self.is_address_pinned()
+    }
+
+    /// Permanently mark this storage `StaticAddress` / `AddressPinned` (excluded from graph pointer rewriting).
+    fn pin_address(&self) {
+        self.mark_address_pinned();
+    }
+
+    #[getter]
+    fn base_alignment(&self) -> usize {
+        if self.is_device() { memory::BASE_ALIGNMENT } else { 16 }
+    }
+
     fn __repr__(&self) -> String {
         let k = match self.kind {
             memory::Kind::Empty => "empty",
@@ -372,6 +416,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<streams::Stream>()?;
     m.add_class::<streams::Event>()?;
     m.add_class::<streams::Graph>()?;
+    m.add_class::<graph_ops::NativeKernel>()?;
+    m.add_class::<graph_ops::NativePatchExecutor>()?;
+    m.add_class::<graph_ops::GraphBuilder>()?;
+    m.add_class::<graph_ops::BuiltGraph>()?;
+    m.add_class::<graph_ops::VmmArena>()?;
+    m.add_function(wrap_pyfunction!(graph_ops::inspect_graph_nodes, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_ops::dual_capture_diff, m)?)?;
     m.add_function(wrap_pyfunction!(streams::capture_keep, m)?)?;
     m.add_function(wrap_pyfunction!(streams::capturing_node_count, m)?)?;
     m.add_class::<centry::CEntry>()?;
@@ -380,6 +431,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(device_storage, m)?)?;
     m.add_function(wrap_pyfunction!(pinned_storage, m)?)?;
     m.add_function(wrap_pyfunction!(memcpy, m)?)?;
+    m.add_function(wrap_pyfunction!(memcpy_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(driver_version, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_capabilities, m)?)?;
     m.add_function(wrap_pyfunction!(memcpy2d, m)?)?;
     m.add_function(wrap_pyfunction!(memset, m)?)?;
     m.add_function(wrap_pyfunction!(memset2d, m)?)?;

@@ -45,7 +45,9 @@ class PrefillAttnMatch:
     batched: bool = False
     has_block_mask: bool = False
     has_doc_mask: bool = False
+    has_key_mask: bool = False
     has_head_bias: bool = False
+    has_score_bias: bool = False
 def _lower_prefill_attention_to_ir(g: ProgramGraph, pm: PrefillAttnMatch, ir):
     """Lower a data-flow causal GQA prefill graph to the physical 2-D packed attention host ABI (0 PTX diffs)."""
     from .. import lang as _lang
@@ -128,8 +130,12 @@ def _lower_prefill_attention_to_ir(g: ProgramGraph, pm: PrefillAttnMatch, ir):
             _add_t("kv_indices", dt.i32, ("BMQ", "MKV"), "input")
         if pm.has_doc_mask:
             _add_t("doc_id", dt.i32, ("BDOC", "TDOC"), "input")
+        if pm.has_key_mask:
+            _add_t("key_mask", dt.u8, ("BKM", "TKM"), "input")
         if pm.has_head_bias:
             _add_t("head_bias", dt.f32, ("HQ",), "input")
+        if pm.has_score_bias:
+            _add_t("score_bias", dt.f32, ("SB_LEN",), "input")
         _add_s("t_len", dt.i32)
         _add_s("tkv", dt.i32)
         _add_s("h_q", dt.i32)
@@ -143,6 +149,11 @@ def _lower_prefill_attention_to_ir(g: ProgramGraph, pm: PrefillAttnMatch, ir):
             _add_s("bm_b_stride", dt.i32)
             _add_s("bm_h_stride", dt.i32)
             _add_s("n_q_blocks", dt.i32)
+        if pm.has_score_bias:
+            _add_s("sb_b_div", dt.i32)
+            _add_s("sb_b_stride", dt.i32)
+            _add_s("sb_h_stride", dt.i32)
+            _add_s("sb_q_stride", dt.i32)
     else:
         _add_s("t_len", dt.i32)
         _add_s("tkv", dt.i32)

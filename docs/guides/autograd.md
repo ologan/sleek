@@ -128,12 +128,12 @@ All operators below provide exact CPU reference forward/VJP (`check_grad` verifi
 | Category | Operators | Notes |
 |---|---|---|
 | **Linear & Matmul** | `matmul(a, b)`, `linear(x, w, bias=None)` | Blackwell BF16 Tensor Core GEMMs (`tcgen05` on B200/B300, warp MMA on RTX 50xx) with exact BF16/FP32 backward |
-| **Normalization** | `rms_norm(x, w, eps=1e-5)`, `layer_norm(x, w, b=None, eps=1e-5)` | Fused row forward & backward (`dx`, `dw`, `db`) |
+| **Normalization** | `rms_norm(x, w, eps=1e-5)`, `add_rms_norm(x, residual, w, eps=1e-5)`, `layer_norm(x, w, b=None, eps=1e-5)` | Fused row forward & backward (`dx`, `dw`, `db`) with cached forward `rstd`/`mean` stats; `add_rms_norm` fuses residual add + RMSNorm into one pass |
 | **Activations & MLP** | `relu`, `relu2`, `silu`, `gelu`, `sigmoid`, `tanh`, `swiglu(g, u)` | Fused forward/VJP; `swiglu` lowers to single-pass SwiGLU forward and backward kernels |
 | **Positional & Token** | `rope(x, cos, sin)`, `rope_cos_sin(seq_len, head_dim, theta=10000.0)`, `embedding(table, ids, offsets=..., pos=...)`, `prepare_embedding_segments(ids, vocab)` | `rope` supports 2-D, 3-D, and 4-D tensors (`rope(dy, cos, -sin)` inverse rotation backward); `embedding` uses deterministic CSR segment-sum backward (`ex.segsum`) |
-| **Attention** | `attention(q, k, v, causal=False, ...)` | Uses Sleek's verified Blackwell FlashAttention forward (`sm_120a`/`sm_100f`/`sm_103f`) and deterministic 3-kernel `tcgen05` backward (`sm_100f`/`sm_103f`) |
+| **Attention** | `attention(q, k, v, causal=None, score_mod=..., mask_mod=..., block_mask=..., ...)` | Unified Blackwell attention (`sm_120a`/`sm_121a` warp-MMA & `sm_100f`/`sm_103f` `tcgen05` fwd **and** deterministic 3-kernel bwd): causal/GQA, sliding window, softcap, ALiBi, sinks, `score_mod`/`mask_mod` (simplified + joint-CSE), CSR `BlockMask` |
 | **Losses & Reductions** | `softmax(x, axis=-1)`, `cross_entropy(logits, targets)` (`cross_entropy_from_logits`), `mse_loss(pred, target)`, `sum_all`, `mean_all` | Fused numerically-stable row softmax and online log-sum-exp cross-entropy from raw logits (rejects `softmax`/`sigmoid` inputs at CPU trace time) |
-| **Elementwise & Shape** | `add`, `sub`, `mul`, `div`, `neg`, `scale`, `exp`, `log`, `reshape`, `transpose(x, dim0, dim1)`, `+ - * /` | `transpose` lowers axis swaps preserving the innermost dim (e.g. `[B, T, H, D] <-> [B, H, T, D]`) to zero-alloc coalesced GPU gathers; plus `ag.region(name, recompute=...)` / `ag.checkpoint(fn, *args, name=..., recompute=...)`, `ag.custom_vjp(..., deterministic=...)`, and stateless counter RNG keys (`ag.rng_key`, `ag.fold_in`, `ag.split_key`) |
+| **Elementwise & Shape** | `add`, `sub`, `mul`, `div`, `neg`, `scale`, `exp`, `log`, `reshape`, `transpose(x, dim0, dim1)`, `+ - * /` | `transpose` lowers axis swaps preserving the innermost dim (e.g. `[B, T, H, D] <-> [B, H, T, D]`) to zero-alloc coalesced GPU gathers; plus `ag.region(name, recompute=...)` / `ag.checkpoint(fn, *args, name=..., recompute=...)`, `ag.custom_vjp(..., fwd_gpu=..., bwd_gpu=..., deterministic=...)`, and stateless counter RNG keys (`ag.rng_key`, `ag.fold_in`, `ag.split_key`) |
 
 ---
 
@@ -190,6 +190,17 @@ assert any(r.name == "layer_0" and r.recompute for r in rep.regions)
 - **100% VRAM accounting & `$0.00` CPU dry-runs:** `trainer.summary()` returns a structured dict breaking down every GPU byte (`params_bytes`, `grads_bytes`, `loss_bytes`, `static_inputs_bytes`, `batch_slots_bytes`, `slab_peak_bytes`, `optimizer_state_bytes`, `accum_arena_bytes`, and `cuda_graph_private_pool_bytes = 0`), while `trainer.explain()` prints a human-readable report combining the VRAM breakdown and liveness peak. Predict a datacenter Blackwell run on a laptop CPU with `ag.Trainer.plan_memory(..., device="b200")` (powered by nominal presets in `sleek.memory_plan.device_preset("b200" | "b300" | "rtx6000pro" | "rtx5090" | "rtx5070ti")`, or pass a live `memory_plan.device_record()`).
 - **Named CUDA graph regions, DOT export & optional NVTX:** `StepGraphRunner` and `GpuAutogradRunner` automatically wrap named regions and phases (`fwd/layer_0`, `recompute/layer_0`, `bwd/layer_0`, `adamw_step`) in `sleek.cuda.graph_region(...)` during capture. Inspect `g.regions`, `g.explain()`, and `g.to_dict()` in Python, export Graphviz topologies via `g.debug_dot("step.dot", verbose=True)` (`cuGraphDebugDotPrint`), and automatically emit NVTX ranges for `nsys profile --trace=cuda,nvtx --cuda-graph-trace=node` when `nvtx` or `libnvToolsExt.so.1` is installed.
 - **Bit-exact eager-vs-graph parity & region profiling:** Call `trainer.verify_graph_parity(batch)` to zero GPU output buffers between an eager step and a captured `CUDAGraph` replay and confirm `0`-bit diff across loss and every gradient without mutating parameters (`report.explain()` / `report.to_dict()`). Call `trainer.runner.profile_regions()` to measure per-region CUDA-event latencies vs. full `replay_n` launch savings. Set `SLEEK_LINEINFO=1` during compilation to forward `CUTE_DSL_LINEINFO=1` for Nsight Compute (`ncu`) source correlation.
+
+---
+
+## 5c. Transparent Static Graph Fusion (`optimize=True` by Default)
+
+Unlike opaque JIT compilers that spend minutes guessing at dynamic fusions, `sleek.autograd` runs a `< 2 ms` deterministic algebraic fusion pass (`sleek.autograd._opt`) at CPU trace time before building the `SlabPlan` — and prints every applied rewrite and estimated slab savings in `sleek.explain(step)` / `step.optimizations`:
+
+- **`fuse_add_rms_norm`:** `h = x + r; y = ag.rms_norm(h, w)` automatically fuses into `ag.add_rms_norm(x, r, w)` (even when the residual sum `h` is also consumed downstream by a skip connection!).
+- **`fuse_swiglu`:** `ag.silu(g) * u` (or `u * ag.silu(g)`) automatically fuses into `ag.swiglu(g, u)`, dropping the `silu` activation tensor from the static slab.
+- **`fold_scale_scale` & `dce_unused_op`:** folds consecutive `scale`/`neg` chains and eliminates pure ops whose outputs never reach the loss.
+- **Strict scope & opt-out:** never fuses across `ag.region` / `ag.checkpoint` boundaries; pass `optimize=False` to `ag.value_and_grad(...)` or `ag.Trainer(...)` for exact A/B comparison.
 
 ---
 
@@ -250,10 +261,13 @@ SLEEK_HOME=/path/to/bundle SLEEK_AOT_OFFLINE=1 SLEEK_DSL_BLOCK=torch python trai
 Run the end-to-end static autograd showcase on CPU or a local Blackwell GPU with zero PyTorch:
 
 ```bash
-# Pure CPU (5-line ag.Trainer + 4 layers + static ag.checkpoint + micro_steps=2)
-SLEEK_DSL_BLOCK=torch python showcases/08-static-autograd-blackwell/run.py --backend cpu --mode trainer --layers 4 --checkpoint --show-stats
+# Pure CPU (5-line ag.Trainer + full Transformer block with auto-fused add_rms_norm & swiglu)
+SLEEK_DSL_BLOCK=torch python showcases/08-static-autograd-blackwell/run.py --backend cpu --mode transformer --show-stats
 
-# Local Blackwell GPU (single CUDAGraph / static-arena grad accum, 0 loop allocs)
+# Local Blackwell GPU (full Transformer block with sm_120a ag.attention fwd+bwd, auto-fusion, single CUDAGraph, 0 loop allocs)
+SLEEK_DSL_BLOCK=torch python showcases/08-static-autograd-blackwell/run.py --backend local --mode transformer --show-stats
+
+# Local Blackwell GPU (multi-layer checkpointed Trainer + token-LM)
 SLEEK_DSL_BLOCK=torch python showcases/08-static-autograd-blackwell/run.py --backend local --mode trainer --layers 4 --checkpoint --show-stats
 SLEEK_DSL_BLOCK=torch python showcases/08-static-autograd-blackwell/run.py --backend local --mode token-lm --show-stats
 ```

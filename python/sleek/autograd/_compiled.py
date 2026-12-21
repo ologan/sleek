@@ -94,6 +94,7 @@ class AutogradStep:
         block_meta: tuple[dict[str, Any], ...],
         unused_wrt_names: tuple[str, ...] = (),
         checkpoint_regions: tuple[CheckpointRegionSummary, ...] = (),
+        optimizations: tuple[Any, ...] = (),
     ) -> None:
         self.name = name
         self.input_specs = input_specs
@@ -104,6 +105,7 @@ class AutogradStep:
         self.block_meta = block_meta
         self.unused_wrt_names = tuple(unused_wrt_names)
         self.checkpoint_regions = tuple(checkpoint_regions)
+        self.optimizations = tuple(optimizations)
 
     def liveness_report(self) -> LivenessReport:
         """Pure-CPU plan-time report explaining why each transient tensor is alive and what drives peak VRAM."""
@@ -128,6 +130,14 @@ class AutogradStep:
             f"(saved {p.saved_bytes:,} B, {saved_pct:.1f}%)",
             f"  total VRAM  : {p.total_bytes:,} B ({p.total_bytes / (1 << 20):.3f} MiB) — zero overlap verified",
         ]
+        if self.optimizations:
+            tot_opt_b = sum(int(o.est_bytes_saved) for o in self.optimizations)
+            lines.append(
+                f"  optimizations: {len(self.optimizations)} applied "
+                f"(~{tot_opt_b / (1 << 20):.3f} MiB est. slab/grad saved)"
+            )
+            for opt_rec in self.optimizations:
+                lines.append(f"    - {opt_rec.format_line()}")
         if self.checkpoint_regions:
             reg_s = ", ".join(
                 f"{r.name}[{'recompute' if r.recompute else 'save'}]" for r in self.checkpoint_regions

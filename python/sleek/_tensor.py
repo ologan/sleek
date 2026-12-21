@@ -122,9 +122,31 @@ class Tensor:
                           not self._ro and self._np.flags.writeable)
         return Tensor._host(self._base, arr, dt, ro=self._ro)
 
+    @classmethod
+    def _from_storage(cls, storage, shape, strides, dt, ro=False):
+        """Wrap an already-allocated native CUDA ``Storage`` into a ``Tensor`` (post-launch wrapping)."""
+        return cls._cuda(_Base(storage), storage.ptr, tuple(shape), tuple(strides), dt, ro=ro)
+
     @property
     def is_readonly(self):
         return self._ro
+
+    @property
+    def address_pinned(self):
+        """True when this tensor's storage is pinned (`StaticAddress`) for NCCL/NVSHMEM/RDMA safety."""
+        st = self._base.storage
+        return bool(getattr(st, "address_pinned", False)) if st is not None else False
+
+    def pin_address(self):
+        """Permanently mark this CUDA tensor's storage `StaticAddress` / `AddressPinned`.
+
+        Pinned buffers are excluded from pointer rewriting in ``sleek.graph.ParameterizedGraph``.
+        """
+        st = self._base.storage
+        if not self.is_cuda or st is None or not hasattr(st, "pin_address"):
+            raise RuntimeError("pin_address() requires a CUDA tensor backed by Sleek device storage")
+        st.pin_address()
+        return self
 
     # ------------------------------------------------------------------ metadata
     def dim(self):
@@ -630,7 +652,7 @@ def _shadow_host(t):
     return Tensor._host(_Base(None, arr), arr, t.dtype)
 
 
-def empty(*size, dtype=None, device=None, pin_memory=False):
+def empty(*size, dtype=None, device=None, pin_memory=False, address_pinned=False):
     from . import float32
     dt = dtype or float32
     shape = _shape_arg(size)
@@ -644,7 +666,7 @@ def empty(*size, dtype=None, device=None, pin_memory=False):
         arr = np.empty(shape, dtype=dt.np)
         return Tensor._host(_Base(None, arr), arr, dt)
     if dev is CUDA:
-        st = _native.device_storage(_numel(shape) * dt.itemsize)
+        st = _native.device_storage(_numel(shape) * dt.itemsize, bool(address_pinned))
         return Tensor._cuda(_Base(st), st.ptr, shape, _contig_strides(shape), dt)
     if dev is META:
         return Tensor._meta(_Base(None), 0, shape, _contig_strides(shape), dt)
@@ -655,20 +677,21 @@ def empty(*size, dtype=None, device=None, pin_memory=False):
     return Tensor._host(_Base(None, arr), arr, dt)
 
 
-def zeros(*size, dtype=None, device=None, pin_memory=False):
-    t = empty(*size, dtype=dtype, device=device, pin_memory=pin_memory)
+def zeros(*size, dtype=None, device=None, pin_memory=False, address_pinned=False):
+    t = empty(*size, dtype=dtype, device=device, pin_memory=pin_memory, address_pinned=address_pinned)
     return t.zero_()
 
 
-def full(size, fill_value, dtype=None, device=None):
+def full(size, fill_value, dtype=None, device=None, address_pinned=False):
     from . import float32, int64
     if dtype is None:
         dtype = int64 if isinstance(fill_value, _int) and not isinstance(fill_value, type(True)) else float32
-    return empty(size, dtype=dtype, device=device).fill_(fill_value)
+    return empty(size, dtype=dtype, device=device, address_pinned=address_pinned).fill_(fill_value)
 
 
-def empty_like(t, dtype=None, device=None, pin_memory=False):
-    return empty(t.shape, dtype=dtype or t.dtype, device=t.device if device is None else device, pin_memory=pin_memory)
+def empty_like(t, dtype=None, device=None, pin_memory=False, address_pinned=False):
+    return empty(t.shape, dtype=dtype or t.dtype, device=t.device if device is None else device,
+                 pin_memory=pin_memory, address_pinned=address_pinned)
 
 
 def from_numpy(arr):

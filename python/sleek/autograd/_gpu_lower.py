@@ -11,6 +11,8 @@ from .._compile import compile as _sleek_compile
 from ..dsl._core.graph.slabs import StepGraph
 from ._gpu_kernels import (
     _KernelCache,
+    _make_add_rmsnorm_bwd_fused,
+    _make_add_rmsnorm_fwd,
     _make_bf16_gemm,
     _make_broadcast_scalar,
     _make_cast_2d,
@@ -38,6 +40,11 @@ from ._gpu_kernels import (
 )
 
 
+def _orig_name(tname: str) -> str:
+    idx = tname.find("__rc")
+    return tname[:idx] if idx >= 0 else tname
+
+
 @dataclass
 class _GpuLowerState:
     """Shared lowering state across operators in one ``compile_step_gpu`` pass."""
@@ -51,6 +58,9 @@ class _GpuLowerState:
     colsum_part_scratches: dict[str, str] = field(default_factory=dict)
     sum_col_scratches: dict[str, str] = field(default_factory=dict)
     xent_row_scratches: dict[str, str] = field(default_factory=dict)
+    xent_lse_scratches: dict[str, str] = field(default_factory=dict)
+    rms_rstd_scratches: dict[str, str] = field(default_factory=dict)
+    ln_stats_scratches: dict[str, tuple[str, str]] = field(default_factory=dict)
     attn_scratches: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def ensure_bf16_scratch(self, src_name: str) -> str:
@@ -232,23 +242,40 @@ def _lower_swiglu(st: _GpuLowerState, meta: dict[str, Any]):
 
 def _lower_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
     bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
     ins, outs = meta["inputs"], meta["outputs"]
     bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
     bwd_targets = meta.get("bwd_targets", ())
     sx, sw, so = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[outs[0]]
     m, d = sx.shape
     eps = float(meta["attrs"]["eps"])
-    fk = _make_rmsnorm_fwd(st.cache, sx.dtype, sw.dtype, so.dtype, m, d, eps)
+    rstd_n = st.rms_rstd_scratches.get(bname)
+    save_rstd = (rstd_n is not None) and (phase_mode != "bwd_only")
 
-    def _fr(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
-        _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        fk = _make_rmsnorm_fwd(st.cache, sx.dtype, sw.dtype, so.dtype, m, d, eps, save_rstd=save_rstd)
+        if save_rstd:
+            extra_fwd_writes.append(rstd_n)
 
+            def _fr(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _rs=rstd_n, _k=fk):
+                _k(x=ctx[_x], w=ctx[_w], y=ctx[_y], rstd=ctx[_rs])
+        else:
+            def _fr(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
+                _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+        fwd_fn = _fr
+
+    saved = meta["saved"]
     bwd_fn = None
     extra_bwd_writes: list[str] = []
     if bwd_outs:
         dy_n = bwd_ins[0]
         dx_n = bwd_targets[0]
         dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        use_rstd = rstd_n is not None
+        if use_rstd:
+            saved = tuple(dict.fromkeys((*saved, rstd_n)))
         dgrow_n = st.dgrow_scratches.get(bname)
         cspart_n = st.colsum_part_scratches.get(bname)
         if dgrow_n is not None:
@@ -265,25 +292,250 @@ def _lower_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
             d,
             eps,
             need_dg_row=(dw_n is not None),
+            use_saved_rstd=use_rstd,
         )
         bk_col = _make_colsum_2d(st.cache, "float32", st.sg.specs[dw_n].dtype, m, d) if dw_n is not None else None
 
-        def _br(ctx, _x=ins[0], _w=ins[1], _dy=dy_n, _dx=dx_n, _dw=dw_n, _dg=dgrow_n, _sp=cspart_n, _kr=bk_row, _kc=bk_col):
-            if _dx is not None and _dw is not None:
-                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dg_row=ctx[_dg])
-                _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
-            elif _dx is not None:
-                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
-            elif _dw is not None:
-                _kr(x=ctx[_x], dy=ctx[_dy], dg_row=ctx[_dg])
-                _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+        if use_rstd:
+
+            def _br(
+                ctx,
+                _x=ins[0],
+                _w=ins[1],
+                _dy=dy_n,
+                _rs=rstd_n,
+                _dx=dx_n,
+                _dw=dw_n,
+                _dg=dgrow_n,
+                _sp=cspart_n,
+                _kr=bk_row,
+                _kc=bk_col,
+            ):
+                if _dx is not None and _dw is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], rstd=ctx[_rs], dx=ctx[_dx], dg_row=ctx[_dg])
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+                elif _dx is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], rstd=ctx[_rs], dx=ctx[_dx])
+                elif _dw is not None:
+                    _kr(x=ctx[_x], dy=ctx[_dy], rstd=ctx[_rs], dg_row=ctx[_dg])
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+
+        else:
+
+            def _br(ctx, _x=ins[0], _w=ins[1], _dy=dy_n, _dx=dx_n, _dw=dw_n, _dg=dgrow_n, _sp=cspart_n, _kr=bk_row, _kc=bk_col):
+                if _dx is not None and _dw is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dg_row=ctx[_dg])
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+                elif _dx is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
+                elif _dw is not None:
+                    _kr(x=ctx[_x], dy=ctx[_dy], dg_row=ctx[_dg])
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
 
         bwd_fn = _br
-    return _fr, bwd_fn, meta["saved"], [], extra_bwd_writes
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
+
+
+def _lower_add_rms_norm(st: _GpuLowerState, meta: dict[str, Any]):
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    sx, sr, sw = st.sg.specs[ins[0]], st.sg.specs[ins[1]], st.sg.specs[ins[2]]
+    sy, sh = st.sg.specs[outs[0]], st.sg.specs[outs[1]]
+    m, d = int(sx.shape[0]), int(sx.shape[1])
+    eps = float(meta["attrs"]["eps"])
+    rstd_n = st.rms_rstd_scratches.get(bname)
+    save_rstd = (rstd_n is not None) and (phase_mode != "bwd_only")
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        fk = _make_add_rmsnorm_fwd(st.cache, sx.dtype, sr.dtype, sw.dtype, sy.dtype, m, d, eps, save_rstd=save_rstd)
+        if save_rstd:
+            extra_fwd_writes.append(rstd_n)
+
+            def _far(ctx, _x=ins[0], _r=ins[1], _w=ins[2], _y=outs[0], _h=outs[1], _rs=rstd_n, _k=fk):
+                _k(x=ctx[_x], res=ctx[_r], w=ctx[_w], y=ctx[_y], h=ctx[_h], rstd=ctx[_rs])
+        else:
+            def _far(ctx, _x=ins[0], _r=ins[1], _w=ins[2], _y=outs[0], _h=outs[1], _k=fk):
+                _k(x=ctx[_x], res=ctx[_r], w=ctx[_w], y=ctx[_y], h=ctx[_h])
+        fwd_fn = _far
+
+    saved = meta["saved"]
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dy_key = f"d_{_orig_name(outs[0])}"
+        dh_key = f"d_{_orig_name(outs[1])}"
+        dy_n = dy_key if dy_key in bwd_ins else None
+        dh_in_n = dh_key if dh_key in bwd_ins else None
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dres_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        dw_n = bwd_targets[2] if len(bwd_targets) > 2 else None
+        use_rstd = rstd_n is not None
+        if use_rstd:
+            saved = tuple(dict.fromkeys((*saved, rstd_n)))
+        dgrow_n = st.dgrow_scratches.get(bname)
+        cspart_n = st.colsum_part_scratches.get(bname)
+        if dgrow_n is not None:
+            extra_bwd_writes.append(dgrow_n)
+        if cspart_n is not None:
+            extra_bwd_writes.append(cspart_n)
+
+        primary_dx = dx_n if dx_n is not None else dres_n
+        copy_second = (dx_n is not None) and (dres_n is not None)
+        cast_second = None
+        if copy_second and st.sg.specs[dx_n].dtype != st.sg.specs[dres_n].dtype:
+            cast_second = _make_cast_2d(st.cache, st.sg.specs[dx_n].dtype, st.sg.specs[dres_n].dtype, m, d)
+        bk_col = _make_colsum_2d(st.cache, "float32", st.sg.specs[dw_n].dtype, m, d) if dw_n is not None else None
+
+        if dy_n is None:
+            # Only h (residual sum) reached loss; y was unused.
+            c_dh = (
+                _make_cast_2d(st.cache, st.sg.specs[dh_in_n].dtype, st.sg.specs[primary_dx].dtype, m, d)
+                if (primary_dx is not None and dh_in_n is not None and st.sg.specs[dh_in_n].dtype != st.sg.specs[primary_dx].dtype)
+                else None
+            )
+
+            def _bar_only_h(
+                ctx,
+                _dhi=dh_in_n,
+                _p=primary_dx,
+                _dx=dx_n,
+                _dr=dres_n,
+                _dw=dw_n,
+                _cdh=c_dh,
+                _cs2=cast_second,
+                _cp2=copy_second,
+            ):
+                if _dw is not None:
+                    ctx[_dw].fill_(0.0)
+                if _p is not None and _dhi is not None:
+                    if _cdh is not None:
+                        _cdh(x=ctx[_dhi], y=ctx[_p])
+                    else:
+                        ctx[_p].copy_(ctx[_dhi])
+                    if _cp2:
+                        if _cs2 is not None:
+                            _cs2(x=ctx[_dx], y=ctx[_dr])
+                        else:
+                            ctx[_dr].copy_(ctx[_dx])
+
+            bwd_fn = _bar_only_h
+        elif dh_in_n is not None and primary_dx is not None:
+            bk_fused = _make_add_rmsnorm_bwd_fused(
+                st.cache,
+                sh.dtype,
+                sw.dtype,
+                st.sg.specs[dy_n].dtype,
+                st.sg.specs[dh_in_n].dtype,
+                st.sg.specs[primary_dx].dtype,
+                m,
+                d,
+                eps,
+                need_dg_row=(dw_n is not None),
+                use_saved_rstd=use_rstd,
+            )
+
+            def _bar_fused(
+                ctx,
+                _h=outs[1],
+                _w=ins[2],
+                _dy=dy_n,
+                _dhi=dh_in_n,
+                _rs=rstd_n,
+                _ur=use_rstd,
+                _p=primary_dx,
+                _dx=dx_n,
+                _dr=dres_n,
+                _dw=dw_n,
+                _dg=dgrow_n,
+                _sp=cspart_n,
+                _kf=bk_fused,
+                _kc=bk_col,
+                _cs2=cast_second,
+                _cp2=copy_second,
+            ):
+                kw = {"h": ctx[_h], "w": ctx[_w], "dy": ctx[_dy], "dh_in": ctx[_dhi], "dx": ctx[_p]}
+                if _ur:
+                    kw["rstd"] = ctx[_rs]
+                if _dw is not None:
+                    kw["dg_row"] = ctx[_dg]
+                _kf(**kw)
+                if _dw is not None:
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+                if _cp2:
+                    if _cs2 is not None:
+                        _cs2(x=ctx[_dx], y=ctx[_dr])
+                    else:
+                        ctx[_dr].copy_(ctx[_dx])
+
+            bwd_fn = _bar_fused
+        else:
+            bk_row = _make_rmsnorm_dx(
+                st.cache,
+                sh.dtype,
+                sw.dtype,
+                st.sg.specs[dy_n].dtype,
+                st.sg.specs[primary_dx].dtype if primary_dx is not None else None,
+                m,
+                d,
+                eps,
+                need_dg_row=(dw_n is not None),
+                use_saved_rstd=use_rstd,
+            )
+
+            def _bar_yonly(
+                ctx,
+                _h=outs[1],
+                _w=ins[2],
+                _dy=dy_n,
+                _rs=rstd_n,
+                _ur=use_rstd,
+                _p=primary_dx,
+                _dx=dx_n,
+                _dr=dres_n,
+                _dw=dw_n,
+                _dg=dgrow_n,
+                _sp=cspart_n,
+                _kr=bk_row,
+                _kc=bk_col,
+                _cs2=cast_second,
+                _cp2=copy_second,
+            ):
+                if _p is not None and _dw is not None:
+                    kw = {"x": ctx[_h], "w": ctx[_w], "dy": ctx[_dy], "dx": ctx[_p], "dg_row": ctx[_dg]}
+                    if _ur:
+                        kw["rstd"] = ctx[_rs]
+                    _kr(**kw)
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+                elif _p is not None:
+                    kw = {"x": ctx[_h], "w": ctx[_w], "dy": ctx[_dy], "dx": ctx[_p]}
+                    if _ur:
+                        kw["rstd"] = ctx[_rs]
+                    _kr(**kw)
+                elif _dw is not None:
+                    kw = {"x": ctx[_h], "dy": ctx[_dy], "dg_row": ctx[_dg]}
+                    if _ur:
+                        kw["rstd"] = ctx[_rs]
+                    _kr(**kw)
+                    _kc(x=ctx[_dg], s=ctx[_dw], s_part=ctx[_sp])
+                if _cp2:
+                    if _cs2 is not None:
+                        _cs2(x=ctx[_dx], y=ctx[_dr])
+                    else:
+                        ctx[_dr].copy_(ctx[_dx])
+
+            bwd_fn = _bar_yonly
+
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
 
 
 def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
     bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
     ins, outs = meta["inputs"], meta["outputs"]
     bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
     bwd_targets = meta.get("bwd_targets", ())
@@ -294,15 +546,35 @@ def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
     eps = float(attrs["eps"])
     bias_n = ins[2] if has_bias else None
     dt_b = st.sg.specs[bias_n].dtype if bias_n is not None else None
-    fk = _make_layernorm_fwd(st.cache, sx.dtype, sw.dtype, dt_b, so.dtype, m, d, eps)
+    stats_pair = st.ln_stats_scratches.get(bname)
+    save_stats = (stats_pair is not None) and (phase_mode != "bwd_only")
 
-    if bias_n is not None:
-        def _fln(ctx, _x=ins[0], _w=ins[1], _b=bias_n, _y=outs[0], _k=fk):
-            _k(x=ctx[_x], w=ctx[_w], b=ctx[_b], y=ctx[_y])
-    else:
-        def _fln(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
-            _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        fk = _make_layernorm_fwd(st.cache, sx.dtype, sw.dtype, dt_b, so.dtype, m, d, eps, save_stats=save_stats)
+        if save_stats:
+            mn_n, rs_n = stats_pair
+            extra_fwd_writes.extend([mn_n, rs_n])
+            if bias_n is not None:
 
+                def _fln(ctx, _x=ins[0], _w=ins[1], _b=bias_n, _y=outs[0], _mn=mn_n, _rs=rs_n, _k=fk):
+                    _k(x=ctx[_x], w=ctx[_w], b=ctx[_b], y=ctx[_y], mean=ctx[_mn], rstd=ctx[_rs])
+            else:
+
+                def _fln(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _mn=mn_n, _rs=rs_n, _k=fk):
+                    _k(x=ctx[_x], w=ctx[_w], y=ctx[_y], mean=ctx[_mn], rstd=ctx[_rs])
+        elif bias_n is not None:
+
+            def _fln(ctx, _x=ins[0], _w=ins[1], _b=bias_n, _y=outs[0], _k=fk):
+                _k(x=ctx[_x], w=ctx[_w], b=ctx[_b], y=ctx[_y])
+        else:
+
+            def _fln(ctx, _x=ins[0], _w=ins[1], _y=outs[0], _k=fk):
+                _k(x=ctx[_x], w=ctx[_w], y=ctx[_y])
+        fwd_fn = _fln
+
+    saved = meta["saved"]
     bwd_fn = None
     extra_bwd_writes: list[str] = []
     if bwd_outs:
@@ -310,6 +582,9 @@ def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
         dx_n = bwd_targets[0]
         dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
         db_n = bwd_targets[2] if (has_bias and len(bwd_targets) > 2) else None
+        use_stats = stats_pair is not None
+        if use_stats:
+            saved = tuple(dict.fromkeys((*saved, stats_pair[0], stats_pair[1])))
         dwrow_n = st.dgrow_scratches.get(bname)
         cspart_n = st.colsum_part_scratches.get(bname)
         if dwrow_n is not None:
@@ -327,6 +602,7 @@ def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
                 d,
                 eps,
                 need_dw_row=(dw_n is not None),
+                use_saved_stats=use_stats,
             )
             if (dx_n is not None or dw_n is not None)
             else None
@@ -334,33 +610,65 @@ def _lower_layer_norm(st: _GpuLowerState, meta: dict[str, Any]):
         bk_dw = _make_colsum_2d(st.cache, "float32", st.sg.specs[dw_n].dtype, m, d) if dw_n is not None else None
         bk_db = _make_colsum_2d(st.cache, st.sg.specs[dy_n].dtype, st.sg.specs[db_n].dtype, m, d) if db_n is not None else None
 
-        def _bln(
-            ctx,
-            _x=ins[0],
-            _w=ins[1],
-            _dy=dy_n,
-            _dx=dx_n,
-            _dw=dw_n,
-            _db=db_n,
-            _dwr=dwrow_n,
-            _sp=cspart_n,
-            _kr=bk_row,
-            _kdw=bk_dw,
-            _kdb=bk_db,
-        ):
-            if _dx is not None and _dw is not None:
-                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dw_row=ctx[_dwr])
-                _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
-            elif _dx is not None:
-                _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
-            elif _dw is not None:
-                _kr(x=ctx[_x], dy=ctx[_dy], dw_row=ctx[_dwr])
-                _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
-            if _db is not None:
-                _kdb(x=ctx[_dy], s=ctx[_db], s_part=ctx[_sp])
+        if use_stats:
+            mn_n, rs_n = stats_pair
+
+            def _bln(
+                ctx,
+                _x=ins[0],
+                _w=ins[1],
+                _dy=dy_n,
+                _mn=mn_n,
+                _rs=rs_n,
+                _dx=dx_n,
+                _dw=dw_n,
+                _db=db_n,
+                _dwr=dwrow_n,
+                _sp=cspart_n,
+                _kr=bk_row,
+                _kdw=bk_dw,
+                _kdb=bk_db,
+            ):
+                if _dx is not None and _dw is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], mean=ctx[_mn], rstd=ctx[_rs], dx=ctx[_dx], dw_row=ctx[_dwr])
+                    _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+                elif _dx is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], mean=ctx[_mn], rstd=ctx[_rs], dx=ctx[_dx])
+                elif _dw is not None:
+                    _kr(x=ctx[_x], dy=ctx[_dy], mean=ctx[_mn], rstd=ctx[_rs], dw_row=ctx[_dwr])
+                    _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+                if _db is not None:
+                    _kdb(x=ctx[_dy], s=ctx[_db], s_part=ctx[_sp])
+
+        else:
+
+            def _bln(
+                ctx,
+                _x=ins[0],
+                _w=ins[1],
+                _dy=dy_n,
+                _dx=dx_n,
+                _dw=dw_n,
+                _db=db_n,
+                _dwr=dwrow_n,
+                _sp=cspart_n,
+                _kr=bk_row,
+                _kdw=bk_dw,
+                _kdb=bk_db,
+            ):
+                if _dx is not None and _dw is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx], dw_row=ctx[_dwr])
+                    _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+                elif _dx is not None:
+                    _kr(x=ctx[_x], w=ctx[_w], dy=ctx[_dy], dx=ctx[_dx])
+                elif _dw is not None:
+                    _kr(x=ctx[_x], dy=ctx[_dy], dw_row=ctx[_dwr])
+                    _kdw(x=ctx[_dwr], s=ctx[_dw], s_part=ctx[_sp])
+                if _db is not None:
+                    _kdb(x=ctx[_dy], s=ctx[_db], s_part=ctx[_sp])
 
         bwd_fn = _bln
-    return _fln, bwd_fn, meta["saved"], [], extra_bwd_writes
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
 
 
 def _lower_embedding(st: _GpuLowerState, meta: dict[str, Any]):
@@ -609,33 +917,54 @@ def _lower_cross_entropy(st: _GpuLowerState, meta: dict[str, Any]):
     bwd_targets = meta.get("bwd_targets", ())
     sl, st_t = st.sg.specs[ins[0]], st.sg.specs[ins[1]]
     m, v = int(sl.shape[0]), int(sl.shape[1])
+    inv_m = 1.0 / float(m)
+    lse_n = st.xent_lse_scratches.get(bname)
+    save_lse = (lse_n is not None) and (phase_mode != "bwd_only")
 
     fwd_fn = None
     extra_fwd_writes: list[str] = []
     if phase_mode != "bwd_only":
         rname = st.xent_row_scratches[bname]
         extra_fwd_writes.append(rname)
-        k_xfwd = _make_xent_fwd(st.cache, sl.dtype, st_t.dtype, m, v)
-        k_xmean = _make_sum_row_1d(st.cache, "float32", m, scale_fac=1.0 / float(m))
+        k_xfwd = _make_xent_fwd(st.cache, sl.dtype, st_t.dtype, m, v, save_lse=save_lse)
+        k_xmean = _make_sum_row_1d(st.cache, "float32", m, scale_fac=inv_m)
+        if save_lse:
+            extra_fwd_writes.append(lse_n)
 
-        def _fxent(ctx, _lg=ins[0], _tg=ins[1], _rl=rname, _o=outs[0], _kf=k_xfwd, _km=k_xmean):
-            _kf(logits=ctx[_lg], targets=ctx[_tg], row_loss=ctx[_rl])
-            _km(x=_to_2d(ctx[_rl]), y=ctx[_o])
+            def _fxent(ctx, _lg=ins[0], _tg=ins[1], _rl=rname, _lse=lse_n, _o=outs[0], _kf=k_xfwd, _km=k_xmean):
+                _kf(logits=ctx[_lg], targets=ctx[_tg], row_loss=ctx[_rl], lse=ctx[_lse])
+                _km(x=_to_2d(ctx[_rl]), y=ctx[_o])
+        else:
+
+            def _fxent(ctx, _lg=ins[0], _tg=ins[1], _rl=rname, _o=outs[0], _kf=k_xfwd, _km=k_xmean):
+                _kf(logits=ctx[_lg], targets=ctx[_tg], row_loss=ctx[_rl])
+                _km(x=_to_2d(ctx[_rl]), y=ctx[_o])
 
         fwd_fn = _fxent
 
+    saved = meta["saved"]
     bwd_fn = None
     if bwd_outs:
         dy_n, dx_n = bwd_ins[0], bwd_targets[0]
         if dx_n is None:
             raise NotImplementedError("GPU cross_entropy backward expects wrt logits")
-        k_xbwd = _make_xent_bwd(st.cache, sl.dtype, st_t.dtype, st.sg.specs[dx_n].dtype, m, v)
+        use_lse = lse_n is not None
+        if use_lse:
+            saved = tuple(dict.fromkeys((*saved, lse_n)))
+        k_xbwd = _make_xent_bwd(
+            st.cache, sl.dtype, st_t.dtype, st.sg.specs[dx_n].dtype, m, v, use_saved_lse=use_lse
+        )
+        if use_lse:
 
-        def _bxent(ctx, _lg=ins[0], _tg=ins[1], _dy=dy_n, _dx=dx_n, _k=k_xbwd):
-            _k(logits=ctx[_lg], targets=ctx[_tg], d_loss=ctx[_dy], dx=ctx[_dx])
+            def _bxent(ctx, _lg=ins[0], _tg=ins[1], _lse=lse_n, _dy=dy_n, _dx=dx_n, _im=inv_m, _k=k_xbwd):
+                _k(logits=ctx[_lg], targets=ctx[_tg], lse=ctx[_lse], d_loss=ctx[_dy], inv_m=_im, dx=ctx[_dx])
+        else:
+
+            def _bxent(ctx, _lg=ins[0], _tg=ins[1], _dy=dy_n, _dx=dx_n, _im=inv_m, _k=k_xbwd):
+                _k(logits=ctx[_lg], targets=ctx[_tg], d_loss=ctx[_dy], inv_m=_im, dx=ctx[_dx])
 
         bwd_fn = _bxent
-    return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, []
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, []
 
 
 def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
@@ -652,7 +981,15 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
         raise TypeError(f"GPU attention expects bfloat16 q/k/v, got {sq.dtype}, {sk.dtype}, {sv.dtype}")
     b_dim, hq_dim, t_dim, d_dim = (int(x) for x in sq.shape)
     causal_f = bool(attrs.get("causal", False))
+    win_v = int(attrs.get("window", 0) or 0)
     softcap_v = float(attrs.get("softcap", 0.0) or 0.0)
+    alibi_f = bool(attrs.get("alibi", False))
+    alibi_sc = float(attrs.get("alibi_scale", 1.0) or 1.0)
+    sink_v = attrs.get("sink_logit", None)
+    sm_json = attrs.get("score_mod", None)
+    mm_json = attrs.get("mask_mod", None)
+    bm_obj = attrs.get("block_mask", None)
+    use_bm = (bm_obj is not None) or (mm_json is not None)
     eff_scale = float(attrs.get("scale", 1.0 / math.sqrt(float(d_dim))))
     asc = st.attn_scratches[bname]
     lse_n = asc["lse"]
@@ -664,23 +1001,64 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
 
     from ..dsl.attention import AttentionVariant
 
-    var_key = ("attn", d_dim, causal_f, round(softcap_v, 6))
+    var_key = (
+        "attn", d_dim, causal_f, win_v, round(softcap_v, 6),
+        alibi_f, round(alibi_sc, 6), sink_v, sm_json, mm_json, use_bm,
+    )
     if var_key not in st.cache._cache:
-        vname = f"ag_attn_d{d_dim}_{'c' if causal_f else 'f'}_{int(round(softcap_v * 10))}"
+        import hashlib as _hl
+
+        tag = _hl.sha256(repr(var_key).encode("utf-8")).hexdigest()[:10]
+        vname = f"ag_attn_d{d_dim}_{'c' if causal_f else 'f'}_{tag}"
         variant = AttentionVariant(
             name=vname,
             head_dim=d_dim,
             causal=causal_f,
+            window=win_v,
             softcap=softcap_v,
+            alibi=alibi_f,
+            alibi_scale=alibi_sc,
+            sink_logit=sink_v,
+            score_mod=sm_json,
+            mask_mod=mm_json,
+            block_mask=use_bm,
             batched=True,
         )
         st.cache._cache[var_key] = _sleek_compile(variant, target=st.cache.target, allow_spill=st.cache.allow_spill)
     attn_fn = st.cache._cache[var_key]
 
+    # Pre-build CSR BlockMask once at lowering time when mask_mod is used without an explicit block_mask
+    # so forward/backward warmup populates device caches and CUDAGraph capture performs 0 allocations.
+    if bm_obj is None and attn_fn.variant.mask_mod is not None:
+        from ..dsl._core.score_mod import uses_vars as _uses_vars
+        from ..dsl.block_mask import create_block_mask as _create_bm
+
+        mv = _uses_vars(attn_fn.variant.mask_mod)
+        bm_obj = _create_bm(
+            attn_fn.variant.mask_mod,
+            B=(b_dim if "batch" in mv else None),
+            H=(hq_dim if ("head" in mv or "h_q" in mv) else None),
+            Q_LEN=t_dim,
+            KV_LEN=t_dim,
+            q_block_size=attn_fn.q_block_size,
+            kv_block_size=attn_fn.kv_block_size,
+        )
+
     fwd_fn = None
     if phase_mode != "bwd_only":
-        def _fattn(ctx, _q=ins[0], _k=ins[1], _v=ins[2], _o=outs[0], _lse=lse_n, _sc=eff_scale, _fn=attn_fn):
-            _fn(ctx[_q], ctx[_k], ctx[_v], scale=_sc, out=ctx[_o], lse=ctx[_lse])
+        def _fattn(
+            ctx,
+            _q=ins[0],
+            _k=ins[1],
+            _v=ins[2],
+            _o=outs[0],
+            _lse=lse_n,
+            _sc=eff_scale,
+            _win=win_v,
+            _bm=bm_obj,
+            _fn=attn_fn,
+        ):
+            _fn(ctx[_q], ctx[_k], ctx[_v], scale=_sc, window=_win, block_mask=_bm, out=ctx[_o], lse=ctx[_lse])
 
         fwd_fn = _fattn
 
@@ -693,22 +1071,29 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
             raise NotImplementedError("GPU attention backward requires all three gradients (dq, dk, dv)")
         bwd_art, _ = attn_fn._ensure_bwd(nondet_dq=False, load_objects=(not st.precompile_only))
         eff_cg = int(bwd_art.cta_group)
-        qb = (t_dim + 127) // 128
+        bwd_q_blk = int(getattr(bwd_art, "q_block_size", 128))
+        qb = (t_dim + bwd_q_blk - 1) // bwd_q_blk
         sem_n = f"_attn_sem_{bname}"
         sem_shape = (b_dim, hq_dim, qb, 2) if eff_cg == 2 else (b_dim, hq_dim, qb)
         st.sg.declare(sem_n, sem_shape, "int32", persistent=False)
         lse2_n, delta_n, dqa_n = asc["lse_log2"], asc["delta"], asc["dq_accum"]
-        dq16_n, dk16_n, dv16_n = asc["dq16"], asc["dk16"], asc["dv16"]
-        extra_bwd_writes.extend([lse2_n, delta_n, dqa_n, sem_n, dq16_n, dk16_n, dv16_n])
+        dq16_n = asc.get("dq16")
+        dk16_n = asc.get("dk16")
+        dv16_n = asc.get("dv16")
+        extra_bwd_writes.extend([lse2_n, delta_n, dqa_n, sem_n])
+        for opt_n in (dq16_n, dk16_n, dv16_n):
+            if opt_n is not None:
+                extra_bwd_writes.append(opt_n)
         do_bf16 = st.scratch_casts.get(do_n, do_n)
         cast_do = None
         if st.sg.specs[do_n].dtype != "bfloat16":
             do_bf16 = st.ensure_bf16_scratch(do_n)
             extra_bwd_writes.append(do_bf16)
             cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, "bfloat16", b_dim * hq_dim * t_dim, d_dim)
-        cast_q = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dq_n].dtype, b_dim * hq_dim * t_dim, d_dim) if st.sg.specs[dq_n].dtype != "bfloat16" else None
+        cast_q = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dq_n].dtype, b_dim * hq_dim * t_dim, d_dim) if dq16_n is not None else None
         hkv_dim = int(sk.shape[1])
-        cast_kv = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dk_n].dtype, b_dim * hkv_dim * t_dim, d_dim) if st.sg.specs[dk_n].dtype != "bfloat16" else None
+        cast_k = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dk_n].dtype, b_dim * hkv_dim * t_dim, d_dim) if dk16_n is not None else None
+        cast_v = _make_cast_2d(st.cache, "bfloat16", st.sg.specs[dv_n].dtype, b_dim * hkv_dim * t_dim, d_dim) if dv16_n is not None else None
 
         def _battn(
             ctx,
@@ -727,20 +1112,22 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
             _dk16=dk16_n,
             _dv16=dv16_n,
             _cq=cast_q,
-            _ckv=cast_kv,
+            _ck=cast_k,
+            _cv=cast_v,
             _l2=lse2_n,
             _dl=delta_n,
             _dqa=dqa_n,
             _sm=sem_n,
             _sc=eff_scale,
+            _bm=bm_obj,
             _cg=eff_cg,
             _fn=attn_fn,
         ):
             if _cdo is not None:
                 _cdo(x=_to_2d(ctx[_do]), y=_to_2d(ctx[_do16]))
             out_dq = ctx[_dq16] if _cq is not None else ctx[_dq]
-            out_dk = ctx[_dk16] if _ckv is not None else ctx[_dk]
-            out_dv = ctx[_dv16] if _ckv is not None else ctx[_dv]
+            out_dk = ctx[_dk16] if _ck is not None else ctx[_dk]
+            out_dv = ctx[_dv16] if _cv is not None else ctx[_dv]
             _fn.backward(
                 ctx[_q],
                 ctx[_k],
@@ -749,15 +1136,17 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
                 ctx[_lse],
                 ctx[_do16],
                 scale=_sc,
+                block_mask=_bm,
                 cta_group=_cg,
                 out=(out_dq, out_dk, out_dv),
                 scratch=(ctx[_l2], ctx[_dl], ctx[_dqa], ctx[_sm]),
             )
             if _cq is not None:
                 _cq(x=_to_2d(out_dq), y=_to_2d(ctx[_dq]))
-            if _ckv is not None:
-                _ckv(x=_to_2d(out_dk), y=_to_2d(ctx[_dk]))
-                _ckv(x=_to_2d(out_dv), y=_to_2d(ctx[_dv]))
+            if _ck is not None:
+                _ck(x=_to_2d(out_dk), y=_to_2d(ctx[_dk]))
+            if _cv is not None:
+                _cv(x=_to_2d(out_dv), y=_to_2d(ctx[_dv]))
 
         bwd_fn = _battn
     return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
@@ -931,6 +1320,7 @@ _OP_HANDLERS = {
     "scale": _lower_unary,
     "swiglu": _lower_swiglu,
     "rms_norm": _lower_rms_norm,
+    "add_rms_norm": _lower_add_rms_norm,
     "layer_norm": _lower_layer_norm,
     "embedding": _lower_embedding,
     "matmul": _lower_matmul,
@@ -946,9 +1336,42 @@ _OP_HANDLERS = {
 }
 
 
+def _lower_custom_vjp(st: _GpuLowerState, meta: dict[str, Any]):
+    attrs = meta.get("attrs") or {}
+    fwd_cb = attrs.get("_fwd_gpu")
+    bwd_cb = attrs.get("_bwd_gpu")
+    if fwd_cb is None:
+        raise NotImplementedError(
+            f"sleek.autograd GPU backend: custom_vjp {meta['kind']!r} requires fwd_gpu=... (and bwd_gpu=... for backward)"
+        )
+    ins = tuple(meta["inputs"])
+    outs = tuple(meta["outputs"])
+    douts = tuple(meta["bwd_inputs"])
+    dins = tuple(meta["bwd_targets"])
+    has_bwd = any(d is not None for d in dins)
+
+    def _fwd(ctx, _cb=fwd_cb, _ins=ins, _outs=outs):
+        _cb(ctx, _ins, _outs)
+
+    if has_bwd:
+        if bwd_cb is None:
+            raise NotImplementedError(
+                f"sleek.autograd GPU backend: custom_vjp {meta['kind']!r} needs bwd_gpu=... to differentiate"
+            )
+
+        def _bwd(ctx, _cb=bwd_cb, _ins=ins, _outs=outs, _douts=douts, _dins=dins):
+            _cb(ctx, _ins, _outs, _douts, _dins)
+    else:
+        _bwd = None
+
+    return _fwd, _bwd, meta["saved"], [], []
+
+
 def lower_op_to_gpu(st: _GpuLowerState, meta: dict[str, Any]):
     """Dispatch one ``AutogradStep`` op metadata record to its GPU forward/backward lowering handler."""
     kind = meta["kind"]
+    if kind.startswith("custom:"):
+        return _lower_custom_vjp(st, meta)
     handler = _OP_HANDLERS.get(kind)
     if handler is None:
         raise NotImplementedError(f"sleek.autograd GPU backend does not yet support op kind {kind!r}")

@@ -119,7 +119,9 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
         or bool(_active_pins.get("attn.block_mask", False))
         or (_active_pins.get("attn.mask_mod", None) is not None)
         or bool(_active_pins.get("attn.doc_mask", False))
+        or bool(_active_pins.get("attn.key_mask", False))
         or bool(_active_pins.get("attn.head_bias", False))
+        or bool(_active_pins.get("attn.score_bias", False))
         or ("attn.causal" in _active_pins and not bool(_active_pins["attn.causal"]))
     )
     facts = AttnFacts(
@@ -732,6 +734,17 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
                     ),
                 ),
                 PlanField(
+                    "attn.key_mask",
+                    legal=BoolDomain(),
+                    omit_when_unpinned=True,
+                    rules=(
+                        DefaultRule(
+                            "attn_key_mask_default", lambda _f: True, False, "derived",
+                            "enable zero-copy per-batch boolean/uint8 key_mask[B, TKV] key padding mask",
+                        ),
+                    ),
+                ),
+                PlanField(
                     "attn.head_bias",
                     legal=BoolDomain(),
                     omit_when_unpinned=True,
@@ -739,6 +752,17 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
                         DefaultRule(
                             "attn_head_bias_default", lambda _f: True, False, "derived",
                             "enable 1-D per-head float32 bias tensor head_bias[H_q] readable via score_mod",
+                        ),
+                    ),
+                ),
+                PlanField(
+                    "attn.score_bias",
+                    legal=BoolDomain(),
+                    omit_when_unpinned=True,
+                    rules=(
+                        DefaultRule(
+                            "attn_score_bias_default", lambda _f: True, False, "derived",
+                            "enable broadcastable float32 additive score_bias tensor (relative bias / triangle_attention)",
                         ),
                     ),
                 ),
@@ -976,9 +1000,17 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
                     DefaultRule("attn_sm120_doc_mask_default", lambda _f: True, False, "derived",
                                 "exact unaligned multi-document doc_id masking on partial blocks"),
                 )),
+                PlanField("attn.key_mask", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+                    DefaultRule("attn_sm120_key_mask_default", lambda _f: True, False, "derived",
+                                "zero-copy per-batch boolean/uint8 key_mask[B, TKV] key padding mask"),
+                )),
                 PlanField("attn.head_bias", legal=BoolDomain(), omit_when_unpinned=True, rules=(
                     DefaultRule("attn_sm120_head_bias_default", lambda _f: True, False, "derived",
                                 "1-D per-head float32 bias tensor head_bias[H_q]"),
+                )),
+                PlanField("attn.score_bias", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+                    DefaultRule("attn_sm120_score_bias_default", lambda _f: True, False, "derived",
+                                "broadcastable float32 additive score_bias tensor (relative bias / triangle_attention)"),
                 )),
             ])
     elif is_lowp:
@@ -1158,7 +1190,9 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
             or bool(r.get("attn.block_mask", False))
             or (r.get("attn.mask_mod", None) is not None)
             or bool(r.get("attn.doc_mask", False))
+            or bool(r.get("attn.key_mask", False))
             or bool(r.get("attn.head_bias", False))
+            or bool(r.get("attn.score_bias", False))
             or ("attn.causal" in r and not bool(r["attn.causal"]))
         )
         if is_tcgen05 and has_var and not (r.get("tcgen05.attn_ring_pipeline") or int(r.get("tcgen05.q_stage", 1)) == 1):

@@ -65,6 +65,8 @@ class AttnBwdArtifact:
     use_spt: bool | None = None
     pack_factor: int = 0
     from_thd: bool = False
+    q_block_size: int = 128
+    kv_block_size: int = 128
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -102,14 +104,19 @@ def _bwd_fake_calls(
     from_thd: bool = False,
     block_mask: bool = False,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
+    t_divisibility: int = 128,
 ) -> dict[str, str]:
+    t_sym = f"cute.sym_int32(divisibility={int(t_divisibility)})" if int(t_divisibility) > 1 else "cute.sym_int32()"
     dyn_hdr = (
         f"D = {int(head_dim)}\n"
         "B = cute.sym_int32()\n"
         "Hq = cute.sym_int32()\n"
         "Hkv = cute.sym_int32()\n"
-        "T = cute.sym_int32(divisibility=128)\n"
+        f"T = {t_sym}\n"
         "QB = cute.sym_int32()\n"
         "t4q = cute.runtime.make_fake_compact_tensor(cutlass.BFloat16, (B, Hq, T, D), stride_order=(3, 2, 1, 0), assumed_align=16)\n"
         "t4k = cute.runtime.make_fake_compact_tensor(cutlass.BFloat16, (B, Hkv, T, D), stride_order=(3, 2, 1, 0), assumed_align=16)\n"
@@ -141,9 +148,22 @@ def _bwd_fake_calls(
     if doc_mask:
         dyn_hdr += "tdoc = cute.runtime.make_fake_compact_tensor(cutlass.Int32, (B, T), stride_order=(1, 0), assumed_align=4)\n"
         extra_tensors.append("tdoc")
+    if key_mask:
+        dyn_hdr += "tkm = cute.runtime.make_fake_compact_tensor(cutlass.Uint8, (B, T), stride_order=(1, 0), assumed_align=1)\n"
+        extra_tensors.append("tkm")
     if head_bias:
         dyn_hdr += "thb = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (Hq,), stride_order=(0,), assumed_align=4)\n"
         extra_tensors.append("thb")
+    if score_bias:
+        dyn_hdr += (
+            "SB_LEN = cute.sym_int32()\n"
+            "tsb = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (SB_LEN,), stride_order=(0,), assumed_align=4)\n"
+        )
+        extra_tensors.append("tsb")
+        if score_bias_grad:
+            dyn_hdr += "tdsb = cute.runtime.make_fake_compact_tensor(cutlass.Float32, (SB_LEN,), stride_order=(0,), assumed_align=4)\n"
+            extra_tensors.append("tdsb")
+        extra_scalars.extend(["cutlass.Int32(1)", "cutlass.Int32(0)", "cutlass.Int32(0)", "cutlass.Int32(512)"])
 
     if not nondet_dq:
         dyn_hdr += (
@@ -258,53 +278,87 @@ def compile_attention_bwd_aot(
     jobs: int = 3,
     name: str | None = None,
 ) -> AttnBwdArtifact:
-    """Compile (or reuse cached) 3-kernel dynamic-shape ``tcgen05`` attention backward ``.so`` triad on CPU."""
-    from sleek.dsl._core.emit.sm10x.attn_bwd import (
-        emit_attn_bwd_dq_postprocess_module,
-        emit_attn_bwd_preprocess_module,
-    )
-    from sleek.dsl._core.ws.tcgen05_attn_bwd import attn_bwd_default_stages
+    """Compile (or reuse cached) 3-kernel dynamic-shape Blackwell attention backward ``.so`` triad on CPU."""
     from sleek.dsl._device.compile import _cutlass_dsl_version, toolchain_signature
-    from sleek.dsl.schedule import auto_attention_bwd_schedule
 
     variant = resolve_attention_variant(variant_or_spec)
     tgt = str(target)
-    if not tgt.startswith(("sm_100", "sm_103")):
+    is_sm12 = tgt.startswith("sm_12")
+    if not (is_sm12 or tgt.startswith(("sm_100", "sm_103"))):
         raise ValueError(
-            f"tcgen05 3-kernel attention backward requires an SM10x target (sm_100f/sm_103f/sm_100a/sm_103a), got {tgt!r}"
+            f"3-kernel attention backward requires a Blackwell target (sm_120a/sm_121a/sm_100f/sm_103f/sm_100a/sm_103a), got {tgt!r}"
         )
 
-    sched = auto_attention_bwd_schedule(head_dim=variant.head_dim, target=tgt, nondet_dq=nondet_dq)
-    eff_cg = int(sched.cta_group if cta_group is None else cta_group)
-    eff_qs = int(attn_bwd_default_stages(variant.head_dim, cta_group=eff_cg)[0] if q_stages is None else q_stages)
     base_name = name or f"{variant.default_name()}_bwd"
     c_safe = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base_name)
     if c_safe and c_safe[0].isdigit():
         c_safe = f"k_{c_safe}"
 
-    main_src, _spec, bwd_plan = variant.backward_module(
-        target=tgt,
-        cta_group=eff_cg,
-        q_stages=eff_qs,
-        nondet_dq=nondet_dq,
-        use_spt=use_spt,
-        pack_factor=int(pack_factor),
-        name=f"{c_safe}_main",
-    )
-    pre_src = emit_attn_bwd_preprocess_module(
-        head_dim=variant.head_dim,
-        cta_group=eff_cg,
-        zero_sem=(not nondet_dq),
-        from_thd=bool(from_thd),
-        target=tgt,
-        name=f"{c_safe}_pre",
-    )
-    post_src = emit_attn_bwd_dq_postprocess_module(
-        head_dim=variant.head_dim,
-        cta_group=eff_cg,
-        target=tgt,
-        name=f"{c_safe}_post",
-    )
+    if is_sm12:
+        from sleek.dsl._core.emit.sm12x.attn_bwd import (
+            SM12X_BWD_KV_TILE,
+            SM12X_BWD_Q_TILE,
+            emit_sm12x_attn_bwd_dq_postprocess_module,
+            emit_sm12x_attn_bwd_preprocess_module,
+        )
+
+        eff_cg = 1
+        eff_qs = 1
+        q_blk = SM12X_BWD_Q_TILE
+        kv_blk = SM12X_BWD_KV_TILE
+        main_src, _spec, bwd_plan = variant.backward_module(
+            target=tgt,
+            nondet_dq=nondet_dq,
+            name=f"{c_safe}_main",
+        )
+        pre_src = emit_sm12x_attn_bwd_preprocess_module(
+            head_dim=variant.head_dim,
+            zero_sem=(not nondet_dq),
+            from_thd=bool(from_thd),
+            target=tgt,
+            name=f"{c_safe}_pre",
+        )
+        post_src = emit_sm12x_attn_bwd_dq_postprocess_module(
+            head_dim=variant.head_dim,
+            target=tgt,
+            name=f"{c_safe}_post",
+        )
+    else:
+        from sleek.dsl._core.emit.sm10x.attn_bwd import (
+            emit_attn_bwd_dq_postprocess_module,
+            emit_attn_bwd_preprocess_module,
+        )
+        from sleek.dsl._core.ws.tcgen05_attn_bwd import attn_bwd_default_stages
+        from sleek.dsl.schedule import auto_attention_bwd_schedule
+
+        sched = auto_attention_bwd_schedule(head_dim=variant.head_dim, target=tgt, nondet_dq=nondet_dq)
+        eff_cg = int(sched.cta_group if cta_group is None else cta_group)
+        eff_qs = int(attn_bwd_default_stages(variant.head_dim, cta_group=eff_cg)[0] if q_stages is None else q_stages)
+        q_blk = 128
+        kv_blk = 256 if eff_cg == 2 else 128
+        main_src, _spec, bwd_plan = variant.backward_module(
+            target=tgt,
+            cta_group=eff_cg,
+            q_stages=eff_qs,
+            nondet_dq=nondet_dq,
+            use_spt=use_spt,
+            pack_factor=int(pack_factor),
+            name=f"{c_safe}_main",
+        )
+        pre_src = emit_attn_bwd_preprocess_module(
+            head_dim=variant.head_dim,
+            cta_group=eff_cg,
+            zero_sem=(not nondet_dq),
+            from_thd=bool(from_thd),
+            target=tgt,
+            name=f"{c_safe}_pre",
+        )
+        post_src = emit_attn_bwd_dq_postprocess_module(
+            head_dim=variant.head_dim,
+            cta_group=eff_cg,
+            target=tgt,
+            name=f"{c_safe}_post",
+        )
 
     plan_hash = bwd_plan.hash() if hasattr(bwd_plan, "hash") else hashlib.sha256(main_src.encode("utf-8")).hexdigest()[:16]
     tc_sig = toolchain_signature()
@@ -362,6 +416,8 @@ def compile_attention_bwd_aot(
             use_spt=meta.get("use_spt"),
             pack_factor=int(meta.get("pack_factor", 0)),
             from_thd=bool(meta.get("from_thd", False)),
+            q_block_size=int(meta.get("q_block_size", q_blk)),
+            kv_block_size=int(meta.get("kv_block_size", kv_blk)),
         )
 
     if (not fresh) and meta_file.is_file():
@@ -398,7 +454,11 @@ def compile_attention_bwd_aot(
         from_thd=bool(from_thd),
         block_mask=bool(variant.block_mask),
         doc_mask=bool(variant.doc_mask),
+        key_mask=bool(variant.key_mask),
         head_bias=bool(variant.head_bias),
+        score_bias=bool(variant.score_bias),
+        score_bias_grad=bool(variant.score_bias_grad),
+        t_divisibility=(1 if is_sm12 else 128),
     )
     stage_jobs = [
         ("preprocess", pre_src, f"{c_safe}_pre", fcs["preprocess"]),
@@ -488,6 +548,8 @@ def compile_attention_bwd_aot(
             "use_spt": use_spt,
             "pack_factor": int(pack_factor),
             "from_thd": bool(from_thd),
+            "q_block_size": int(q_blk),
+            "kv_block_size": int(kv_blk),
         }
         tmp_meta = entry_dir / f"bwd_aot_meta.json.tmp.{os.getpid()}"
         tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
@@ -519,6 +581,8 @@ def compile_attention_bwd_aot(
             use_spt=use_spt,
             pack_factor=int(pack_factor),
             from_thd=bool(from_thd),
+            q_block_size=int(q_blk),
+            kv_block_size=int(kv_blk),
         )
     finally:
         shutil.rmtree(stage_tmp, ignore_errors=True)
@@ -575,7 +639,9 @@ def _fwd_o_lse_f64(
     *,
     block_mask: Any = None,
     doc_id: Any = None,
+    key_mask: Any = None,
     head_bias: Any = None,
+    score_bias: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute exact float64 ``(O, LSE)`` matching ``AttentionVariant.backward_oracle``."""
     return variant.oracle(
@@ -584,7 +650,9 @@ def _fwd_o_lse_f64(
         v,
         block_mask=block_mask,
         doc_id=doc_id,
+        key_mask=key_mask,
         head_bias=head_bias,
+        score_bias=score_bias,
     )
 
 
@@ -596,7 +664,9 @@ def build_attention_bwd_oracle(
     rel_l2_tol: float = 0.03,
     block_mask: Any = None,
     doc_id: Any = None,
+    key_mask: Any = None,
     head_bias: Any = None,
+    score_bias: Any = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, dict[str, Any]]]:
     """Generate seeded BF16 inputs + exact float64 ``(dQ, dK, dV)`` reference tensors for ``variant``."""
     B = int(dims["B"])
@@ -631,11 +701,33 @@ def build_attention_bwd_oracle(
         else:
             doc_i32 = np.zeros((B, T), dtype=np.int32)
 
-    o_f64, lse_f64 = _fwd_o_lse_f64(q_f, k_f, v_f, variant, block_mask=block_mask, doc_id=doc_i32, head_bias=hb_f32)
+    km_u8 = None
+    if variant.key_mask:
+        from sleek.dsl._oracle.model_oracles import normalize_key_mask_2d
+
+        if key_mask is not None:
+            km_u8 = normalize_key_mask_2d(key_mask, B, T)
+        else:
+            km_u8 = np.ones((B, T), dtype=np.uint8)
+            for b_i in range(B):
+                v_len = max(1, T - ((b_i * 19) % max(1, T // 2)))
+                km_u8[b_i, v_len:] = 0
+
+    sb_f32 = None
+    if variant.score_bias:
+        sb_f32 = (
+            np.ascontiguousarray(score_bias, dtype=np.float32)
+            if score_bias is not None
+            else np.ascontiguousarray(rng.standard_normal((B, Hq, T, T)) * 0.25, dtype=np.float32)
+        )
+
+    o_f64, lse_f64 = _fwd_o_lse_f64(
+        q_f, k_f, v_f, variant, block_mask=block_mask, doc_id=doc_i32, key_mask=km_u8, head_bias=hb_f32, score_bias=sb_f32,
+    )
     o_u16 = _f32_to_bf16_u16(o_f64.astype(np.float32))
     lse_f32 = np.ascontiguousarray(lse_f64.astype(np.float32))
 
-    dq_ref, dk_ref, dv_ref, _delta_ref = variant.backward_oracle(
+    bwd_out = variant.backward_oracle(
         q_f,
         k_f,
         v_f,
@@ -643,8 +735,16 @@ def build_attention_bwd_oracle(
         scale=(1.0 / math.sqrt(D)),
         block_mask=block_mask,
         doc_id=doc_i32,
+        key_mask=km_u8,
         head_bias=hb_f32,
+        score_bias=sb_f32,
+        return_d_score_bias=bool(variant.score_bias_grad),
     )
+    if variant.score_bias_grad:
+        dq_ref, dk_ref, dv_ref, _delta_ref, dsb_ref = bwd_out
+    else:
+        dq_ref, dk_ref, dv_ref, _delta_ref = bwd_out
+        dsb_ref = None
     inputs: dict[str, np.ndarray] = {
         "q": q_u16,
         "k": k_u16,
@@ -655,8 +755,12 @@ def build_attention_bwd_oracle(
     }
     if doc_i32 is not None:
         inputs["doc_id"] = doc_i32
+    if km_u8 is not None:
+        inputs["key_mask"] = km_u8
     if hb_f32 is not None:
         inputs["head_bias"] = hb_f32
+    if sb_f32 is not None:
+        inputs["score_bias"] = sb_f32
     expected = {
         "dq": np.ascontiguousarray(dq_ref.astype(np.float32)),
         "dk": np.ascontiguousarray(dk_ref.astype(np.float32)),
@@ -667,12 +771,22 @@ def build_attention_bwd_oracle(
         "dk": {"mode": "rel_l2", "rel_l2": float(rel_l2_tol)},
         "dv": {"mode": "rel_l2", "rel_l2": float(rel_l2_tol)},
     }
+    if dsb_ref is not None:
+        expected["d_score_bias"] = np.ascontiguousarray(dsb_ref.reshape(-1).astype(np.float32))
+        checks["d_score_bias"] = {"mode": "rel_l2", "rel_l2": float(rel_l2_tol)}
     return inputs, expected, checks
 
 
-def _bwd_buffer_specs(dims: dict[str, int], *, cta_group: int, nondet_dq: bool, for_bench: bool) -> list[dict[str, Any]]:
+def _bwd_buffer_specs(
+    dims: dict[str, int],
+    *,
+    cta_group: int,
+    nondet_dq: bool,
+    for_bench: bool,
+    q_block_size: int = 128,
+) -> list[dict[str, Any]]:
     B, Hq, Hkv, T, D = int(dims["B"]), int(dims["Hq"]), int(dims["Hkv"]), int(dims["T"]), int(dims["D"])
-    qb_end = (T + 127) // 128
+    qb_end = (T + int(q_block_size) - 1) // int(q_block_size)
     in_init = "bf16_rand" if for_bench else "input"
     bufs: list[dict[str, Any]] = [
         {"name": "q", "shape": [B, Hq, T, D], "dtype": "bfloat16", "init": in_init},
@@ -713,7 +827,11 @@ def prepare_attention_bwd_bundle_item(
     bench_block_mask: Any = None,
     doc_id: Any = None,
     bench_doc_id: Any = None,
+    key_mask: Any = None,
+    bench_key_mask: Any = None,
     head_bias: Any = None,
+    score_bias: Any = None,
+    bench_score_bias: Any = None,
     reps: int = 20,
     warmup: int = 5,
     seed: int = 17401,
@@ -733,7 +851,15 @@ def prepare_attention_bwd_bundle_item(
         "h_kv": v_dims["Hkv"],
         "sm_scale": sm_scale,
     }
-    bufs = _bwd_buffer_specs(v_dims, cta_group=art.cta_group, nondet_dq=art.nondet_dq, for_bench=(input_mode != "oracle"))
+    bwd_q_blk = int(getattr(art, "q_block_size", 128))
+    bwd_kv_blk = int(getattr(art, "kv_block_size", 256 if art.cta_group == 2 else 128))
+    bufs = _bwd_buffer_specs(
+        v_dims,
+        cta_group=art.cta_group,
+        nondet_dq=art.nondet_dq,
+        for_bench=(input_mode != "oracle"),
+        q_block_size=bwd_q_blk,
+    )
 
     in_arrs: dict[str, np.ndarray] = {}
     exp_arrs: dict[str, np.ndarray] = {}
@@ -745,16 +871,18 @@ def prepare_attention_bwd_bundle_item(
             seed=seed,
             block_mask=block_mask,
             doc_id=doc_id,
+            key_mask=key_mask,
             head_bias=head_bias,
+            score_bias=score_bias,
         )
-
-    bwd_kv_blk = 256 if art.cta_group == 2 else 128
 
     def _attach_flex_bwd(
         d_map: dict[str, int],
         bm_obj: Any,
         did_obj: Any,
+        km_obj: Any,
         hb_obj: Any,
+        sb_obj: Any,
         target_bufs: list[dict[str, Any]],
         target_scalars: dict[str, Any],
         key_prefix: str,
@@ -762,7 +890,7 @@ def prepare_attention_bwd_bundle_item(
         if variant.block_mask:
             if bm_obj is None:
                 raise ValueError(f"{art.name}: block_mask=True requires block_mask / bench_block_mask")
-            bm_ad = bm_obj.adapt(128, bwd_kv_blk, h_kv=int(d_map["Hkv"]))
+            bm_ad = bm_obj.adapt(bwd_q_blk, bwd_kv_blk, h_kv=int(d_map["Hkv"]))
             bm_b, bm_h, n_kvb = bm_ad.q_num_blocks.shape
             mqb = bm_ad.q_indices.shape[-1]
             qnb = np.ascontiguousarray(bm_ad.q_num_blocks.reshape(-1), dtype=np.int32)
@@ -787,6 +915,17 @@ def prepare_attention_bwd_bundle_item(
                 did_a = np.zeros((int(d_map["B"]), int(d_map["T"])), dtype=np.int32)
             in_arrs[f"{key_prefix}doc_id"] = did_a
             target_bufs.append({"name": "doc_id", "shape": list(did_a.shape), "dtype": "int32", "init": "input", "input_key": f"{key_prefix}doc_id"})
+        if variant.key_mask:
+            from sleek.dsl._oracle.model_oracles import normalize_key_mask_2d
+
+            if km_obj is not None:
+                km_a = normalize_key_mask_2d(km_obj, int(d_map["B"]), int(d_map["T"]))
+            elif "key_mask" in in_arrs and key_prefix == "":
+                km_a = normalize_key_mask_2d(in_arrs["key_mask"], int(d_map["B"]), int(d_map["T"]))
+            else:
+                km_a = np.ones((int(d_map["B"]), int(d_map["T"])), dtype=np.uint8)
+            in_arrs[f"{key_prefix}key_mask"] = km_a
+            target_bufs.append({"name": "key_mask", "shape": list(km_a.shape), "dtype": "uint8", "init": "input", "input_key": f"{key_prefix}key_mask"})
         if variant.head_bias:
             if hb_obj is not None:
                 hb_a = np.ascontiguousarray(hb_obj, dtype=np.float32).reshape(int(d_map["Hq"]))
@@ -798,8 +937,29 @@ def prepare_attention_bwd_bundle_item(
                 hb_a = np.linspace(-0.2, 0.2, int(d_map["Hq"]), dtype=np.float32)
             in_arrs[f"{key_prefix}head_bias"] = hb_a
             target_bufs.append({"name": "head_bias", "shape": list(hb_a.shape), "dtype": "float32", "init": "input", "input_key": f"{key_prefix}head_bias"})
+        if variant.score_bias:
+            from sleek.dsl._oracle.model_oracles import resolve_score_bias_strides
 
-    _attach_flex_bwd(v_dims, block_mask, doc_id, head_bias, bufs, scalars, "")
+            if sb_obj is not None:
+                sb_raw = np.ascontiguousarray(sb_obj, dtype=np.float32)
+            elif "score_bias" in in_arrs and key_prefix == "":
+                sb_raw = np.ascontiguousarray(in_arrs["score_bias"], dtype=np.float32)
+            else:
+                sb_raw = np.zeros((1, int(d_map["Hq"]), int(d_map["T"]), int(d_map["T"])), dtype=np.float32)
+            sb_div, sb_bs, sb_hs, sb_qs = resolve_score_bias_strides(
+                sb_raw.shape, int(d_map["B"]), int(d_map["Hq"]), int(d_map["T"]), int(d_map["T"]),
+            )
+            sb_flat = np.ascontiguousarray(sb_raw.reshape(-1), dtype=np.float32)
+            in_arrs[f"{key_prefix}score_bias"] = sb_flat
+            target_bufs.append({"name": "score_bias", "shape": list(sb_flat.shape), "dtype": "float32", "init": "input", "input_key": f"{key_prefix}score_bias"})
+            if variant.score_bias_grad:
+                target_bufs.append({"name": "d_score_bias", "shape": list(sb_flat.shape), "dtype": "float32", "init": "zeros"})
+            target_scalars["sb_b_div"] = sb_div
+            target_scalars["sb_b_stride"] = sb_bs
+            target_scalars["sb_h_stride"] = sb_hs
+            target_scalars["sb_q_stride"] = sb_qs
+
+    _attach_flex_bwd(v_dims, block_mask, doc_id, key_mask, head_bias, score_bias, bufs, scalars, "")
 
     b_buffers = None
     b_scalars = None
@@ -807,7 +967,13 @@ def prepare_attention_bwd_bundle_item(
         bd = dict(v_dims)
         bd.update({k: int(v) for k, v in bench_dims.items()})
         bd["D"] = int(variant.head_dim)
-        b_buffers = _bwd_buffer_specs(bd, cta_group=art.cta_group, nondet_dq=art.nondet_dq, for_bench=True)
+        b_buffers = _bwd_buffer_specs(
+            bd,
+            cta_group=art.cta_group,
+            nondet_dq=art.nondet_dq,
+            for_bench=True,
+            q_block_size=bwd_q_blk,
+        )
         b_scalars = {
             "batch_size": bd["B"],
             "t_len": bd["T"],
@@ -815,7 +981,17 @@ def prepare_attention_bwd_bundle_item(
             "h_kv": bd["Hkv"],
             "sm_scale": 1.0 / math.sqrt(float(bd["D"])),
         }
-        _attach_flex_bwd(bd, bench_block_mask if bench_block_mask is not None else block_mask, bench_doc_id if bench_doc_id is not None else doc_id, head_bias, b_buffers, b_scalars, "bench_")
+        _attach_flex_bwd(
+            bd,
+            bench_block_mask if bench_block_mask is not None else block_mask,
+            bench_doc_id if bench_doc_id is not None else doc_id,
+            bench_key_mask,
+            head_bias,
+            bench_score_bias,
+            b_buffers,
+            b_scalars,
+            "bench_",
+        )
 
     stage_files: list[dict[str, Any]] = []
     for sk in ("preprocess", "main_bwd", "dq_postprocess"):
@@ -838,7 +1014,7 @@ def prepare_attention_bwd_bundle_item(
         "scalars": scalars,
         "stage_files": stage_files,
         "buffers": bufs,
-        "outputs": ["dq", "dk", "dv"],
+        "outputs": ["dq", "dk", "dv", *(["d_score_bias"] if variant.score_bias_grad else [])],
         "bench_buffers": b_buffers,
         "bench_scalars": b_scalars,
         "inputs_arrays": in_arrs,
@@ -867,7 +1043,11 @@ def prepare_attention_fwd_bwd_bundle_item(
     bench_block_mask: Any = None,
     doc_id: Any = None,
     bench_doc_id: Any = None,
+    key_mask: Any = None,
+    bench_key_mask: Any = None,
     head_bias: Any = None,
+    score_bias: Any = None,
+    bench_score_bias: Any = None,
     reps: int = 20,
     warmup: int = 5,
     seed: int = 17401,
@@ -891,19 +1071,25 @@ def prepare_attention_fwd_bwd_bundle_item(
     if not is_batched:
         v_dims["B"] = 1
     D = int(v_dims["D"])
-    fwd_q_blk = 512 if ("2cta" in str(getattr(fwd_art, "name", ""))) else 256
+    is_sm12_fwd = str(getattr(fwd_art, "target", "")).startswith("sm_12")
+    fwd_q_blk = 64 if is_sm12_fwd else (512 if ("2cta" in str(getattr(fwd_art, "name", ""))) else 256)
     try:
         fwd_man = json.loads(Path(fwd_art.manifest_path).read_text(encoding="utf-8"))
-        fwd_plan_cg = int((fwd_man.get("plan") or {}).get("tcgen05.attn_cta_group", 1))
-        fwd_q_blk = 512 if fwd_plan_cg == 2 else 256
-        fwd_kv_blk = int((fwd_man.get("plan") or {}).get("softmax.block", 128))
+        fwd_plan = fwd_man.get("plan") or {}
+        if is_sm12_fwd:
+            fwd_q_blk = int(fwd_plan.get("attn.q_block", 64))
+        else:
+            fwd_plan_cg = int(fwd_plan.get("tcgen05.attn_cta_group", 1))
+            fwd_q_blk = 512 if fwd_plan_cg == 2 else 256
+        fwd_kv_blk = int(fwd_plan.get("softmax.block", 64 if is_sm12_fwd else 128))
     except Exception:
-        fwd_kv_blk = int(variant.block_kv or 128)
-    bwd_kv_blk = 256 if bwd_art.cta_group == 2 else 128
+        fwd_kv_blk = int(variant.block_kv or (64 if is_sm12_fwd else 128))
+    bwd_q_blk = int(getattr(bwd_art, "q_block_size", 128))
+    bwd_kv_blk = int(getattr(bwd_art, "kv_block_size", 256 if bwd_art.cta_group == 2 else 128))
 
     def _make_bufs(d_map: dict[str, int], *, for_bench: bool) -> list[dict[str, Any]]:
         B, Hq, Hkv, T, Dv = int(d_map["B"]), int(d_map["Hq"]), int(d_map["Hkv"]), int(d_map["T"]), int(d_map["D"])
-        qb_end = (T + 127) // 128
+        qb_end = (T + bwd_q_blk - 1) // bwd_q_blk
         in_init = "bf16_rand" if for_bench else "input"
         if is_batched:
             bufs: list[dict[str, Any]] = [
@@ -979,7 +1165,9 @@ def prepare_attention_fwd_bwd_bundle_item(
             seed=seed,
             block_mask=block_mask,
             doc_id=doc_id,
+            key_mask=key_mask,
             head_bias=head_bias,
+            score_bias=score_bias,
         )
         q_bhtd, k_bhtd, v_bhtd = bwd_in["q"], bwd_in["k"], bwd_in["v"]
         if is_batched:
@@ -989,6 +1177,10 @@ def prepare_attention_fwd_bwd_bundle_item(
                 "v": v_bhtd,
                 "do": bwd_in["do"],
             }
+            if "key_mask" in bwd_in:
+                in_arrs["key_mask"] = bwd_in["key_mask"]
+            if "score_bias" in bwd_in:
+                in_arrs["score_bias"] = bwd_in["score_bias"]
             exp_arrs = {
                 "o": _bf16_u16_to_f32(bwd_in["o"]),
                 "lse": bwd_in["lse"],
@@ -996,6 +1188,8 @@ def prepare_attention_fwd_bwd_bundle_item(
                 "dk": bwd_exp["dk"],
                 "dv": bwd_exp["dv"],
             }
+            if "d_score_bias" in bwd_exp:
+                exp_arrs["d_score_bias"] = bwd_exp["d_score_bias"]
             checks = {
                 "o": {"mode": "rel_l2", "rel_l2": 2e-2},
                 "lse": {"mode": "rel_l2", "rel_l2": 2e-2},
@@ -1017,6 +1211,10 @@ def prepare_attention_fwd_bwd_bundle_item(
                 "v": v_bhtd,
                 "do": bwd_in["do"],
             }
+            if "key_mask" in bwd_in:
+                in_arrs["key_mask"] = bwd_in["key_mask"]
+            if "score_bias" in bwd_in:
+                in_arrs["score_bias"] = bwd_in["score_bias"]
             exp_arrs = {
                 "o_thd": _bf16_u16_to_f32(o_thd_ref),
                 "lse_thd": lse_thd_ref,
@@ -1024,6 +1222,8 @@ def prepare_attention_fwd_bwd_bundle_item(
                 "dk": bwd_exp["dk"],
                 "dv": bwd_exp["dv"],
             }
+            if "d_score_bias" in bwd_exp:
+                exp_arrs["d_score_bias"] = bwd_exp["d_score_bias"]
             checks = {
                 "o_thd": {"mode": "rel_l2", "rel_l2": 2e-2},
                 "lse_thd": {"mode": "rel_l2", "rel_l2": 2e-2},
@@ -1034,7 +1234,9 @@ def prepare_attention_fwd_bwd_bundle_item(
         d_map: dict[str, int],
         bm_obj: Any,
         did_obj: Any,
+        km_obj: Any,
         hb_obj: Any,
+        sb_obj: Any,
         target_bufs: list[dict[str, Any]],
         target_scalars: dict[str, Any],
         key_prefix: str,
@@ -1056,7 +1258,7 @@ def prepare_attention_fwd_bwd_bundle_item(
             target_scalars["fwd_bm_h_stride"] = int(1 if fh > 1 else 0)
             target_scalars["n_q_blocks"] = int(fnqb)
             # Backward BlockMask arrays
-            bm_b = bm_obj.adapt(128, bwd_kv_blk, h_kv=int(d_map["Hkv"]))
+            bm_b = bm_obj.adapt(bwd_q_blk, bwd_kv_blk, h_kv=int(d_map["Hkv"]))
             bb, bh, bnkvb = bm_b.q_num_blocks.shape
             bmqb = bm_b.q_indices.shape[-1]
             qnb = np.ascontiguousarray(bm_b.q_num_blocks.reshape(-1), dtype=np.int32)
@@ -1081,6 +1283,17 @@ def prepare_attention_fwd_bwd_bundle_item(
                 did_a = np.zeros((int(d_map["B"]), int(d_map["T"])), dtype=np.int32)
             in_arrs[f"{key_prefix}doc_id"] = did_a
             target_bufs.append({"name": "doc_id", "shape": list(did_a.shape), "dtype": "int32", "init": "input", "input_key": f"{key_prefix}doc_id"})
+        if variant.key_mask:
+            from sleek.dsl._oracle.model_oracles import normalize_key_mask_2d
+
+            if km_obj is not None:
+                km_a = normalize_key_mask_2d(km_obj, int(d_map["B"]), int(d_map["T"]))
+            elif "key_mask" in in_arrs and key_prefix == "":
+                km_a = normalize_key_mask_2d(in_arrs["key_mask"], int(d_map["B"]), int(d_map["T"]))
+            else:
+                km_a = np.ones((int(d_map["B"]), int(d_map["T"])), dtype=np.uint8)
+            in_arrs[f"{key_prefix}key_mask"] = km_a
+            target_bufs.append({"name": "key_mask", "shape": list(km_a.shape), "dtype": "uint8", "init": "input", "input_key": f"{key_prefix}key_mask"})
         if variant.head_bias:
             if hb_obj is not None:
                 hb_a = np.ascontiguousarray(hb_obj, dtype=np.float32).reshape(int(d_map["Hq"]))
@@ -1090,8 +1303,29 @@ def prepare_attention_fwd_bwd_bundle_item(
                 hb_a = np.linspace(-0.2, 0.2, int(d_map["Hq"]), dtype=np.float32)
             in_arrs[f"{key_prefix}head_bias"] = hb_a
             target_bufs.append({"name": "head_bias", "shape": list(hb_a.shape), "dtype": "float32", "init": "input", "input_key": f"{key_prefix}head_bias"})
+        if variant.score_bias:
+            from sleek.dsl._oracle.model_oracles import resolve_score_bias_strides
 
-    _attach_flex_fwdbwd(v_dims, block_mask, doc_id, head_bias, v_bufs, scalars, "")
+            if sb_obj is not None:
+                sb_raw = np.ascontiguousarray(sb_obj, dtype=np.float32)
+            elif "score_bias" in in_arrs and key_prefix == "":
+                sb_raw = np.ascontiguousarray(in_arrs["score_bias"], dtype=np.float32)
+            else:
+                sb_raw = np.zeros((1, int(d_map["Hq"]), int(d_map["T"]), int(d_map["T"])), dtype=np.float32)
+            sb_div, sb_bs, sb_hs, sb_qs = resolve_score_bias_strides(
+                sb_raw.shape, int(d_map["B"]), int(d_map["Hq"]), int(d_map["T"]), int(d_map["T"]),
+            )
+            sb_flat = np.ascontiguousarray(sb_raw.reshape(-1), dtype=np.float32)
+            in_arrs[f"{key_prefix}score_bias"] = sb_flat
+            target_bufs.append({"name": "score_bias", "shape": list(sb_flat.shape), "dtype": "float32", "init": "input", "input_key": f"{key_prefix}score_bias"})
+            if variant.score_bias_grad:
+                target_bufs.append({"name": "d_score_bias", "shape": list(sb_flat.shape), "dtype": "float32", "init": "zeros"})
+            target_scalars["sb_b_div"] = sb_div
+            target_scalars["sb_b_stride"] = sb_bs
+            target_scalars["sb_h_stride"] = sb_hs
+            target_scalars["sb_q_stride"] = sb_qs
+
+    _attach_flex_fwdbwd(v_dims, block_mask, doc_id, key_mask, head_bias, score_bias, v_bufs, scalars, "")
 
     b_buffers = None
     b_scalars = None
@@ -1107,7 +1341,9 @@ def prepare_attention_fwd_bwd_bundle_item(
             bd,
             bench_block_mask if bench_block_mask is not None else block_mask,
             bench_doc_id if bench_doc_id is not None else doc_id,
+            bench_key_mask,
             head_bias,
+            bench_score_bias,
             b_buffers,
             b_scalars,
             "__bench_",
@@ -1158,7 +1394,10 @@ def prepare_attention_fwd_bwd_bundle_item(
         "scalars": scalars,
         "stage_files": stage_files,
         "buffers": v_bufs,
-        "outputs": (["o", "lse", "dq", "dk", "dv"] if is_batched else ["o_thd", "lse_thd", "dq", "dk", "dv"]),
+        "outputs": (
+            (["o", "lse", "dq", "dk", "dv"] if is_batched else ["o_thd", "lse_thd", "dq", "dk", "dv"])
+            + (["d_score_bias"] if variant.score_bias_grad else [])
+        ),
         "bench_buffers": b_buffers,
         "bench_scalars": b_scalars,
         "inputs_arrays": in_arrs,

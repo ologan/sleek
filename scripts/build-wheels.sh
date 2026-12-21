@@ -12,6 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ARCH=${ARCH:-x86_64}
 OUT=${OUT:-dist}
+PULL_POLICY=${PULL_POLICY:-missing}
 CONTAINER=${CONTAINER:-$(command -v docker || command -v podman || true)}
 [ -n "$CONTAINER" ] || { echo "build-wheels.sh: neither docker nor podman found" >&2; exit 2; }
 IMAGE=quay.io/pypa/manylinux_2_28_$ARCH
@@ -27,7 +28,7 @@ mounts=(-v "$PWD:/io:z" -v "$(realpath "$CARGO_CACHE"):/cargo:z")
 [ -n "${RUST_TOOLCHAIN:-}" ] && mounts+=(-v "$(realpath "$RUST_TOOLCHAIN"):/opt/rust:ro")
 [ -n "${MATURIN_BIN:-}" ] && mounts+=(-v "$(realpath "$MATURIN_BIN"):/opt/maturin:ro")
 # shellcheck disable=SC2086
-"$CONTAINER" ${CONTAINER_OPTS:-} run --rm --platform "linux/$ARCH" "${mounts[@]}" -e OUT="$OUT" -e CARGO_HOME=/cargo \
+"$CONTAINER" ${CONTAINER_OPTS:-} run --rm --pull="$PULL_POLICY" --platform "linux/$ARCH" "${mounts[@]}" -e OUT="$OUT" -e CARGO_HOME=/cargo \
     "$IMAGE" bash -euo pipefail -c '
 cd /io
 if [ -x /opt/rust/bin/cargo ]; then

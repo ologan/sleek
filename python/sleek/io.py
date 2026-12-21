@@ -315,7 +315,42 @@ def residency(path):
     return _native.file_residency(os.fspath(path))
 
 
-def load_safetensors_dir(path, *, into=None, threads=8, strict_align=False, strict=True, allow_tied_aliases=None):
+def _cast_host_for_copy(src: Tensor, dst_dt) -> Tensor | None:
+    """Convert a host float tensor (F32/F16/BF16) to ``dst_dt`` on host (exact RNE for BF16)."""
+    sname, dname = src.dtype.name, dst_dt.name
+    if sname == dname:
+        return src
+    if sname not in ("float32", "float16", "bfloat16") or dname not in ("float32", "float16", "bfloat16"):
+        return None
+    if sname == "bfloat16":
+        f32 = (src.numpy().view(np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+    else:
+        f32 = np.ascontiguousarray(src.numpy(), dtype=np.float32)
+    if dname == "float32":
+        arr = np.ascontiguousarray(f32, dtype=np.float32)
+        return Tensor._host(_Base(None, arr), arr, dst_dt)
+    if dname == "float16":
+        arr = np.ascontiguousarray(f32, dtype=np.float16)
+        return Tensor._host(_Base(None, arr), arr, dst_dt)
+    # Round-to-nearest-even FP32 -> BF16 (preserving NaN payloads)
+    u = np.ascontiguousarray(f32, dtype=np.float32).view(np.uint32)
+    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
+    rb = np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    u16 = np.where(is_nan, ((u >> np.uint32(16)) | np.uint32(0x0040)), (u + rb) >> np.uint32(16)).astype(np.uint16)
+    arr = np.ascontiguousarray(u16)
+    return Tensor._host(_Base(None, arr), arr, dst_dt)
+
+
+def load_safetensors_dir(
+    path,
+    *,
+    into=None,
+    threads=8,
+    strict_align=False,
+    strict=True,
+    allow_tied_aliases=None,
+    cast_dtypes=False,
+):
     """Load a Hugging Face safetensors checkpoint directory (single ``model.safetensors`` or sharded
     ``model.safetensors.index.json``) with zero PyTorch / zero pickle.
 
@@ -327,6 +362,8 @@ def load_safetensors_dir(path, *, into=None, threads=8, strict_align=False, stri
     "model.embed_tokens.weight"}``): if an alias key is present in the checkpoint alongside its
     canonical weight, it is accepted if and only if its dtype, shape, and raw bytes are bit-equal to
     the canonical tensor; otherwise ``FlatFileError`` is raised.
+    When ``cast_dtypes=True``, floating-point checkpoint tensors (e.g. ``F32``/``F16``) are rounded
+    on host to match ``dst.dtype`` (e.g. ``BF16``) instead of raising a dtype mismatch error.
     """
     root = os.fspath(path)
     idx_path = os.path.join(root, "model.safetensors.index.json")
@@ -379,7 +416,14 @@ def load_safetensors_dir(path, *, into=None, threads=8, strict_align=False, stri
             raise FlatFileError(root, "names", f"unexpected tensor(s) in checkpoint: {unexpected}")
     for name, dst in into.items():
         src = tensors[name]
-        if src.dtype is not dst.dtype or src.shape != dst.shape:
+        if src.shape != dst.shape:
             raise FlatFileError(root, name, f"got {src.dtype.name}{list(src.shape)}, expected {dst.dtype.name}{list(dst.shape)}")
+        if src.dtype is not dst.dtype:
+            if not cast_dtypes:
+                raise FlatFileError(root, name, f"got {src.dtype.name}{list(src.shape)}, expected {dst.dtype.name}{list(dst.shape)}")
+            converted = _cast_host_for_copy(src, dst.dtype)
+            if converted is None:
+                raise FlatFileError(root, name, f"cannot cast {src.dtype.name} to {dst.dtype.name}")
+            src = converted
         dst.copy_(src)
     return into

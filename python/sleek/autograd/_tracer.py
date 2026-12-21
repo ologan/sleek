@@ -266,6 +266,7 @@ class _TraceBuilder:
         inputs: tuple[Var, ...],
         out_specs: tuple[tuple[str, tuple[int, ...], str], ...],
         saved: tuple[str, ...] | None = None,
+        saved_output_indices: tuple[int, ...] = (),
         attrs: dict[str, Any] | None = None,
         fwd_numpy: Callable[[dict[str, np.ndarray]], None],
         bwd_numpy: Callable[[dict[str, np.ndarray], tuple[str, ...], tuple[str | None, ...]], None] | None,
@@ -281,7 +282,9 @@ class _TraceBuilder:
             self.specs[oname] = (sh_t, dt_s)
             out_names.append(oname)
             out_vars.append(Var(oname, sh_t, dt_s, self, producer_op=kind))
-        saved_names = in_names if saved is None else tuple(saved)
+        base_saved = in_names if saved is None else tuple(saved)
+        out_saved = tuple(out_names[i] for i in saved_output_indices)
+        saved_names = tuple(dict.fromkeys((*base_saved, *out_saved)))
         self.ops.append(
             _OpNode(
                 name=op_name,
@@ -343,6 +346,8 @@ def custom_vjp(
     out_specs: tuple[tuple[str, tuple[int, ...], str], ...],
     fwd_numpy: Callable[[dict[str, np.ndarray], tuple[str, ...]], None],
     bwd_numpy: Callable[[dict[str, np.ndarray], tuple[str, ...], tuple[str | None, ...]], None],
+    fwd_gpu: Callable[[dict[str, Any], tuple[str, ...], tuple[str, ...]], None] | None = None,
+    bwd_gpu: Callable[[dict[str, Any], tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str | None, ...]], None] | None = None,
     saved_input_indices: tuple[int, ...] | None = None,
     saved_output_indices: tuple[int, ...] = (),
     attrs: dict[str, Any] | None = None,
@@ -350,6 +355,9 @@ def custom_vjp(
 ) -> tuple[Var, ...]:
     """Register any custom differentiable kernel inside a traced ``sleek.autograd`` function.
 
+    Pass optional ``fwd_gpu(ctx, ins, outs)`` and ``bwd_gpu(ctx, ins, outs, douts, dins)``
+    callbacks to execute custom Sleek ``@kernel`` ops directly on GPU inside the static
+    ``StepGraph`` and single-``CUDAGraph`` capture (including across ``ag.checkpoint`` remaps).
     Pass ``deterministic=False`` for non-deterministic ops (e.g., stochastic routing / unseeded
     sampling); Sleek will then refuse to place the op inside a ``recompute=True`` checkpoint
     region at CPU trace time so forward and backward replay can never silently diverge.
@@ -383,6 +391,10 @@ def custom_vjp(
 
     op_attrs = dict(attrs or {})
     op_attrs["deterministic"] = bool(deterministic)
+    if fwd_gpu is not None:
+        op_attrs["_fwd_gpu"] = fwd_gpu
+    if bwd_gpu is not None:
+        op_attrs["_bwd_gpu"] = bwd_gpu
     builder.ops.append(
         _OpNode(
             name=builder._fresh(name),
@@ -468,6 +480,25 @@ def checkpoint(
         return fn(*args, **kwargs)
 
 
+def _effective_saved(op: _OpNode, dins: tuple[str | None, ...]) -> tuple[str, ...]:
+    """Prune saved inputs provably unread by backward (e.g. rope x when cos/sin are fixed)."""
+    if op.kind == "rope" and len(dins) >= 3 and dins[1] is None and dins[2] is None:
+        return tuple(s for s in op.saved if s != op.inputs[0])
+    if op.kind in ("linear", "matmul", "mul") and len(dins) >= 2:
+        drop: set[str] = set()
+        if dins[0] is None:
+            drop.add(op.inputs[1])
+        if dins[1] is None:
+            drop.add(op.inputs[0])
+        if drop:
+            return tuple(s for s in op.saved if s not in drop)
+    if op.kind in ("rms_norm", "layer_norm") and len(dins) >= 2 and dins[0] is None:
+        return tuple(s for s in op.saved if s != op.inputs[1])
+    if op.kind == "add_rms_norm" and len(dins) >= 3 and dins[0] is None and dins[1] is None:
+        return tuple(s for s in op.saved if s != op.inputs[2])
+    return op.saved
+
+
 def _wrap_remapped_fn(
     fn: Callable[[dict[str, np.ndarray]], None],
     orig_keys: tuple[str, ...],
@@ -489,9 +520,11 @@ def build_autograd_step(
     specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
     argnums: tuple[int, ...] | list[int] | None = None,
     name: str = "autograd_step",
+    optimize: bool = True,
 ):
     """Trace ``fn`` purely on CPU and lower forward + reverse-mode backward into a ``StepGraph`` + ``SlabPlan``."""
     from ._compiled import AutogradStep
+    from ._opt import optimize_traced_ops
 
     if isinstance(specs, dict):
         spec_list = [(k, tuple(int(d) for d in v[0]), _normalize_dtype(v[1])) for k, v in specs.items()]
@@ -534,6 +567,12 @@ def build_autograd_step(
 
     wrt_names = tuple(spec_list[i][0] for i in wrt_indices)
     wrt_set = set(wrt_names)
+
+    optimizations = (
+        optimize_traced_ops(builder, loss_name=out_var.name, wrt_set=wrt_set)
+        if optimize
+        else ()
+    )
 
     # 1. Forward dependency analysis: which tensors depend on at least one wrt input?
     active: set[str] = set(wrt_set)
@@ -727,7 +766,7 @@ def build_autograd_step(
                 r_has_bwd = (r_op.bwd_numpy is not None) and any(d is not None for d in r_dins)
                 if not r_has_bwd:
                     continue
-                for s in r_op.saved:
+                for s in _effective_saved(r_op, r_dins):
                     if s in droppable_tensors:
                         needed_recomp.add(s)
                 if r_op.kind in ("attention", "softmax") and r_idx not in saved_sub_indices:
@@ -754,7 +793,7 @@ def build_autograd_step(
                 r_op = builder.ops[r_idx]
                 r_dins = op_bwd_targets[r_idx]
                 if r_op.bwd_numpy is not None and any(d is not None for d in r_dins):
-                    for s in r_op.saved:
+                    for s in _effective_saved(r_op, r_dins):
                         if s in droppable_tensors:
                             freed_internal.add(s)
                     if r_op.kind in ("attention", "softmax"):
@@ -852,13 +891,14 @@ def build_autograd_step(
                     continue
                 bwd_inputs = tuple(f"d_{o}" for o in r_op.outputs if o in needed)
                 bwd_outputs = tuple(d for d in r_dins if d is not None)
+                eff_saved = _effective_saved(r_op, r_dins)
                 mapped_ins = tuple(remap.get(t, t) for t in r_op.inputs)
                 mapped_outs = tuple(remap.get(t, t) for t in r_op.outputs)
-                mapped_saved = tuple(remap.get(t, t) for t in r_op.saved)
+                mapped_saved = tuple(remap.get(t, t) for t in eff_saved)
                 bwd_blk_name = f"{r_op.name}__bwd_{gid}"
                 recomp_blk_name = f"{r_op.name}__recomp_{gid}" if r_idx in recomp_indices else None
                 raw_bwd = _make_bwd(r_op.bwd_numpy, bwd_inputs, r_dins)
-                wrapped_bwd = _wrap_remapped_fn(raw_bwd, (*r_op.saved, *bwd_inputs, *bwd_outputs), remap)
+                wrapped_bwd = _wrap_remapped_fn(raw_bwd, (*eff_saved, *bwd_inputs, *bwd_outputs), remap)
                 sg.add_block(
                     Block(
                         name=bwd_blk_name,
@@ -941,7 +981,7 @@ def build_autograd_step(
         has_bwd = (op.bwd_numpy is not None) and any(d is not None for d in dins)
         bwd_inputs = tuple(f"d_{o}" for o in op.outputs if o in needed) if has_bwd else ()
         bwd_outputs = tuple(d for d in dins if d is not None) if has_bwd else ()
-        saved = op.saved if has_bwd else ()
+        saved = _effective_saved(op, dins) if has_bwd else ()
 
         sg.add_block(
             Block(
@@ -1035,4 +1075,5 @@ def build_autograd_step(
         block_meta=tuple(block_meta),
         unused_wrt_names=unused_wrt_names,
         checkpoint_regions=tuple(region_summaries),
+        optimizations=optimizations,
     )

@@ -51,6 +51,9 @@ def run_blocks(page, tmp_path, gpu):
         shutil.copy(ROOT / rel, tmp_path)
     env = {"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(tmp_path),
            "CUDA_VISIBLE_DEVICES": os.environ.get("CUDA_VISIBLE_DEVICES", "0") if gpu else ""}
+    for k in ("OPENBLAS_CORETYPE", "OPENBLAS_NUM_THREADS"):
+        if k in os.environ:
+            env[k] = os.environ[k]
     ran = 0
     for kind, needs_gpu, block in BLOCK.findall(text):
         if bool(needs_gpu) != gpu:
@@ -81,4 +84,4 @@ def test_the_gpu_examples_of_a_page_run(page, tmp_path):
 
 def test_every_page_with_examples_is_found():
     assert {"ptx/index.md", "runtime/index.md", "guides/autograd.md"} <= set(pages())
-    assert pages(gpu=True) == ["guides/autograd.md", "runtime/index.md"]
+    assert pages(gpu=True) == ["guides/autograd.md", "guides/parameterized-graphs.md", "runtime/index.md"]

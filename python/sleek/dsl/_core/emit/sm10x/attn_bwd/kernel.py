@@ -54,7 +54,10 @@ def emit_bwd_kernel(
     block_mask: bool = False,
     mask_mod: object | None = None,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
     persistent: bool = True,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
@@ -72,9 +75,13 @@ def emit_bwd_kernel(
     eff_nondet_grid = ("head_major" if causal else "kv_fastest") if nondet_grid_mode == "auto" else str(nondet_grid_mode)
     use_head_major = bool(nondet_dq and eff_nondet_grid == "head_major")
     dq_chunk_cols = eff_dq_chunk_cols
-    has_sm = (float(softcap or 0.0) > 0.0) or bool(alibi) or (score_mod is not None) or bool(block_mask) or bool(head_bias)
+    has_sb = bool(score_bias) or bool(score_bias_grad)
+    has_sm = (
+        (float(softcap or 0.0) > 0.0) or bool(alibi) or (score_mod is not None)
+        or (mask_mod is not None) or bool(key_mask) or bool(head_bias) or has_sb
+    )
     regs_dq, regs_c0, regs_c1, regs_wg3 = attn_bwd_reg_budget(
-        head_dim=bd, cta_group=cta_group, nondet_dq=nondet_dq, has_score_mod=has_sm,
+        head_dim=bd, cta_group=cta_group, nondet_dq=nondet_dq, has_score_mod=has_sm, has_score_bias=has_sb,
     )
     rmap = tc_spec.res_map()
     q_desc_stride = (bn_q * bd * 2) >> 4
@@ -101,8 +108,14 @@ def emit_bwd_kernel(
             host_params.append("q_sem_ranks: cute.Tensor")
     if doc_mask:
         host_params.append("doc_id: cute.Tensor")
+    if key_mask:
+        host_params.append("key_mask: cute.Tensor")
     if head_bias:
         host_params.append("head_bias: cute.Tensor")
+    if score_bias:
+        host_params.append("score_bias: cute.Tensor")
+    if score_bias_grad:
+        host_params.append("d_score_bias: cute.Tensor")
     host_params.extend([
         "batch_size: Int32",
         "t_len: Int32",
@@ -112,6 +125,8 @@ def emit_bwd_kernel(
     ])
     if block_mask:
         host_params.extend(["bm_b_stride: Int32", "bm_h_stride: Int32", "n_kv_blocks: Int32"])
+    if score_bias:
+        host_params.extend(["sb_b_div: Int32", "sb_b_stride: Int32", "sb_h_stride: Int32", "sb_q_stride: Int32"])
     host_params_str = ", ".join(host_params)
 
     kern_params = [
@@ -141,8 +156,14 @@ def emit_bwd_kernel(
             kern_params.append("q_sem_ranks: cute.Tensor")
     if doc_mask:
         kern_params.append("doc_id: cute.Tensor")
+    if key_mask:
+        kern_params.append("key_mask: cute.Tensor")
     if head_bias:
         kern_params.append("head_bias: cute.Tensor")
+    if score_bias:
+        kern_params.append("score_bias: cute.Tensor")
+    if score_bias_grad:
+        kern_params.append("d_score_bias: cute.Tensor")
     kern_params.extend([
         "mma_ss: cute.TiledMma",
         "mma_ts: cute.TiledMma",
@@ -178,6 +199,8 @@ def emit_bwd_kernel(
     ])
     if block_mask:
         kern_params.extend(["bm_b_stride: Int32", "bm_h_stride: Int32", "n_kv_blocks: Int32"])
+    if score_bias:
+        kern_params.extend(["sb_b_div: Int32", "sb_b_stride: Int32", "sb_h_stride: Int32", "sb_q_stride: Int32"])
     if persistent:
         kern_params.extend([
             "h_grid_in: Int32",
@@ -205,8 +228,14 @@ def emit_bwd_kernel(
             kern_args.append("q_sem_ranks")
     if doc_mask:
         kern_args.append("doc_id")
+    if key_mask:
+        kern_args.append("key_mask")
     if head_bias:
         kern_args.append("head_bias")
+    if score_bias:
+        kern_args.append("score_bias")
+    if score_bias_grad:
+        kern_args.append("d_score_bias")
     kern_args.extend(["mma_ss", "mma_ts", "mma_dq", "lay_kv_a", "lay_q_bk", "lay_do_bk", "lay_ds_mn", "lay_dkv_epi"])
     if is_2cta:
         kern_args.extend(["lay_kt_b", "lay_qt_b"])
@@ -215,13 +244,15 @@ def emit_bwd_kernel(
     kern_args.extend(["batch_size", "t_len", "h_q", "h_kv", "sm_scale", "swz_shift", "gqa_group", "n_packs", "pack_heads", "np_shift"])
     if block_mask:
         kern_args.extend(["bm_b_stride", "bm_h_stride", "n_kv_blocks"])
+    if score_bias:
+        kern_args.extend(["sb_b_div", "sb_b_stride", "sb_h_stride", "sb_q_stride"])
     if persistent:
         kern_args.extend(["h_grid", "bh_grid", "h_shift", "bh_shift", "step_wn", "step_rem"])
 
     w("import cutlass.pipeline as pipeline")
     w("import cutlass.utils as utils")
     w("import cutlass.utils.blackwell_helpers as bh")
-    w("from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32, Uint64")
+    w("from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint8, Uint32, Uint64")
     w("from cutlass.cute.nvgpu import cpasync, tcgen05")
     w("")
     w(f"LOG2_E = {LOG2_E_F32!r}")
@@ -250,13 +281,18 @@ def emit_bwd_kernel(
     w("")
     sm_ops: frozenset[str] = frozenset()
     sm_vars: frozenset[str] = frozenset()
-    if score_mod is not None:
-        from ....score_mod import uses_ops, uses_vars
+    if score_mod is not None or mask_mod is not None:
+        from ....score_mod import simplify_score_expr, uses_ops, uses_vars
 
-        sm_diff_tmp = score_mod.diff_score()
-        sm_ops = uses_ops(score_mod) | uses_ops(sm_diff_tmp)
-        sm_vars = uses_vars(score_mod) | uses_vars(sm_diff_tmp)
-    need_head_idx = bool(alibi or ("head" in sm_vars) or head_bias)
+        if score_mod is not None:
+            sm_opt, _ = simplify_score_expr(score_mod)
+            sm_diff_tmp, _ = simplify_score_expr(sm_opt.diff_score())
+            sm_ops = uses_ops(sm_opt) | uses_ops(sm_diff_tmp)
+            sm_vars = uses_vars(sm_opt) | uses_vars(sm_diff_tmp)
+        if mask_mod is not None:
+            sm_ops = sm_ops | uses_ops(mask_mod)
+            sm_vars = sm_vars | uses_vars(mask_mod)
+    need_head_idx = bool(alibi or ("head" in sm_vars) or head_bias or score_bias)
     emit_bwd_ptx_helpers(
         w,
         is_2cta=is_2cta,
@@ -265,6 +301,8 @@ def emit_bwd_kernel(
         dq_fp16=dq_fp16,
         emit_tanh=(float(softcap) > 0.0 or ("tanh" in sm_ops)),
         emit_lg2=("log2" in sm_ops),
+        emit_score_bias=bool(score_bias),
+        emit_score_bias_grad=bool(score_bias_grad),
     )
     emit_bwd_mma_ptx_helpers(w, bm_cl=bm_cl, bn_q=bn_q, bd=bd, is_2cta=is_2cta)
 
@@ -1176,7 +1214,10 @@ def emit_bwd_kernel(
                     block_mask=block_mask,
                     mask_mod=mask_mod,
                     doc_mask=doc_mask,
+                    key_mask=key_mask,
                     head_bias=head_bias,
+                    score_bias=score_bias,
+                    score_bias_grad=score_bias_grad,
                     persistent=persistent,
                     emit_tile_coords=_emit_tile_coords_v2 if persistent else None,
                 )

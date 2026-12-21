@@ -428,6 +428,7 @@ def emit_simple_attn(
                                             "k_pos": "k_pos_sm_f",
                                             "head": "h_sm_f",
                                             "h_q": "h_q_sm_f",
+                                            "batch": "F32(0.0)",
                                         },
                                         float_type="F32",
                                         prefix="_smod",

@@ -15,12 +15,14 @@ from pathlib import Path
 
 from . import _capture, _native
 
-__all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "graph", "graph_region", "current_graph_region",
-           "nvtx_range", "stream", "current_stream", "current_stream_handle", "default_stream", "current_device",
-           "set_device", "is_capturing", "synchronize", "is_available",
-           "is_initialized", "get_device_capability", "get_device_properties", "mem_get_info", "memory_stats",
-           "memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved",
-           "reset_peak_memory_stats", "empty_cache", "l2_persist_window", "max_active_clusters"]
+__all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "GraphBuilder", "BuiltGraph",
+           "graph", "graph_region", "current_graph_region", "time_graph", "nvtx_range", "stream",
+           "current_stream", "current_stream_handle", "default_stream", "current_device", "set_device",
+           "is_capturing", "synchronize", "is_available", "is_initialized", "driver_version",
+           "graph_capabilities", "memcpy_batch", "get_device_capability", "get_device_properties",
+           "mem_get_info", "memory_stats", "memory_allocated", "max_memory_allocated", "memory_reserved",
+           "max_memory_reserved", "reset_peak_memory_stats", "empty_cache", "l2_persist_window",
+           "max_active_clusters"]
 
 _REGION_TLS = threading.local()
 
@@ -310,10 +312,55 @@ class CUDAGraph:
         self._g.debug_dot(str(out), eff_flags)
         return out
 
+    def node_summary(self) -> dict[str, int]:
+        """Return captured node counts grouped by CUDA node type (`kernel`, `memcpy`, `memcpy_batch`, ...)."""
+        return dict(self._g.node_summary())
+
+    def edges(self) -> list[dict[str, int | bool]]:
+        """Return captured dependency edges with PDL (`CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`) metadata."""
+        return [
+            {
+                "from_node": int(f),
+                "to_node": int(t),
+                "from_port": int(fp),
+                "to_port": int(tp),
+                "edge_type": int(et),
+                "pdl": (int(et) == 1),
+            }
+            for f, t, fp, tp, et in self._g.edges()
+        ]
+
+    def upgrade_pdl_edges(self) -> int:
+        """Upgrade kernel->kernel edges to CUDA Programmatic Dependent Launch (PDL) edges; returns upgraded count.
+
+        Safety contract: a PDL edge permits a dependent kernel to start launching before its producer
+        finishes; global-memory visibility from the producer is ONLY guaranteed after ``griddepcontrol.wait``
+        inside the dependent kernel. Only call this when dependent kernels that read producer outputs emit
+        ``griddepcontrol.wait`` (e.g., Sleek's PDL-enabled decode/radix-sort/GEMM kernels) or touch disjoint memory.
+        """
+        return int(self._g.upgrade_pdl_edges())
+
+    def exec_update_from(self, other: "CUDAGraph") -> int:
+        """Update this executable graph in-place from another ``CUDAGraph`` with identical topology (`0` = success)."""
+        return int(self._g.exec_update_from(other._g))
+
     def to_dict(self) -> dict:
-        """JSON-serializable summary of captured nodes, zero private-pool bytes, and named regions."""
+        """JSON-serializable summary of captured nodes, node types, PDL edges, zero private-pool bytes, and regions."""
+        node_types: dict[str, int] = {}
+        pdl_edges = 0
+        if int(self.nodes) > 0:
+            try:
+                node_types = self.node_summary()
+            except Exception:
+                node_types = {}
+            try:
+                pdl_edges = sum(1 for e in self.edges() if e["pdl"])
+            except Exception:
+                pdl_edges = 0
         return {
             "nodes": int(self.nodes),
+            "node_types": node_types,
+            "pdl_edges": int(pdl_edges),
             "kept_objects": int(self._g.kept),
             "private_pool_bytes": 0,
             "regions": [
@@ -329,10 +376,14 @@ class CUDAGraph:
         }
 
     def explain(self) -> str:
-        """Human- and agent-readable explanation of captured nodes, zero private-pool bytes, and named regions."""
+        """Human- and agent-readable explanation of captured nodes, PDL edges, zero private-pool bytes, and regions."""
+        d = self.to_dict()
         regs = self.regions
+        nt = d["node_types"]
+        nt_s = (", types=" + ",".join(f"{k}:{v}" for k, v in sorted(nt.items()))) if nt else ""
+        pdl_s = f", pdl_edges={d['pdl_edges']}" if d["pdl_edges"] else ""
         lines = [
-            f"CUDAGraph(nodes={self.nodes}, kept_objects={self._g.kept}, "
+            f"CUDAGraph(nodes={self.nodes}{nt_s}{pdl_s}, kept_objects={self._g.kept}, "
             f"private_pool_bytes=0, regions={len(regs)})"
         ]
         for r in regs:
@@ -367,6 +418,49 @@ def synchronize(device=None):
 
 def is_initialized():
     return _native.is_initialized()
+
+
+def driver_version() -> tuple[int, int]:
+    """Return CUDA driver API version as ``(major, minor)`` (e.g. ``(13, 5)``)."""
+    major, minor = _native.driver_version()
+    return (int(major), int(minor))
+
+
+def graph_capabilities() -> dict[str, bool]:
+    """Return runtime availability of CUDA 12.x/13.5 graph features dynamically resolved from ``libcuda.so.1``."""
+    return {str(k): bool(v) for k, v in _native.graph_capabilities().items()}
+
+
+def memcpy_batch(dsts, srcs, sizes, *, stream=None) -> None:
+    """CUDA 13.5 batched 1D copies (``cuMemcpyBatchAsync_v2``).
+
+    Accepts sequences of either ``sleek.Tensor`` objects or integer device pointers plus per-copy byte sizes.
+    Inside ``sleek.cuda.graph(...)`` this captures natively into a ``CU_GRAPH_NODE_TYPE_MEMCPY_BATCH`` node.
+    """
+    dst_ptrs: list[int] = []
+    src_ptrs: list[int] = []
+    keep: list[object] = []
+    for d in dsts:
+        if hasattr(d, "data_ptr"):
+            keep.append(d)
+            dst_ptrs.append(int(d.data_ptr()))
+        else:
+            dst_ptrs.append(int(d))
+    for s in srcs:
+        if hasattr(s, "data_ptr"):
+            keep.append(s)
+            src_ptrs.append(int(s.data_ptr()))
+        else:
+            src_ptrs.append(int(s))
+    sz_list = [int(x) for x in sizes]
+    if _capture.depth and keep:
+        _capture.keep(*keep)
+    raw_stream = None if stream is None else int(stream.cuda_stream)
+    _native.memcpy_batch(dst_ptrs, src_ptrs, sz_list, raw_stream)
+
+
+GraphBuilder = _native.GraphBuilder
+BuiltGraph = _native.BuiltGraph
 
 
 @functools.cache
@@ -486,3 +580,129 @@ def l2_persist_window(ptr: int, num_bytes: int, *, hit_ratio: float = 1.0, strea
         yield
     finally:
         _native.reset_l2_persist_window(raw)
+
+
+@dataclass(frozen=True)
+class TimingReport:
+    """CUDA-Graphed, CUDA-Event timing summary returned by ``sleek.cuda.time_graph``."""
+
+    median_us: float
+    min_us: float
+    max_us: float
+    p95_us: float
+    iqr_us: float
+    reps: int
+    graph_iters: int
+    graph_nodes: int
+    flush_l2_mb: int = 0
+    label: str = ""
+
+    @property
+    def median_ms(self) -> float:
+        return self.median_us / 1000.0
+
+    def explain(self) -> str:
+        hdr = f"TimingReport({self.label!r})" if self.label else "TimingReport"
+        l2_s = f", flush_l2={self.flush_l2_mb} MiB" if self.flush_l2_mb > 0 else ""
+        return (
+            f"{hdr}: median={self.median_us:.2f} us ({self.median_ms:.4f} ms) | "
+            f"min={self.min_us:.2f} us | p95={self.p95_us:.2f} us | iqr={self.iqr_us:.2f} us | "
+            f"reps={self.reps} x {self.graph_iters} iters/graph (nodes={self.graph_nodes}{l2_s})"
+        )
+
+    def to_dict(self) -> dict[str, float | int | str]:
+        return {
+            "label": self.label,
+            "median_us": self.median_us,
+            "median_ms": round(self.median_ms, 6),
+            "min_us": self.min_us,
+            "max_us": self.max_us,
+            "p95_us": self.p95_us,
+            "iqr_us": self.iqr_us,
+            "reps": self.reps,
+            "graph_iters": self.graph_iters,
+            "graph_nodes": self.graph_nodes,
+            "flush_l2_mb": self.flush_l2_mb,
+        }
+
+    def __str__(self) -> str:
+        return self.explain()
+
+
+def time_graph(
+    fn,
+    *,
+    warmup: int = 8,
+    reps: int = 30,
+    graph_iters: int | None = None,
+    flush_l2_mb: int = 0,
+    stream: Stream | None = None,
+    label: str = "",
+) -> TimingReport:
+    """Measure GPU latency of ``fn()`` using warmup, single-``CUDAGraph`` replay, and paired CUDA Events.
+
+    Eliminates async wall-clock benchmarking traps (host launch overhead and missing synchronization).
+    Set ``flush_l2_mb`` (e.g. ``128`` on B200 or ``64`` on RTX 5070 Ti) to flush L2 between timed replays;
+    when ``graph_iters`` is ``None``, defaults to ``1`` if ``flush_l2_mb > 0`` (cold-L2 per replay)
+    or ``5`` otherwise (amortizing event overhead on sub-10 us kernels).
+    """
+    n_warm = max(1, int(warmup))
+    n_reps = max(1, int(reps))
+    flush_mb = max(0, int(flush_l2_mb))
+    n_iters = max(1, int(graph_iters)) if graph_iters is not None else (1 if flush_mb > 0 else 5)
+    if not callable(fn):
+        raise TypeError(f"sleek.cuda.time_graph expects a zero-argument callable, got {type(fn).__name__}")
+
+    flush_buf = None
+    if flush_mb > 0:
+        import sleek
+
+        flush_buf = sleek.empty((flush_mb * 1024 * 1024,), dtype=sleek.uint8, device="cuda")
+
+    s_ctx = stream if stream is not None else Stream()
+    with globals()["stream"](s_ctx):
+        for _ in range(n_warm):
+            fn()
+    synchronize()
+
+    g = CUDAGraph()
+    with graph(g, stream=s_ctx):
+        for _ in range(n_iters):
+            fn()
+    g.upload(s_ctx)
+    with globals()["stream"](s_ctx):
+        g.replay()
+    synchronize()
+
+    samples: list[float] = []
+    ev0 = Event(enable_timing=True)
+    ev1 = Event(enable_timing=True)
+    for _ in range(n_reps):
+        if flush_buf is not None:
+            with globals()["stream"](s_ctx):
+                flush_buf.fill_(0)
+        with globals()["stream"](s_ctx):
+            ev0.record(s_ctx)
+            g.replay()
+            ev1.record(s_ctx)
+        ev1.synchronize()
+        samples.append(float(ev0.elapsed_time(ev1)) * 1000.0 / float(n_iters))
+
+    samples.sort()
+    n = len(samples)
+    med = samples[n // 2] if (n % 2 == 1) else 0.5 * (samples[n // 2 - 1] + samples[n // 2])
+    q25 = samples[max(0, (n - 1) // 4)]
+    q75 = samples[min(n - 1, (3 * (n - 1)) // 4)]
+    p95 = samples[min(n - 1, int(round(0.95 * (n - 1))))]
+    return TimingReport(
+        median_us=round(med, 3),
+        min_us=round(samples[0], 3),
+        max_us=round(samples[-1], 3),
+        p95_us=round(p95, 3),
+        iqr_us=round(q75 - q25, 3),
+        reps=n_reps,
+        graph_iters=n_iters,
+        graph_nodes=int(g.nodes),
+        flush_l2_mb=flush_mb,
+        label=str(label),
+    )

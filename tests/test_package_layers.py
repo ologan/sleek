@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Package-wide one-way imports across ``python/sleek/``: no module imports a higher layer.
+"""Package-wide one-way import architecture guard across all of ``python/sleek/``.
 
-  Layer 0 (pure leaves):          _dtype, dsl._core, dsl._tools
-  Layer 1 (runtime core):         _native, _errors, _capture, cuda, memory_plan, _tensor, arena, io, timing
-  Layer 2 (compile/DSL/host):     _kernel_store, _prepared, kernels, dsl, hosted, kernel_handle
+Enforces the layered DAG documented in ``docs/ARCHITECTURE.md`` (complementing ``tests/dsl/test_layers.py``):
+
+  Layer 0 (pure leaves):          _dtype, envlock, dsl._core, dsl._tools
+  Layer 1 (runtime core):         _native, _errors, _capture, cuda, memory_plan, _tensor, arena, io, timing, compat
+  Layer 2 (compile/DSL/host):     _kernel_store, _kernel_audit, _kernel_precompile, _prepared, kernels, runlog, dsl, graph, hosted, kernel_handle
   Layer 3 (feature libraries):    algorithms, models, fuse  (mutually acyclic; may import Layers 0..2 only)
-  Layer 4 (tooling):              autotune, remote, testing (top-level leaves; never imported by Layers 0..3)
+  Layer 4 (tooling/orchestration): autotune, remote, testing (top-level leaves; never imported by Layers 0..3)
 """
 from __future__ import annotations
 
@@ -31,6 +33,7 @@ LAYER_OF = {
     "__init__": 2,
     "_dtype": 0,
     "_skills": 0,
+    "envlock": 0,
     "_native": 1,
     "_errors": 1,
     "_capture": 1,
@@ -40,9 +43,13 @@ LAYER_OF = {
     "arena": 1,
     "io": 1,
     "timing": 1,
+    "compat": 1,
     "_kernel_store": 2,
+    "_kernel_audit": 2,
+    "_kernel_precompile": 2,
     "_prepared": 2,
     "kernels": 2,
+    "runlog": 2,
     "dsl": 2,
     "graph": 2,
     "hosted": 2,
@@ -54,8 +61,9 @@ LAYER_OF = {
     "autotune": 4,
     "remote": 4,
     "testing": 4,
-    "_compile": 5,
     "autograd": 5,
+    "_compile": 5,
+    "_attention": 5,
     "torch": 5,
     "_cli": 5,
     "__main__": 5,
@@ -103,7 +111,7 @@ def _sleek_imports(path: Path, mod_name: str):
 def test_every_top_level_sleek_module_is_classified():
     seen = {top for top, _, _ in _iter_sleek_files()}
     unknown = seen - set(LAYER_OF)
-    assert not unknown, f"Unclassified top-level sleek module(s): add them to LAYER_OF: {sorted(unknown)}"
+    assert not unknown, f"Unclassified top-level sleek module(s) — add to LAYER_OF and docs/ARCHITECTURE.md: {sorted(unknown)}"
 
 
 @pytest.mark.parametrize("top,rel,path", list(_iter_sleek_files()), ids=lambda x: str(x))

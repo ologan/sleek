@@ -40,7 +40,10 @@ def emit_compute_wg(
     block_mask: bool = False,
     mask_mod: Any = None,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
     persistent: bool = False,
     emit_tile_coords: Callable[..., None] | None = None,
 ) -> None:
@@ -141,7 +144,7 @@ def emit_compute_wg(
     w("ds_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 1)")
     w("dk_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)")
     w("dv_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 1)")
-    pure_softcap = (float(softcap) > 0.0) and (not alibi) and (score_mod is None)
+    pure_softcap = (float(softcap) > 0.0) and (not alibi) and (score_mod is None) and (not score_bias)
     if pure_softcap:
         w(f"scale_inv_cap = sm_scale * Float32({(1.0 / float(softcap))!r})")
     else:
@@ -158,21 +161,29 @@ def emit_compute_wg(
         w("q_full_end = t_len >> Int32(7)")
     cyclic_qb = bool((not causal) and nondet_dq and (not block_mask))
 
-    has_score_mod = (float(softcap) > 0.0) or bool(alibi) or (score_mod is not None)
+    has_score_mod = (float(softcap) > 0.0) or bool(alibi) or (score_mod is not None) or bool(score_bias)
     sm_diff = None
     sm_diff_is_one = True
     sm_vars: frozenset[str] = frozenset()
     if score_mod is not None or mask_mod is not None:
-        from ....score_mod import Const as _SmConst, emit_cute_cond, emit_cute_expr, uses_vars
+        from ....score_mod import (
+            Const as _SmConst,
+            emit_cute_cond,
+            emit_cute_expr,
+            emit_cute_expr_pair,
+            simplify_score_expr,
+            uses_vars,
+        )
 
         if score_mod is not None:
-            sm_diff = score_mod.diff_score()
+            score_mod, _ = simplify_score_expr(score_mod)
+            sm_diff, _ = simplify_score_expr(score_mod.diff_score())
             sm_diff_is_one = isinstance(sm_diff, _SmConst) and sm_diff.val == 1.0
             sm_vars = uses_vars(score_mod) | uses_vars(sm_diff)
         if mask_mod is not None:
             sm_vars = sm_vars | uses_vars(mask_mod)
-    need_head = bool(alibi or head_bias or ("head" in sm_vars))
-    need_q_pos = bool(alibi or ("q_pos" in sm_vars))
+    need_head = bool(alibi or head_bias or score_bias or ("head" in sm_vars))
+    need_q_pos = bool(alibi or score_bias or ("q_pos" in sm_vars))
 
     if persistent:
         emit_persistent_tile_preamble(w, is_2cta=is_2cta)
@@ -186,14 +197,30 @@ def emit_compute_wg(
                 w("dkv_out_head = h_kv_idx")
         w("ki = k_start + wg_tid")
         w("ki_oob = (ki >= t_len)")
-        w("k_oob = (k_start + Int32(128)) > t_len")
+        if key_mask:
+            w("ki_safe_km = cutlass.min(ki, t_len - Int32(1))")
+            w("ki_oob = ki_oob or (key_mask[batch, ki_safe_km] == Uint8(0))")
+            w("k_oob = True")
+        else:
+            w("k_oob = (k_start + Int32(128)) > t_len")
         if has_score_mod or (mask_mod is not None) or head_bias:
             if "k_pos" in sm_vars:
                 w("ki_f = Float32(ki)")
             if "h_q" in sm_vars:
                 w("h_q_f = Float32(h_q)")
+            if "batch" in sm_vars:
+                w("batch_f = Float32(batch)")
             if need_head:
                 w("h_cur = h_q_start")
+        if score_bias:
+            w("sb_b_u = cute.arch.make_warp_uniform(batch // sb_b_div)")
+            w("sb_b_off_u = Int64(sb_b_u) * Int64(sb_b_stride)")
+            w("sb_h_stride_b = Int64(sb_h_stride) * Int64(4)")
+            w("sb_q_stride_b = Int64(sb_q_stride) * Int64(4)")
+            w("sb_k_off_b = (sb_b_off_u + Int64(h_cur) * Int64(sb_h_stride) + Int64(ki)) * Int64(4)")
+            w("sb_k_ptr_u64 = Uint64(score_bias.iterator.toint()) + Uint64(sb_k_off_b)")
+            if score_bias_grad:
+                w("dsb_delta_i64 = Int64(d_score_bias.iterator.toint()) - Int64(score_bias.iterator.toint())")
         if doc_mask:
             w("ki_safe_doc = cutlass.min(ki, t_len - Int32(1))")
             w("k_doc_id = doc_id[batch, ki_safe_doc]")
@@ -226,7 +253,10 @@ def emit_compute_wg(
                     w("h_cur_f = Float32(h_cur)")
                 if head_bias:
                     w("hb_val = head_bias[h_cur]")
-                pure_alibi = (float(softcap) == 0.0) and (score_mod is None) and bool(alibi)
+                if score_bias:
+                    w(f"sb_q_rem = Int32(0) if ki_oob else (t_len - (qb_col_base + Int32({half_i * 32})))")
+                    w(f"sb_ptr = sb_k_ptr_u64 + Uint64(Int64(qb_col_base + Int32({half_i * 32})) * sb_q_stride_b)")
+                pure_alibi = (float(softcap) == 0.0) and (score_mod is None) and (not score_bias) and bool(alibi)
                 if pure_alibi:
                     # Hoist -alibi_scale * LOG2_E * 2^(-8*(h+1)/H) once per half (0 extra reg pairs -> 0 B stack)
                     w(f"alibi_slope_lg2 = Float32({-float(alibi_scale) * 1.4426950408889634!r}) * _ex2_hw((Float32(-8.0) * Float32(h_cur + Int32(1))) / Float32(h_q))")
@@ -271,6 +301,10 @@ def emit_compute_wg(
                                 w(f"{st_arr}[{c_expr}] = {p_var} * (Float32(1.0) - (t_cap * t_cap))")
                                 continue
                             w("s_v = cutlass.select_(is_m, Float32(0.0), raw_s * sm_scale)")
+                            if score_bias:
+                                w(f"pred_sb = Int32(1) if ((not is_m) and (Int32({c_expr}) < sb_q_rem)) else Int32(0)")
+                                w("s_v = s_v + _ldg_f32_pred(sb_ptr, pred_sb)")
+                                w("sb_ptr = _step_u64(sb_ptr, Uint64(sb_q_stride_b))")
                             has_df = False
                             if float(softcap) > 0.0:
                                 w(f"t_cap = _tanh_approx(s_v * Float32({(1.0 / float(softcap))!r}))")
@@ -293,29 +327,33 @@ def emit_compute_wg(
                                     "head": "h_cur_f",
                                     "h_q": "h_q_f",
                                     "head_bias": "hb_val",
+                                    "batch": "batch_f",
                                 }
-                                sm_lines, sm_res = emit_cute_expr(
-                                    score_mod, vmap, float_type="Float32", prefix="_bsm", lg2_fn="_lg2_hw"
-                                )
-                                for ln in sm_lines:
-                                    w(ln)
-                                w(f"s_v = {sm_res}")
                                 if not sm_diff_is_one:
-                                    df_lines, df_res = emit_cute_expr(
-                                        sm_diff, vmap, float_type="Float32", prefix="_bdf", lg2_fn="_lg2_hw"
+                                    sm_lines, sm_res, df_res, _ = emit_cute_expr_pair(
+                                        score_mod, sm_diff, vmap, float_type="Float32", prefix="_bsm", lg2_fn="_lg2_hw"
                                     )
-                                    for ln in df_lines:
+                                    for ln in sm_lines:
                                         w(ln)
+                                    w(f"s_v = {sm_res}")
                                     if has_df:
                                         w(f"df_v = df_v * ({df_res})")
                                     else:
                                         w(f"df_v = {df_res}")
                                     has_df = True
+                                else:
+                                    sm_lines, sm_res = emit_cute_expr(
+                                        score_mod, vmap, float_type="Float32", prefix="_bsm", lg2_fn="_lg2_hw"
+                                    )
+                                    for ln in sm_lines:
+                                        w(ln)
+                                    w(f"s_v = {sm_res}")
                             if fixed_shift_bwd:
                                 w("v_lg2 = s_v * Float32(LOG2_E)")
                             else:
                                 w(f"v_lg2 = (s_v * Float32(LOG2_E)) - rStat_4[{sub * 2 + elem_k}]")
-                            w(f"{p_var} = cutlass.select_(is_m, Float32(0.0), _ex2_hw(v_lg2))")
+                            ex2_fn = "_ex2_hw_ord" if score_bias else "_ex2_hw"
+                            w(f"{p_var} = cutlass.select_(is_m, Float32(0.0), {ex2_fn}(v_lg2))")
                             if has_df:
                                 w(f"{st_arr}[{c_expr}] = cutlass.select_(is_m, Float32(0.0), {p_var} * df_v)")
                             else:
@@ -440,6 +478,7 @@ def emit_compute_wg(
                                                 "head": "h_mm_f",
                                                 "h_q": "h_q_f",
                                                 "head_bias": "Float32(0.0)",
+                                                "batch": "batch_f",
                                             },
                                             float_type="Float32",
                                             prefix="_bmm",
@@ -520,14 +559,23 @@ def emit_compute_wg(
                     w("if cutlass.const_expr(not allow_racy):")
                     with w.block():
                         w("cute.arch.fence_view_async_tmem_load()")
+                    if score_bias_grad:
+                        w("dsb_q_rem = Int32(0) if ki_oob else (t_len - qb_col_base)")
+                        w("dsb_ptr = sb_k_ptr_u64 + Uint64(dsb_delta_i64 + Int64(qb_col_base) * sb_q_stride_b)")
                     w("for v4 in cutlass.range_constexpr(8):")
                     with w.block():
                         w("cute.autovec_copy(cute.local_tile(sdPsum[dps_idx, None], (4,), ((q_col_base >> Int32(2)) + Int32(v4),)), rStat_4)")
                         w("df0, df1 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4], dpt_f[v4 * 4 + 1]), (rStat_4[0], rStat_4[1]))")
                         w("ds0, ds1 = cute.arch.mul_packed_f32x2((st0_f[v4 * 4], st0_f[v4 * 4 + 1]), (df0, df1))")
+                        if score_bias_grad:
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
                         w("st0_u32[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
                         w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                         w("ds2, ds3 = cute.arch.mul_packed_f32x2((st0_f[v4 * 4 + 2], st0_f[v4 * 4 + 3]), (df2, df3))")
+                        if score_bias_grad:
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
                         w("st0_u32[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
                     w("cute.copy(tiled_ld_32, tDPT_ld1, rDPT_32)")
                     w("cute.copy(tiled_st_16, st0_bf_t, tDST_st0)")
@@ -543,14 +591,23 @@ def emit_compute_wg(
                     with w.block():
                         w("dpt_pipe.consumer_release(dpt_cons)")
                     w("dpt_cons.advance()")
+                    if score_bias_grad:
+                        w("dsb_q_rem = Int32(0) if ki_oob else (t_len - (qb_col_base + Int32(32)))")
+                        w("dsb_ptr = sb_k_ptr_u64 + Uint64(dsb_delta_i64 + Int64(qb_col_base + Int32(32)) * sb_q_stride_b)")
                     w("for v4 in cutlass.range_constexpr(8):")
                     with w.block():
                         w("cute.autovec_copy(cute.local_tile(sdPsum[dps_idx, None], (4,), ((q_col_base >> Int32(2)) + Int32(8 + v4),)), rStat_4)")
                         w("df0, df1 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4], dpt_f[v4 * 4 + 1]), (rStat_4[0], rStat_4[1]))")
                         w("ds0, ds1 = cute.arch.mul_packed_f32x2((st1_f[v4 * 4], st1_f[v4 * 4 + 1]), (df0, df1))")
+                        if score_bias_grad:
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
                         w("st1_u32[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
                         w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                         w("ds2, ds3 = cute.arch.mul_packed_f32x2((st1_f[v4 * 4 + 2], st1_f[v4 * 4 + 3]), (df2, df3))")
+                        if score_bias_grad:
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
+                            w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
                         w("st1_u32[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
                     w("cute.copy(tiled_st_16, st1_bf_t, tDST_st1)")
                     w("for v_ds in cutlass.range_constexpr(4):")
@@ -579,14 +636,23 @@ def emit_compute_wg(
                         w("if cutlass.const_expr(not allow_racy):")
                         with w.block():
                             w("cute.arch.fence_view_async_tmem_load()")
+                        if score_bias_grad:
+                            w(f"dsb_q_rem = Int32(0) if ki_oob else (t_len - (qb_col_base + Int32({half_i * 32})))")
+                            w(f"dsb_ptr = sb_k_ptr_u64 + Uint64(dsb_delta_i64 + Int64(qb_col_base + Int32({half_i * 32})) * sb_q_stride_b)")
                         w("for v4 in cutlass.range_constexpr(8):")
                         with w.block():
                             w(f"cute.autovec_copy(cute.local_tile(sdPsum[dps_idx, None], (4,), ((q_col_base >> Int32(2)) + Int32({half_i * 8} + v4),)), rStat_4)")
                             w("df0, df1 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4], dpt_f[v4 * 4 + 1]), (rStat_4[0], rStat_4[1]))")
                             w(f"ds0, ds1 = cute.arch.mul_packed_f32x2(({st_arr}[v4 * 4], {st_arr}[v4 * 4 + 1]), (df0, df1))")
+                            if score_bias_grad:
+                                w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
+                                w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
                             w(f"{bf_u32}[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
                             w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                             w(f"ds2, ds3 = cute.arch.mul_packed_f32x2(({st_arr}[v4 * 4 + 2], {st_arr}[v4 * 4 + 3]), (df2, df3))")
+                            if score_bias_grad:
+                                w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
+                                w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
                             w(f"{bf_u32}[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
                     w("bar_compute.arrive_and_wait()")
                     w("with cute.arch.elect_one():")
@@ -636,6 +702,8 @@ def emit_compute_wg(
                         w("q_step = Int32(0)")
                         if need_head:
                             w("h_cur = h_cur + Int32(1)")
+                        if score_bias:
+                            w("sb_k_ptr_u64 = sb_k_ptr_u64 + Uint64(sb_h_stride_b)")
                 elif cyclic_qb:
                     w("qb_nxt = qb + Int32(1)")
                     w("qb = Int32(0) if qb_nxt == qb_end else qb_nxt")
@@ -645,6 +713,8 @@ def emit_compute_wg(
                         w("qb = qb_init")
                         if need_head:
                             w("h_cur = h_cur + Int32(1)")
+                        if score_bias:
+                            w("sb_k_ptr_u64 = sb_k_ptr_u64 + Uint64(sb_h_stride_b)")
                 else:
                     w(f"qb_base = qb_base + Int32({64 if pack_gqa_5d else 128})")
                     w("if q_step == n_qb:")
@@ -653,6 +723,8 @@ def emit_compute_wg(
                         w("qb_base = qb_start_base")
                         if need_head:
                             w("h_cur = h_cur + Int32(1)")
+                        if score_bias:
+                            w("sb_k_ptr_u64 = sb_k_ptr_u64 + Uint64(sb_h_stride_b)")
         w("")
         # ---- Final persistent tDK / tDV Hardware 4D TMA Epilogue (UTMASTG.4D / UTMAREDG.4D.ADD; 0 STG, 0 scalar REDG!)
         w("if total_steps > Int32(0):")

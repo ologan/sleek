@@ -6,11 +6,88 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({
+    "llama",
+    "llama4_text",
+    "smollm3",
+    "qwen2",
+    "qwen3",
+    "mistral",
+})
+
+SUPPORTED_ROPE_TYPES: frozenset[str] = frozenset({
+    "default",
+    "linear",
+    "llama3",
+    "yarn",
+})
+
+SUPPORTED_QK_NORMS: frozenset[str | None] = frozenset({
+    None,
+    "rmsnorm_learned",
+    "l2_post_rope",
+})
+
+
+def _parse_eos_ids(raw_val) -> tuple[int, tuple[int, ...]]:
+    if raw_val is None:
+        return 2, (2,)
+    if isinstance(raw_val, (list, tuple)):
+        ids = tuple(int(x) for x in raw_val if x is not None)
+        if not ids:
+            return 2, (2,)
+        return ids[0], ids
+    v = int(raw_val)
+    return v, (v,)
+
+
+def _validate_rope_scaling(rs: dict | None) -> None:
+    if rs is None:
+        return
+    rt = rs.get("rope_type", rs.get("type", "default"))
+    if rt is None:
+        rt = "default"
+    if rt not in SUPPORTED_ROPE_TYPES:
+        raise ValueError(
+            f"unsupported rope_scaling {rs!r} (supported rope_type: {sorted(SUPPORTED_ROPE_TYPES)})"
+        )
+    if rt == "default":
+        extra = {k for k in rs if k not in ("rope_type", "type", "rope_theta", "partial_rotary_factor")}
+        if extra:
+            raise ValueError(f"unexpected keys {sorted(extra)} in default rope_scaling {rs!r}")
+        if float(rs.get("partial_rotary_factor", 1.0)) != 1.0:
+            raise ValueError("partial_rotary_factor != 1.0 is not supported by sleek.models")
+        return
+    if float(rs.get("partial_rotary_factor", 1.0)) != 1.0:
+        raise ValueError("partial_rotary_factor != 1.0 is not supported by sleek.models")
+    if rt == "linear":
+        if rs.get("factor") is None or float(rs["factor"]) <= 0.0:
+            raise ValueError(f"linear rope_scaling requires positive 'factor', got {rs!r}")
+    elif rt == "llama3":
+        for req in ("factor", "low_freq_factor", "high_freq_factor", "original_max_position_embeddings"):
+            if rs.get(req) is None:
+                raise ValueError(f"llama3 rope_scaling missing required key {req!r}: {rs!r}")
+        if float(rs["high_freq_factor"]) == float(rs["low_freq_factor"]):
+            raise ValueError(f"llama3 rope_scaling requires high_freq_factor != low_freq_factor: {rs!r}")
+    elif rt == "yarn":
+        if rs.get("original_max_position_embeddings") is None:
+            raise ValueError(f"yarn rope_scaling requires 'original_max_position_embeddings': {rs!r}")
+        if rs.get("factor") is not None and float(rs["factor"]) <= 0.0:
+            raise ValueError(f"yarn rope_scaling requires positive 'factor': {rs!r}")
 
 
 @dataclass(frozen=True)
 class TransformerConfig:
-    """Explicit Llama / SmolLM decoder-only transformer configuration matching HF ``LlamaConfig`` defaults."""
+    """Explicit decoder-only transformer configuration parsed directly from Hugging Face ``config.json``.
+
+    Supports ``llama`` (Llama / SmolLM2), ``smollm3`` (NoPE layers), ``llama4_text`` (dense MobileLLM-R1
+    with interleaved RoPE & parameter-free QK L2 norm), ``qwen2`` (QKV biases), ``qwen3`` (learned QK
+    RMSNorm & explicit ``head_dim``), and ``mistral`` (sliding window).
+    """
+
     vocab_size: int
     hidden_size: int
     intermediate_size: int
@@ -29,25 +106,38 @@ class TransformerConfig:
     rope_scaling: dict | None = None
     bos_token_id: int = 1
     eos_token_id: int = 2
+    eos_token_ids: tuple[int, ...] = ()
     model_type: str = "llama"
+    qk_norm: str | None = None
+    use_rope_layers: tuple[bool, ...] | None = None
+    mlp_key_prefix: str = "mlp"
+    sliding_window: int | None = None
+    layer_types: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
-        if self.model_type != "llama":
-            raise ValueError(f"unsupported model_type {self.model_type!r} (only 'llama' is supported)")
-        if self.attention_bias:
-            raise ValueError("attention_bias=True is not supported by sleek.models.LlamaModel")
+        if self.model_type not in SUPPORTED_MODEL_TYPES:
+            raise ValueError(
+                f"unsupported model_type {self.model_type!r} (supported: {sorted(SUPPORTED_MODEL_TYPES)})"
+            )
+        if not self.eos_token_ids:
+            object.__setattr__(self, "eos_token_ids", (int(self.eos_token_id),))
         if self.mlp_bias:
-            raise ValueError("mlp_bias=True is not supported by sleek.models.LlamaModel")
+            raise ValueError("mlp_bias=True is not supported by sleek.models.CausalLM")
         if self.hidden_act != "silu":
             raise ValueError(f"unsupported hidden_act {self.hidden_act!r} (only 'silu' is supported)")
-        if self.rope_scaling is not None:
-            rt = self.rope_scaling.get("rope_type", self.rope_scaling.get("type"))
-            extra = {k for k in self.rope_scaling if k not in ("rope_type", "type", "rope_theta")}
-            if rt not in (None, "default") or extra:
-                raise ValueError(
-                    f"unsupported rope_scaling {self.rope_scaling!r} "
-                    f"(only default/unscaled RoPE is supported; non-default scaling requires verified inv_freq parity)"
-                )
+        if self.qk_norm not in SUPPORTED_QK_NORMS:
+            raise ValueError(f"unsupported qk_norm {self.qk_norm!r}")
+        if self.mlp_key_prefix not in ("mlp", "feed_forward"):
+            raise ValueError(f"unsupported mlp_key_prefix {self.mlp_key_prefix!r}")
+        if self.use_rope_layers is not None and len(self.use_rope_layers) != self.num_hidden_layers:
+            raise ValueError(
+                f"use_rope_layers length ({len(self.use_rope_layers)}) != num_hidden_layers ({self.num_hidden_layers})"
+            )
+        if self.layer_types is not None and len(self.layer_types) != self.num_hidden_layers:
+            raise ValueError(
+                f"layer_types length ({len(self.layer_types)}) != num_hidden_layers ({self.num_hidden_layers})"
+            )
+        _validate_rope_scaling(self.rope_scaling)
         if self.num_attention_heads % self.num_key_value_heads != 0:
             raise ValueError(
                 f"num_attention_heads ({self.num_attention_heads}) must be divisible by "
@@ -64,19 +154,50 @@ class TransformerConfig:
     def kv_dim(self) -> int:
         return self.num_key_value_heads * self.head_dim
 
+    @property
+    def has_qkv_bias(self) -> bool:
+        return bool(self.attention_bias)
+
+    @property
+    def has_learned_qk_norm(self) -> bool:
+        return self.qk_norm == "rmsnorm_learned"
+
+    def layer_uses_rope(self, layer_idx: int) -> bool:
+        if self.use_rope_layers is None:
+            return True
+        return bool(self.use_rope_layers[layer_idx])
+
+    def layer_sliding_window(self, layer_idx: int) -> int:
+        if self.sliding_window is None or int(self.sliding_window) <= 0:
+            return 0
+        if self.layer_types is not None:
+            lt = self.layer_types[layer_idx]
+            if lt != "sliding_attention":
+                return 0
+        return int(self.sliding_window)
+
     @classmethod
     def from_hf_json(cls, path: str | os.PathLike[str]) -> "TransformerConfig":
-        p = os.fspath(path)
+        from .hf import resolve_hf_model
+
+        resolved = resolve_hf_model(path, local_files_only=True) if not os.path.exists(os.fspath(path)) else path
+        p = os.fspath(resolved)
         if os.path.isdir(p):
             p = os.path.join(p, "config.json")
-        raw = json.loads(open(p, encoding="utf-8").read())
+        raw = json.loads(Path(p).read_text(encoding="utf-8"))
+        model_type = str(raw.get("model_type", "llama"))
+        if model_type not in SUPPORTED_MODEL_TYPES:
+            raise ValueError(
+                f"unsupported model_type {model_type!r} (supported: {sorted(SUPPORTED_MODEL_TYPES)})"
+            )
         hidden = int(raw["hidden_size"])
         n_heads = int(raw["num_attention_heads"])
         n_kv = int(raw.get("num_key_value_heads", n_heads))
-        # Derive head_dim only when absent (Qwen3 can have head_dim != hidden_size // n_heads)
+        n_layers = int(raw["num_hidden_layers"])
+        # Derive head_dim only when absent (Qwen3 / MobileLLM-R1 can specify head_dim explicitly)
         hd = int(raw["head_dim"]) if raw.get("head_dim") is not None else (hidden // n_heads)
 
-        # Proposal 2.2: support both legacy rope_theta/rope_scaling and transformers 5.x rope_parameters dict;
+        # Support both legacy rope_theta/rope_scaling and transformers 5.x rope_parameters dict;
         # refuse loudly if both forms are present and disagree!
         rope_params = raw.get("rope_parameters")
         rope_scaling_raw = raw.get("rope_scaling")
@@ -91,12 +212,13 @@ class TransformerConfig:
             raise ValueError(
                 f"conflicting rope_theta={top_theta} and rope_parameters['rope_theta']={param_theta}"
             )
+        default_theta = 2000000.0 if model_type == "smollm3" else 10000.0
         if param_theta is not None:
             rope_theta = float(param_theta)
         elif top_theta is not None:
             rope_theta = float(top_theta)
         else:
-            rope_theta = 10000.0
+            rope_theta = default_theta
 
         # Merge/check rope_scaling vs rope_parameters scaling metadata
         effective_scaling: dict | None = None
@@ -123,26 +245,77 @@ class TransformerConfig:
             if rt in (None, "default") and not extra:
                 effective_scaling = None
 
+        # Per-architecture specifics
+        inter_size = int(raw["intermediate_size"])
+        mlp_prefix = "mlp"
+        qk_norm: str | None = None
+        rope_interleaved = bool(raw.get("rope_interleaved", False))
+        attn_bias_raw = raw.get("attention_bias")
+        attention_bias = (True if model_type == "qwen2" else False) if attn_bias_raw is None else bool(attn_bias_raw)
+        use_rope_layers: tuple[bool, ...] | None = None
+        layer_types_raw = raw.get("layer_types")
+        layer_types = tuple(str(x) for x in layer_types_raw) if isinstance(layer_types_raw, list) else None
+        sw_raw = raw.get("sliding_window")
+        use_sw = raw.get("use_sliding_window")
+        sliding_window: int | None = None
+        if sw_raw is not None and (use_sw is None or bool(use_sw)):
+            sliding_window = int(sw_raw)
+
+        if model_type == "qwen3":
+            qk_norm = "rmsnorm_learned"
+        elif model_type == "llama4_text":
+            moe_layers = raw.get("moe_layers") or []
+            n_exp = int(raw.get("num_local_experts", 0) or 0)
+            if moe_layers or n_exp > 0:
+                raise ValueError(
+                    f"MoE llama4_text (moe_layers={len(moe_layers)}, num_local_experts={n_exp}) is not yet supported "
+                    "by sleek.models.CausalLM (dense llama4_text such as MobileLLM-R1 is supported)"
+                )
+            if bool(raw.get("attn_temperature_tuning", False)):
+                raise ValueError("llama4_text attn_temperature_tuning=True is not yet supported")
+            if raw.get("intermediate_size_mlp") is not None:
+                inter_size = int(raw["intermediate_size_mlp"])
+            mlp_prefix = "feed_forward"
+            qk_norm = "l2_post_rope" if bool(raw.get("use_qk_norm", False)) else None
+            rope_interleaved = bool(raw.get("rope_interleaved", True))
+            nrl = raw.get("no_rope_layers")
+            if isinstance(nrl, list):
+                use_rope_layers = tuple(bool(x) for x in nrl)
+        elif model_type == "smollm3":
+            nrl = raw.get("no_rope_layers")
+            if isinstance(nrl, list):
+                use_rope_layers = tuple(bool(x) for x in nrl)
+            else:
+                interval = int(raw.get("no_rope_layer_interval", 4) or 4)
+                if interval > 0:
+                    use_rope_layers = tuple(((i + 1) % interval) != 0 for i in range(n_layers))
+
         bos = 1 if raw.get("bos_token_id") is None else int(raw["bos_token_id"])
-        eos = 2 if raw.get("eos_token_id") is None else int(raw["eos_token_id"])
+        eos_first, eos_all = _parse_eos_ids(raw.get("eos_token_id"))
         return cls(
             vocab_size=int(raw["vocab_size"]),
             hidden_size=hidden,
-            intermediate_size=int(raw["intermediate_size"]),
-            num_hidden_layers=int(raw["num_hidden_layers"]),
+            intermediate_size=inter_size,
+            num_hidden_layers=n_layers,
             num_attention_heads=n_heads,
             num_key_value_heads=n_kv,
             head_dim=hd,
             max_position_embeddings=int(raw.get("max_position_embeddings", 2048)),
             rms_norm_eps=float(raw.get("rms_norm_eps", 1e-6)),
             rope_theta=rope_theta,
-            rope_interleaved=bool(raw.get("rope_interleaved", False)),
+            rope_interleaved=rope_interleaved,
             tie_word_embeddings=bool(raw.get("tie_word_embeddings", False)),
-            attention_bias=bool(raw.get("attention_bias", False)),
+            attention_bias=attention_bias,
             mlp_bias=bool(raw.get("mlp_bias", False)),
             hidden_act=str(raw.get("hidden_act", "silu")),
             rope_scaling=effective_scaling,
             bos_token_id=bos,
-            eos_token_id=eos,
-            model_type=str(raw.get("model_type", "llama")),
+            eos_token_id=eos_first,
+            eos_token_ids=eos_all,
+            model_type=model_type,
+            qk_norm=qk_norm,
+            use_rope_layers=use_rope_layers,
+            mlp_key_prefix=mlp_prefix,
+            sliding_window=sliding_window,
+            layer_types=layer_types,
         )

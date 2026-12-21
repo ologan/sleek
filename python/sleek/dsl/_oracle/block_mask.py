@@ -102,7 +102,38 @@ class BlockMask:
     block_state: Any  # int8[B_m, H_m, n_q_blocks, n_kv_blocks] in {0, 1, 2}
     mask_mod: Any = None
     doc_id: Any = None
+    doc_causal: bool = True
+    doc_window: int = 0
     _adapt_cache: dict[tuple[int, int, int | None], BlockMask] = field(default_factory=dict, repr=False, compare=False)
+
+    def explain(self) -> str:
+        """Render a concise human-readable summary of tile geometry, sparsity, and mask semantics."""
+        total = int(self.block_state.size)
+        active = int((self.block_state > 0).sum())
+        full = int((self.block_state == 2).sum())
+        partial = active - full
+        parts: list[str] = []
+        if self.mask_mod is not None:
+            from .._core.score_mod import ScoreCond, format_score_cond
+
+            parts.append(
+                f"mask_mod={format_score_cond(self.mask_mod)}"
+                if isinstance(self.mask_mod, ScoreCond)
+                else f"mask_mod={getattr(self.mask_mod, '__name__', type(self.mask_mod).__name__)}"
+            )
+        if self.doc_id is not None:
+            parts.append(f"doc_id(shape={tuple(self.doc_id.shape)}, causal={self.doc_causal}, window={self.doc_window})")
+        mode_s = " ; ".join(parts) if parts else "explicit block_state"
+        return (
+            f"BlockMask: B={self.batch_size}, H={self.num_heads}, Q={self.q_len}, KV={self.kv_len} "
+            f"[tile={self.q_block_size}x{self.kv_block_size}, grid={self.n_q_blocks}x{self.n_kv_blocks}]\n"
+            f"  sparsity : {self.sparsity * 100.0:.1f}% skipped ({active}/{total} active: "
+            f"{full} FULL, {partial} PARTIAL)\n"
+            f"  semantics: {mode_s}"
+        )
+
+    def __str__(self) -> str:
+        return self.explain()
 
     @property
     def n_q_blocks(self) -> int:
@@ -199,7 +230,8 @@ class BlockMask:
             if self.doc_id is not None and self.mask_mod is None:
                 ref_bm = document_block_mask(
                     doc_id=self.doc_id,
-                    causal=True,
+                    causal=self.doc_causal,
+                    window=self.doc_window,
                     q_block_size=qb_t,
                     kv_block_size=kb_t,
                 )
@@ -242,6 +274,8 @@ class BlockMask:
             block_state=st,
             mask_mod=self.mask_mod,
             doc_id=self.doc_id,
+            doc_causal=self.doc_causal,
+            doc_window=self.doc_window,
         )
         self._adapt_cache[key] = out
         return out
@@ -300,7 +334,7 @@ class BlockMask:
                             kk = k_grid[None, k0:k1]
                             ok = np.ones((q1 - q0, k1 - k0), dtype=bool)
                             if m_expr is not None:
-                                ok &= eval_cond_numpy(m_expr, q_pos=qq, k_pos=kk, head=h, h_q=H)
+                                ok &= eval_cond_numpy(m_expr, q_pos=qq, k_pos=kk, head=h, h_q=H, batch=b)
                             elif callable(self.mask_mod):
                                 ok &= np.asarray(self.mask_mod(b, h, qq, kk), dtype=bool)
                             if doc_arr is not None:
@@ -371,7 +405,7 @@ def create_block_mask(
                     k0, k1 = ki * kb, min(kvl, (ki + 1) * kb)
                     kk = k_all[None, k0:k1]
                     if sym_cond is not None:
-                        ok = eval_cond_numpy(sym_cond, q_pos=qq, k_pos=kk, head=h, h_q=max(1, bm_h))
+                        ok = eval_cond_numpy(sym_cond, q_pos=qq, k_pos=kk, head=h, h_q=max(1, bm_h), batch=b)
                     elif callable(mask_mod):
                         ok = np.asarray(mask_mod(b, h, qq, kk), dtype=bool)
                     else:
@@ -533,7 +567,7 @@ def document_block_mask(
         cond = abs(Q_POS - K_POS) < int(window)
     else:
         cond = None
-    return create_block_mask(
+    bm = create_block_mask(
         cond,
         B=B,
         H=heads,
@@ -543,6 +577,9 @@ def document_block_mask(
         kv_block_size=kv_block_size,
         doc_id=doc_arr,
     )
+    bm.doc_causal = bool(causal)
+    bm.doc_window = int(window)
+    return bm
 
 
 def strided_block_mask(

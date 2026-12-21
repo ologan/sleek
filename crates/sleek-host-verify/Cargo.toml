@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+[package]
+name = "sleek-host-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Standalone non-Python Rust host verifying Sleek exported .so/.h/.manifest.json objects via CUDA Driver API"
+
+[lib]
+name = "sleek_host_verify"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sleek-host-verify"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

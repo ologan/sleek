@@ -301,6 +301,72 @@ def residual_add_bf16(
     )
 
 
+_ROW_BIAS_ADD_CAT_TEMPLATE = '''from sleek.dsl import BF16, dims, dt, f32, kernel, round_to
+
+def _prog():
+    R, C = dims(R=16, C=64)
+
+    @kernel(name={prog_name!r})
+    def fn(x: BF16[R, C], bias: BF16[C]):
+        return {{"y": BF16(round_to(f32(x) + f32(bias), dt.bf16))}}
+
+    return fn
+
+PROGRAMS = {{{prog_name!r}: _prog}}
+def names(): return ({prog_name!r},)
+def program(n): return PROGRAMS[n]()
+'''
+
+
+_ROW_BIAS_ADD_KERNEL: hosted.Kernel | None = None
+
+
+def hosted_row_bias_add_kernel() -> hosted.Kernel:
+    """Build/verify/load the dynamic BF16 2-D row-bias addition kernel via ``sleek.hosted`` (Layer-3 clean)."""
+    global _ROW_BIAS_ADD_KERNEL
+    if _ROW_BIAS_ADD_KERNEL is not None:
+        return _ROW_BIAS_ADD_KERNEL
+    import os
+    import threading
+    from sleek import _capture
+
+    prog_name = "model_row_bias_add_bf16"
+    cat_dir = hosted.store().root / "dyn_catalogs"
+    cat_path = cat_dir / f"{prog_name}.py"
+    if _capture.depth > 0:
+        raise sleek.CaptureError(
+            "sleek.models.layers: row_bias_add_bf16 first seen during CUDA Graph capture; "
+            "warm up eagerly before capture"
+        )
+    txt = _ROW_BIAS_ADD_CAT_TEMPLATE.format(prog_name=prog_name)
+    if not cat_path.exists() or cat_path.read_text(encoding="utf-8") != txt:
+        cat_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cat_path.with_name(f"{cat_path.name}.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(txt, encoding="utf-8")
+        os.replace(tmp, cat_path)
+    kern = hosted.verify_local_kernel(
+        prog_name, str(cat_path), check_summary="sleek.models BF16 row-bias add oracle"
+    )
+    _ROW_BIAS_ADD_KERNEL = kern
+    return kern
+
+
+def row_bias_add_bf16(
+    x: sleek.Tensor,
+    bias: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    cache: hosted.LaunchCache | None = None,
+    tag: tuple | None = None,
+) -> None:
+    """Broadcast 1-D bias add ``out[r, c] = BF16(F32(x[r, c]) + F32(bias[c]))`` (CUDAGraph-safe)."""
+    kern = hosted_row_bias_add_kernel()
+    if cache is not None and tag is not None:
+        cache.run(tag, lambda: kern.prepare(x=x, bias=bias, y=out))
+    else:
+        kern(x=x, bias=bias, y=out)
+
+
 def argmax_step_bf16(
     logits: sleek.Tensor,
     cur_tok: sleek.Tensor,

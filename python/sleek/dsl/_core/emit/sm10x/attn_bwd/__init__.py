@@ -119,7 +119,10 @@ def emit_tcgen05_attn_bwd(
     block_mask: bool | None = None,
     mask_mod: Any = None,
     doc_mask: bool | None = None,
+    key_mask: bool | None = None,
     head_bias: bool | None = None,
+    score_bias: bool | None = None,
+    score_bias_grad: bool | None = None,
     persistent: bool | None = None,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
@@ -170,8 +173,14 @@ def emit_tcgen05_attn_bwd(
             mask_mod = plan.get("attn.mask_mod", None)
         if doc_mask is None:
             doc_mask = bool(plan.get("attn.doc_mask", False))
+        if key_mask is None:
+            key_mask = bool(plan.get("attn.key_mask", False))
         if head_bias is None:
             head_bias = bool(plan.get("attn.head_bias", False))
+        if score_bias is None:
+            score_bias = bool(plan.get("attn.score_bias", False))
+        if score_bias_grad is None:
+            score_bias_grad = bool(plan.get("attn.score_bias_grad", False))
         if target is None:
             target = str(plan.get("target", "sm_100f"))
         if not contracts:
@@ -191,7 +200,10 @@ def emit_tcgen05_attn_bwd(
         alibi_scale = 1.0 if alibi_scale is None else float(alibi_scale)
         block_mask = False if block_mask is None else bool(block_mask)
         doc_mask = False if doc_mask is None else bool(doc_mask)
+        key_mask = False if key_mask is None else bool(key_mask)
         head_bias = False if head_bias is None else bool(head_bias)
+        score_bias = False if score_bias is None else bool(score_bias)
+        score_bias_grad = False if score_bias_grad is None else bool(score_bias_grad)
         target = "sm_100f" if target is None else str(target)
 
     d_val = int(head_dim)
@@ -254,12 +266,19 @@ def emit_tcgen05_attn_bwd(
             None,
             "use pack_factor=2 (or 0) for 5D PACK_GQA",
         )
-    if pack_gqa_5d and (bool(alibi) or (score_mod is not None)):
+    if pack_gqa_5d and (bool(alibi) or (score_mod is not None) or bool(score_bias) or bool(key_mask)):
         raise EmitError(
             "E-SHAPE",
-            "pack_gqa_5d=True does not combine with alibi or custom score_mod in tcgen05 backward",
+            "pack_gqa_5d=True does not combine with alibi, custom score_mod, score_bias, or key_mask in tcgen05 backward",
             None,
-            "use standard 4D layout (pack_gqa_5d=False) for ALiBi or score_mod backward",
+            "use standard 4D layout (pack_gqa_5d=False) for these attention variants",
+        )
+    if bool(score_bias_grad) and not bool(score_bias):
+        raise EmitError(
+            "E-SHAPE",
+            "score_bias_grad=True requires score_bias=True in tcgen05 backward",
+            None,
+            "pass score_bias=True alongside score_bias_grad=True",
         )
     from ....score_mod import trace_mask_mod, trace_score_mod
 
@@ -268,7 +287,11 @@ def emit_tcgen05_attn_bwd(
     use_bm = bool(block_mask or (mm_cond is not None) or doc_mask)
     if use_bm and (not nondet_dq):
         use_spt = False  # ascending work_n matches BlockMask q_sem_ranks strictly (zero deadlock)
-    has_sm = (float(softcap or 0.0) > 0.0) or bool(alibi) or (sm_expr is not None) or use_bm or bool(head_bias)
+    has_sb = bool(score_bias) or bool(score_bias_grad)
+    has_sm = (
+        (float(softcap or 0.0) > 0.0) or bool(alibi) or (sm_expr is not None)
+        or (mm_cond is not None) or bool(key_mask) or bool(head_bias) or has_sb
+    )
     _ = sink_logit  # Exact via forward LSE & O (V_sink = 0 -> delta = O.dO = sum P dP)
     tc_spec = spec or build_tcgen05_attn_bwd_spec(
         head_dim=d_val,
@@ -276,6 +299,7 @@ def emit_tcgen05_attn_bwd(
         q_stages=int(q_stages),
         nondet_dq=bool(nondet_dq),
         has_score_mod=has_sm,
+        has_score_bias=has_sb,
         target=target,
     )
     tc_spec.verify(allow_racy=allow_racy, stage_cap=None)
@@ -303,7 +327,10 @@ def emit_tcgen05_attn_bwd(
         block_mask=use_bm,
         mask_mod=mm_cond,
         doc_mask=bool(doc_mask),
+        key_mask=bool(key_mask),
         head_bias=bool(head_bias),
+        score_bias=bool(score_bias),
+        score_bias_grad=bool(score_bias_grad),
         persistent=bool(False if persistent is None else persistent),
         dq_chunk_cols=int(dq_chunk_cols),
         nondet_grid_mode=str(nondet_grid_mode),
@@ -332,7 +359,10 @@ def emit_tcgen05_attn_bwd_module(
     block_mask: bool = False,
     mask_mod: Any = None,
     doc_mask: bool = False,
+    key_mask: bool = False,
     head_bias: bool = False,
+    score_bias: bool = False,
+    score_bias_grad: bool = False,
     persistent: bool | None = None,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
@@ -366,7 +396,10 @@ def emit_tcgen05_attn_bwd_module(
         block_mask=block_mask,
         mask_mod=mask_mod,
         doc_mask=doc_mask,
+        key_mask=key_mask,
         head_bias=head_bias,
+        score_bias=score_bias,
+        score_bias_grad=score_bias_grad,
         contracts=eff_contracts,
         name=kname,
     )
@@ -398,7 +431,10 @@ def emit_tcgen05_attn_bwd_module(
         block_mask=block_mask,
         mask_mod=mask_mod,
         doc_mask=doc_mask,
+        key_mask=key_mask,
         head_bias=head_bias,
+        score_bias=score_bias,
+        score_bias_grad=score_bias_grad,
         persistent=persistent,
         dq_chunk_cols=dq_chunk_cols,
         nondet_grid_mode=nondet_grid_mode,

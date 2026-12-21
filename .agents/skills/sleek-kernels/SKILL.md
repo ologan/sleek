@@ -28,7 +28,7 @@ verifying and benchmarking kernels on local Blackwell GPUs or Modal B200/B300.
 | Need | Tier | Entry point |
 |---|---|---|
 | Standard GEMM + epilogue, norm, elementwise, SwiGLU, reduction | **Tier 1 (`@kernel`)** | `@sleek.dsl.kernel(target=...)` + `sleek.compile(...)` |
-| Attention with custom logits/mask/softmax (Softcap, ALiBi, Sinks, Sliding Window, `BlockMask`, custom `score_mod`) | **Tier 1 (`AttentionVariant`)** | `sleek.dsl.attention.AttentionVariant` (inherits `sm_120a` + `sm_100f`/`sm_103f` fwd, symbolic SM10x 3-kernel bwd, float64 oracle) |
+| Attention with custom logits/mask/softmax (Softcap, ALiBi, Sinks, Sliding Window, `BlockMask`, `doc_id`, zero-copy `score_bias` + fused `dBias`, `key_mask`, custom `score_mod`/`mask_mod`) | **Tier 1 (`sleek.attention` / `AttentionVariant`)** | `sleek.attention(q, k, v, ...)` (or `sleek.dsl.attention.AttentionVariant` + `sleek.explain(...)`; inherits `sm_120a`/`sm_121a` warp-MMA **and** `sm_100f`/`sm_103f` `tcgen05` fwd+deterministic 3-kernel bwd, simplified joint-CSE `diff_score()`, float64 oracle) |
 | Structurally new attention/pipeline (Sigmoid Attention, Differential, MLA, custom TMEM/warp roles) | **Tier 2 (Budgets & POR)** | `sleek.dsl.arch.hardware_budget` + `sleek.dsl.schedule.auto_attention_schedule` / `verify_schedule` (Peled POR deadlock/race proof on CPU) |
 | Completely hand-written CuTe DSL kernel | **Tier 3 (`ExternalKernel`)** | `ExternalKernel.from_cute(...)` (derives `Contract`, runs CPU preflight, runs identically on local/B200/B300) |
 
@@ -54,8 +54,9 @@ M, N, K = dims(M=None, N=None, K=None)
 def linear_silu(a: BF16[M, K], b: BF16[N, K]):
     return {"c": BF16(stdlib.silu(a @ b.T))}
 
-fn = sleek.compile(linear_silu)
-fn(a=a, b=b, c=c)  # accepts sleek.Tensor or zero-copy CUDA torch.Tensor
+fn = sleek.compile(linear_silu, use_tuned=True)    # optional TuneCache lookup (exact or nearest-shape)
+fn(a=a, b=b, c=c)                                  # accepts sleek.Tensor or zero-copy CUDA torch.Tensor
+print(sleek.explain(linear_silu))                  # polymorphic across Program, AttentionVariant, ExternalKernel, BlockMask, Trainer, ...
 ```
 
 ### 2. Explain & Static CPU Preflight (`$0.00`)
@@ -75,7 +76,7 @@ sleek bench my_attn.py --backend local --reps 40
 ```
 - Confirm torch-free behavior with `SLEEK_DSL_BLOCK=torch` when developing core kernels.
 - Set `SLEEK_LINEINFO=1` during compilation to forward `CUTE_DSL_LINEINFO=1` for Nsight Compute (`ncu`) SASS/PTX line correlation.
-- Use `sleek verify` / `np.testing.assert_allclose(...)` (comparing against Sleek's pure-NumPy oracle or a reference tensor) and `sleek.timing.compare(...)` for controlled local timings.
+- Use `sleek verify` / `np.testing.assert_allclose(...)` (comparing against Sleek's pure-NumPy oracle or a reference tensor), `sleek.cuda.time_graph(fn, flush_l2_mb=64)` (1-line CUDA-Graphed CUDA-Event timing with optional L2 flush and `sleek.explain(report)`), and `sleek.timing.compare(...)` for controlled local timings.
 
 ### 4. Verify, Compare & Autotune on Modal B200 / B300 (Pennies, Batched)
 Always preview cost first (`--dry-run`) and pass a hard `--max-usd` cap:
@@ -94,7 +95,7 @@ sleek tune my_attn.py --backend modal:B200 --max-usd 0.50
 When integrating a Sleek kernel inside an existing PyTorch model without copying tensors:
 - Pass CUDA `torch.Tensor`s directly into any `sleek.compile(...)` callable (stream-aware via `torch.cuda.current_stream()`), or convert explicitly with `sleek.from_dlpack(t)`.
 - `sleek.from_dlpack(t)` automatically marks PyTorch tensors with `requires_grad=True` read-only so in-place writes cannot silently bypass PyTorch's autograd version counter (pass `readonly=False` only when intentionally mutating a writable buffer; producer-read-only buffers still refuse).
-- Use `sleek.torch.flex_attention(q, k, v, block_mask=..., score_mod=..., softcap=...)` or `sleek.torch.wrap_kernel(...)` for `torch.compile`-compatible drop-in use.
+- Use `sleek.torch.attention(...)` (full `loss.backward()` across **both** local `sm_120a`/`sm_121a` and datacenter `sm_100f`/`sm_103f`, including fused FP32 L2 `dBias` when `score_bias.requires_grad=True`), drop-in fused `sleek.torch.{rms_norm, add_rms_norm, swiglu, cross_entropy_from_logits}`, or differentiable `sleek.torch.wrap_kernel(..., outputs=..., backward=...)` for `torch.compile(fullgraph=True)` + `torch.autograd` + `CUDAGraph`-compatible drop-in use.
 
 ## Further Reading
 

@@ -64,9 +64,17 @@ def _header(text):
     return entry.group(1), init.group(1), load.group(1), structs, params
 
 
+_STRUCT_TYPE_CACHE: dict[tuple[tuple[str, str, int], ...], type] = {}
+
+
 def _struct_type(fields):
-    return type("ArgStruct", (ctypes.Structure,),
-                {"_fields_": [(n, _C_TYPES[t] * c if c else _C_TYPES[t]) for t, n, c in fields]})
+    key = tuple(fields)
+    cls = _STRUCT_TYPE_CACHE.get(key)
+    if cls is None:
+        cls = type("ArgStruct", (ctypes.Structure,),
+                   {"_fields_": [(n, _C_TYPES[t] * c if c else _C_TYPES[t]) for t, n, c in key]})
+        _STRUCT_TYPE_CACHE[key] = cls
+    return cls
 
 
 class _CObject:
@@ -180,7 +188,7 @@ def extent_refusal(manifest, dims):
     object takes them. Pure: a caller can choose a kernel by shape before it holds any tensor."""
     known_manifest(manifest)
     gemm = manifest.get("family", "gemm") == "gemm"
-    for e in manifest["extents"]:
+    for e in manifest.get("extents") or ():
         d, m = e["dim"], int(e["multiple"])
         name = f"{d} (the GEMM's {e['gemm_dim']})" if gemm else d
         if d in dims and "equal" in e and int(dims[d]) != int(e["equal"]):     # a length compiled in
@@ -267,10 +275,13 @@ def check_arguments(manifest, tensors):
         elif len(a["dims"]) == 1:                            # a row operand or a column vector
             if len(shape) != 1:
                 raise ArgumentError(f"{n}: dims {a['dims']} as a 1-D tensor; got shape {shape}")
+        elif len(a["dims"]) > 2:                             # N-D external / attention tensor
+            if len(shape) != len(a["dims"]):
+                raise ArgumentError(f"{n}: dims {a['dims']} as a {len(a['dims'])}-D tensor; got shape {shape}")
         elif not (len(shape) == 2 or (len(shape) == 3 and shape[2] == 1)):
             raise ArgumentError(f"{n}: dims {a['dims']} as (rows, cols) or (rows, cols, 1); got shape {shape}")
         pm = a.get("pair_mode", "")
-        for idx_d, (d, x) in enumerate(zip(a["dims"], shape[:2], strict=False)):
+        for idx_d, (d, x) in enumerate(zip(a["dims"], shape[:len(a["dims"])], strict=False)):
             eff = x
             if idx_d == 1 and pm == "compact":
                 eff = x * 2
@@ -278,6 +289,10 @@ def check_arguments(manifest, tensors):
                 if x % 2 != 0:
                     raise ExtentError(f"{d}: paired tensor {n} has odd col extent {x}")
                 eff = x // 2
+            if isinstance(d, int):
+                if eff != d:
+                    raise ExtentError(f"{n}: dim {idx_d} has {eff}; the object takes fixed extent {d}")
+                continue
             if dims.setdefault(d, eff) != eff:
                 raise ExtentError(f"{d}: {n} has {eff}, {seen[d]} has {dims[d]}")
             seen.setdefault(d, n)
@@ -342,17 +357,20 @@ def check_arguments(manifest, tensors):
                                     f"{dims[rows]}, {along} = {along_n}")
             plan.append((n, "scales", t.reshape((t.numel(),)) if t.dim() != 1 else t, None))
             continue
-        gemm = manifest.get("family", "gemm") == "gemm"
+        gemm = manifest.get("family", "gemm") == "gemm" and manifest.get("kind") != "external"
         if a.get("batch") and gemm:      # the kernel's (rows, cols, L) view of the host's (L, rows, cols)
             t = t.permute(1, 2, 0)
         shape = tuple(int(x) for x in t.shape)
-        if a.get("batch") and not gemm:       # a family's batch tensor is (L, rows[, cols]) as it is: the batch first
-            lead = 0 if a["contiguous"] == a["batch"] else a["dims"].index(a["contiguous"]) + 1
+        contig = a.get("contiguous")
+        if contig is None:
+            lead = len(shape) - 1
+        elif a.get("batch") and not gemm:       # a family's batch tensor is (L, rows[, cols]) as it is: the batch first
+            lead = 0 if contig == a["batch"] else a["dims"].index(contig) + 1
         else:
-            lead = a["dims"].index(a["contiguous"])
+            lead = a["dims"].index(contig)
         st = tuple(int(x) for x in t.stride())
         if lead is not None and shape[lead] > 1 and st[lead] != 1:
-            raise ArgumentError(f"{n}: contiguous along {a['contiguous']} (stride 1 there); got strides {st}")
+            raise ArgumentError(f"{n}: contiguous along {contig if contig is not None else lead} (stride 1 there); got strides {st}")
         per = a.get("element_bits", 8 * _dtype_itemsize(t)) / 8          # bytes per element in the kernel's view (FP4: 0.5)
         need = 16 if gemm else int(a.get("stride_bytes", 0))     # a family's, as its compile declared
         names3 = ([a["batch"]] + list(a["dims"])) if a.get("batch") and not gemm else list(a["dims"]) + ([a["batch"]] if a.get("batch") else [])

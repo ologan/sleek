@@ -124,7 +124,9 @@ def _graph_inputs(prog, plan=None) -> tuple[list[_GraphArg], dict[str, _GraphArg
         is_batched = bool(plan.get("attn.batched_4d", False)) if plan is not None else ("batch_size" in decl_names)
         has_bm = bool(plan.get("attn.block_mask", False)) if plan is not None else ("kv_num_blocks" in decl_names)
         has_doc = bool(plan.get("attn.doc_mask", False)) if plan is not None else ("doc_id" in decl_names)
+        has_km = bool(plan.get("attn.key_mask", False)) if plan is not None else ("key_mask" in decl_names)
         has_hb = bool(plan.get("attn.head_bias", False)) if plan is not None else ("head_bias" in decl_names)
+        has_sb = bool(plan.get("attn.score_bias", False)) if plan is not None else ("score_bias" in decl_names)
         if is_tc and is_batched:
             inputs = [
                 _GraphArg(_s("q"), dt.bf16, ("BHT", "D"), "D", "input"),
@@ -138,8 +140,12 @@ def _graph_inputs(prog, plan=None) -> tuple[list[_GraphArg], dict[str, _GraphArg
                 inputs.append(_GraphArg("kv_indices", dt.i32, ("BMQ", "MKV"), "MKV", "input"))
             if has_doc:
                 inputs.append(_GraphArg("doc_id", dt.i32, ("BDOC", "TDOC"), "TDOC", "input"))
+            if has_km:
+                inputs.append(_GraphArg("key_mask", dt.u8, ("BKM", "TKM"), "TKM", "input"))
             if has_hb:
                 inputs.append(_GraphArg("head_bias", dt.f32, ("HQ",), "HQ", "input"))
+            if has_sb:
+                inputs.append(_GraphArg("score_bias", dt.f32, ("SB_LEN",), "SB_LEN", "input"))
             inputs.extend([
                 _GraphArg("t_len", dt.i32, (), "", "scalar_in"),
                 _GraphArg("tkv", dt.i32, (), "", "scalar_in"),
@@ -156,6 +162,13 @@ def _graph_inputs(prog, plan=None) -> tuple[list[_GraphArg], dict[str, _GraphArg
                     _GraphArg("bm_h_stride", dt.i32, (), "", "scalar_in"),
                     _GraphArg("n_q_blocks", dt.i32, (), "", "scalar_in"),
                 ])
+            if has_sb:
+                inputs.extend([
+                    _GraphArg("sb_b_div", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_b_stride", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_h_stride", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_q_stride", dt.i32, (), "", "scalar_in"),
+                ])
             return inputs, {g.name: g for g in inputs}
         inputs = [
             _GraphArg(_s("q"), dt.bf16, ("R", "HQD"), "HQD", "input"),
@@ -170,8 +183,12 @@ def _graph_inputs(prog, plan=None) -> tuple[list[_GraphArg], dict[str, _GraphArg
                 inputs.append(_GraphArg("kv_indices", dt.i32, ("BMQ", "MKV"), "MKV", "input"))
             if has_doc:
                 inputs.append(_GraphArg("doc_id", dt.i32, ("BDOC", "TDOC"), "TDOC", "input"))
+            if has_km:
+                inputs.append(_GraphArg("key_mask", dt.u8, ("BKM", "TKM"), "TKM", "input"))
             if has_hb:
                 inputs.append(_GraphArg("head_bias", dt.f32, ("HQ",), "HQ", "input"))
+            if has_sb:
+                inputs.append(_GraphArg("score_bias", dt.f32, ("SB_LEN",), "SB_LEN", "input"))
             inputs.extend([
                 _GraphArg("t_len", dt.i32, (), "", "scalar_in"),
                 _GraphArg("tkv", dt.i32, (), "", "scalar_in"),
@@ -186,6 +203,13 @@ def _graph_inputs(prog, plan=None) -> tuple[list[_GraphArg], dict[str, _GraphArg
                     _GraphArg("bm_b_stride", dt.i32, (), "", "scalar_in"),
                     _GraphArg("bm_h_stride", dt.i32, (), "", "scalar_in"),
                     _GraphArg("n_q_blocks", dt.i32, (), "", "scalar_in"),
+                ])
+            if has_sb:
+                inputs.extend([
+                    _GraphArg("sb_b_div", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_b_stride", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_h_stride", dt.i32, (), "", "scalar_in"),
+                    _GraphArg("sb_q_stride", dt.i32, (), "", "scalar_in"),
                 ])
         else:
             inputs.extend([

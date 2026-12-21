@@ -185,8 +185,12 @@ def program_abi(prog) -> ProgramABI:
                 _add_pt("kv_indices", dt.i32, ("BMQ", "MKV"), "input")
             if binding.has_doc_mask:
                 _add_pt("doc_id", dt.i32, ("BDOC", "TDOC"), "input")
+            if binding.has_key_mask:
+                _add_pt("key_mask", dt.u8, ("BKM", "TKM"), "input")
             if binding.has_head_bias:
                 _add_pt("head_bias", dt.f32, ("HQ",), "input")
+            if binding.has_score_bias:
+                _add_pt("score_bias", dt.f32, ("SB_LEN",), "input")
             for sn, sdt in (
                 ("t_len", dt.i32), ("tkv", dt.i32), ("h_q", dt.i32), ("h_kv", dt.i32),
                 (_sp("q_offset"), dt.i32), (_sp("window"), dt.i32), (_sp("scale"), dt.f32),
@@ -198,6 +202,11 @@ def program_abi(prog) -> ProgramABI:
                 _add_ps("bm_b_stride", dt.i32)
                 _add_ps("bm_h_stride", dt.i32)
                 _add_ps("n_q_blocks", dt.i32)
+            if binding.has_score_bias:
+                _add_ps("sb_b_div", dt.i32)
+                _add_ps("sb_b_stride", dt.i32)
+                _add_ps("sb_h_stride", dt.i32)
+                _add_ps("sb_q_stride", dt.i32)
         else:
             for sn, sdt in (
                 ("t_len", dt.i32), ("tkv", dt.i32), ("h_q", dt.i32), ("h_kv", dt.i32),

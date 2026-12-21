@@ -5,6 +5,41 @@ All notable changes to Sleek will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-21
+
+### Added
+
+- **Parameterized Dynamic-Shape CUDA Graphs & CUDA 13.5 Native Graph Engine (`sleek.graph`, `sleek.cuda`, `crates/sleek-native`):**
+  - Added symbolic host-side tracing (`SymInt`, `SymPtr`, `SymTensor`, `SymFloat`, `strict_trace=True` `UnsafeConcretizationError` detection, and `LocalDispatchScope` / `local_dispatch` per-node `CUfunction` switching) feeding a two-phase Rust bytecode evaluator (`NativePatchExecutor`) in `sleek._native`.
+  - Added `ParameterizedGraph` with static interval-coloured `memory_mode="liveness_arena"` (512-byte aligned single-arena intermediates, `-60.8%` to `-68.8%` peak VRAM savings, zero intermediate Python `Tensor` objects) and `memory_mode="caching_allocator"`, progressive runtime graph chunking (`chunking="auto"`, `4 -> 8 -> 16`), post-launch `Tensor` wrapping, `StaticAddress` `address_pinned=True` / `t.pin_address()` invariants for RDMA/NVSHMEM/NCCL buffers, and Tier 1–3 multi-backend integration (`NativeKernel`, Sleek `@kernel` + `ctx.call_attention(...)` with official `cuTensorMapReplaceAddress` 128-byte TMA descriptor patching, and opt-in Tier-3 `opaque_call` ABI-padding-aware `dual_capture_diff` byte-diffing).
+  - Added CUDA 13.5 native graph APIs with graceful optional `dlsym` fallback on older drivers: `sleek.cuda.driver_version()`, `sleek.cuda.graph_capabilities()`, `sleek.cuda.memcpy_batch(...)` (`CU_GRAPH_NODE_TYPE_MEMCPY_BATCH = 14`, with automatic non-NULL stream-0 ordering), `GraphBuilder` / `BuiltGraph` (`MEMCPY_BATCH`, `CONDITIONAL` `IF`/`WHILE`/`SWITCH`, `add_child_graph_node`, Programmatic Dependent Launch `pdl_deps` / `CUDAGraph.edges()` / `CUDAGraph.upgrade_pdl_edges()`, and `device_updatable` nodes), zero-`nvcc` pure-PTX 8.4 `WhileGraphRunner` / `DecodeWhileRunner` (`build_while_graph`, `build_decode_while_graph`), and capture-safe deferred teardown (`memory::run_or_defer`) preventing `CUDA_ERROR_STREAM_CAPTURE_INVALIDATED` during Python GC.
+  - Added `docs/guides/parameterized-graphs.md` and verified portable `sm_100f` binaries across RTX 5070 Ti (`sm_120a`), B200 (`sm_100f`), and B300 (`sm_103f`).
+- **Unified Blackwell Attention (`sleek.attention`) with Full Local (`sm_120a`) & Datacenter (`sm_100f`/`sm_103f`) Backward:**
+  - Promoted one cohesive attention surface across `sleek.attention(...)`, `sleek.torch.attention(...)`, and `sleek.autograd.attention(...)` (with shared compile/BlockMask caches, `variant=...` support, and algebraic `score_mod` simplification + joint forward/backward CSE).
+  - Implemented native `sm_120a`/`sm_121a` warp-MMA deterministic 3-kernel attention backward (`D=64/128`), closing the workstation-vs-datacenter backward gap.
+  - Added zero-copy 5-D broadcast `score_bias` with fused FP32 L2-atomic `dBias` backward (`score_bias_grad=True`) and zero-copy `key_mask` (`uint8`/`bool`) across `sm_120a`, `sm_100f`, and `sm_103f` (powering zero-copy AlphaFold / Boltz Triangle Attention without expanding `[B, H, T, T]` bias tensors).
+- **Transparent Static Autograd Fusion, Cached Forward Stats, GPU `custom_vjp`, & `post_step_fn` (`sleek.autograd`):**
+  - Added a `< 2 ms` static graph optimization pass (`optimize=True` by default, opt-out `optimize=False`, proofs in `sleek.explain(step)` / `step.optimizations`) that automatically fuses `rms_norm(x + r, w) -> add_rms_norm`, `silu(g) * u -> swiglu`, scale chains, and dead pure ops without crossing checkpoint boundaries.
+  - Added fused `ag.add_rms_norm`, cached forward `rstd` in `rms_norm` / `layer_norm` and `lse` in `cross_entropy`, dead saved-tensor pruning, and GPU-backed `ag.custom_vjp(..., fwd_gpu=..., bwd_gpu=...)`.
+  - Added `ag.Trainer(..., post_step_fn=...)` folding custom post-optimizer ops (e.g., `nGPT` hyperspherical retractions) into the same single training `CUDAGraph`, automatic CUDA 13.5 `MEMCPY_BATCH` batch loading (`>= 2` contiguous CUDA batch tensors), and Showcase 08 `--mode transformer` (full Transformer block with `ag.attention` fwd+bwd).
+- **Differentiable Zero-Copy PyTorch Bridge (`sleek.torch`):**
+  - Added drop-in `sleek.torch.{attention, rms_norm, add_rms_norm, swiglu, cross_entropy_from_logits}` and differentiable `sleek.torch.wrap_kernel(..., outputs=..., backward=...)` registered via `torch.library.custom_op` + `register_fake` + `register_autograd` for `torch.compile(fullgraph=True)` + `loss.backward()` + `CUDAGraph` compatibility while keeping core `sleek` 100% torch-free.
+- **Autotuner v2, Polymorphic `sleek.explain(...)`, `sleek.cuda.time_graph(...)`, & Expanded `sleek.models`:**
+  - Added nearest-shape `TuneCache` lookup (`sleek.compile(..., use_tuned=True)`), successive-halving multi-shape autotuner (`sleek.autotune`), and 1-line CUDA-graphed CUDA-event timing (`sleek.cuda.time_graph(fn, flush_l2_mb=...)` returning `TimingReport` with `.explain()` / `.to_dict()`).
+  - Upgraded top-level `sleek.explain(...)` to dispatch polymorphically across `Program`, `AttentionVariant`, `CompiledAttention`, `CompiledKernel`, `ExternalKernel`, `BlockMask`, `AutogradStep`, `Trainer`, `CUDAGraph`, `ParameterizedGraph`, `Plan`, `TimingReport`, and autotune reports.
+  - Expanded zero-PyTorch Hugging Face `sleek.models.CausalLM` (`Qwen2`, `Qwen3`, `SmolLM3`, `Mistral`, `Llama4` incl. `MobileLLM-R1-140M`), adding single-launch zero-overshoot GPU `WHILE` EOS decode (`use_while_graph=True`), verified-safe PDL edge upgrades, and opt-in graphed prefill.
+  - Added thread-safe AOT `.so` caching (`sleek.remote.aot_cache`), `ExternalKernel` FP4/N-D launches, remote `score_bias` forwarding, and reproducible `scripts/run_release_benchmarks.py`.
+
+### Changed
+
+- **Unified `sleek.attention` API (clean break):** Replaced `sleek.flex_attention` / `sleek.torch.flex_attention` / `sleek.autograd.flex_attention` and the redundant `attn_bias` alias with canonical `sleek.attention` / `sleek.torch.attention` / `sleek.autograd.attention` and `score_bias`.
+- **Modal default base image:** Aligned `sleek.remote.modal_backend` default container image to `nvidia/cuda:13.5.1-base-ubuntu24.04`.
+
+### Fixed
+
+- **CUDA 13.5 (`ptxas 13.5.79`) SM10x attention backward register rebalance:** Rebalanced `attn_bwd_reg_budget()` CTAPOOL warpgroup register splits so all `sm_100f` and `sm_103f` attention backward variants (`plain`, `softcap`, `alibi`, `block_mask+doc_id`, `score_bias+dBias+key_mask+softcap`, 1-CTA & 2-CTA) compile with `0 B` local stack spills and `fence_lint=pass` under CUDA 13.5.
+- Fixed `sleek init attention` duplicate program export, `sleek explain` on `ExternalKernel` / `AttentionVariant`, `_attn_bwd_fake` frozen `score_bias` shape handling, TorchDynamo `_tensor_ndim` `callable()` trap under `torch.compile(fullgraph=True)`, `ag.attention(..., mask_mod=...)` pre-capture `BlockMask` materialisation (`0` graph allocs), `BlockMask.adapt()` doc-causal/window preservation, unclosed file handle in `models/config.py`, and falsy `tuned_pins={}` overwrite in `CompiledKernel.__init__`.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added

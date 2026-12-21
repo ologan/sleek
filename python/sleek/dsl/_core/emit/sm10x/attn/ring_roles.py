@@ -59,7 +59,9 @@ class RingCfg:
     BLOCK_MASK: bool = False
     MASK_MOD: Any = None
     DOC_MASK: bool = False
+    KEY_MASK: bool = False
     HEAD_BIAS: bool = False
+    SCORE_BIAS: bool = False
 
 
 def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
@@ -103,7 +105,9 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
     BLOCK_MASK = bool(cfg.BLOCK_MASK)
     MASK_MOD = cfg.MASK_MOD
     DOC_MASK = bool(cfg.DOC_MASK)
+    KEY_MASK = bool(cfg.KEY_MASK)
     HEAD_BIAS = bool(cfg.HEAD_BIAS)
+    SCORE_BIAS = bool(cfg.SCORE_BIAS)
     if SCORE_MOD is not None or MASK_MOD is not None:
         from ....score_mod import emit_cute_cond, emit_cute_expr, uses_vars
 
@@ -114,8 +118,8 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
         SC_VARS = frozenset()
         MM_VARS = frozenset()
         SM_VARS = frozenset()
-    HAS_SCORE_MOD = (SOFTCAP > 0.0) or ALIBI or (SCORE_MOD is not None)
-    PURE_SOFTCAP = (SOFTCAP > 0.0) and (not ALIBI) and (SCORE_MOD is None)
+    HAS_SCORE_MOD = (SOFTCAP > 0.0) or ALIBI or (SCORE_MOD is not None) or SCORE_BIAS
+    PURE_SOFTCAP = (SOFTCAP > 0.0) and (not ALIBI) and (SCORE_MOD is None) and (not SCORE_BIAS)
     HAS_SINK = SINK_LOGIT is not None
 
     def _emit_tile_decode_v5(w):
@@ -213,7 +217,7 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
             w("row_s[c + 1] = y1")
 
     def _emit_sm_step_v5(w, *, masked: bool, is_first: bool):
-        need_kb_idx = masked or ALIBI or ("k_pos" in SM_VARS)
+        need_kb_idx = masked or ALIBI or SCORE_BIAS or ("k_pos" in SM_VARS)
         if need_kb_idx and (not BLOCK_MASK):
             if FAST_SOFTMAX:
                 w("kb = kb_end - I32(1) - step")
@@ -235,11 +239,27 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
             if SOFTCAP > 0.0:
                 w(f"cap_f = F32({SOFTCAP!r})")
                 w(f"inv_cap_f = F32({(1.0 / SOFTCAP)!r})")
-            if ALIBI or ("k_pos" in SM_VARS):
-                w("kb_base_sm = kb * I32(BS)")
+            if ALIBI or SCORE_BIAS or ("k_pos" in SM_VARS):
+                w("kb_base_sm = cute.arch.make_warp_uniform(kb * I32(BS))")
+            if SCORE_BIAS:
+                sb_b = "(b_idx // sb_b_div)" if BATCHED_4D else "I32(0)"
+                sb_h = "h_local" if BATCHED_4D else "h"
+                w(f"sb_b_u = cute.arch.make_warp_uniform({sb_b})")
+                w(f"sb_bh_u = cutlass.Int64(sb_b_u) * cutlass.Int64(sb_b_stride) + cutlass.Int64({sb_h}) * cutlass.Int64(sb_h_stride) + cutlass.Int64(kb_base_sm)")
+                w("sb_k_rem = cute.arch.make_warp_uniform(tkv - kb_base_sm)")
+                w("sb_ptr_i = score_bias.iterator.toint() + (sb_bh_u + cutlass.Int64(cutlass.min(qi_m0, t_len - I32(1))) * cutlass.Int64(sb_q_stride)) * cutlass.Int64(4)")
+                w("gSB = cute.make_tensor(cute.make_ptr(F32, sb_ptr_i, cute.AddressSpace.gmem, assumed_align=4), cute.make_layout((BS,)))")
+                w("sb_q_ok = (qi_m0 < t_len)")
             w("for c in cutlass.range_constexpr(BS):")
             with w.block():
                 w("s_v = _mul_rn(row_s[c], scale)")
+                if SCORE_BIAS:
+                    if not masked:
+                        w("s_v = _add_rn(s_v, gSB[c])")
+                    else:
+                        w("if sb_q_ok and (I32(c) < sb_k_rem):")
+                        with w.block():
+                            w("s_v = _add_rn(s_v, gSB[c])")
                 if SOFTCAP > 0.0:
                     w("s_v = _mul_rn(cap_f, _tanh_approx(_mul_rn(s_v, inv_cap_f)))")
                 if ALIBI:
@@ -259,6 +279,7 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                             "head": "h_sm_f",
                             "h_q": "h_q_sm_f",
                             "head_bias": "hb_sm",
+                            "batch": "b_sm_f",
                         },
                         float_type="F32",
                         prefix="_smod",
@@ -277,6 +298,10 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                 w("row_s[c + 1] = s1")
         if masked:
             w("kb_base = kb * I32(BS)")
+            if KEY_MASK:
+                km_b_expr = "b_idx" if BATCHED_4D else "I32(0)"
+                w(f"km_ptr_i = key_mask.iterator.toint() + cutlass.Int64({km_b_expr}) * cutlass.Int64(key_mask.stride[0]) + cutlass.Int64(kb_base)")
+                w("gKM = cute.make_tensor(cute.make_ptr(cutlass.Uint8, km_ptr_i, cute.AddressSpace.gmem, assumed_align=1), cute.make_layout((BS,)))")
             if MASK_MOD is not None:
                 w("q_ok_mm = (qi_m0 < t_len)")
                 w("kb_base_f = F32(kb_base)")
@@ -301,6 +326,7 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                             "head": "h_mm_f",
                             "h_q": "h_q_mm_f",
                             "head_bias": "hb_sm",
+                            "batch": "b_sm_f",
                         },
                         float_type="F32",
                         prefix="_mmod",
@@ -316,6 +342,10 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                     w("k_idx_doc = kb_base + I32(c)")
                     w("k_safe_doc = cutlass.min(k_idx_doc, tkv - I32(1))")
                     w(f"ok_c = ok_c & (doc_id[{doc_b_expr}, k_safe_doc] == q_doc_id)")
+                if KEY_MASK:
+                    w("if ok_c:")
+                    with w.block():
+                        w("ok_c = (gKM[c] != cutlass.Uint8(0))")
                 w("row_s[c] = cutlass.select_(ok_c, row_s[c], -F32.inf)")
         if FIXED_SHIFT:
             w("rho = F32(1.0)")
@@ -540,6 +570,8 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                     w("h_q_sm_f = F32(h_q)")
                 if HEAD_BIAS:
                     w("hb_sm = head_bias[h_sm]")
+                if "batch" in SM_VARS:
+                    w("b_sm_f = F32(b_idx)" if BATCHED_4D else "b_sm_f = F32(0.0)")
                 if DOC_MASK:
                     doc_b_expr = "b_idx" if BATCHED_4D else "I32(0)"
                     w("q_safe_doc = cutlass.min(qi_m0, t_len - I32(1))")
@@ -558,7 +590,7 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                     w("step = I32(0)")
                     w("kb_raw = cute.arch.make_warp_uniform(kv_indices[bm_row, I32(0)])")
                     w("kb = cute.arch.make_warp_uniform(kb_raw & I32(0x7FFFFFFF))")
-                    if MASK_MOD is not None:
+                    if MASK_MOD is not None or KEY_MASK:
                         # Single-branch first step keeps register live ranges minimal (0 B stack)
                         _emit_sm_step_v5(w, masked=True, is_first=True)
                     else:
@@ -572,12 +604,21 @@ def make_ring_role_emitters(cfg: RingCfg) -> dict[str, Any]:
                     with w.block():
                         w("kb_raw = cute.arch.make_warp_uniform(kv_indices[bm_row, step])")
                         w("kb = cute.arch.make_warp_uniform(kb_raw & I32(0x7FFFFFFF))")
-                        w("if kb_raw < I32(0):")
-                        with w.block():
-                            _emit_sm_step_v5(w, masked=False, is_first=False)
-                        w("else:")
-                        with w.block():
+                        if KEY_MASK:
                             _emit_sm_step_v5(w, masked=True, is_first=False)
+                        else:
+                            w("if kb_raw < I32(0):")
+                            with w.block():
+                                _emit_sm_step_v5(w, masked=False, is_first=False)
+                            w("else:")
+                            with w.block():
+                                _emit_sm_step_v5(w, masked=True, is_first=False)
+                elif KEY_MASK:
+                    w("step = I32(0)")
+                    _emit_sm_step_v5(w, masked=True, is_first=(not FIXED_SHIFT))
+                    w("for step in range(1, n_it, 1, unroll=1):")
+                    with w.block():
+                        _emit_sm_step_v5(w, masked=True, is_first=False)
                 elif FIXED_SHIFT:
                     w("step = I32(0)")
                     w("while step < n_it:")

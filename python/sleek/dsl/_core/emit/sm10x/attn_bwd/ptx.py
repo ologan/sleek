@@ -144,6 +144,8 @@ def emit_bwd_ptx_helpers(
     dq_fp16: bool = False,
     emit_tanh: bool = False,
     emit_lg2: bool = False,
+    emit_score_bias: bool = False,
+    emit_score_bias_grad: bool = False,
 ) -> None:
     """Emit minimal SM100 inline-PTX wrappers for v2.4 backward."""
     w("@cute.jit")
@@ -162,6 +164,28 @@ def emit_bwd_ptx_helpers(
         w("def _lg2_hw(a: Float32) -> Float32:")
         with w.block():
             w("return cute.arch.inline_ptx('lg2.approx.ftz.f32 {$w0}, {$r0};', write_only_types=[Float32], read_only_args=[a])")
+        w("")
+    if emit_score_bias:
+        w("@cute.jit")
+        w("def _ex2_hw_ord(a: Float32) -> Float32:")
+        with w.block():
+            w("return cute.arch.inline_ptx('ex2.approx.ftz.f32 {$w0}, {$r0};', write_only_types=[Float32], read_only_args=[a])")
+        w("")
+        w("@cute.jit")
+        w("def _step_u64(ptr: Uint64, stride: Uint64) -> Uint64:")
+        with w.block():
+            w("return cute.arch.inline_ptx('add.u64 {$w0}, {$r0}, {$r1};', write_only_types=[Uint64], read_only_args=[ptr, stride])")
+        w("")
+        w("@cute.jit")
+        w("def _ldg_f32_pred(gmem_u64: Uint64, pred: Int32) -> Float32:")
+        with w.block():
+            w("return cute.arch.inline_ptx('{ .reg .pred p; setp.ne.s32 p, {$r1}, 0; mov.f32 {$w0}, 0f00000000; @p ld.global.nc.f32 {$w0}, [{$r0}]; }', write_only_types=[Float32], read_only_args=[gmem_u64, pred])")
+        w("")
+    if emit_score_bias_grad:
+        w("@cute.jit")
+        w("def _red_add_f32_pred_step(gmem_u64: Uint64, stride_u64: Uint64, val: Float32, pred: Int32) -> Uint64:")
+        with w.block():
+            w("return cute.arch.inline_ptx('{ .reg .pred p, q; setp.ne.s32 p, {$r3}, 0; setp.neu.f32 q, {$r2}, 0f00000000; and.pred p, p, q; @p red.global.add.f32 [{$r0}], {$r2}; add.u64 {$w0}, {$r0}, {$r1}; }', write_only_types=[Uint64], read_only_args=[gmem_u64, stride_u64, val, pred])")
         w("")
     if fast_exp2_mode != "none":
         emit_ex2_emu_f32x2_fast_helper(w, float_type="Float32")

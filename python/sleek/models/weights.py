@@ -27,6 +27,12 @@ class LayerWeights:
     gate_proj: sleek.Tensor
     up_proj: sleek.Tensor
     down_proj: sleek.Tensor
+    qkv_bias: sleek.Tensor | None = None
+    q_bias: sleek.Tensor | None = None
+    k_bias: sleek.Tensor | None = None
+    v_bias: sleek.Tensor | None = None
+    q_norm: sleek.Tensor | None = None
+    k_norm: sleek.Tensor | None = None
 
 
 class Weights:
@@ -54,6 +60,12 @@ class Weights:
             p = f"model.layers.{i}"
             qkv = views[f"{p}.self_attn.qkv_proj.weight"]
             gu = views[f"{p}.mlp.gate_up_proj.weight"]
+            qkv_b = views[f"{p}.self_attn.qkv_proj.bias"] if cfg.has_qkv_bias else None
+            q_b = qkv_b[:q_dim] if qkv_b is not None else None
+            k_b = qkv_b[q_dim:q_dim + kv_dim] if qkv_b is not None else None
+            v_b = qkv_b[q_dim + kv_dim:] if qkv_b is not None else None
+            q_n = views[f"{p}.self_attn.q_norm.weight"] if cfg.has_learned_qk_norm else None
+            k_n = views[f"{p}.self_attn.k_norm.weight"] if cfg.has_learned_qk_norm else None
             layers.append(LayerWeights(
                 input_layernorm=views[f"{p}.input_layernorm.weight"],
                 qkv_proj=qkv,
@@ -66,6 +78,12 @@ class Weights:
                 gate_proj=gu[:inter],
                 up_proj=gu[inter:],
                 down_proj=views[f"{p}.mlp.down_proj.weight"],
+                qkv_bias=qkv_b,
+                q_bias=q_b,
+                k_bias=k_b,
+                v_bias=v_b,
+                q_norm=q_n,
+                k_norm=k_n,
             ))
         self.layers: tuple[LayerWeights, ...] = tuple(layers)
 
@@ -82,14 +100,22 @@ class Weights:
         gu_rows = 2 * cfg.intermediate_size
         for i in range(cfg.num_hidden_layers):
             p = f"model.layers.{i}"
-            groups.append((f"layer_{i}", [
+            items: list[tuple[str, tuple[int, ...]]] = [
                 (f"{p}.input_layernorm.weight", (cfg.hidden_size,)),
                 (f"{p}.self_attn.qkv_proj.weight", (qkv_rows, cfg.hidden_size)),
+            ]
+            if cfg.has_qkv_bias:
+                items.append((f"{p}.self_attn.qkv_proj.bias", (qkv_rows,)))
+            if cfg.has_learned_qk_norm:
+                items.append((f"{p}.self_attn.q_norm.weight", (cfg.head_dim,)))
+                items.append((f"{p}.self_attn.k_norm.weight", (cfg.head_dim,)))
+            items.extend([
                 (f"{p}.self_attn.o_proj.weight", (cfg.hidden_size, cfg.q_dim)),
                 (f"{p}.post_attention_layernorm.weight", (cfg.hidden_size,)),
                 (f"{p}.mlp.gate_up_proj.weight", (gu_rows, cfg.hidden_size)),
                 (f"{p}.mlp.down_proj.weight", (cfg.hidden_size, cfg.intermediate_size)),
-            ]))
+            ])
+            groups.append((f"layer_{i}", items))
         tail = [("model.norm.weight", (cfg.hidden_size,))]
         aliases = {}
         if cfg.tie_word_embeddings:
@@ -100,12 +126,20 @@ class Weights:
         return arena.Layout(groups, align=64, aliases=aliases)
 
     @classmethod
-    def from_safetensors(cls, cfg: TransformerConfig, path: str | os.PathLike[str],
-                         *, device: str = "cuda", threads: int = 8) -> "Weights":
+    def from_safetensors(
+        cls,
+        cfg: TransformerConfig,
+        path: str | os.PathLike[str],
+        *,
+        device: str = "cuda",
+        threads: int = 8,
+        cast_dtypes: bool = True,
+    ) -> "Weights":
         lay = cls.layout_for(cfg)
         ar = arena.Arena(lay, {"w": sleek.bfloat16}, device=device)
         views = ar.views("w")
         q_dim, kv_dim, inter = cfg.q_dim, cfg.kv_dim, cfg.intermediate_size
+        mlp_pfx = cfg.mlp_key_prefix
         dst: dict[str, sleek.Tensor] = {
             "model.embed_tokens.weight": views["model.embed_tokens.weight"],
             "model.norm.weight": views["model.norm.weight"],
@@ -120,13 +154,26 @@ class Weights:
             dst[f"{p}.self_attn.q_proj.weight"] = qkv[:q_dim]
             dst[f"{p}.self_attn.k_proj.weight"] = qkv[q_dim:q_dim + kv_dim]
             dst[f"{p}.self_attn.v_proj.weight"] = qkv[q_dim + kv_dim:]
+            if cfg.has_qkv_bias:
+                qkv_b = views[f"{p}.self_attn.qkv_proj.bias"]
+                dst[f"{p}.self_attn.q_proj.bias"] = qkv_b[:q_dim]
+                dst[f"{p}.self_attn.k_proj.bias"] = qkv_b[q_dim:q_dim + kv_dim]
+                dst[f"{p}.self_attn.v_proj.bias"] = qkv_b[q_dim + kv_dim:]
+            if cfg.has_learned_qk_norm:
+                dst[f"{p}.self_attn.q_norm.weight"] = views[f"{p}.self_attn.q_norm.weight"]
+                dst[f"{p}.self_attn.k_norm.weight"] = views[f"{p}.self_attn.k_norm.weight"]
             dst[f"{p}.self_attn.o_proj.weight"] = views[f"{p}.self_attn.o_proj.weight"]
             dst[f"{p}.post_attention_layernorm.weight"] = views[f"{p}.post_attention_layernorm.weight"]
-            dst[f"{p}.mlp.gate_proj.weight"] = gu[:inter]
-            dst[f"{p}.mlp.up_proj.weight"] = gu[inter:]
-            dst[f"{p}.mlp.down_proj.weight"] = views[f"{p}.mlp.down_proj.weight"]
+            dst[f"{p}.{mlp_pfx}.gate_proj.weight"] = gu[:inter]
+            dst[f"{p}.{mlp_pfx}.up_proj.weight"] = gu[inter:]
+            dst[f"{p}.{mlp_pfx}.down_proj.weight"] = views[f"{p}.mlp.down_proj.weight"]
         sleek_io.load_safetensors_dir(
-            path, into=dst, threads=threads, strict_align=False,
-            strict=True, allow_tied_aliases=dict(lay.aliases),
+            path,
+            into=dst,
+            threads=threads,
+            strict_align=False,
+            strict=True,
+            allow_tied_aliases=dict(lay.aliases),
+            cast_dtypes=cast_dtypes,
         )
         return cls(cfg, ar)

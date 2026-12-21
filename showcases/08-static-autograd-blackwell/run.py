@@ -131,21 +131,183 @@ def build_token_lm_step(*, m: int, d: int, f: int, v: int, dtype: str = "bfloat1
 def main() -> int:
     ap = argparse.ArgumentParser(description="Showcase 08: Sleek Static Autograd (Zero PyTorch, Zero Global Tape)")
     ap.add_argument("--backend", choices=("cpu", "local"), default="cpu")
-    ap.add_argument("--mode", choices=("mlp", "lm-train", "token-lm", "trainer"), default="mlp")
+    ap.add_argument("--mode", choices=("mlp", "lm-train", "token-lm", "trainer", "transformer"), default="mlp")
     ap.add_argument("--m", type=int, default=256)
     ap.add_argument("--d", type=int, default=256)
     ap.add_argument("--f", type=int, default=512)
+    ap.add_argument("--batch", type=int, default=2, help="Batch size for --mode transformer (local GPU)")
+    ap.add_argument("--seq-len", type=int, default=128, help="Sequence length for --mode transformer (local GPU)")
+    ap.add_argument("--hq", type=int, default=4, help="Query heads for --mode transformer (local GPU)")
+    ap.add_argument("--hkv", type=int, default=2, help="KV heads for --mode transformer (local GPU)")
+    ap.add_argument("--head-dim", type=int, default=64, help="Head dim for --mode transformer (64 or 128 on GPU)")
     ap.add_argument("--vocab", type=int, default=256)
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--micro-steps", type=int, default=2)
     ap.add_argument("--layers", type=int, default=1)
-    ap.add_argument("--checkpoint", action="store_true", help="Enable static-graph ag.checkpoint per layer in trainer mode")
+    ap.add_argument("--checkpoint", action="store_true", help="Enable static-graph ag.checkpoint per layer in trainer/transformer mode")
+    ap.add_argument("--no-optimize", action="store_true", help="Disable Sleek static autograd fusion pass (for A/B comparison)")
     ap.add_argument("--export-dot", type=str, default=None, help="Optional path to export captured CUDAGraph .dot (local GPU)")
     ap.add_argument("--dry-run-device", type=str, default=None, help="Pure-CPU hero-run VRAM plan preset (e.g. b200, b300)")
     ap.add_argument("--show-stats", action="store_true")
     args = ap.parse_args()
 
     t0 = time.perf_counter()
+    if args.mode == "transformer":
+        import tempfile
+        from pathlib import Path
+
+        rng = np.random.default_rng(42)
+        n_layers = max(1, int(args.layers))
+        use_ckpt = bool(args.checkpoint)
+        use_opt = not bool(args.no_optimize)
+        if args.backend == "cpu":
+            bsz, seq, hq, hkv, dh = 1, 16, 2, 1, 16
+            dm = hq * dh
+            dff = 64
+            v = min(args.vocab, 64)
+        else:
+            bsz = max(1, int(args.batch))
+            seq = max(16, int(args.seq_len))
+            hq = max(1, int(args.hq))
+            hkv = max(1, int(args.hkv))
+            dh = int(args.head_dim)
+            dm = hq * dh
+            dff = max(dm, int(args.f))
+            v = int(args.vocab)
+        m_tok = bsz * seq
+        cos_np, sin_np = ag.rope_cos_sin(seq_len=seq, head_dim=dh)
+        sd, sf = 1.0 / np.sqrt(dm), 1.0 / np.sqrt(dff)
+
+        def _tf_layer(h, cos_t, sin_t, wn1, wq, wk, wv, wo, wn2, wg, wu, wd):
+            n1 = ag.rms_norm(h, wn1)
+            q = ag.transpose(ag.reshape(ag.linear(n1, wq), (bsz, seq, hq, dh)), 1, 2)
+            k = ag.transpose(ag.reshape(ag.linear(n1, wk), (bsz, seq, hkv, dh)), 1, 2)
+            val = ag.transpose(ag.reshape(ag.linear(n1, wv), (bsz, seq, hkv, dh)), 1, 2)
+            q = ag.rope(q, cos_t, sin_t)
+            k = ag.rope(k, cos_t, sin_t)
+            ao = ag.attention(q, k, val, causal=True)
+            ao = ag.reshape(ag.transpose(ao, 1, 2), (m_tok, dm))
+            h_mid = h + ag.linear(ao, wo)
+            # Written naturally: Sleek's static optimizer auto-fuses rms_norm(h + x) -> add_rms_norm
+            # and silu(g) * u -> swiglu, with proof printed in sleek.explain(tr.compiled).
+            n2 = ag.rms_norm(h_mid, wn2)
+            mlp = ag.linear(ag.silu(ag.linear(n2, wg)) * ag.linear(n2, wu), wd)
+            return h_mid + mlp
+
+        def transformer_loss(token_ids, targets, emb_offsets, emb_pos, cos_t, sin_t, emb, **w):
+            with ag.region("embed"):
+                h = ag.embedding(emb, token_ids, offsets=emb_offsets, pos=emb_pos)
+            for li in range(n_layers):
+                suf = "" if n_layers == 1 else f"_{li}"
+                args_l = (
+                    h,
+                    cos_t,
+                    sin_t,
+                    w[f"wn1{suf}"],
+                    w[f"wq{suf}"],
+                    w[f"wk{suf}"],
+                    w[f"wv{suf}"],
+                    w[f"wo{suf}"],
+                    w[f"wn2{suf}"],
+                    w[f"wg{suf}"],
+                    w[f"wu{suf}"],
+                    w[f"wd{suf}"],
+                )
+                h = ag.checkpoint(_tf_layer, *args_l, name=f"tf_layer_{li}", recompute=use_ckpt)
+            with ag.region("lm_head"):
+                hn = ag.rms_norm(h, w["wn_final"])
+                return ag.cross_entropy(ag.linear(hn, w["w_head"]), targets)
+
+        p_np: dict[str, np.ndarray] = {"emb": (rng.standard_normal((v, dm)) * 0.2).astype(np.float32)}
+        for li in range(n_layers):
+            suf = "" if n_layers == 1 else f"_{li}"
+            p_np[f"wn1{suf}"] = np.ones((dm,), dtype=np.float32)
+            p_np[f"wq{suf}"] = (rng.standard_normal((hq * dh, dm)) * sd).astype(np.float32)
+            p_np[f"wk{suf}"] = (rng.standard_normal((hkv * dh, dm)) * sd).astype(np.float32)
+            p_np[f"wv{suf}"] = (rng.standard_normal((hkv * dh, dm)) * sd).astype(np.float32)
+            p_np[f"wo{suf}"] = (rng.standard_normal((dm, hq * dh)) * sd).astype(np.float32)
+            p_np[f"wn2{suf}"] = np.ones((dm,), dtype=np.float32)
+            p_np[f"wg{suf}"] = (rng.standard_normal((dff, dm)) * sd).astype(np.float32)
+            p_np[f"wu{suf}"] = (rng.standard_normal((dff, dm)) * sd).astype(np.float32)
+            p_np[f"wd{suf}"] = (rng.standard_normal((dm, dff)) * sf).astype(np.float32)
+        p_np["wn_final"] = np.ones((dm,), dtype=np.float32)
+        p_np["w_head"] = (rng.standard_normal((v, dm)) * sd).astype(np.float32)
+
+        ids = rng.integers(0, v, size=(m_tok,), dtype=np.int32)
+        off, pos = ag.prepare_embedding_segments(ids, vocab_size=v)
+        batch_np = {"token_ids": ids, "targets": ((ids + 1) % v).astype(np.int32), "emb_offsets": off, "emb_pos": pos}
+        batch_specs = {
+            "token_ids": ((m_tok,), "int32"),
+            "targets": ((m_tok,), "int32"),
+            "emb_offsets": ((v + 1,), "int32"),
+            "emb_pos": ((m_tok,), "int32"),
+        }
+        if args.backend == "cpu":
+            params = {k: arr.copy() for k, arr in p_np.items()}
+            static_in = {"cos_t": cos_np, "sin_t": sin_np}
+            batch_in = batch_np
+        else:
+            params = {
+                k: (_to_gpu_tensor(arr, "bfloat16") if arr.ndim == 2 else _to_gpu_tensor(arr, "float32"))
+                for k, arr in p_np.items()
+            }
+            static_in = {
+                "cos_t": sleek.from_numpy(cos_np).to("cuda"),
+                "sin_t": sleek.from_numpy(sin_np).to("cuda"),
+            }
+            batch_in = {bk: sleek.from_numpy(bv).to("cuda") for bk, bv in batch_np.items()}
+
+        tr = ag.Trainer(
+            transformer_loss,
+            params=params,
+            batch_specs=batch_specs,
+            static_inputs=static_in,
+            lr=1e-2,
+            weight_decay=0.01,
+            max_grad_norm=1.0,
+            warmup_steps=2,
+            total_steps=args.steps,
+            min_lr=1e-3,
+            optimize=use_opt,
+            name="showcase08_transformer",
+        )
+        info = tr.summary()
+        print(
+            f"[{info['backend']}] Transformer(L={n_layers}, B={bsz}, T={seq}, Hq={hq}, Hkv={hkv}, D={dh}, F={dff}, "
+            f"opt={use_opt}, fusions={len(tr.compiled.optimizations)}, cuda_graph={info['cuda_graph']}, "
+            f"slab={info['slab_peak_bytes']:,} B vs {info['slab_naive_bytes']:,} B naive ({info['slab_savings_pct']}% saved))"
+        )
+        print(sleek.explain(tr.compiled))
+        if args.backend == "local":
+            parity = tr.verify_graph_parity(batch_in)
+            print(parity.explain())
+            assert parity.passed and parity.max_abs_diff == 0.0
+        l0 = tr.step(batch_in)
+        if args.backend == "local":
+            sleek.cuda.synchronize()
+            allocs0 = sleek.cuda.memory_stats()["allocations"]
+        t_loop = time.perf_counter()
+        l_last = l0
+        for _ in range(args.steps - 1):
+            l_last = tr.step(batch_in)
+        if args.backend == "local":
+            sleek.cuda.synchronize()
+            allocs1 = sleek.cuda.memory_stats()["allocations"]
+            loop_ms = (time.perf_counter() - t_loop) * 1e3 / max(args.steps - 1, 1)
+            tok_s = m_tok / (loop_ms * 1e-3)
+            print(
+                f"[local] {args.steps} single-CUDAGraph Transformer steps: xent {l0:.4f} -> {l_last:.4f}  "
+                f"({loop_ms:.3f} ms/step, {tok_s:,.0f} tok/s, {allocs1 - allocs0} loop allocs)"
+            )
+        else:
+            print(f"[cpu] {args.steps} Transformer steps: xent {l0:.4f} -> {l_last:.4f}")
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = tr.save(Path(td) / "transformer.npz", meta={"steps": tr.step_count})
+            tr.load(ckpt)
+        if args.show_stats:
+            print(f"[stats] total_s={time.perf_counter() - t0:.2f}s")
+        return 0
+
     if args.mode == "trainer":
         import tempfile
         from pathlib import Path

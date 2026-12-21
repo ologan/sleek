@@ -281,11 +281,13 @@ class GpuAutogradRunner:
         """Synchronize and return the scalar FP32 loss value on host."""
         return float(self.runner.ctx[self.step.loss_name].cpu().numpy().reshape(-1)[0])
 
-    def capture_train_step(self, opt, *, warmup: int = 1) -> None:
-        """Capture ``[forward + backward + opt.step(grads)]`` into ONE single ``CUDAGraph``.
+    def capture_train_step(self, opt, *, warmup: int = 1, post_step_fn=None) -> None:
+        """Capture ``[forward + backward + opt.step(grads)[ + post_step_fn()]]`` into ONE single ``CUDAGraph``.
 
         Pre-binds optimizer kernels without mutating weights or bias-correction step counters during
         warmup, then captures the full training step and uploads the graph via ``cuGraphUpload``.
+        When ``post_step_fn`` is provided (e.g. hyperspherical weight retraction), its zero-allocation
+        pre-compiled GPU kernels are captured right after ``opt.step(grads)`` inside the same graph.
         """
         import sleek
 
@@ -301,6 +303,9 @@ class GpuAutogradRunner:
                 self.runner.run_eager()
             with sleek.cuda.graph_region("adamw_step"):
                 opt.step(grads)
+            if post_step_fn is not None:
+                with sleek.cuda.graph_region("post_step"):
+                    post_step_fn()
         # Capture records the GPU kernels without executing them; restore host counter cleanly
         opt.step_count = saved_count
         g.upload()
@@ -337,7 +342,7 @@ class GpuAutogradRunner:
             raise RuntimeError("capture_accum_step(opt, micro_steps=...) must be called before zero_accum()")
         self._accum_arena.storage("acc").fill_(0.0)
 
-    def capture_accum_step(self, opt, *, micro_steps: int, warmup: int = 1) -> None:
+    def capture_accum_step(self, opt, *, micro_steps: int, warmup: int = 1, post_step_fn=None) -> None:
         """Capture zero-allocation static-arena gradient accumulation into two uploaded ``CUDAGraph``s.
 
         Allocates ONE static 16-byte-aligned FP32 ``Arena`` for accumulated gradients across all
@@ -410,6 +415,9 @@ class GpuAutogradRunner:
                         op()
             with sleek.cuda.graph_region("adamw_step"):
                 opt.step(accum_views)
+            if post_step_fn is not None:
+                with sleek.cuda.graph_region("post_step"):
+                    post_step_fn()
             with sleek.cuda.graph_region("zero_accum"):
                 self._accum_arena.storage("acc").fill_(0.0)
         opt.step_count = saved_count
