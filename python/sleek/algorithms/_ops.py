@@ -972,3 +972,534 @@ def segmented_radix_sort_impl(keys, offsets, end_offsets=None, *, values=None, o
         prog = f"segmented_radix_sort_{k_tag}_{dir_tag}_cub"
     _launch(prog, kw)
     return (out, values_out) if values is not None else out
+
+
+# ---------------------------------------------------------------------------------------------------- CUDAGraph-Safe Ragged Row Compaction (Pure-PTX 8.8, 0 B spills)
+
+_ROW_COPY_VEC_BYTES = MappingProxyType({"v4": 16, "b32": 4, "u16": 2, "u8": 1})
+_ROW_IDX_DTYPES = ("int32", "int64")
+_ROW_ACC_DTYPES = ("bfloat16", "float32")
+
+
+def _row_ptx_version(target: str) -> str:
+    tgt = str(target).strip()
+    if not tgt:
+        raise ValueError("target must be a non-empty SM architecture string")
+    return "9.5" if tgt.startswith(("sm_107", "sm_110")) else "8.8"
+
+
+def _emit_load_row_index_ptx(dt_idx: str, n_bound_reg: str) -> tuple[str, list[str]]:
+    """Emit bounds-checked index load into ``%rd_srow`` (exiting via ``bra DONE`` on negative or OOB index)."""
+    if dt_idx == "int32":
+        return (
+            "    .reg .s32 %r_idx_s;\n    .reg .u32 %r_idx_u;",
+            [
+                "    mul.wide.u32 %rd_off, %r_row, 4;",
+                "    ld.param.u64 %rd_ptr, [p_indices];",
+                "    add.u64 %rd_ptr, %rd_ptr, %rd_off;",
+                "    ld.global.s32 %r_idx_s, [%rd_ptr];",
+                "    setp.lt.s32 %p_oob, %r_idx_s, 0;",
+                "    @%p_oob bra DONE;",
+                "    cvt.u32.s32 %r_idx_u, %r_idx_s;",
+                f"    setp.ge.u32 %p_oob, %r_idx_u, {n_bound_reg};",
+                "    @%p_oob bra DONE;",
+                "    cvt.u64.u32 %rd_srow, %r_idx_u;",
+            ],
+        )
+    if dt_idx == "int64":
+        return (
+            "    .reg .s64 %rd_idx_s;\n    .reg .u64 %rd_nbnd;",
+            [
+                "    mul.wide.u32 %rd_off, %r_row, 8;",
+                "    ld.param.u64 %rd_ptr, [p_indices];",
+                "    add.u64 %rd_ptr, %rd_ptr, %rd_off;",
+                "    ld.global.s64 %rd_idx_s, [%rd_ptr];",
+                "    setp.lt.s64 %p_oob, %rd_idx_s, 0;",
+                "    @%p_oob bra DONE;",
+                "    cvt.u64.s64 %rd_srow, %rd_idx_s;",
+                f"    cvt.u64.u32 %rd_nbnd, {n_bound_reg};",
+                "    setp.ge.u64 %p_oob, %rd_srow, %rd_nbnd;",
+                "    @%p_oob bra DONE;",
+            ],
+        )
+    raise ValueError(f"unsupported index dtype {dt_idx!r}; expected one of {_ROW_IDX_DTYPES}")
+
+
+def _emit_row_copy_loop(vec_mode: str, src_base: str, dst_base: str) -> tuple[str, list[str]]:
+    if vec_mode not in _ROW_COPY_VEC_BYTES:
+        raise ValueError(f"unsupported vec_mode {vec_mode!r}; expected one of {tuple(_ROW_COPY_VEC_BYTES)}")
+    elem_b = _ROW_COPY_VEC_BYTES[vec_mode]
+    stride_b = 256 * elem_b
+    if vec_mode == "v4":
+        reg_decl = "    .reg .b32 %v0, %v1, %v2, %v3;"
+        body = [
+            "    ld.global.v4.b32 {%v0, %v1, %v2, %v3}, [%rd_s];",
+            "    st.global.v4.b32 [%rd_d], {%v0, %v1, %v2, %v3};",
+        ]
+    elif vec_mode == "b32":
+        reg_decl = "    .reg .b32 %v0;"
+        body = [
+            "    ld.global.b32 %v0, [%rd_s];",
+            "    st.global.b32 [%rd_d], %v0;",
+        ]
+    elif vec_mode == "u16":
+        reg_decl = "    .reg .u16 %h0;"
+        body = [
+            "    ld.global.u16 %h0, [%rd_s];",
+            "    st.global.u16 [%rd_d], %h0;",
+        ]
+    else:
+        reg_decl = "    .reg .u16 %h0;"
+        body = [
+            "    ld.global.u8 %h0, [%rd_s];",
+            "    st.global.u8 [%rd_d], %h0;",
+        ]
+    lines = [
+        f"    mul.wide.u32 %rd_col, %r_tid, {elem_b};",
+        "LOOP_COPY:",
+        "    setp.ge.u64 %p_done, %rd_col, %rd_rbytes;",
+        "    @%p_done bra DONE;",
+        f"    add.u64 %rd_s, {src_base}, %rd_col;",
+        f"    add.u64 %rd_d, {dst_base}, %rd_col;",
+        *body,
+        f"    add.u64 %rd_col, %rd_col, {stride_b};",
+        "    bra LOOP_COPY;",
+    ]
+    return reg_decl, lines
+
+
+def _emit_row_accum_loop(vec_mode: str, dtype: str, src_base: str, dst_base: str) -> tuple[str, list[str]]:
+    if dtype not in _ROW_ACC_DTYPES:
+        raise ValueError(f"scatter_rows_bounded(accumulate=True) supports dtype in {_ROW_ACC_DTYPES}, got {dtype!r}")
+    if vec_mode not in ("v4", "scalar"):
+        raise ValueError(f"scatter_rows_bounded(accumulate=True) vec_mode must be 'v4' or 'scalar', got {vec_mode!r}")
+
+    if dtype == "float32" and vec_mode == "v4":
+        reg_decl = "    .reg .f32 %fs0, %fs1, %fs2, %fs3, %fd0, %fd1, %fd2, %fd3;"
+        elem_b = 16
+        body = [
+            "    ld.global.v4.f32 {%fs0, %fs1, %fs2, %fs3}, [%rd_s];",
+            "    ld.global.v4.f32 {%fd0, %fd1, %fd2, %fd3}, [%rd_d];",
+            "    add.f32 %fd0, %fd0, %fs0;",
+            "    add.f32 %fd1, %fd1, %fs1;",
+            "    add.f32 %fd2, %fd2, %fs2;",
+            "    add.f32 %fd3, %fd3, %fs3;",
+            "    st.global.v4.f32 [%rd_d], {%fd0, %fd1, %fd2, %fd3};",
+        ]
+    elif dtype == "float32":
+        reg_decl = "    .reg .f32 %fs0, %fd0;"
+        elem_b = 4
+        body = [
+            "    ld.global.f32 %fs0, [%rd_s];",
+            "    ld.global.f32 %fd0, [%rd_d];",
+            "    add.f32 %fd0, %fd0, %fs0;",
+            "    st.global.f32 [%rd_d], %fd0;",
+        ]
+    elif dtype == "bfloat16" and vec_mode == "v4":
+        reg_decl = (
+            "    .reg .b32 %s0, %s1, %s2, %s3, %d0, %d1, %d2, %d3, %r_lo, %r_hi;\n"
+            "    .reg .f32 %fs0, %fs1, %fd0, %fd1;"
+        )
+        elem_b = 16
+        body = [
+            "    ld.global.v4.b32 {%s0, %s1, %s2, %s3}, [%rd_s];",
+            "    ld.global.v4.b32 {%d0, %d1, %d2, %d3}, [%rd_d];",
+        ]
+        for k in range(4):
+            body.extend(
+                [
+                    f"    shl.b32 %r_lo, %s{k}, 16;",
+                    f"    and.b32 %r_hi, %s{k}, 0xFFFF0000;",
+                    "    mov.b32 %fs0, %r_lo;",
+                    "    mov.b32 %fs1, %r_hi;",
+                    f"    shl.b32 %r_lo, %d{k}, 16;",
+                    f"    and.b32 %r_hi, %d{k}, 0xFFFF0000;",
+                    "    mov.b32 %fd0, %r_lo;",
+                    "    mov.b32 %fd1, %r_hi;",
+                    "    add.f32 %fd0, %fd0, %fs0;",
+                    "    add.f32 %fd1, %fd1, %fs1;",
+                    f"    cvt.rn.bf16x2.f32 %d{k}, %fd1, %fd0;",
+                ]
+            )
+        body.append("    st.global.v4.b32 [%rd_d], {%d0, %d1, %d2, %d3};")
+    else:
+        reg_decl = "    .reg .b16 %hs0, %hd0;\n    .reg .f32 %fs0, %fd0;"
+        elem_b = 2
+        body = [
+            "    ld.global.u16 %hs0, [%rd_s];",
+            "    ld.global.u16 %hd0, [%rd_d];",
+            "    cvt.f32.bf16 %fs0, %hs0;",
+            "    cvt.f32.bf16 %fd0, %hd0;",
+            "    add.f32 %fd0, %fd0, %fs0;",
+            "    cvt.rn.bf16.f32 %hd0, %fd0;",
+            "    st.global.u16 [%rd_d], %hd0;",
+        ]
+    stride_b = 256 * elem_b
+    lines = [
+        f"    mul.wide.u32 %rd_col, %r_tid, {elem_b};",
+        "LOOP_ACC:",
+        "    setp.ge.u64 %p_done, %rd_col, %rd_rbytes;",
+        "    @%p_done bra DONE;",
+        f"    add.u64 %rd_s, {src_base}, %rd_col;",
+        f"    add.u64 %rd_d, {dst_base}, %rd_col;",
+        *body,
+        f"    add.u64 %rd_col, %rd_col, {stride_b};",
+        "    bra LOOP_ACC;",
+    ]
+    return reg_decl, lines
+
+
+def gather_rows_bounded_ptx(target: str, *, vec_mode: str = "v4", dt_idx: str = "int32") -> str:
+    """Emit pure-PTX 8.8+ zero-spill CUDAGraph-safe bounded row gather kernel.
+
+    Grid launches ``(max_rows, 1, 1)`` CTAs (256 threads each); any CTA with ``ctaid.x >= count[0]``
+    exits in 2 instructions without host synchronization.
+    """
+    ptx_ver = _row_ptx_version(target)
+    tgt = str(target).strip()
+    kname = f"sleek_gather_rows_bounded_{vec_mode}_{dt_idx}"
+    idx_regs, idx_lines = _emit_load_row_index_ptx(dt_idx, "%r_nsrc")
+    copy_regs, copy_lines = _emit_row_copy_loop(vec_mode, "%rd_src", "%rd_out")
+    lines = [
+        f".version {ptx_ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_src,",
+        "    .param .u64 p_indices,",
+        "    .param .u64 p_count,",
+        "    .param .u64 p_out,",
+        "    .param .u64 p_row_bytes,",
+        "    .param .u32 p_n_src",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_done, %p_oob;",
+        "    .reg .s32 %r_cnt;",
+        "    .reg .u32 %r_row, %r_tid, %r_nsrc;",
+        "    .reg .u64 %rd_cnt, %rd_ptr, %rd_off, %rd_srow, %rd_drow, %rd_rbytes;",
+        "    .reg .u64 %rd_src, %rd_out, %rd_col, %rd_s, %rd_d;",
+        idx_regs,
+        copy_regs,
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    ld.param.u64 %rd_cnt, [p_count];",
+        "    ld.global.s32 %r_cnt, [%rd_cnt];",
+        "    setp.ge.s32 %p_done, %r_row, %r_cnt;",
+        "    @%p_done bra DONE;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    ld.param.u32 %r_nsrc, [p_n_src];",
+        *idx_lines,
+        "    ld.param.u64 %rd_rbytes, [p_row_bytes];",
+        "    ld.param.u64 %rd_src, [p_src];",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    mul.lo.u64 %rd_off, %rd_srow, %rd_rbytes;",
+        "    add.u64 %rd_src, %rd_src, %rd_off;",
+        "    cvt.u64.u32 %rd_drow, %r_row;",
+        "    mul.lo.u64 %rd_off, %rd_drow, %rd_rbytes;",
+        "    add.u64 %rd_out, %rd_out, %rd_off;",
+        *copy_lines,
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def scatter_rows_bounded_ptx(
+    target: str,
+    *,
+    vec_mode: str = "v4",
+    dt_idx: str = "int32",
+    accumulate: bool = False,
+    dtype: str = "bfloat16",
+) -> str:
+    """Emit pure-PTX 8.8+ zero-spill CUDAGraph-safe deterministic bounded row scatter kernel.
+
+    Grid launches ``(max_rows, 1, 1)`` CTAs (256 threads each); any CTA with ``ctaid.x >= count[0]``
+    exits in 2 instructions. Zero float atomics (assumes unique active row indices per token).
+    """
+    ptx_ver = _row_ptx_version(target)
+    tgt = str(target).strip()
+    if accumulate:
+        kname = f"sleek_scatter_rows_bounded_acc_{dtype}_{vec_mode}_{dt_idx}"
+        loop_regs, loop_lines = _emit_row_accum_loop(vec_mode, dtype, "%rd_src", "%rd_dst")
+    else:
+        kname = f"sleek_scatter_rows_bounded_{vec_mode}_{dt_idx}"
+        loop_regs, loop_lines = _emit_row_copy_loop(vec_mode, "%rd_src", "%rd_dst")
+    idx_regs, idx_lines = _emit_load_row_index_ptx(dt_idx, "%r_ndst")
+    lines = [
+        f".version {ptx_ver}",
+        f".target {tgt}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dst,",
+        "    .param .u64 p_src,",
+        "    .param .u64 p_indices,",
+        "    .param .u64 p_count,",
+        "    .param .u64 p_row_bytes,",
+        "    .param .u32 p_n_dst",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_done, %p_oob;",
+        "    .reg .s32 %r_cnt;",
+        "    .reg .u32 %r_row, %r_tid, %r_ndst;",
+        "    .reg .u64 %rd_cnt, %rd_ptr, %rd_off, %rd_srow, %rd_drow, %rd_rbytes;",
+        "    .reg .u64 %rd_dst, %rd_src, %rd_col, %rd_s, %rd_d;",
+        idx_regs,
+        loop_regs,
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    ld.param.u64 %rd_cnt, [p_count];",
+        "    ld.global.s32 %r_cnt, [%rd_cnt];",
+        "    setp.ge.s32 %p_done, %r_row, %r_cnt;",
+        "    @%p_done bra DONE;",
+        "",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    ld.param.u32 %r_ndst, [p_n_dst];",
+        *idx_lines,
+        "    ld.param.u64 %rd_rbytes, [p_row_bytes];",
+        "    ld.param.u64 %rd_dst, [p_dst];",
+        "    ld.param.u64 %rd_src, [p_src];",
+        "    mul.lo.u64 %rd_off, %rd_srow, %rd_rbytes;",
+        "    add.u64 %rd_dst, %rd_dst, %rd_off;",
+        "    cvt.u64.u32 %rd_drow, %r_row;",
+        "    mul.lo.u64 %rd_off, %rd_drow, %rd_rbytes;",
+        "    add.u64 %rd_src, %rd_src, %rd_off;",
+        *loop_lines,
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _select_copy_vec_mode(row_bytes: int, ptr_a: int, ptr_b: int) -> str:
+    if (row_bytes % 16) == 0 and (ptr_a % 16) == 0 and (ptr_b % 16) == 0:
+        return "v4"
+    if (row_bytes % 4) == 0 and (ptr_a % 4) == 0 and (ptr_b % 4) == 0:
+        return "b32"
+    if (row_bytes % 2) == 0 and (ptr_a % 2) == 0 and (ptr_b % 2) == 0:
+        return "u16"
+    return "u8"
+
+
+def _get_gather_rows_kernel(target: str, vec_mode: str, dt_idx: str):
+    from ..ptx import compile_ptx_to_cubin, get_native_kernel
+
+    kname = f"sleek_gather_rows_bounded_{vec_mode}_{dt_idx}"
+
+    def _compile() -> bytes:
+        ptx = gather_rows_bounded_ptx(target, vec_mode=vec_mode, dt_idx=dt_idx)
+        cubin, _ = compile_ptx_to_cubin(ptx, target=target, allow_spill=False, lint=True)
+        return cubin
+
+    return get_native_kernel("algorithms", ("gather_rows_bounded", target, vec_mode, dt_idx), kname, _compile)
+
+
+def _get_scatter_rows_kernel(target: str, vec_mode: str, dt_idx: str, accumulate: bool, dtype: str):
+    from ..ptx import compile_ptx_to_cubin, get_native_kernel
+
+    kname = (
+        f"sleek_scatter_rows_bounded_acc_{dtype}_{vec_mode}_{dt_idx}"
+        if accumulate
+        else f"sleek_scatter_rows_bounded_{vec_mode}_{dt_idx}"
+    )
+
+    def _compile() -> bytes:
+        ptx = scatter_rows_bounded_ptx(
+            target, vec_mode=vec_mode, dt_idx=dt_idx, accumulate=accumulate, dtype=dtype
+        )
+        cubin, _ = compile_ptx_to_cubin(ptx, target=target, allow_spill=False, lint=True)
+        return cubin
+
+    return get_native_kernel(
+        "algorithms",
+        ("scatter_rows_bounded", target, vec_mode, dt_idx, bool(accumulate), dtype if accumulate else ""),
+        kname,
+        _compile,
+    )
+
+
+def gather_rows_bounded_numpy(x, indices, count, *, out=None):
+    """Exact pure-NumPy CPU oracle for ``gather_rows_bounded(x, indices, count, out=out)``."""
+    import numpy as np
+
+    x_arr = np.asarray(x)
+    idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
+    cnt = int(np.asarray(count).reshape(-1)[0])
+    if x_arr.ndim < 2:
+        raise ValueError(f"gather_rows_bounded_numpy expects x.ndim >= 2, got shape {x_arr.shape}")
+    max_rows = int(idx_arr.shape[0])
+    out_shape = (max_rows, *x_arr.shape[1:])
+    res = np.zeros(out_shape, dtype=x_arr.dtype) if out is None else out
+    if tuple(res.shape) != out_shape:
+        raise ValueError(f"gather_rows_bounded_numpy: out shape {res.shape} != expected {out_shape}")
+    n_src = int(x_arr.shape[0])
+    eff = max(0, min(cnt, max_rows))
+    for r in range(eff):
+        si = int(idx_arr[r])
+        if 0 <= si < n_src:
+            res[r] = x_arr[si]
+    return res
+
+
+def scatter_rows_bounded_numpy(dst, src, indices, count, *, accumulate: bool = False):
+    """Exact pure-NumPy CPU oracle for ``scatter_rows_bounded(dst, src, indices, count, accumulate=...)``."""
+    import numpy as np
+
+    idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
+    cnt = int(np.asarray(count).reshape(-1)[0])
+    if dst.ndim < 2 or src.ndim != dst.ndim or dst.shape[1:] != src.shape[1:]:
+        raise ValueError(f"scatter_rows_bounded_numpy: incompatible shapes dst={dst.shape}, src={src.shape}")
+    max_rows = int(idx_arr.shape[0])
+    if int(src.shape[0]) < max_rows:
+        raise ValueError(f"scatter_rows_bounded_numpy: src rows {src.shape[0]} < len(indices) {max_rows}")
+    n_dst = int(dst.shape[0])
+    eff = max(0, min(cnt, max_rows))
+    for r in range(eff):
+        di = int(idx_arr[r])
+        if 0 <= di < n_dst:
+            if accumulate:
+                dst[di] = (dst[di].astype(np.float64) + src[r].astype(np.float64)).astype(dst.dtype)
+            else:
+                dst[di] = src[r]
+    return dst
+
+
+def gather_rows_bounded_impl(x, indices, count=None, *, out=None, stream=None, target=None):
+    """Gather rows ``out[0..count[0]) = x[indices[0..count[0])]`` with zero host sync (CUDAGraph-safe)."""
+    import math as _math
+    import sleek
+    from ..ptx import alloc_like, dtype_name, resolve_stream, resolve_target
+    from ._core import Bounded
+
+    if isinstance(indices, Bounded):
+        if count is None:
+            count = indices.count
+        indices = indices.data
+    if count is None:
+        raise ValueError("sleek.algorithms.gather_rows_bounded: pass count tensor or Bounded(indices, count)")
+    if not getattr(x, "is_cuda", False) or not getattr(indices, "is_cuda", False) or not getattr(count, "is_cuda", False):
+        raise TypeError("sleek.algorithms.gather_rows_bounded: x, indices, and count must live on CUDA")
+    if len(x.shape) < 2 or not x.is_contiguous():
+        raise ValueError(f"sleek.algorithms.gather_rows_bounded: x must be contiguous with ndim >= 2, got {tuple(x.shape)}")
+    if len(indices.shape) != 1 or not indices.is_contiguous():
+        raise ValueError(f"sleek.algorithms.gather_rows_bounded: indices must be 1-D contiguous, got {tuple(indices.shape)}")
+    dt_idx = dtype_name(indices)
+    if dt_idx not in _ROW_IDX_DTYPES:
+        raise TypeError(f"sleek.algorithms.gather_rows_bounded: indices must be int32 or int64, got {dt_idx!r}")
+    if dtype_name(count) != "int32" or int(count.numel()) != 1:
+        raise ValueError("sleek.algorithms.gather_rows_bounded: count must be a 1-element int32 CUDA tensor")
+
+    max_rows = int(indices.shape[0])
+    n_src = int(x.shape[0])
+    trail = tuple(int(d) for d in x.shape[1:])
+    out_shape = (max_rows, *trail)
+    dt_x = dtype_name(x)
+    if out is None:
+        _check_not_capturing("gather_rows_bounded", "output tensor")
+        out = alloc_like(x, out_shape, dtype=dt_x)
+    else:
+        if not getattr(out, "is_cuda", False) or not out.is_contiguous():
+            raise ValueError("sleek.algorithms.gather_rows_bounded: out must be contiguous on CUDA")
+        if dtype_name(out) != dt_x or tuple(int(d) for d in out.shape) != out_shape:
+            raise ValueError(
+                f"sleek.algorithms.gather_rows_bounded: out shape/dtype {(tuple(out.shape), dtype_name(out))} "
+                f"!= expected {(out_shape, dt_x)}"
+            )
+        if _overlaps(x, out) or _overlaps(indices, out) or _overlaps(count, out):
+            raise ValueError("sleek.algorithms.gather_rows_bounded: out must not overlap x, indices, or count")
+
+    if max_rows == 0:
+        return out
+    row_bytes = int(_math.prod(trail)) * int(x.element_size())
+    if row_bytes == 0:
+        return out
+
+    vec_mode = _select_copy_vec_mode(row_bytes, int(x.data_ptr()), int(out.data_ptr()))
+    eff_target = str(resolve_target(target))
+    eff_stream = resolve_stream(ref=x, stream=stream)
+    nk = _get_gather_rows_kernel(eff_target, vec_mode, dt_idx)
+    nk.launch(
+        grid=(max_rows, 1, 1),
+        block=(256, 1, 1),
+        args=[x, indices, count, out, ("u64", row_bytes), ("u32", n_src)],
+        stream=eff_stream,
+    )
+    _ = sleek  # keep import symmetry
+    return out
+
+
+def scatter_rows_bounded_impl(dst, src, indices, count=None, *, accumulate: bool = False, stream=None, target=None):
+    """Scatter rows ``dst[indices[i]] = src[i]`` (or ``+=`` when ``accumulate=True``) for ``i < count[0]``."""
+    import math as _math
+    from ..ptx import dtype_name, resolve_stream, resolve_target
+    from ._core import Bounded
+
+    if isinstance(indices, Bounded):
+        if count is None:
+            count = indices.count
+        indices = indices.data
+    if count is None:
+        raise ValueError("sleek.algorithms.scatter_rows_bounded: pass count tensor or Bounded(indices, count)")
+    for nm, t in (("dst", dst), ("src", src), ("indices", indices), ("count", count)):
+        if not getattr(t, "is_cuda", False):
+            raise TypeError(f"sleek.algorithms.scatter_rows_bounded: {nm} must live on CUDA")
+    if len(dst.shape) < 2 or not dst.is_contiguous() or not src.is_contiguous():
+        raise ValueError("sleek.algorithms.scatter_rows_bounded: dst and src must be contiguous with ndim >= 2")
+    dt_dst, dt_src = dtype_name(dst), dtype_name(src)
+    if dt_dst != dt_src or tuple(int(d) for d in dst.shape[1:]) != tuple(int(d) for d in src.shape[1:]):
+        raise ValueError(
+            f"sleek.algorithms.scatter_rows_bounded: dst/src trailing shape or dtype mismatch: "
+            f"dst={(tuple(dst.shape), dt_dst)}, src={(tuple(src.shape), dt_src)}"
+        )
+    if len(indices.shape) != 1 or not indices.is_contiguous():
+        raise ValueError(f"sleek.algorithms.scatter_rows_bounded: indices must be 1-D contiguous, got {tuple(indices.shape)}")
+    dt_idx = dtype_name(indices)
+    if dt_idx not in _ROW_IDX_DTYPES:
+        raise TypeError(f"sleek.algorithms.scatter_rows_bounded: indices must be int32 or int64, got {dt_idx!r}")
+    if dtype_name(count) != "int32" or int(count.numel()) != 1:
+        raise ValueError("sleek.algorithms.scatter_rows_bounded: count must be a 1-element int32 CUDA tensor")
+    max_rows = int(indices.shape[0])
+    if int(src.shape[0]) < max_rows:
+        raise ValueError(
+            f"sleek.algorithms.scatter_rows_bounded: src rows ({src.shape[0]}) < len(indices) ({max_rows})"
+        )
+    if _overlaps(dst, src) or _overlaps(dst, indices) or _overlaps(dst, count):
+        raise ValueError("sleek.algorithms.scatter_rows_bounded: dst must not overlap src, indices, or count")
+
+    if max_rows == 0:
+        return dst
+    trail = tuple(int(d) for d in dst.shape[1:])
+    row_bytes = int(_math.prod(trail)) * int(dst.element_size())
+    if row_bytes == 0:
+        return dst
+
+    acc_flag = bool(accumulate)
+    if acc_flag:
+        if dt_dst not in _ROW_ACC_DTYPES:
+            raise TypeError(
+                f"sleek.algorithms.scatter_rows_bounded(accumulate=True) supports {_ROW_ACC_DTYPES}, got {dt_dst!r}"
+            )
+        can_v4 = (row_bytes % 16) == 0 and (int(dst.data_ptr()) % 16) == 0 and (int(src.data_ptr()) % 16) == 0
+        vec_mode = "v4" if can_v4 else "scalar"
+    else:
+        vec_mode = _select_copy_vec_mode(row_bytes, int(dst.data_ptr()), int(src.data_ptr()))
+
+    eff_target = str(resolve_target(target))
+    eff_stream = resolve_stream(ref=dst, stream=stream)
+    nk = _get_scatter_rows_kernel(eff_target, vec_mode, dt_idx, acc_flag, dt_dst)
+    nk.launch(
+        grid=(max_rows, 1, 1),
+        block=(256, 1, 1),
+        args=[dst, src, indices, count, ("u64", row_bytes), ("u32", int(dst.shape[0]))],
+        stream=eff_stream,
+    )
+    return dst

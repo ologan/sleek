@@ -517,6 +517,42 @@ impl Graph {
         Ok(from_v.len())
     }
 
+    /// Explicitly destroy the captured `CUgraphExec` and `CUgraph` immediately (idempotent).
+    ///
+    /// Synchronizes the device first if the graph was replayed, then destroys `CUgraphExec` and
+    /// `CUgraph` BEFORE releasing kept Python objects (ensuring NCCL persistent graph references
+    /// and VMM mappings tear down cleanly before `ProcessGroup.close()` / `MulticastRank.close()`).
+    fn reset(&self, py: Python<'_>) -> PyResult<()> {
+        let mut st = graph_state(self)?;
+        if st.capturing.is_some() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "cannot reset a CUDA graph while capture is active",
+            ));
+        }
+        let exec = std::mem::replace(&mut st.exec, 0);
+        let graph = std::mem::replace(&mut st.graph, 0);
+        st.nodes = 0;
+        let replayed = std::mem::replace(&mut st.replayed, false);
+        let keep = std::mem::take(&mut st.keep);
+        drop(st);
+        if exec != 0 || graph != 0 || !keep.is_empty() {
+            let need_sync = replayed && (exec != 0 || !keep.is_empty());
+            py.detach(|| {
+                if need_sync {
+                    let _ = driver::synchronize();
+                }
+                if exec != 0 {
+                    let _ = driver::graph_exec_destroy(exec);
+                }
+                if graph != 0 {
+                    let _ = driver::graph_destroy(graph);
+                }
+            });
+            drop(keep);
+        }
+        Ok(())
+    }
+
     /// Update this graph's executable in-place from another captured `Graph` with identical topology (`cuGraphExecUpdate_v2`).
     /// Returns the driver `CUgraphExecUpdateResult` code (`0` = success).
     fn exec_update_from(&self, other: &Graph) -> PyResult<u32> {

@@ -43,8 +43,10 @@ Remove the fence from the other kernel and the lint refuses it, naming what is m
 $ grep -v 'fence.proxy.async' bulk_two_phase.ptx > no_fence.ptx
 $ sleek-ptx lint no_fence.ptx
 [lint] no_fence.ptx: bulk_two_phase: refills 1, empty barriers 0, releases 0, fenced 0, fence+warp-sync 0
-[lint] no_fence.ptx: bulk_two_phase: missing fence.proxy.async between the reads of the stage and its refill (no mbarrier.try_wait on an empty barrier either) (at: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r5], [%rd6], %r1, [%r4])
-[lint] no_fence.ptx: bulk_two_phase: missing fence.proxy.async between the reads of the stage and its refill (no mbarrier.try_wait on an empty barrier either) (at: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r6], [%rd11], %r2, [%r4])
+[lint] no_fence.ptx:88: bulk_two_phase: [SLK-FENCE-001] (error) missing fence.proxy.async between the reads of the stage and its refill (no mbarrier.try_wait on an empty barrier either) (at: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r5], [%rd6], %r1, [%r4])
+  fix: Insert an unpredicated `fence.proxy.async.shared::cta;` after the last `ld.shared`/`ldmatrix` reading the stage (before releasing `mbarrier.arrive` or subsequent bulk refill) and after the last generic shared-memory write (`st.shared`/`stmatrix`/`red.shared`/`atom.shared`) before any bulk TMA store or reduce (`cp.async.bulk` / `cp.reduce.async.bulk`).
+[lint] no_fence.ptx:89: bulk_two_phase: [SLK-FENCE-001] (error) missing fence.proxy.async between the reads of the stage and its refill (no mbarrier.try_wait on an empty barrier either) (at: cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%r6], [%rd11], %r2, [%r4])
+  fix: Insert an unpredicated `fence.proxy.async.shared::cta;` after the last `ld.shared`/`ldmatrix` reading the stage (before releasing `mbarrier.arrive` or subsequent bulk refill) and after the last generic shared-memory write (`st.shared`/`stmatrix`/`red.shared`/`atom.shared`) before any bulk TMA store or reduce (`cp.async.bulk` / `cp.reduce.async.bulk`).
 [lint] no_fence.ptx: FAIL
 ```
 
@@ -66,7 +68,10 @@ only in B (0 lines):
 
 | Command | What it prints |
 |---|---|
-| `sleek-ptx lint FILE.ptx ...` | per function: refilled barriers, empty barriers, releases, fenced releases, fenced and warp-synchronised releases; what is missing, if anything; per file a verdict: `PASS`, `FAIL`, or `VACUOUS` when there is nothing asynchronous to check. `--json` prints one object per file; `--pdl-entry-wait` also requires an unpredicated `griddepcontrol.wait` before the first global read (for kernels launched with Programmatic Dependent Launch whose contract is to wait on entry). |
+| `sleek-ptx check FILE ...` | unified CI gate (`.ptx`, `.cubin`, `.o`, `.so`, or `--inductor-cache DIR`): auto-extracts embedded PTX via `cuobjdump`, runs all 26 `SLK-*` rules (`--strict`, `--rules`, `--pdl-entry-wait`, `--pdl-expected`, `--anti-hack`), enforces `STACK <= --max-stack` (default `0` B), checks `--baseline` fingerprint drift, and emits OASIS SARIF 2.1.0 (`--sarif`). |
+| `sleek-ptx rules [--category ...] [--json]` | list all 26 stable `SLK-*` static verification rules (`fence`, `counts`, `tcgen05`, `pdl`, `isa`, `spill`) with default severities (`error` vs `advice`) and fix guidance. |
+| `sleek-ptx mcp` | start a pure-stdlib JSON-RPC 2.0 MCP server over stdio exposing `ptx_check`, `ptx_lint`, `ptx_rules`, `ptx_fingerprint`, and `ptx_pdl_lint` to MCP clients and IDEs. |
+| `sleek-ptx lint FILE.ptx ...` | per function: refilled barriers, empty barriers, releases, fenced releases, fenced and warp-synchronised releases; what is missing, if anything; per file a verdict: `PASS`, `FAIL`, or `VACUOUS` when there is nothing asynchronous to check. `--json` prints one object per file; `--sarif` emits OASIS SARIF 2.1.0; `--strict` promotes advice rules (`SLK-FENCE-002`, `SLK-TCGEN05-005`, `SLK-PDL-003`) to errors; `--pdl-entry-wait` / `--pdl-expected` check Programmatic Dependent Launch (`griddepcontrol`). |
 | `sleek-ptx fingerprint FILE.ptx ...` | per function: instruction count, the `raw`, `norm` and `bag` hashes, the instruction classes and the mbarrier operations. `--json` prints everything. |
 | `sleek-ptx diff A B` | the instructions only in A and only in B, registers erased. A and B may be files or folders of PTX files. |
 | `sleek-ptx sass FILE ...` | registers, stack and SASS instruction counts of the device code in an object (`.o`, `.so`, `.cubin`). Needs `cuobjdump` and `nvdisasm` (`--no-sass`: only `cuobjdump`; `--symbols`: include parsed ELF symbol table). |

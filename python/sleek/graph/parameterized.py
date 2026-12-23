@@ -29,6 +29,11 @@ from .._cuda_trace import ChromeTraceBuilder
 from .._tensor import Tensor, _bits, _contig_strides, empty
 from ..ptx import NativeKernel, resolve_stream
 from ._planners import ArenaLayout, plan_liveness_arena, plan_progressive_chunks
+from .conditional import (
+    CONDITIONAL_OVERHEAD_THRESHOLD_US,
+    advise_conditional_body_latency,
+    validate_conditional_graph_spec,
+)
 from .sym import (
     GUARD_EQ,
     ParameterizationError,
@@ -129,6 +134,41 @@ class GraphTrace:
 
     def local_dispatch(self, name: str):
         return self.ctx.local_dispatch(name)
+
+    def validate_conditional_node(
+        self,
+        *,
+        body_graph: Any = None,
+        body_summary: dict[str, int] | None = None,
+        green_ctx: Any = None,
+        expected_body_us: float | None = None,
+        unroll_k: int = 1,
+        allow_nested_conditional: bool = False,
+        context: str = "GraphTrace.conditional",
+    ) -> list[str]:
+        """Static CUDA 13.5 ``GraphBuilder`` validation for conditional nodes inside a trace.
+
+        Rejects attaching a Runtime ``GreenContext`` handle directly to a ``CONDITIONAL`` node
+        (``cudaErrorInvalidValue``), refuses nested conditional child graphs under
+        ``cudaGraphAddChildGraphNode`` (unless ``allow_nested_conditional=True``), and records
+        an advisory whenever expected loop-body latency is below ``50 us`` (suggesting
+        ``unroll_k >= 2``).
+        """
+        eff_gc = green_ctx if green_ctx is not None else self.green_ctx
+        try:
+            advisories = validate_conditional_graph_spec(
+                body_graph=body_graph,
+                body_summary=body_summary,
+                green_ctx=eff_gc,
+                expected_body_us=expected_body_us,
+                unroll_k=unroll_k,
+                allow_nested_conditional=allow_nested_conditional,
+                context=context,
+            )
+        except (ValueError, RuntimeError) as exc:
+            raise ParameterizationError(str(exc)) from exc
+        self.ctx.warnings.extend(advisories)
+        return advisories
 
     def _touch_slot(self, t: Any, op_idx: int) -> None:
         if isinstance(t, SymTensor) and t.slot_id is not None:
@@ -1158,6 +1198,23 @@ class ParameterizedGraph:
             if self.upgrade_pdl:
                 g.upgrade_pdl_edges()
             try:
+                g_summary = g.node_summary() if int(g.nodes) > 0 else {}
+            except Exception:
+                g_summary = {}
+            if int(g_summary.get("conditional", 0)) > 0:
+                if self.green_ctx is not None:
+                    raise ParameterizationError(
+                        f"ParameterizedGraph({self.name!r}): captured chunk contains a CUDA CONDITIONAL "
+                        f"node while bound to a Runtime GreenContext (triggers cudaErrorInvalidValue on "
+                        f"CUDA 12.4–13.5); bind child kernel nodes to the GreenContext stream instead."
+                    )
+                if int(g_summary.get("child_graph", 0)) > 0:
+                    trace_ctx.warnings.append(
+                        f"ParameterizedGraph({self.name!r}): captured chunk combines conditional and "
+                        f"child_graph nodes; ensure no child graph embeds nested conditional nodes "
+                        f"(cudaGraphAddChildGraphNode restriction)."
+                    )
+            try:
                 total_pdl_edges += sum(1 for e in g.edges() if e["pdl"])
             except Exception:
                 pass
@@ -1494,12 +1551,15 @@ class ParameterizedGraph:
 
 __all__ = [
     "ArenaLayout",
+    "CONDITIONAL_OVERHEAD_THRESHOLD_US",
     "GraphTrace",
     "NativeKernel",
     "ParameterizedGraph",
     "ParameterizationError",
     "UnsafeConcretizationError",
+    "advise_conditional_body_latency",
     "plan_liveness_arena",
     "plan_progressive_chunks",
     "register_kernel_parameterizer",
+    "validate_conditional_graph_spec",
 ]

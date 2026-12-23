@@ -17,10 +17,12 @@ Outputs in OUT (``build/`` by default):
                             the fence lint must fail it)
 """
 import ast
+import contextlib
 import glob
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -32,7 +34,9 @@ from typing import Any
 _TC_SIG: str | None = None
 _CUTLASS_VER: str | None = None
 _PTXAS_VER_RAW: str | None = None
-_CUBIN_CACHE_SCHEMA = 1
+_CUBIN_CACHE_SCHEMA = 2
+_CUTLASS_SUBSTR_RE = re.compile(r"cutlass", re.IGNORECASE)
+_PTX_ENTRY_RE = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_.$]+)", re.MULTILINE)
 
 
 def _cutlass_dsl_version() -> str:
@@ -69,17 +73,207 @@ def _active_acf_provenance() -> tuple[str | None, str]:
     return path, full_sha[:12]
 
 
-def _dsl_compile_options(nofma: bool) -> dict[str, str]:
-    """Build CuTe-DSL ``options`` string combining ``--fmad=false`` and optional CompileIQ ACF."""
+def sanitize_kernel_symbol(name: str) -> str:
+    """Strip any case-insensitive ``"cutlass"`` substring from a kernel symbol name (NVIDIA/cutlass#3389).
+
+    ``ptxas -O3`` applies legacy register/scheduling heuristics to ``.entry`` names containing
+    ``"cutlass"``, which can trigger unexpected local-memory spilling. Replacing ``cutlass`` with
+    ``slk`` guarantees emitted PTX entry symbols never trip that heuristic.
+    """
+    s = str(name)
+    if not _CUTLASS_SUBSTR_RE.search(s):
+        return s
+    return _CUTLASS_SUBSTR_RE.sub("slk", s)
+
+
+def sanitize_cute_callable(fn: Any, *, prefix: str = "") -> Any:
+    """Sanitize a ``@cute.jit`` / ``@cute.kernel`` callable (and nested closures) against ``#3389``.
+
+    Applies ``set_name_prefix(..., remove_cutlass_symbol=True)`` on CuTe DSL 4.9+ callables and
+    sanitizes ``__name__`` / ``__qualname__`` whenever ``"cutlass"`` appears case-insensitively.
+    """
+    seen: set[int] = set()
+
+    def _visit(obj: Any, is_root: bool) -> None:
+        if obj is None or id(obj) in seen:
+            return
+        seen.add(id(obj))
+        for attr in ("__name__", "__qualname__"):
+            val = getattr(obj, attr, None)
+            if isinstance(val, str) and _CUTLASS_SUBSTR_RE.search(val):
+                try:
+                    setattr(obj, attr, sanitize_kernel_symbol(val))
+                except (AttributeError, TypeError):
+                    pass
+        set_pref = getattr(obj, "set_name_prefix", None)
+        if callable(set_pref):
+            eff_prefix = sanitize_kernel_symbol(prefix) if (is_root and prefix) else ""
+            try:
+                set_pref(eff_prefix, remove_cutlass_symbol=True)
+            except TypeError:
+                # Older CuTe DSL without remove_cutlass_symbol kwarg
+                if eff_prefix:
+                    set_pref(eff_prefix)
+        wrapped = getattr(obj, "__wrapped__", None)
+        if wrapped is not None:
+            _visit(wrapped, False)
+        closure = getattr(obj, "__closure__", None)
+        if closure:
+            for cell in closure:
+                try:
+                    cell_val = cell.cell_contents
+                except ValueError:
+                    continue
+                if callable(cell_val):
+                    _visit(cell_val, False)
+
+    _visit(fn, True)
+    return fn
+
+
+@contextlib.contextmanager
+def _sanitize_cute_entry_names(cute: Any):
+    """Wrap ``cute.kernel`` and ``cute.jit`` during module instantiation so emitted ``.entry`` names never contain ``cutlass``."""
+    orig_kernel = getattr(cute, "kernel", None)
+    orig_jit = getattr(cute, "jit", None)
+
+    def _wrap_decorator(orig):
+        def _wrapped(*dargs, **dkwargs):
+            if len(dargs) == 1 and callable(dargs[0]) and not dkwargs:
+                sanitize_cute_callable(dargs[0])
+                res = orig(dargs[0])
+                return sanitize_cute_callable(res)
+            dec = orig(*dargs, **dkwargs)
+            if not callable(dec):
+                return dec
+
+            def _inner(f):
+                sanitize_cute_callable(f)
+                return sanitize_cute_callable(dec(f))
+
+            return _inner
+
+        return _wrapped
+
+    if callable(orig_kernel):
+        cute.kernel = _wrap_decorator(orig_kernel)
+    if callable(orig_jit):
+        cute.jit = _wrap_decorator(orig_jit)
+    try:
+        yield
+    finally:
+        if callable(orig_kernel):
+            cute.kernel = orig_kernel
+        if callable(orig_jit):
+            cute.jit = orig_jit
+
+
+def verify_ptx_entry_names(ptx_paths, *, name: str = "", strict: bool = True) -> list[str]:
+    """Verify dumped PTX ``.entry`` symbol names never contain ``"cutlass"`` (NVIDIA/cutlass#3389)."""
+    offenders: list[str] = []
+    for p in ptx_paths:
+        with open(p, encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+        for m in _PTX_ENTRY_RE.finditer(txt):
+            sym = m.group(1)
+            if _CUTLASS_SUBSTR_RE.search(sym):
+                offenders.append(sym)
+    if offenders and strict:
+        raise RuntimeError(
+            f"{name or 'kernel'}: emitted PTX .entry symbol(s) {offenders!r} contain 'cutlass' "
+            f"(trips ptxas -O3 spilling heuristic, NVIDIA/cutlass#3389)"
+        )
+    return offenders
+
+
+def resolve_compile_arch(target: str | None = None, *, default: str = "sm_120a") -> str:
+    """Resolve an explicit non-empty ``CUTE_DSL_ARCH`` value for CPU/cross-compile invocations (#3681)."""
+    if target is not None:
+        s = str(target).strip()
+        if s:
+            return s
+    for env_key in ("CUTE_DSL_ARCH", "SLEEK_TARGET"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return str(default)
+
+
+def divmod_semantics(explicit: str | None = None) -> str | None:
+    """Resolve opt-in CuTe DSL 4.9 ``--divmod-semantics`` mode (``'python'``, ``'legacy'``, or ``None``)."""
+    raw = explicit if explicit is not None else os.environ.get("SLEEK_CUTE_DIVMOD_SEMANTICS")
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if not val:
+        return None
+    if val in ("python", "1", "true", "yes"):
+        return "python"
+    if val in ("legacy", "0", "false", "no"):
+        return "legacy"
+    raise ValueError(
+        f"SLEEK_CUTE_DIVMOD_SEMANTICS / divmod_semantics must be 'python' or 'legacy', got {raw!r}"
+    )
+
+
+def cute_ext_compile_disabled() -> bool:
+    """True when CuTe extension compiler fallback is active (``SLEEK_DISABLE_CUTE_EXT_COMPILE=1``, #3966)."""
+    if os.environ.get("SLEEK_DISABLE_CUTE_EXT_COMPILE", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if os.environ.get("CUTE_DSL_USE_EXTENSION_COMPILER", "").strip().lower() in ("0", "false", "no"):
+        return True
+    return False
+
+
+def compile_subprocess_env(
+    target: str | None = None,
+    *,
+    base_env: dict[str, str] | None = None,
+    fresh: bool = False,
+) -> dict[str, str]:
+    """Build deterministic compile subprocess environment with explicit ``CUTE_DSL_ARCH`` (#3681) and `#3966` toggles."""
+    env = dict(os.environ if base_env is None else base_env)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["CUTE_DSL_ARCH"] = resolve_compile_arch(target)
+    if _lineinfo_enabled():
+        env["CUTE_DSL_LINEINFO"] = "1"
+    if cute_ext_compile_disabled():
+        env["CUTE_DSL_USE_EXTENSION_COMPILER"] = "0"
+    if fresh:
+        env["SLEEK_DSL_NO_CUBIN_CACHE"] = "1"
+    return env
+
+
+def _cute_compile_fn(cute: Any, *, frontend_next: bool = True):
+    """Select ``cute.compile`` entry point honoring ``FrontendNext`` and ``DisableCuteExtCompile`` (#3966)."""
+    disable_ext = cute_ext_compile_disabled() and hasattr(cute, "DisableCuteExtCompile")
+    if frontend_next:
+        if disable_ext:
+            return cute.compile[cute.FrontendNext, cute.DisableCuteExtCompile]
+        return cute.compile[cute.FrontendNext]
+    if disable_ext:
+        return cute.compile[cute.DisableCuteExtCompile]
+    return cute.compile
+
+
+def _dsl_compile_options(nofma: bool, *, divmod_semantics_mode: str | None = None) -> dict[str, str]:
+    """Build CuTe-DSL ``options`` string combining ``--fmad=false``, optional CompileIQ ACF, and ``--divmod-semantics``."""
+    tokens: list[str] = []
     ptxas_opts: list[str] = []
     if nofma:
         ptxas_opts.append("--fmad=false")
     acf_path, _ = _active_acf_provenance()
     if acf_path is not None:
         ptxas_opts.append(f"--apply-controls={acf_path}")
-    if not ptxas_opts:
+    if ptxas_opts:
+        tokens.append(f"--ptxas-options={','.join(ptxas_opts)}")
+    eff_divmod = divmod_semantics(divmod_semantics_mode)
+    if eff_divmod is not None:
+        tokens.append(f"--divmod-semantics={eff_divmod}")
+    if not tokens:
         return {}
-    return {"options": f"--ptxas-options={','.join(ptxas_opts)}"}
+    return {"options": " ".join(tokens)}
 
 
 def toolchain_signature() -> str:
@@ -167,12 +361,14 @@ def cubin_cache_key(
     fake_args_sig=None,
     cutlass_version: str | None = None,
     ptxas_version: str | None = None,
+    divmod_semantics_mode: str | None = None,
+    disable_ext_compile: bool = False,
 ) -> str:
     """Compute a deterministic SHA-256 cache key for compiled cubin/PTX/C-export artifacts.
 
     Includes ``module_name`` (embedded in exported C header and object symbol names), exact emitted
     Python source, target arch, ``allow_racy``, ``control``, ``fmad=false`` option, fake-arg ABI
-    signature, ``cutlass_dsl`` version, and ``ptxas --version`` output.
+    signature, ``cutlass_dsl`` version, ``ptxas --version`` output, and CuTe 4.9 compile toggles.
     """
     payload = {
         "cache_schema": _CUBIN_CACHE_SCHEMA,
@@ -186,6 +382,10 @@ def cubin_cache_key(
         "cutlass_dsl": _cutlass_dsl_version() if cutlass_version is None else str(cutlass_version),
         "ptxas_version": _ptxas_version_output() if ptxas_version is None else str(ptxas_version),
     }
+    if divmod_semantics_mode:
+        payload["divmod_semantics"] = str(divmod_semantics_mode)
+    if disable_ext_compile:
+        payload["disable_ext_compile"] = True
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -396,11 +596,16 @@ def _lineinfo_enabled() -> bool:
 def _env(ptx_dir, target=None):
     shutil.rmtree(ptx_dir, ignore_errors=True)
     os.makedirs(ptx_dir)
-    os.environ.update(CUTE_DSL_KEEP="ptx", CUTE_DSL_DUMP_DIR=ptx_dir, CUTE_DSL_NO_CACHE="1")
+    os.environ.update(
+        CUTE_DSL_KEEP="ptx",
+        CUTE_DSL_DUMP_DIR=ptx_dir,
+        CUTE_DSL_NO_CACHE="1",
+        CUTE_DSL_ARCH=resolve_compile_arch(target),
+    )
     if _lineinfo_enabled():
         os.environ["CUTE_DSL_LINEINFO"] = "1"
-    if target:
-        os.environ["CUTE_DSL_ARCH"] = target
+    if cute_ext_compile_disabled():
+        os.environ["CUTE_DSL_USE_EXTENSION_COMPILER"] = "0"
 
 
 def verify_ptx_target(ptx_paths, expected_target, name=""):
@@ -554,8 +759,10 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
     path = os.path.join(out, name + ("_ctl.py" if control else ".py"))
     _atomic_write_text(path, art.module)
 
-    target_arch = getattr(prog, "target", None) or "sm_120a"
+    target_arch = resolve_compile_arch(getattr(prog, "target", None))
     nofma = art.plan.get("compile.fmad") is False             # W3: a program whose hand kernel rounds every product on its own
+    eff_divmod = divmod_semantics()
+    ext_disabled = cute_ext_compile_disabled()
     allow_racy = bool(_module_racy_flag(art.module) or control)
     cache_dir = None if fresh else cubin_cache_dir()
     ckey = None
@@ -568,6 +775,8 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
             control=control,
             nofma=nofma,
             fake_args_sig=_fake_args_signature(prog, art.plan),
+            divmod_semantics_mode=eff_divmod,
+            disable_ext_compile=ext_disabled,
         )
         t0 = time.time()
         hit = _try_restore_cubin_cache(
@@ -584,18 +793,21 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
     if "cutlass" in sys.modules and os.environ.get("CUTE_DSL_DUMP_DIR") != ptx_dir:
         raise RuntimeError("cutlass is already imported in this process: its dump directory is fixed; build "
                            "in a fresh process (python -m sleek.dsl build NAME)")
-    _env(ptx_dir, target=getattr(prog, "target", None))
+    _env(ptx_dir, target=target_arch)
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
-    mod = _load(path, ("ctl_" if control else "mod_") + name)
     t0 = time.time()
-    mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()   # none: map, row, reduction
-    eff_racy = bool(mod.RACY or control)
-    fn = cute.compile[cute.FrontendNext](mod.make_kernel(allow_racy=eff_racy),
-                                         *fake_args(prog), *mac, cuda_driver.CUstream(0),
-                                         **_dsl_compile_options(nofma))
+    with _sanitize_cute_entry_names(cute):
+        mod = _load(path, ("ctl_" if control else "mod_") + sanitize_kernel_symbol(name))
+        mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()   # none: map, row, reduction
+        eff_racy = bool(mod.RACY or control)
+        host_fn = sanitize_cute_callable(mod.make_kernel(allow_racy=eff_racy))
+        compile_fn = _cute_compile_fn(cute, frontend_next=True)
+        fn = compile_fn(host_fn, *fake_args(prog), *mac, cuda_driver.CUstream(0),
+                        **_dsl_compile_options(nofma, divmod_semantics_mode=eff_divmod))
     dumped = sorted(glob.glob(os.path.join(ptx_dir, "*.ptx")))
     verify_ptx_target(dumped, getattr(prog, "target", None), name=name)
+    verify_ptx_entry_names(dumped, name=name)
     if control:
         if cache_dir is not None and ckey is not None:
             _populate_cubin_cache(
@@ -767,10 +979,10 @@ def build(prog, out_dir=None, *, catalog=None, check_lock=True, fresh=False):
                prog.name, out, "--control"]
         if fresh:
             cmd.append("--fresh")
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+        eff_arch = resolve_compile_arch(target)
+        env = compile_subprocess_env(eff_arch, fresh=fresh)
         if target:
-            cmd.extend(["--target", target])
-            env["CUTE_DSL_ARCH"] = target
+            cmd.extend(["--target", eff_arch])
         subprocess.run(cmd, check=True, env=env)
     fp = fingerprint_and_lint(out, prog.name)
     return manifest.write(prog, meta, fp, out)
@@ -812,12 +1024,15 @@ def _pool_init():
     global _POOL_DUMP_DIR
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.environ["CUTE_DSL_ARCH"] = resolve_compile_arch(None)
     _POOL_DUMP_DIR = tempfile.mkdtemp(prefix=f"sleek-w-{os.getpid()}-")
     os.environ["CUTE_DSL_KEEP"] = "ptx"
     os.environ["CUTE_DSL_DUMP_DIR"] = _POOL_DUMP_DIR
     os.environ["CUTE_DSL_NO_CACHE"] = "1"
     if _lineinfo_enabled():
         os.environ["CUTE_DSL_LINEINFO"] = "1"
+    if cute_ext_compile_disabled():
+        os.environ["CUTE_DSL_USE_EXTENSION_COMPILER"] = "0"
     atexit.register(lambda d=_POOL_DUMP_DIR: shutil.rmtree(d, ignore_errors=True))
     import cuda.bindings.driver  # noqa: F401
     import cutlass.cute  # noqa: F401
@@ -856,8 +1071,10 @@ def _pool_compile_one(task):
         path = os.path.join(out, pname + ("_ctl.py" if control else ".py"))
         _atomic_write_text(path, art.module)
 
-        target_arch = getattr(prog, "target", None) or "sm_120a"
+        target_arch = resolve_compile_arch(getattr(prog, "target", None))
         nofma = art.plan.get("compile.fmad") is False
+        eff_divmod = divmod_semantics()
+        ext_disabled = cute_ext_compile_disabled()
         allow_racy = bool(_module_racy_flag(art.module) or control)
         cache_dir = None if fresh else cubin_cache_dir()
         ckey = None
@@ -870,6 +1087,8 @@ def _pool_compile_one(task):
                 control=control,
                 nofma=nofma,
                 fake_args_sig=_fake_args_signature(prog, art.plan),
+                divmod_semantics_mode=eff_divmod,
+                disable_ext_compile=ext_disabled,
             )
             t_hit = time.time()
             hit = _try_restore_cubin_cache(
@@ -891,18 +1110,22 @@ def _pool_compile_one(task):
             except OSError:
                 pass
         _POOL_SEQ += 1
-        mod = _load(path, ("ctl_" if control else "mod_") + pname + f"_{_POOL_SEQ}")
         t0 = time.time()
-        mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()
-        fn = cute.compile[cute.FrontendNext](
-            mod.make_kernel(allow_racy=mod.RACY or control),
-            *fake_args(prog), *mac, cuda_driver.CUstream(0),
-            **_dsl_compile_options(nofma),
-        )
+        with _sanitize_cute_entry_names(cute):
+            mod = _load(path, ("ctl_" if control else "mod_") + sanitize_kernel_symbol(pname) + f"_{_POOL_SEQ}")
+            mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()
+            host_fn = sanitize_cute_callable(mod.make_kernel(allow_racy=mod.RACY or control))
+            compile_fn = _cute_compile_fn(cute, frontend_next=True)
+            fn = compile_fn(
+                host_fn,
+                *fake_args(prog), *mac, cuda_driver.CUstream(0),
+                **_dsl_compile_options(nofma, divmod_semantics_mode=eff_divmod),
+            )
         dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
         if not dumped:
             raise RuntimeError(f"compile_batch: no PTX dumped for {pname}")
         verify_ptx_target(dumped, getattr(prog, "target", None), name=pname)
+        verify_ptx_entry_names(dumped, name=pname)
         copied_ptx = []
         for p in dumped:
             dst_p = os.path.join(ptx_dir, os.path.basename(p))
@@ -979,11 +1202,7 @@ def compile_batch(tasks, jobs=1, *, target=None, fresh=False):
     flk = threading.Lock()
     pkg = __package__.rsplit(".", 1)[0]
     cmd = [sys.executable, "-m", f"{pkg}._device.compile", "--worker"]
-    base_env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
-    if _lineinfo_enabled():
-        base_env["CUTE_DSL_LINEINFO"] = "1"
-    if fresh:
-        base_env["SLEEK_DSL_NO_CUBIN_CACHE"] = "1"
+    base_env = dict(os.environ)
     sp = [p for p in sys.path if p]
     if base_env.get("PYTHONPATH"):
         sp.append(base_env["PYTHONPATH"])
@@ -995,7 +1214,7 @@ def compile_batch(tasks, jobs=1, *, target=None, fresh=False):
         q = queue.Queue()
         for t in grp_tasks:
             q.put(t)
-        env = {**base_env, "CUTE_DSL_ARCH": eff_target}
+        env = compile_subprocess_env(eff_target, base_env=base_env, fresh=fresh)
 
         def _run_worker(q=q, env=env):
             import tempfile
@@ -1070,9 +1289,18 @@ def compile_external_cute_to_c(fn, fake_args, out_dir: str, *, name: str, target
     import cutlass.cute as cute
 
     prev_arch = os.environ.get("CUTE_DSL_ARCH")
-    os.environ["CUTE_DSL_ARCH"] = str(target)
+    prev_ext = os.environ.get("CUTE_DSL_USE_EXTENSION_COMPILER")
+    os.environ["CUTE_DSL_ARCH"] = resolve_compile_arch(target)
+    if cute_ext_compile_disabled():
+        os.environ["CUTE_DSL_USE_EXTENSION_COMPILER"] = "0"
+    eff_options = str(options or "").strip()
+    eff_divmod = divmod_semantics()
+    if eff_divmod is not None and "--divmod-semantics" not in eff_options:
+        eff_options = f"{eff_options} --divmod-semantics={eff_divmod}".strip()
     try:
-        compiled = cute.compile(fn, *fake_args, options=options)
+        sanitize_cute_callable(fn)
+        compile_fn = _cute_compile_fn(cute, frontend_next=False)
+        compiled = compile_fn(fn, *fake_args, options=eff_options)
         compiled.export_to_c(file_path=str(out_dir), file_name=name, function_prefix=name)
         return compiled
     finally:
@@ -1080,6 +1308,10 @@ def compile_external_cute_to_c(fn, fake_args, out_dir: str, *, name: str, target
             os.environ.pop("CUTE_DSL_ARCH", None)
         else:
             os.environ["CUTE_DSL_ARCH"] = prev_arch
+        if prev_ext is None:
+            os.environ.pop("CUTE_DSL_USE_EXTENSION_COMPILER", None)
+        else:
+            os.environ["CUTE_DSL_USE_EXTENSION_COMPILER"] = prev_ext
 
 
 def make_cute_fake_args(arg_specs: list[dict[str, Any]], default_scalars: dict[str, int | float] | None = None):

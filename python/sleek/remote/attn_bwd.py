@@ -88,7 +88,7 @@ def resolve_attention_variant(variant_or_spec: Any) -> AttentionVariant:
             )
         low = variant_or_spec.strip().lower()
         if "attn" in low:
-            d = 64 if "d64" in low else 128
+            d = 256 if "d256" in low else (64 if "d64" in low else 128)
             return AttentionVariant(name=variant_or_spec.strip(), head_dim=d, causal=True)
     raise TypeError(
         f"Expected an AttentionVariant, file.py[:symbol] exporting one, or attention catalog name, "
@@ -296,16 +296,14 @@ def compile_attention_bwd_aot(
 
     if is_sm12:
         from sleek.dsl._core.emit.sm12x.attn_bwd import (
-            SM12X_BWD_KV_TILE,
-            SM12X_BWD_Q_TILE,
             emit_sm12x_attn_bwd_dq_postprocess_module,
             emit_sm12x_attn_bwd_preprocess_module,
+            sm12x_bwd_tile_shape,
         )
 
         eff_cg = 1
         eff_qs = 1
-        q_blk = SM12X_BWD_Q_TILE
-        kv_blk = SM12X_BWD_KV_TILE
+        q_blk, kv_blk = sm12x_bwd_tile_shape(variant.head_dim)
         main_src, _spec, bwd_plan = variant.backward_module(
             target=tgt,
             nondet_dq=nondet_dq,
@@ -328,14 +326,13 @@ def compile_attention_bwd_aot(
             emit_attn_bwd_dq_postprocess_module,
             emit_attn_bwd_preprocess_module,
         )
-        from sleek.dsl._core.ws.tcgen05_attn_bwd import attn_bwd_default_stages
+        from sleek.dsl._core.ws.tcgen05_attn_bwd import attn_bwd_default_stages, attn_bwd_tile_shape
         from sleek.dsl.schedule import auto_attention_bwd_schedule
 
         sched = auto_attention_bwd_schedule(head_dim=variant.head_dim, target=tgt, nondet_dq=nondet_dq)
         eff_cg = int(sched.cta_group if cta_group is None else cta_group)
         eff_qs = int(attn_bwd_default_stages(variant.head_dim, cta_group=eff_cg)[0] if q_stages is None else q_stages)
-        q_blk = 128
-        kv_blk = 256 if eff_cg == 2 else 128
+        kv_blk, q_blk, _ = attn_bwd_tile_shape(variant.head_dim, cta_group=eff_cg)
         main_src, _spec, bwd_plan = variant.backward_module(
             target=tgt,
             cta_group=eff_cg,
@@ -458,7 +455,7 @@ def compile_attention_bwd_aot(
         head_bias=bool(variant.head_bias),
         score_bias=bool(variant.score_bias),
         score_bias_grad=bool(variant.score_bias_grad),
-        t_divisibility=(1 if is_sm12 else 128),
+        t_divisibility=(1 if (is_sm12 or variant.head_dim == 256) else 128),
     )
     stage_jobs = [
         ("preprocess", pre_src, f"{c_safe}_pre", fcs["preprocess"]),

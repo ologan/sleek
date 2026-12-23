@@ -20,6 +20,8 @@ from ._core.ws.spec import (
     TCGEN05_MAX_REGS,
     TCGEN05_MIN_REGS,
     TCGEN05_REG_POOL,
+    TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS,
+    TCGEN05_RUBIN_TMEM_COLS,
     TCGEN05_VALID_TMEM_COLS,
     NamedBarrierSpec,
     RoleSchedule,
@@ -30,6 +32,9 @@ from ._core.ws.spec import (
     TmemResident,
     pack_roles,
     tcgen05_sf_tmem_cols,
+    tmem_alloc_chunks,
+    tmem_needs_exclusive,
+    tmem_round_up_cols,
 )
 
 
@@ -182,12 +187,13 @@ def auto_attention_schedule(
     q_stage = 2 if use_pp else 1
     q_bytes = bm * head_dim * 2
     kv_bytes = (bc // cg) * head_dim * 2
-    smem_cap = tgt.smem_capacity
+    smem_cap = max(tgt.smem_capacity, tgt.max_cluster_smem_cap)
     fixed_smem = q_stage * q_bytes + (bm * 64 * 2 if (use_pp and needs_online_rescale) else 0) + 4096
 
     if kv_stages == "auto":
         chosen_kv = 2
-        for st in (4, 3, 2):
+        stage_cands = (6, 5, 4, 3, 2) if target.startswith("sm_107") else (4, 3, 2)
+        for st in stage_cands:
             if fixed_smem + 2 * st * kv_bytes <= smem_cap:
                 chosen_kv = st
                 break
@@ -714,11 +720,11 @@ def auto_attention_bwd_schedule(
             "target sm_100f or sm_103f",
         )
     d_val = int(head_dim)
-    if d_val not in (64, 128):
-        raise EmitError("E-WS", f"auto_attention_bwd_schedule supports head_dim in (64, 128), got {head_dim}", Where.here(), "use 64 or 128")
+    if d_val not in (64, 128, 256):
+        raise EmitError("E-WS", f"auto_attention_bwd_schedule supports head_dim in (64, 128, 256), got {head_dim}", Where.here(), "use 64, 128, or 256")
     cg = (2 if d_val == 128 else 1) if cta_group == "auto" else int(cta_group)
     if cg == 2 and d_val != 128:
-        raise EmitError("E-WS", f"cta_group=2 backward requires head_dim=128, got {d_val}", Where.here(), "use cta_group=1 for D=64")
+        raise EmitError("E-WS", f"cta_group=2 backward requires head_dim=128, got {d_val}", Where.here(), "use cta_group=1 for D=64 or D=256")
     def_qs, _ = attn_bwd_default_stages(d_val, cta_group=cg)
     qs = def_qs if q_stages is None else int(q_stages)
     spec = build_tcgen05_attn_bwd_spec(
@@ -815,6 +821,8 @@ __all__ = [
     "TCGEN05_MAX_REGS",
     "TCGEN05_MIN_REGS",
     "TCGEN05_REG_POOL",
+    "TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS",
+    "TCGEN05_RUBIN_TMEM_COLS",
     "TCGEN05_VALID_TMEM_COLS",
     "NamedBarrierSpec",
     "RoleSchedule",
@@ -835,5 +843,8 @@ __all__ = [
     "pack_roles",
     "summarize_schedule",
     "tcgen05_sf_tmem_cols",
+    "tmem_alloc_chunks",
+    "tmem_needs_exclusive",
+    "tmem_round_up_cols",
     "verify_schedule",
 ]

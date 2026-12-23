@@ -4,10 +4,12 @@
 
 Each field carries its provenance: ``derived`` (follows from the program's types, the target or a
 stated rule -- the rule is in the reason), ``measured`` (chosen by a measurement -- the reason cites
-its evidence id, ``[ev:<id>]``, a file in evidence/), ``arbitrary`` (exists only to reproduce a choice of a hand-written
-reference kernel, or nothing measured tells the choices apart) or ``pinned`` (set by the program with
-``Program.pin``, with its reason).  The plan has a canonical text, a hash and a lock file;
-rebuilding with a lock present fails, naming the field, if any recomputed default differs.
+its evidence id, ``[ev:<id>]``, a file in evidence/), ``synthesised`` (chosen by Peled-POR + ``ptxas``
+schedule synthesis with an explicit ``evidence_ref``, optionally silicon-validated on ``evidence_card``),
+``arbitrary`` (exists only to reproduce a choice of a hand-written reference kernel, or nothing measured
+tells the choices apart) or ``pinned`` (set by the program with ``Program.pin``, with its reason).  The
+plan has a canonical text, a hash and a lock file; rebuilding with a lock present fails, naming the field,
+if any recomputed default differs.
 Pure Python.
 """
 from __future__ import annotations
@@ -28,11 +30,12 @@ from ..reference import ref, take_reads
 @dataclass(frozen=True)
 class Field:
     value: object
-    provenance: str          # derived | measured | inherited | arbitrary | pinned
+    provenance: str          # derived | measured | inherited | arbitrary | pinned | synthesised
     why: str
     reads: tuple = ()        # reference-table entries its rule read (reference.py)
-    evidence_card: str | None = None   # card key in CARDS when provenance is measured or inherited (S9)
+    evidence_card: str | None = None   # card key in CARDS when provenance is measured, synthesised (on silicon), or inherited (S9)
     rule_name: str | None = None       # named DefaultRule that fired
+    evidence_ref: str | None = None    # structured evidence reference (mandatory for synthesised provenance)
 
 
 @dataclass(frozen=True)
@@ -184,9 +187,13 @@ class Plan:
             return default
 
     def text(self):
-        return "\n".join(f"{n} = {json.dumps(_jsonable(f.value), sort_keys=True)}  "
-                         f"# {f.provenance}: {f.why}"
-                         + (f" [reference: {', '.join(f.reads)}]" if f.reads else "") for n, f in self.fields)
+        return "\n".join(
+            f"{n} = {json.dumps(_jsonable(f.value), sort_keys=True)}  "
+            f"# {f.provenance}: {f.why}"
+            + (f" ({f.evidence_ref})" if f.evidence_ref and f.evidence_ref not in f.why else "")
+            + (f" [reference: {', '.join(f.reads)}]" if f.reads else "")
+            for n, f in self.fields
+        )
 
     def canonical(self):
         return json.dumps({n: _jsonable(f.value) for n, f in self.fields}, sort_keys=True)

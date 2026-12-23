@@ -17,6 +17,116 @@ TCGEN05_MAX_CTA_THREADS = 1024
 TCGEN05_MIN_REGS = 24
 TCGEN05_MAX_REGS = 256
 TCGEN05_VALID_TMEM_COLS = frozenset({32, 64, 128, 256, 512})
+TCGEN05_RUBIN_TMEM_COLS = 576
+TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS = frozenset({544, 576})
+
+
+def tmem_needs_exclusive(cols: int, *, max_cols: int = 512) -> bool:
+    """Return ``True`` iff ``cols`` requires a single PTX 9.5 ``.exclusive`` TMEM allocation on Vera Rubin.
+
+    On Vera Rubin (``sm_107*``, ``max_cols == 576``), column allocations above 512 must be a
+    multiple of 32 in ``(512, 576]`` (i.e. ``{544, 576}``) and are emitted as a single
+    ``tcgen05.alloc...exclusive`` / ``tcgen05.dealloc...exclusive`` instruction pair.
+    """
+    if isinstance(cols, bool) or not isinstance(cols, int):
+        return False
+    if isinstance(max_cols, bool) or not isinstance(max_cols, int):
+        return False
+    return 512 < cols <= max_cols and cols in TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS
+
+
+def tmem_round_up_cols(cols: int, *, max_cols: int = 512) -> int:
+    """Return the smallest hardware-valid TMEM column allocation covering ``cols`` (``<= max_cols``).
+
+    Valid sorted sizes are ``(32, 64, 128, 256, 512)`` on SM100/SM103/SM110, plus
+    ``(544, 576)`` (single PTX 9.5 ``.exclusive`` allocation) when ``max_cols > 512`` (Vera Rubin).
+    Returns ``0`` when ``cols == 0``.
+    """
+    if isinstance(cols, bool) or not isinstance(cols, int) or cols < 0:
+        raise EmitError(
+            "E-WS",
+            f"illegal TMEM column allocation {cols} (must be non-negative int)",
+            None,
+            "choose a valid non-negative TMEM column count",
+        )
+    if isinstance(max_cols, bool) or not isinstance(max_cols, int) or max_cols < 0:
+        raise EmitError(
+            "E-WS",
+            f"TMEM over-allocation: {cols} cols > {max_cols} max",
+            None,
+            "target a tcgen05 architecture with valid TMEM capacity",
+        )
+    if cols == 0:
+        return 0
+    if cols > max_cols:
+        raise EmitError(
+            "E-WS",
+            f"TMEM over-allocation: {cols} cols > {max_cols} max",
+            None,
+            f"reduce TMEM allocation to <= {max_cols} columns",
+        )
+    candidates: tuple[int, ...] = (
+        (*sorted(TCGEN05_VALID_TMEM_COLS), *sorted(TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS))
+        if max_cols > 512
+        else tuple(sorted(TCGEN05_VALID_TMEM_COLS))
+    )
+    for c in candidates:
+        if c <= max_cols and c >= cols:
+            return c
+    raise EmitError(
+        "E-WS",
+        f"TMEM packing requires {cols} cols > hardware limit {max_cols}",
+        None,
+        "reduce accumulator stages, head_dim, or scale column footprint",
+    )
+
+
+def tmem_alloc_chunks(cols: int, *, max_cols: int = 512) -> tuple[int, ...]:
+    """Validate a hardware TMEM column count and return its ``tcgen05.alloc`` chunk tuple.
+
+    On SM100/SM103/SM110 (``max_cols <= 512``), ``cols`` must lie in
+    ``TCGEN05_VALID_TMEM_COLS = {32, 64, 128, 256, 512}`` and returns ``(cols,)``.
+    On Vera Rubin (``sm_107*``, ``max_cols > 512``), allocations above 512 must be a multiple
+    of 32 in ``(512, max_cols]`` (``{544, 576}``) and return ``(cols,)`` — emitted as a single
+    PTX 9.5 ``.exclusive`` ``tcgen05.alloc`` / ``tcgen05.dealloc`` (check with ``tmem_needs_exclusive``).
+    """
+    if isinstance(cols, bool) or not isinstance(cols, int) or cols <= 0:
+        raise EmitError(
+            "E-WS",
+            f"illegal TMEM column allocation {cols} (must be positive power of 2 in {sorted(TCGEN05_VALID_TMEM_COLS)})",
+            None,
+            "choose a valid tcgen05.alloc column count (32, 64, 128, 256, or 512)",
+        )
+    if isinstance(max_cols, bool) or not isinstance(max_cols, int) or max_cols <= 0:
+        raise EmitError(
+            "E-WS",
+            f"TMEM over-allocation: {cols} cols > {max_cols} max",
+            None,
+            "target a tcgen05 architecture with positive TMEM capacity",
+        )
+    if cols > max_cols:
+        raise EmitError(
+            "E-WS",
+            f"TMEM over-allocation: {cols} cols > {max_cols} max",
+            None,
+            f"reduce TMEM allocation to <= {max_cols} columns",
+        )
+    if cols <= 512:
+        if cols in TCGEN05_VALID_TMEM_COLS:
+            return (cols,)
+    elif cols in TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS:
+        return (cols,)
+    valid_desc = (
+        f"{sorted(TCGEN05_VALID_TMEM_COLS)} or exclusive {sorted(TCGEN05_RUBIN_EXCLUSIVE_TMEM_COLS)} <= {max_cols}"
+        if max_cols > 512
+        else f"{sorted(TCGEN05_VALID_TMEM_COLS)}"
+    )
+    raise EmitError(
+        "E-WS",
+        f"illegal TMEM column allocation {cols} (must be in {valid_desc})",
+        None,
+        "choose a valid tcgen05.alloc column count (32, 64, 128, 256, or 512; or 544/576 .exclusive on sm_107)",
+    )
 
 _TC_ROLE_KINDS = frozenset({
     "load", "mma", "epilogue", "elementwise", "scheduler",
@@ -133,16 +243,16 @@ class TmemPacker:
         return self._cursor
 
     def rounded_alloc_cols(self) -> int:
-        """Smallest hardware-valid power-of-2 TMEM column count covering ``total_cols``."""
-        for cols in sorted(TCGEN05_VALID_TMEM_COLS):
-            if cols >= self._cursor:
-                return cols
-        raise EmitError(
-            "E-WS",
-            f"TMEM packing requires {self._cursor} cols > hardware limit {self._limit}",
-            None,
-            "reduce accumulator stages, head_dim, or scale column footprint",
-        )
+        """Smallest hardware-valid TMEM column allocation covering ``total_cols`` (``<= self._limit``).
+
+        Supports standard power-of-2 allocations in ``{32, 64, 128, 256, 512}`` and Vera Rubin
+        PTX 9.5 ``.exclusive`` allocations in ``{544, 576}`` when ``self._limit > 512``.
+        """
+        return tmem_round_up_cols(self._cursor, max_cols=self._limit)
+
+    def alloc_chunks(self) -> tuple[int, ...]:
+        """Return hardware ``tcgen05.alloc`` chunk sizes covering ``total_cols``."""
+        return tmem_alloc_chunks(self.rounded_alloc_cols(), max_cols=self._limit)
 
     def alloc(
         self,
@@ -372,7 +482,7 @@ class Tcgen05Spec:
     schedules: tuple[RoleSchedule, ...] = ()
     operand_provenance: tuple[tuple[str, str], ...] = ()  # ((operand_name, "static"|"upstream"), ...)
     smem_bytes: int = 0
-    smem_cap: int = 232448
+    smem_cap: int | None = None
     tmem_cols: int = 256
     target: str = "sm_100f"
     cta_group: int = 2
@@ -389,10 +499,16 @@ class Tcgen05Spec:
     reg_pool: int = TCGEN05_REG_POOL
 
     def __post_init__(self) -> None:
-        if self.smem_capacity is None:
+        if self.smem_cap is None:
+            if self.smem_capacity is not None:
+                object.__setattr__(self, "smem_cap", self.smem_capacity)
+            else:
+                tgt = TARGETS.get(self.target)
+                default_cap = max(tgt.smem_capacity, tgt.max_cluster_smem_cap) if tgt is not None else 232448
+                object.__setattr__(self, "smem_cap", default_cap)
+                object.__setattr__(self, "smem_capacity", default_cap)
+        elif self.smem_capacity is None:
             object.__setattr__(self, "smem_capacity", self.smem_cap)
-        elif self.smem_cap == 232448 and self.smem_capacity != 232448:
-            object.__setattr__(self, "smem_cap", self.smem_capacity)
         if self.pdl_enabled and not self.use_pdl:
             object.__setattr__(self, "use_pdl", True)
         elif self.use_pdl and not self.pdl_enabled:
@@ -439,7 +555,7 @@ class Tcgen05Spec:
             f"{c.name}:{c.kind}[{c.stages}x{c.stage_bytes or c.tx_bytes_per_cta}B]"
             for c in self.channels
         )
-        cap = self.smem_capacity if self.smem_capacity is not None else self.smem_cap
+        cap = min(self.smem_cap, self.smem_capacity) if self.smem_capacity is not None else self.smem_cap
         return (
             f"Tcgen05Spec({self.name}, {self.total_threads}t, smem={self.smem_bytes}/{cap}B, "
             f"regs={self.total_regs}/{self.reg_pool}, roles=[{r_str}], channels=[{c_str}], "
@@ -500,7 +616,7 @@ class Tcgen05Spec:
         return {
             "alloc": allocs,
             "dealloc": deallocs,
-            "relinquish": allocs,
+            "relinquish": 1 if allocs > 0 else 0,
             "commit": commits,
             "tmem_load": lds,
             "tmem_store": sts,

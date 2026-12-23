@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 
 from ._cli import (
+    add_serve_subparser,
+    add_verify_port_subparser,
     cmd_audit,
     cmd_batch,
     cmd_bench,
@@ -18,10 +20,13 @@ from ._cli import (
     cmd_init,
     cmd_inspect,
     cmd_run,
+    cmd_serve,
     cmd_skills,
     cmd_spend,
+    cmd_synthesize,
     cmd_tune,
     cmd_verify,
+    cmd_verify_port,
 )
 
 
@@ -246,6 +251,24 @@ def build_parser() -> argparse.ArgumentParser:
     sk_ins.add_argument("--dry-run", action="store_true", help="Print planned installs without writing files")
     sk_ins.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
+    syn_p = sub.add_parser(
+        "synthesize",
+        help="Tier-2 Peled-POR offline schedule synthesizer (resource + POR + optional CPU compile/lint/dedup)",
+    )
+    syn_p.add_argument(
+        "kind_or_program",
+        help="Schedule space kind (gemm, attn_fwd, attn_bwd, blockwise_fp8, fp8_attn) or catalog program name",
+    )
+    syn_p.add_argument("--target", default="sm_100f", help="Target architecture (default: sm_100f)")
+    syn_p.add_argument("--head-dim", type=int, default=128, help="Head dimension for attention spaces (default: 128)")
+    syn_p.add_argument("--top-k", type=int, default=8, help="Max POR-verified survivors to compile (default: 8)")
+    syn_p.add_argument("--compile", action="store_true", help="Compile top-k survivors on CPU (0 B spill + fence_lint + ptx_norm dedup)")
+    syn_p.add_argument("--json", action="store_true", help="Emit JSON output")
+    syn_p.add_argument("--catalog", default=None, help="Optional custom catalog .py path")
+
+    add_serve_subparser(sub)
+    add_verify_port_subparser(sub)
+
     return ap
 
 
@@ -269,6 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         "cache": cmd_cache,
         "spend": cmd_spend,
         "skills": cmd_skills,
+        "synthesize": cmd_synthesize,
+        "serve": cmd_serve,
+        "verify-port": cmd_verify_port,
     }
     fn = dispatch.get(args.cmd)
     if fn is None:

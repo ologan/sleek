@@ -117,6 +117,56 @@ class _BoundedRegistry:
             return list(self._data.values())
 
 
+def _allow_meta_device() -> bool:
+    """Return True during Dynamo compilation or active FakeTensorMode tracing."""
+    if torch.compiler.is_compiling():
+        return True
+    from torch._guards import detect_fake_mode
+
+    return detect_fake_mode() is not None
+
+
+def _check_cuda_same_device(
+    tensors: tuple[tuple[str, torch.Tensor | None], ...],
+    fn_name: str,
+    *,
+    allow_meta: bool = False,
+) -> torch.device | None:
+    """Validate that all non-None tensors live on CUDA (or ``meta`` when tracing) and share one device."""
+    ref_name: str | None = None
+    ref_dev: torch.device | None = None
+    for name, t in tensors:
+        if t is None:
+            continue
+        if not isinstance(t, torch.Tensor):
+            raise TypeError(f"{fn_name}: {name} must be a torch.Tensor, got {type(t).__name__}")
+        dev = t.device
+        if dev.type != "cuda" and not (allow_meta and dev.type == "meta"):
+            raise ValueError(f"{fn_name}: {name} must live on a CUDA device, got device={dev!r}")
+        if ref_dev is None:
+            ref_name = name
+            ref_dev = dev
+        elif dev != ref_dev:
+            raise ValueError(
+                f"{fn_name}: all tensor arguments must be on the same device, "
+                f"got {ref_name}.device={ref_dev!r} vs {name}.device={dev!r}"
+            )
+    return ref_dev
+
+
+def _register_forward_only_autograd(op: Any, message: str) -> None:
+    """Register an explicit autograd hook that fails loudly with ``NotImplementedError`` on backward."""
+
+    def _setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+        del ctx, inputs, output
+
+    def _backward(ctx: Any, *grads: Any):
+        del ctx, grads
+        raise NotImplementedError(message)
+
+    op.register_autograd(_backward, setup_context=_setup_context)
+
+
 def to_sleek_tensor(t: torch.Tensor):
     """Zero-copy view of a ``torch.Tensor`` as a ``sleek.Tensor`` via DLPack."""
     import sleek
@@ -139,6 +189,9 @@ __all__ = [
     "_torch_dt_name",
     "_resolve_torch_stream",
     "_get_kcache",
+    "_allow_meta_device",
+    "_check_cuda_same_device",
+    "_register_forward_only_autograd",
     "to_sleek_tensor",
     "from_sleek_tensor",
 ]

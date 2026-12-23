@@ -13,7 +13,13 @@ import numpy as np
 from .._dtype import bf16_u16_to_f32
 from ..dsl._core.graph.slabs import SlabPlan
 from ..graph.runner import StepGraphRunner
+from ._ddp import StaticDDPBucket, validate_dist_group
 from ._gpu_kernels import _make_accum_add_kernel, _make_accum_scale_kernel, _to_2d
+
+
+def _gpu_lock_for(dist_group: Any):
+    lock = getattr(dist_group, "_gpu_lock", None)
+    return lock if lock is not None else contextlib.nullcontext()
 
 
 @dataclass(frozen=True)
@@ -90,6 +96,23 @@ class GpuAutogradRunner:
         self._target: str | None = None
         self._allow_spill: bool = False
         self._locality_domain: int | None = None
+        self._ddp_bucket: StaticDDPBucket | None = None
+        self._ddp_stream: Any = None
+        self._ddp_eager_train: bool = False
+        self._ddp_eager_accum: bool = False
+        self._train_post_step_fn: Any = None
+        self._accum_post_step_fn: Any = None
+        self._accum_add_ops: list[Any] = []
+
+    def close(self) -> None:
+        """Destroy captured training/accumulation ``CUDAGraph``s immediately (safe before closing ``dist_group``)."""
+        for attr in ("_train_graph", "_accum_graph", "_apply_graph"):
+            g = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if g is not None:
+                g.reset()
+        if self.runner.cuda_graph is not None:
+            self.runner.cuda_graph.reset()
 
     @property
     def ctx(self) -> dict[str, Any]:
@@ -126,6 +149,21 @@ class GpuAutogradRunner:
     def apply_graph(self):
         """Captured ``[scale+opt+zero_accum]`` ``CUDAGraph`` (or ``None`` before ``capture_accum_step()``)."""
         return self._apply_graph
+
+    @property
+    def ddp_bucket(self) -> StaticDDPBucket | None:
+        """Static address-pinned FP32 DDP gradient bucket (or ``None`` when single-rank)."""
+        return self._ddp_bucket
+
+    @property
+    def ddp_stream(self) -> Any:
+        """Dedicated persistent non-blocking stream used for DDP warmup/capture/replay (or ``None``)."""
+        return self._ddp_stream
+
+    @property
+    def ddp_bucket_bytes(self) -> int:
+        """Allocated byte size of the static FP32 DDP gradient bucket (``0`` when single-rank)."""
+        return int(self._ddp_bucket.nbytes) if self._ddp_bucket is not None else 0
 
     def run_eager(self) -> None:
         self.runner.run_eager()
@@ -335,53 +373,157 @@ class GpuAutogradRunner:
         """Synchronize and return the scalar FP32 loss value on host."""
         return float(self.runner.ctx[self.step.loss_name].cpu().numpy().reshape(-1)[0])
 
-    def capture_train_step(self, opt, *, warmup: int = 1, post_step_fn=None) -> None:
-        """Capture ``[forward + backward + opt.step(grads)[ + post_step_fn()]]`` into ONE single ``CUDAGraph``.
+    def capture_train_step(self, opt, *, warmup: int = 1, post_step_fn=None, dist_group=None) -> None:
+        """Capture ``[forward + backward[ + ddp] + opt.step(grads)[ + post_step_fn()]]`` into ONE ``CUDAGraph``.
 
         Pre-binds optimizer kernels without mutating weights or bias-correction step counters during
         warmup, then captures the full training step and uploads the graph via ``cuGraphUpload``.
+        When ``dist_group`` has ``world_size > 1``, allocates ONE static address-pinned FP32
+        :class:`StaticDDPBucket` and captures ``ddp_pack``, ``ddp_all_reduce``, and ``ddp_unpack_avg``
+        regions directly between ``fwd_bwd`` and ``adamw_step`` (0 allocations, 0 host syncs).
         When ``post_step_fn`` is provided (e.g. hyperspherical weight retraction), its zero-allocation
         pre-compiled GPU kernels are captured right after ``opt.step(grads)`` inside the same graph.
         """
         import sleek
 
         grads = self.grads()
-        opt.prepare(grads)
-        for _ in range(int(warmup)):
-            self.runner.run_eager()
-        sleek.cuda.synchronize()
+        _rank, world_size = validate_dist_group(dist_group)
+        has_ddp = dist_group is not None and world_size > 1
+        self._train_post_step_fn = post_step_fn
+
+        if not has_ddp:
+            self._ddp_bucket = None
+            self._ddp_eager_train = False
+            opt.prepare(grads)
+            for _ in range(int(warmup)):
+                self.runner.run_eager()
+            sleek.cuda.synchronize()
+            saved_count = int(opt.step_count)
+            g = sleek.cuda.CUDAGraph()
+            try:
+                with sleek.cuda.graph(g, capture_error_mode="thread_local"):
+                    with sleek.cuda.graph_region("fwd_bwd"):
+                        self.runner.run_eager()
+                    with sleek.cuda.graph_region("adamw_step"):
+                        opt.step(grads)
+                    if post_step_fn is not None:
+                        with sleek.cuda.graph_region("post_step"):
+                            post_step_fn()
+            finally:
+                # Capture records the GPU kernels without executing them; restore host counter cleanly
+                opt.step_count = saved_count
+            g.upload()
+            sleek.cuda.synchronize()
+            self._train_graph = g
+            self._train_opt = opt
+            return
+
+        lock = _gpu_lock_for(dist_group)
+        capturable = bool(getattr(dist_group, "graph_capturable", True))
+        if capturable and self._ddp_stream is None:
+            self._ddp_stream = sleek.cuda.Stream()
+        ddp_st = self._ddp_stream if capturable else None
+        with lock:
+            opt.prepare(grads)
+            self._ddp_bucket = StaticDDPBucket(
+                grads,
+                self.step.wrt_names,
+                dist_group,
+                locality_domain=self._locality_domain,
+                target=self._target,
+                allow_spill=self._allow_spill,
+            )
+            # Ensure bucket/arena init on stream 0 finishes before non-blocking ddp_st runs
+            sleek.cuda.synchronize()
+            st_ctx = sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext()
+            with st_ctx:
+                for _ in range(int(warmup)):
+                    self.runner.run_eager()
+                # Warm pack, collective, and unpack once outside capture (never touching opt.step / weights)
+                self._ddp_bucket.run_pack(stream=ddp_st)
+                if ddp_st is None:
+                    sleek.cuda.synchronize()
+        if ddp_st is not None:
+            with sleek.cuda.stream(ddp_st):
+                self._ddp_bucket.run_collective(stream=ddp_st)
+                self._ddp_bucket.run_unpack_avg(stream=ddp_st)
+            ddp_st.synchronize()
+        else:
+            self._ddp_bucket.run_collective()
+            with lock:
+                self._ddp_bucket.run_unpack_avg()
+                sleek.cuda.synchronize()
+
+        if not capturable:
+            self._train_graph = None
+            self._train_opt = opt
+            self._ddp_eager_train = True
+            return
+
         saved_count = int(opt.step_count)
         g = sleek.cuda.CUDAGraph()
-        with sleek.cuda.graph(g):
-            with sleek.cuda.graph_region("fwd_bwd"):
-                self.runner.run_eager()
-            with sleek.cuda.graph_region("adamw_step"):
-                opt.step(grads)
-            if post_step_fn is not None:
-                with sleek.cuda.graph_region("post_step"):
-                    post_step_fn()
-        # Capture records the GPU kernels without executing them; restore host counter cleanly
-        opt.step_count = saved_count
-        g.upload()
-        sleek.cuda.synchronize()
+        try:
+            with sleek.cuda.graph(g, stream=ddp_st, capture_error_mode="thread_local"):
+                with sleek.cuda.graph_region("fwd_bwd"):
+                    self.runner.run_eager()
+                with sleek.cuda.graph_region("ddp_pack"):
+                    self._ddp_bucket.run_pack(stream=ddp_st)
+                with sleek.cuda.graph_region("ddp_all_reduce"):
+                    self._ddp_bucket.run_collective(stream=ddp_st)
+                with sleek.cuda.graph_region("ddp_unpack_avg"):
+                    self._ddp_bucket.run_unpack_avg(stream=ddp_st)
+                with sleek.cuda.graph_region("adamw_step"):
+                    opt.step(grads)
+                if post_step_fn is not None:
+                    with sleek.cuda.graph_region("post_step"):
+                        post_step_fn()
+        finally:
+            opt.step_count = saved_count
+        g.upload(ddp_st)
+        if ddp_st is not None:
+            ddp_st.synchronize()
+        else:
+            sleek.cuda.synchronize()
         self._train_graph = g
         self._train_opt = opt
+        self._ddp_eager_train = False
 
     def train_step(self) -> None:
-        """Replay the captured single-graph ``[fwd + bwd + opt.step]`` once."""
+        """Replay the captured single-graph ``[fwd + bwd[ + ddp] + opt.step]`` once."""
+        if self._ddp_eager_train:
+            import sleek
+
+            assert self._ddp_bucket is not None and self._train_opt is not None
+            lock = _gpu_lock_for(self._ddp_bucket.dist_group)
+            with lock:
+                self.runner.run_eager()
+                self._ddp_bucket.run_pack()
+                sleek.cuda.synchronize()
+            self._ddp_bucket.run_collective()
+            with lock:
+                self._ddp_bucket.run_unpack_avg()
+                self._train_opt.step(self.grads())
+                if self._train_post_step_fn is not None:
+                    self._train_post_step_fn()
+                sleek.cuda.synchronize()
+            return
         if self._train_graph is None:
             raise RuntimeError("capture_train_step(opt) must be called before train_step()")
-        self._train_graph.replay()
+        self._train_graph.replay(self._ddp_stream)
         self._train_opt.step_count += 1
 
     def train_steps(self, count: int) -> None:
-        """Replay ``count`` complete ``[fwd + bwd + opt.step]`` iterations in tight Rust (zero host syncs/allocs)."""
-        if self._train_graph is None:
-            raise RuntimeError("capture_train_step(opt) must be called before train_steps()")
+        """Replay ``count`` complete ``[fwd + bwd[ + ddp] + opt.step]`` iterations in tight Rust (0 syncs/allocs)."""
         n = int(count)
         if n <= 0:
             return
-        self._train_graph.replay_n(n)
+        if self._ddp_eager_train:
+            for _ in range(n):
+                self.train_step()
+            return
+        if self._train_graph is None:
+            raise RuntimeError("capture_train_step(opt) must be called before train_steps()")
+        self._train_graph.replay_n(n, self._ddp_stream)
         self._train_opt.step_count += n
 
     def accum_grads(self) -> dict[str, Any]:
@@ -396,13 +538,23 @@ class GpuAutogradRunner:
             raise RuntimeError("capture_accum_step(opt, micro_steps=...) must be called before zero_accum()")
         self._accum_arena.storage("acc").fill_(0.0)
 
-    def capture_accum_step(self, opt, *, micro_steps: int, warmup: int = 1, post_step_fn=None) -> None:
+    def capture_accum_step(
+        self,
+        opt,
+        *,
+        micro_steps: int,
+        warmup: int = 1,
+        post_step_fn=None,
+        dist_group=None,
+    ) -> None:
         """Capture zero-allocation static-arena gradient accumulation into two uploaded ``CUDAGraph``s.
 
         Allocates ONE static 16-byte-aligned FP32 ``Arena`` for accumulated gradients across all
         trainable parameters, then captures:
           - ``accum_step()``: ``[fwd + bwd + accum[p] += grads[p]]`` (replay ``micro_steps`` times)
-          - ``apply_accum()``: ``[accum[p] *= 1/micro_steps + opt.step(accum) + zero accum]``
+          - ``apply_accum()``: ``[scale (or ddp_pack + ddp_all_reduce + ddp_unpack_avg) + opt.step + zero_accum]``
+        When ``dist_group`` has ``world_size > 1``, gradients are communicated ONCE per optimizer step
+        inside ``apply_graph`` with combined scale ``1 / (micro_steps * world_size)``.
         Zero weights or optimizer moments are mutated during capture; ``0`` allocations occur during replay.
         """
         import sleek
@@ -413,92 +565,186 @@ class GpuAutogradRunner:
         if k_steps <= 0:
             raise ValueError(f"micro_steps must be > 0, got {micro_steps}")
 
+        _rank, world_size = validate_dist_group(dist_group)
+        has_ddp = dist_group is not None and world_size > 1
+        lock = _gpu_lock_for(dist_group)
+        capturable = bool(getattr(dist_group, "graph_capturable", True)) if has_ddp else True
+
         grads = self.grads()
         layout_items = [(wn, tuple(int(d) for d in grads[wn].shape)) for wn in self.step.wrt_names]
         acc_layout = Layout([("accum", layout_items)], align=16)
-        self._accum_arena = Arena(
-            acc_layout,
-            {"acc": sleek.float32},
-            device="cuda",
-            locality_domain=self._locality_domain,
-        )
-        self._accum_arena.storage("acc").fill_(0.0)
-        accum_views = {wn: self._accum_arena.view("acc", wn) for wn in self.step.wrt_names}
-        self._accum_grads = accum_views
 
-        inv_k = 1.0 / float(k_steps)
-        add_ops: list[Any] = []
-        scale_ops: list[Any] = []
-        for wn in self.step.wrt_names:
-            a2 = _to_2d(accum_views[wn])
-            g2 = _to_2d(grads[wn])
-            narrow = (int(a2.shape[1]) % 4) != 0
-            k_add = _make_accum_add_kernel(
-                self._accum_kernels,
-                str(grads[wn].dtype.name),
-                narrow,
-                target=self._target,
-                allow_spill=self._allow_spill,
+        with lock:
+            self._accum_arena = Arena(
+                acc_layout,
+                {"acc": sleek.float32},
+                device="cuda",
+                locality_domain=self._locality_domain,
             )
-            add_ops.append(k_add.prepare(acc=a2, g=g2, acc_out=a2))
-            if k_steps > 1:
-                k_sc = _make_accum_scale_kernel(
+            self._accum_arena.storage("acc").fill_(0.0)
+            accum_views = {wn: self._accum_arena.view("acc", wn) for wn in self.step.wrt_names}
+            self._accum_grads = accum_views
+
+            inv_k = 1.0 / float(k_steps)
+            add_ops: list[Any] = []
+            scale_ops: list[Any] = []
+            for wn in self.step.wrt_names:
+                a2 = _to_2d(accum_views[wn])
+                g2 = _to_2d(grads[wn])
+                narrow = (int(a2.shape[1]) % 4) != 0
+                k_add = _make_accum_add_kernel(
                     self._accum_kernels,
+                    str(grads[wn].dtype.name),
                     narrow,
                     target=self._target,
                     allow_spill=self._allow_spill,
                 )
-                scale_ops.append(k_sc.prepare(acc=a2, scale=inv_k, acc_out=a2))
+                add_ops.append(k_add.prepare(acc=a2, g=g2, acc_out=a2))
+                if (not has_ddp) and k_steps > 1:
+                    k_sc = _make_accum_scale_kernel(
+                        self._accum_kernels,
+                        narrow,
+                        target=self._target,
+                        allow_spill=self._allow_spill,
+                    )
+                    scale_ops.append(k_sc.prepare(acc=a2, scale=inv_k, acc_out=a2))
 
-        opt.prepare(accum_views)
-        for _ in range(int(warmup)):
-            self.runner.run_eager()
-        sleek.cuda.synchronize()
-        self._accum_arena.storage("acc").fill_(0.0)
+            opt.prepare(accum_views)
+            if has_ddp:
+                self._ddp_bucket = StaticDDPBucket(
+                    accum_views,
+                    self.step.wrt_names,
+                    dist_group,
+                    scale=1.0 / float(k_steps * world_size),
+                    locality_domain=self._locality_domain,
+                    target=self._target,
+                    allow_spill=self._allow_spill,
+                )
+            else:
+                self._ddp_bucket = None
+
+            for _ in range(int(warmup)):
+                self.runner.run_eager()
+            sleek.cuda.synchronize()
+            self._accum_arena.storage("acc").fill_(0.0)
+            if has_ddp:
+                assert self._ddp_bucket is not None
+                self._ddp_bucket.run_pack()
+                sleek.cuda.synchronize()
+
+        if has_ddp and capturable and self._ddp_stream is None:
+            self._ddp_stream = sleek.cuda.Stream()
+        ddp_st = self._ddp_stream if (has_ddp and capturable) else None
+
+        if has_ddp:
+            assert self._ddp_bucket is not None
+            if ddp_st is not None:
+                with sleek.cuda.stream(ddp_st):
+                    self._ddp_bucket.run_collective(stream=ddp_st)
+                    self._ddp_bucket.run_unpack_avg(stream=ddp_st)
+                    self._accum_arena.storage("acc").fill_(0.0)
+                ddp_st.synchronize()
+            else:
+                self._ddp_bucket.run_collective()
+                with lock:
+                    self._ddp_bucket.run_unpack_avg()
+                    self._accum_arena.storage("acc").fill_(0.0)
+                    sleek.cuda.synchronize()
+
+        self._accum_add_ops = add_ops
+        self._accum_post_step_fn = post_step_fn
+        if has_ddp and not capturable:
+            self._accum_graph = None
+            self._apply_graph = None
+            self._accum_opt = opt
+            self._accum_micro_steps = k_steps
+            self._ddp_eager_accum = True
+            return
 
         g_acc = sleek.cuda.CUDAGraph()
-        with sleek.cuda.graph(g_acc):
+        with sleek.cuda.graph(g_acc, stream=ddp_st, capture_error_mode="thread_local"):
             with sleek.cuda.graph_region("fwd_bwd"):
                 self.runner.run_eager()
             with sleek.cuda.graph_region("grad_accum"):
                 for op in add_ops:
                     op()
-        g_acc.upload()
+        g_acc.upload(ddp_st)
 
         saved_count = int(opt.step_count)
         g_app = sleek.cuda.CUDAGraph()
-        with sleek.cuda.graph(g_app):
-            if scale_ops:
-                with sleek.cuda.graph_region("grad_scale"):
-                    for op in scale_ops:
-                        op()
-            with sleek.cuda.graph_region("adamw_step"):
-                opt.step(accum_views)
-            if post_step_fn is not None:
-                with sleek.cuda.graph_region("post_step"):
-                    post_step_fn()
-            with sleek.cuda.graph_region("zero_accum"):
-                self._accum_arena.storage("acc").fill_(0.0)
-        opt.step_count = saved_count
-        g_app.upload()
-        sleek.cuda.synchronize()
+        try:
+            with sleek.cuda.graph(g_app, stream=ddp_st, capture_error_mode="thread_local"):
+                if has_ddp:
+                    assert self._ddp_bucket is not None
+                    with sleek.cuda.graph_region("ddp_pack"):
+                        self._ddp_bucket.run_pack(stream=ddp_st)
+                    with sleek.cuda.graph_region("ddp_all_reduce"):
+                        self._ddp_bucket.run_collective(stream=ddp_st)
+                    with sleek.cuda.graph_region("ddp_unpack_avg"):
+                        self._ddp_bucket.run_unpack_avg(stream=ddp_st)
+                elif scale_ops:
+                    with sleek.cuda.graph_region("grad_scale"):
+                        for op in scale_ops:
+                            op()
+                with sleek.cuda.graph_region("adamw_step"):
+                    opt.step(accum_views)
+                if post_step_fn is not None:
+                    with sleek.cuda.graph_region("post_step"):
+                        post_step_fn()
+                with sleek.cuda.graph_region("zero_accum"):
+                    self._accum_arena.storage("acc").fill_(0.0)
+        finally:
+            opt.step_count = saved_count
+        g_app.upload(ddp_st)
+        if ddp_st is not None:
+            ddp_st.synchronize()
+        else:
+            sleek.cuda.synchronize()
 
         self._accum_graph = g_acc
         self._apply_graph = g_app
         self._accum_opt = opt
         self._accum_micro_steps = k_steps
+        self._ddp_eager_accum = False
 
     def accum_step(self) -> None:
         """Replay one captured micro-batch ``[fwd + bwd + grad_accum += grads]`` step (0 allocations)."""
+        if self._ddp_eager_accum:
+            import sleek
+
+            assert self._ddp_bucket is not None
+            with _gpu_lock_for(self._ddp_bucket.dist_group):
+                self.runner.run_eager()
+                for op in self._accum_add_ops:
+                    op()
+                sleek.cuda.synchronize()
+            return
         if self._accum_graph is None:
             raise RuntimeError("capture_accum_step(opt, micro_steps=...) must be called before accum_step()")
-        self._accum_graph.replay()
+        self._accum_graph.replay(self._ddp_stream)
 
     def apply_accum(self) -> None:
-        """Scale accumulated gradients by ``1/micro_steps``, apply ``AdamW``, and zero accumulators (0 allocs)."""
+        """Scale (and optionally AllReduce) accumulated gradients, apply ``AdamW``, and zero accumulators."""
+        if self._ddp_eager_accum:
+            import sleek
+
+            assert self._ddp_bucket is not None and self._accum_opt is not None
+            lock = _gpu_lock_for(self._ddp_bucket.dist_group)
+            with lock:
+                self._ddp_bucket.run_pack()
+                sleek.cuda.synchronize()
+            self._ddp_bucket.run_collective()
+            with lock:
+                self._ddp_bucket.run_unpack_avg()
+                self._accum_opt.step(self._accum_grads)
+                if self._accum_post_step_fn is not None:
+                    self._accum_post_step_fn()
+                self._accum_arena.storage("acc").fill_(0.0)
+                sleek.cuda.synchronize()
+            return
         if self._apply_graph is None:
             raise RuntimeError("capture_accum_step(opt, micro_steps=...) must be called before apply_accum()")
-        self._apply_graph.replay()
+        self._apply_graph.replay(self._ddp_stream)
         self._accum_opt.step_count += 1
 
 

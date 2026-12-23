@@ -37,7 +37,7 @@ def attn_bwd_preprocess_program(
             "E-SHAPE",
             f"attn_bwd_preprocess_program supports head_dim in {sorted(ATTN_BWD_VALID_HEAD_DIMS)}, got {head_dim}",
             None,
-            "use head_dim=64 or head_dim=128",
+            "use head_dim=64, head_dim=128, or head_dim=256",
         )
     N, D = dims(N=None, D=d_val)
     kname = name or f"attn_bwd_preprocess_d{d_val}"
@@ -63,7 +63,7 @@ def attn_bwd_dq_postprocess_program(
             "E-SHAPE",
             f"attn_bwd_dq_postprocess_program supports head_dim in {sorted(ATTN_BWD_VALID_HEAD_DIMS)}, got {head_dim}",
             None,
-            "use head_dim=64 or head_dim=128",
+            "use head_dim=64, head_dim=128, or head_dim=256",
         )
     N, D = dims(N=None, D=d_val)
     kname = name or f"attn_bwd_dq_postprocess_d{d_val}"
@@ -110,7 +110,14 @@ def emit_attn_bwd_preprocess_module(
     d_val = int(head_dim)
     cg = int(cta_group)
     if d_val not in ATTN_BWD_VALID_HEAD_DIMS:
-        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128}}, got {head_dim}", None, "use 64 or 128")
+        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128, 256}}, got {head_dim}", None, "use 64, 128, or 256")
+    if d_val == 256 and (cg != 1 or pack_gqa_5d or dq_fp16 or fixed_shift_bwd):
+        raise EmitError(
+            "E-SHAPE",
+            "D=256 preprocess supports cta_group=1 with standard 4D FP32 dq_accum",
+            None,
+            "use cta_group=1, pack_gqa_5d=False, dq_fp16=False, fixed_shift_bwd=False for head_dim=256",
+        )
     kname = name or (
         f"attn_bwd_preprocess_v2_d{d_val}_{cg}cta"
         + ("_pgqa5d" if pack_gqa_5d else "")
@@ -164,13 +171,15 @@ def emit_attn_bwd_preprocess_module(
     args.extend(["batch_size", "t_len", "h_q", "h_kv"])
     pdl_arg = ", use_pdl=True" if use_pdl else ""
 
+    is_d256 = (d_val == 256)
+    bn_q = 64 if is_d256 else 128
     vecs_per_row = d_val // 8
     rows_per_pass = 256 // vecs_per_row
-    n_passes = 128 // rows_per_pass
+    n_passes = bn_q // rows_per_pass
     vec_shift = vecs_per_row.bit_length() - 1
     v4_per_row = d_val // 4
     z_rows_per_pass = 256 // v4_per_row
-    z_passes = 128 // z_rows_per_pass
+    z_passes = bn_q // z_rows_per_pass
     v4_shift = v4_per_row.bit_length() - 1
 
     w("def make_kernel(*, info=None, allow_racy=False):")
@@ -183,6 +192,9 @@ def emit_attn_bwd_preprocess_module(
             if pack_gqa_5d:
                 w("qb_end = (t_len + Int32(63)) // Int32(64)")
                 w("h_grid = h_q // Int32(2)")
+            elif is_d256:
+                w("qb_end = (t_len + Int32(63)) // Int32(64)")
+                w("h_grid = h_q")
             else:
                 w("qb_end = (t_len + Int32(127)) // Int32(128)")
                 w("h_grid = h_q")
@@ -217,7 +229,7 @@ def emit_attn_bwd_preprocess_module(
                     w("h_eff = h_q_idx * Int32(2) + (rr & Int32(1))")
                     w("stat_idx = qb * Int32(128) + rr")
                 else:
-                    w("q_idx = qb * Int32(128) + rr")
+                    w(f"q_idx = qb * Int32({bn_q}) + rr")
                     w("h_eff = h_q_idx")
                     w("stat_idx = q_idx")
                 w("acc = Float32(0.0)")
@@ -258,10 +270,14 @@ def emit_attn_bwd_preprocess_module(
                     if pack_gqa_5d:
                         w("del_flat = ((Int64(batch) * Int64(h_grid) + Int64(h_q_idx)) * Int64(qb_end) + Int64(qb)) * Int64(128) + Int64(rr)")
                         w("cute.make_tensor(delta.iterator + del_flat, cute.make_layout((1,)))[0] = acc if q_idx < t_len else Float32(0.0)")
+                    elif is_d256:
+                        w("if q_idx < t_len:")
+                        with w.block():
+                            w("delta[batch, h_q_idx, stat_idx] = acc")
                     else:
                         w("delta[batch, h_q_idx, stat_idx] = acc if q_idx < t_len else Float32(0.0)")
-            # Coalesced lse -> lse_log2 (128 contiguous floats, pre-packed when pack_gqa_5d=True)
-            w("if tidx < Int32(128):")
+            # Coalesced lse -> lse_log2 (bn_q contiguous floats, pre-packed when pack_gqa_5d=True)
+            w(f"if tidx < Int32({bn_q}):")
             with w.block():
                 if pack_gqa_5d:
                     w("q_lse = qb * Int32(64) + (tidx >> Int32(1))")
@@ -271,7 +287,7 @@ def emit_attn_bwd_preprocess_module(
                     w("lse_val = (lse_raw * Float32(LOG2_E)) if (q_lse < t_len and (lse_raw > -Float32.inf)) else Float32(0.0)")
                     w("cute.make_tensor(lse_log2.iterator + lse_flat, cute.make_layout((1,)))[0] = lse_val")
                 else:
-                    w("q_lse = qb * Int32(128) + tidx")
+                    w(f"q_lse = qb * Int32({bn_q}) + tidx")
                     w("if q_lse < t_len:")
                     with w.block():
                         if from_thd:
@@ -279,14 +295,29 @@ def emit_attn_bwd_preprocess_module(
                         else:
                             w("lse_raw = lse[batch, h_q_idx, q_lse]")
                         w("lse_log2[batch, h_q_idx, q_lse] = (lse_raw * Float32(LOG2_E)) if (lse_raw > -Float32.inf) else Float32(0.0)")
-                    w("else:")
-                    with w.block():
-                        w("lse_log2[batch, h_q_idx, q_lse] = Float32(0.0)")
+                    if not is_d256:
+                        w("else:")
+                        with w.block():
+                            w("lse_log2[batch, h_q_idx, q_lse] = Float32(0.0)")
             # Vectorized 128-bit coalesced zeroing of this Q-tile's dq_accum block (half size when dq_fp16=True!)
             w("z4 = cute.make_rmem_tensor((4,), Float32)")
             w("z4.fill(Float32(0.0))")
             w("dq_base = dq_accum.iterator.toint()")
-            if dq_fp16:
+            if is_d256:
+                # D=256 uses row-major [B, Hq, T, 256] FP32 dq_accum (4D hardware TMA bulk reduce -> arbitrary T!)
+                w(f"zdq_col4 = tidx & Int32({v4_per_row - 1})")
+                w(f"zdq_row_in_p = tidx >> Int32({v4_shift})")
+                w("zdq_bh = Int64(batch) * Int64(dq_accum.stride[0]) + Int64(h_q_idx) * Int64(dq_accum.stride[1]) + Int64(zdq_col4 * Int32(4))")
+                w("zdq_s2 = Int64(dq_accum.stride[2])")
+                w(f"for z_i in cutlass.range_constexpr({z_passes}):")
+                with w.block():
+                    w(f"q_zdq = qb * Int32({bn_q}) + Int32(z_i * {z_rows_per_pass}) + zdq_row_in_p")
+                    w("if q_zdq < t_len:")
+                    with w.block():
+                        w("elem_off = zdq_bh + Int64(q_zdq) * zdq_s2")
+                        w("p_z = cute.make_ptr(Float32, dq_base + elem_off * Int64(4), cute.AddressSpace.gmem, assumed_align=16)")
+                        w("cute.autovec_copy(z4, cute.make_tensor(p_z, cute.make_layout((4,))))")
+            elif dq_fp16:
                 w(f"tile_off_f32 = (Int64(batch) * Int64(h_grid) + Int64(h_q_idx)) * Int64(qb_end) * Int64({64 * d_val}) + Int64(qb) * Int64({64 * d_val})")
                 w(f"for z_i in cutlass.range_constexpr({d_val // 16}):")
                 with w.block():
@@ -327,7 +358,7 @@ def emit_attn_bwd_preprocess_module(
                     w("dv_bh = Int64(batch) * Int64(dv_accum.stride[0]) + Int64(h_q_idx) * Int64(dv_accum.stride[1]) + Int64(z_col4 * Int32(4))")
                     w("dk_s2 = Int64(dk_accum.stride[2])")
                     w("dv_s2 = Int64(dv_accum.stride[2])")
-                    z_stride = 64 if pack_gqa_5d else 128
+                    z_stride = 64 if (pack_gqa_5d or is_d256) else 128
                     z_p_eff = z_stride // z_rows_per_pass
                     w(f"for zp in cutlass.range_constexpr({z_p_eff}):")
                     with w.block():
@@ -347,6 +378,9 @@ def emit_attn_bwd_preprocess_module(
             if pack_gqa_5d:
                 w("qb_end = (t_len + Int32(63)) // Int32(64)")
                 w("h_grid = h_q // Int32(2)")
+            elif is_d256:
+                w("qb_end = (t_len + Int32(63)) // Int32(64)")
+                w("h_grid = h_q")
             else:
                 w("qb_end = (t_len + Int32(127)) // Int32(128)")
                 w("h_grid = h_q")
@@ -378,9 +412,11 @@ def emit_attn_bwd_dq_postprocess_module(
     d_val = int(head_dim)
     cg = int(cta_group)
     if d_val not in ATTN_BWD_VALID_HEAD_DIMS:
-        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128}}, got {head_dim}", None, "use 64 or 128")
+        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128, 256}}, got {head_dim}", None, "use 64, 128, or 256")
     if cg == 2 and d_val != 128:
         raise EmitError("E-SHAPE", "TMEM_FRAG_2CTA postprocess requires head_dim=128", None, "use head_dim=128")
+    if d_val == 256 and (pack_gqa_5d or dq_fp16):
+        raise EmitError("E-SHAPE", "D=256 dq_postprocess uses standard 4D FP32 row-major dq_accum", None, "set pack_gqa_5d=False, dq_fp16=False")
     kname = name or (
         f"attn_bwd_dq_postprocess_v2_d{d_val}_{cg}cta"
         + ("_pgqa5d" if pack_gqa_5d else "")
@@ -406,6 +442,53 @@ def emit_attn_bwd_dq_postprocess_module(
     w("")
     w("def make_kernel(*, info=None, allow_racy=False):")
     with w.block():
+        if d_val == 256:
+            # D=256: zero-SMEM, 100% coalesced LDG.128 -> mul_packed_f32x2 -> cvt.rn.bf16x2 -> STG.64 (bn_q=64, arbitrary T)
+            v4_per_row = d_val // 4            # 64
+            rows_per_pass = 256 // v4_per_row  # 4
+            n_passes = 64 // rows_per_pass     # 16
+            v4_shift = v4_per_row.bit_length() - 1
+            w("@cute.kernel")
+            w("def kernel(dq_accum: cute.Tensor, dq: cute.Tensor, batch_size: Int32, t_len: Int32, h_q: Int32, sm_scale: Float32):")
+            with w.block():
+                w("tidx, _, _ = cute.arch.thread_idx()")
+                w("qb, h_q_idx, batch = cute.arch.block_idx()")
+                w(f"col4 = tidx & Int32({v4_per_row - 1})")
+                w(f"row_in_p = tidx >> Int32({v4_shift})")
+                w("acc_base = dq_accum.iterator.toint()")
+                w("out_base = dq.iterator.toint()")
+                w("acc_bh = Int64(batch) * Int64(dq_accum.stride[0]) + Int64(h_q_idx) * Int64(dq_accum.stride[1]) + Int64(col4 * Int32(4))")
+                w("acc_s2 = Int64(dq_accum.stride[2])")
+                w("out_bh = Int64(batch) * Int64(dq.stride[0]) + Int64(h_q_idx) * Int64(dq.stride[1]) + Int64(col4 * Int32(4))")
+                w("out_s2 = Int64(dq.stride[2])")
+                w("sc_pair = (sm_scale, sm_scale)")
+                w("r4 = cute.make_rmem_tensor((4,), Float32)")
+                w("r_u2 = cute.make_rmem_tensor((2,), Uint32)")
+                w(f"for rp in cutlass.range_constexpr({n_passes}):")
+                with w.block():
+                    w(f"q_idx = qb * Int32(64) + Int32(rp * {rows_per_pass}) + row_in_p")
+                    w("if q_idx < t_len:")
+                    with w.block():
+                        w("p_in = cute.make_ptr(Float32, acc_base + (acc_bh + Int64(q_idx) * acc_s2) * Int64(4), cute.AddressSpace.gmem, assumed_align=16)")
+                        w("cute.autovec_copy(cute.make_tensor(p_in, cute.make_layout((4,))), r4)")
+                        w("a0, a1 = cute.arch.mul_packed_f32x2((r4[0], r4[1]), sc_pair)")
+                        w("a2, a3 = cute.arch.mul_packed_f32x2((r4[2], r4[3]), sc_pair)")
+                        w("r_u2[0] = _cvt_bf16x2(a0, a1)")
+                        w("r_u2[1] = _cvt_bf16x2(a2, a3)")
+                        w("p_out = cute.make_ptr(Uint32, out_base + (out_bh + Int64(q_idx) * out_s2) * Int64(2), cute.AddressSpace.gmem, assumed_align=8)")
+                        w("cute.autovec_copy(r_u2, cute.make_tensor(p_out, cute.make_layout((2,))))")
+            w("")
+            w("@cute.jit")
+            w("def host(dq_accum: cute.Tensor, dq: cute.Tensor, batch_size: Int32, t_len: Int32, h_q: Int32, sm_scale: Float32, stream: cuda.CUstream):")
+            with w.block():
+                w("qb_end = (t_len + Int32(63)) // Int32(64)")
+                w("if qb_end > Int32(0) and batch_size > Int32(0) and h_q > Int32(0):")
+                with w.block():
+                    w("kernel(dq_accum, dq, batch_size, t_len, h_q, sm_scale).launch(grid=[qb_end, h_q, batch_size], block=[256, 1, 1], stream=stream)")
+            w("")
+            w("return host")
+            w("")
+            return w.text()
         w("@cute.kernel")
         w("def kernel(dq_accum: cute.Tensor, dq: cute.Tensor, batch_size: Int32, t_len: Int32, h_q: Int32, sm_scale: Float32):")
         with w.block():
@@ -612,7 +695,7 @@ def emit_attn_bwd_dkv_postprocess_module(
     deterministically sums ``n_packs`` slices when ``nondet_dkv=False``)."""
     d_val = int(head_dim)
     if d_val not in ATTN_BWD_VALID_HEAD_DIMS:
-        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128}}, got {head_dim}", None, "use 64 or 128")
+        raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128, 256}}, got {head_dim}", None, "use 64, 128, or 256")
     kname = name or f"attn_bwd_dkv_postprocess_v2_d{d_val}"
     w = _W()
     w(HEADER.format(gen=GEN, name=kname, phash="dkv_post_v2", nhash="dkv_post_v2").rstrip())

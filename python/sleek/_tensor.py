@@ -11,7 +11,16 @@ import ctypes
 import numpy as np
 
 from . import _capture, _native, memory_plan as _memory_plan
-from ._dtype import CPU, CUDA, META, dtype as _dtype_cls, from_dl, from_numpy_dtype, parse_device
+from ._dtype import (
+    CPU,
+    CUDA,
+    META,
+    by_name as _dtype_by_name,
+    dtype as _dtype_cls,
+    from_dl,
+    from_numpy_dtype,
+    parse_device,
+)
 from ._errors import CaptureError, NoKernelError
 
 _int = int
@@ -498,8 +507,13 @@ class Tensor:
             if not isinstance(dl_device, (tuple, list)) or len(dl_device) != 2:
                 raise BufferError(f"invalid dl_device {dl_device!r}")
             req_type, req_id = int(dl_device[0]), int(dl_device[1])
-            if req_id != 0 or req_type not in (_DEV_CPU, _DEV_CUDA, _DEV_CUDA_HOST):
-                raise BufferError(f"unsupported dl_device {(req_type, req_id)!r}; sleek supports CPU(1,0), CUDA(2,0), CUDAHost(3,0)")
+            cuda_id = int(_native.primary_device_ordinal())
+            valid_id = cuda_id if req_type == _DEV_CUDA else 0
+            if req_type not in (_DEV_CPU, _DEV_CUDA, _DEV_CUDA_HOST) or req_id != valid_id:
+                raise BufferError(
+                    f"unsupported dl_device {(req_type, req_id)!r}; "
+                    f"sleek supports CPU(1,0), CUDA(2,{cuda_id}), CUDAHost(3,0)"
+                )
             cur_type = self._dl_dev_type()
             same_mem = (req_type == cur_type) or (req_type == _DEV_CPU and cur_type == _DEV_CUDA_HOST)
             if same_mem:
@@ -556,7 +570,9 @@ class Tensor:
             raise BufferError("a planned tensor (sleek.memory_plan) has no memory to export")
         if self.device is META:
             raise BufferError("a meta tensor has no memory to export")
-        return (self._dl_dev_type(), 0)
+        dev_type = self._dl_dev_type()
+        dev_id = int(_native.primary_device_ordinal()) if dev_type == _DEV_CUDA else 0
+        return (dev_type, dev_id)
 
 
 
@@ -741,6 +757,25 @@ def tensor(data, dtype=None, device=None):
         dt = dtype
     t = Tensor._host(_Base(None, arr), arr, dt)
     return t.to(parse_device(device)) if device is not None else t
+
+
+def _from_foreign_cuda_ptr(ptr: int, shape, dtype, owner, *, address_pinned: bool = True) -> Tensor:
+    """Create a zero-copy CUDA ``Tensor`` over an externally managed device pointer, keeping ``owner`` alive.
+
+    Supports ``CUDAGraph`` capture, ``DLPack`` export, and ``address_pinned=True`` (``StaticAddress``).
+    """
+    ptr_int = _int(ptr)
+    if ptr_int < 0:
+        raise ValueError(f"_from_foreign_cuda_ptr: device pointer must be non-negative, got {ptr_int}")
+    shape_t = tuple(_int(s) for s in shape)
+    if any(s < 0 for s in shape_t):
+        raise ValueError(f"_from_foreign_cuda_ptr: shape dimensions must be non-negative, got {shape_t}")
+    dt = dtype if isinstance(dtype, _dtype_cls) else _dtype_by_name(dtype)
+    nbytes = _numel(shape_t) * dt.itemsize
+    if nbytes > 0 and ptr_int == 0:
+        raise ValueError("_from_foreign_cuda_ptr: non-empty CUDA view requires a non-null device pointer")
+    st = _native.foreign_device_storage(ptr_int, nbytes, owner, bool(address_pinned))
+    return Tensor._cuda(_Base(st), ptr_int, shape_t, _contig_strides(shape_t), dt)
 
 
 def from_dlpack(obj, *, readonly=None):

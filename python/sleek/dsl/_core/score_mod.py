@@ -18,6 +18,15 @@ from dataclasses import dataclass
 from typing import Any
 
 from .base import EmitError, Where
+from .egraph import (
+    BLACKWELL_COST_MODEL,
+    EGraph,
+    RewriteProof,
+    _is_exact_pow2,
+    build_scalar_rules,
+)
+
+_FP32_MAX_FINITE = 3.4028234663852886e38
 
 _LN2 = math.log(2.0)
 _INV_LN2 = 1.0 / _LN2
@@ -286,15 +295,33 @@ class Binary(ScoreExpr):
     def diff_score(self) -> ScoreExpr:
         da = self.a.diff_score()
         db = self.b.diff_score()
-        if isinstance(da, Const) and da.val == 0.0 and isinstance(db, Const) and db.val == 0.0:
+        da_zero = isinstance(da, Const) and da.val == 0.0
+        db_zero = isinstance(db, Const) and db.val == 0.0
+        if da_zero and db_zero:
             return Const(0.0)
         if self.op == "add":
+            if da_zero:
+                return db
+            if db_zero:
+                return da
             return _bin("add", da, db)
         if self.op == "sub":
+            if db_zero:
+                return da
+            if da_zero:
+                return _un("neg", db)
             return _bin("sub", da, db)
         if self.op == "mul":
+            if da_zero:
+                return _bin("mul", self.a, db)
+            if db_zero:
+                return _bin("mul", da, self.b)
             return _bin("add", _bin("mul", da, self.b), _bin("mul", self.a, db))
         if self.op == "div":
+            if db_zero:
+                return _bin("div", da, self.b)
+            if da_zero:
+                return _bin("div", _un("neg", _bin("mul", self.a, db)), _bin("mul", self.b, self.b))
             num = _bin("sub", _bin("mul", da, self.b), _bin("mul", self.a, db))
             return _bin("div", num, _bin("mul", self.b, self.b))
         if self.op == "min":
@@ -333,7 +360,13 @@ def _un(op: str, x: ScoreExpr) -> ScoreExpr:
         if op == "log2" and v > 0.0:
             return Const(math.log2(v))
         if op == "exp2":
-            return Const(2.0 ** v)
+            try:
+                res = 2.0 ** v
+            except OverflowError:
+                return Unary(op, x)
+            if math.isfinite(res):
+                return Const(res)
+            return Unary(op, x)
     if op == "neg" and isinstance(x, Unary) and x.op == "neg":
         return x.x
     return Unary(op, x)
@@ -342,18 +375,25 @@ def _un(op: str, x: ScoreExpr) -> ScoreExpr:
 def _bin(op: str, a: ScoreExpr, b: ScoreExpr) -> ScoreExpr:
     if isinstance(a, Const) and isinstance(b, Const):
         av, bv = a.val, b.val
-        if op == "add":
-            return Const(av + bv)
-        if op == "sub":
-            return Const(av - bv)
-        if op == "mul":
-            return Const(av * bv)
-        if op == "div" and bv != 0.0:
-            return Const(av / bv)
-        if op == "min":
-            return Const(min(av, bv))
-        if op == "max":
-            return Const(max(av, bv))
+        res: float | None = None
+        try:
+            if op == "add":
+                res = av + bv
+            elif op == "sub":
+                res = av - bv
+            elif op == "mul":
+                res = av * bv
+            elif op == "div" and bv != 0.0:
+                res = av / bv
+            elif op == "min":
+                res = min(av, bv)
+            elif op == "max":
+                res = max(av, bv)
+        except (OverflowError, ZeroDivisionError):
+            res = None
+        if res is not None and math.isfinite(res):
+            return Const(res)
+        return Binary(op, a, b)
     if op == "add":
         if isinstance(a, Const) and a.val == 0.0:
             return b
@@ -365,8 +405,6 @@ def _bin(op: str, a: ScoreExpr, b: ScoreExpr) -> ScoreExpr:
         if isinstance(a, Const) and a.val == 0.0:
             return _un("neg", b)
     elif op == "mul":
-        if (isinstance(a, Const) and a.val == 0.0) or (isinstance(b, Const) and b.val == 0.0):
-            return Const(0.0)
         if isinstance(a, Const) and a.val == 1.0:
             return b
         if isinstance(b, Const) and b.val == 1.0:
@@ -376,8 +414,6 @@ def _bin(op: str, a: ScoreExpr, b: ScoreExpr) -> ScoreExpr:
         if isinstance(b, Const) and b.val == -1.0:
             return _un("neg", a)
     elif op == "div":
-        if isinstance(a, Const) and a.val == 0.0:
-            return Const(0.0)
         if isinstance(b, Const) and b.val == 1.0:
             return a
     return Binary(op, a, b)
@@ -619,6 +655,7 @@ def emit_cute_cond(
     tanh_fn: str = "_tanh_approx",
     ex2_fn: str = "_ex2_hw",
     lg2_fn: str = "_lg2_approx",
+    allow_fast_contract: bool = False,
 ) -> tuple[list[str], str]:
     """Emit CuTe DSL SSA lines computing a boolean ``ScoreCond`` expression."""
     lines: list[str] = []
@@ -645,11 +682,13 @@ def emit_cute_cond(
         ls, lv = emit_cute_expr(
             c.lhs, var_map, float_type=float_type, prefix=f"{prefix}l_{counter[0]}",
             tanh_fn=tanh_fn, ex2_fn=ex2_fn, lg2_fn=lg2_fn,
+            allow_fast_contract=allow_fast_contract,
         )
         lines.extend(ls)
         rs, rv = emit_cute_expr(
             c.rhs, var_map, float_type=float_type, prefix=f"{prefix}r_{counter[0]}",
             tanh_fn=tanh_fn, ex2_fn=ex2_fn, lg2_fn=lg2_fn,
+            allow_fast_contract=allow_fast_contract,
         )
         lines.extend(rs)
         return _fresh(f"({lv} {_CMP_PY[c.op]} {rv})")
@@ -683,10 +722,12 @@ def _simplify_once(expr: ScoreExpr, rules: list[str]) -> ScoreExpr:
         b = _simplify_once(expr.b, rules)
         op = expr.op
         # Division by finite non-zero constant -> multiply by reciprocal (matches codegen & unlocks const folding)
-        if op == "div" and isinstance(b, Const) and b.val != 0.0 and math.isfinite(1.0 / b.val):
-            rules.append("div_const_to_mul")
-            op = "mul"
-            b = Const(1.0 / b.val)
+        if op == "div" and isinstance(b, Const) and b.val != 0.0:
+            inv = 1.0 / b.val
+            if math.isfinite(inv) and abs(inv) <= _FP32_MAX_FINITE:
+                rules.append("div_const_to_mul")
+                op = "mul"
+                b = Const(inv)
         # Fold sign into constant factor: (-x) * c -> x * (-c), c * (-x) -> (-c) * x
         if op == "mul":
             if isinstance(a, Unary) and a.op == "neg" and isinstance(b, Const):
@@ -743,25 +784,219 @@ def _simplify_once(expr: ScoreExpr, rules: list[str]) -> ScoreExpr:
                 a, b = b, a
         elif op == "add":
             if isinstance(b, Const) and isinstance(a, Binary) and a.op == "add" and isinstance(a.b, Const):
-                rules.append("fold_add_consts")
-                return _bin("add", a.a, Const(a.b.val + b.val))
+                s = a.b.val + b.val
+                if math.isfinite(s):
+                    rules.append("fold_add_consts")
+                    return _bin("add", a.a, Const(s))
             if isinstance(b, Const) and isinstance(a, Binary) and a.op == "sub" and isinstance(a.b, Const):
-                rules.append("fold_add_consts")
-                return _bin("add", a.a, Const(b.val - a.b.val))
+                s = b.val - a.b.val
+                if math.isfinite(s):
+                    rules.append("fold_add_consts")
+                    return _bin("add", a.a, Const(s))
             if isinstance(a, Const) and not isinstance(b, Const):
                 a, b = b, a
         elif op == "sub":
             if isinstance(b, Const) and isinstance(a, Binary) and a.op == "add" and isinstance(a.b, Const):
-                rules.append("fold_add_consts")
-                return _bin("add", a.a, Const(a.b.val - b.val))
+                s = a.b.val - b.val
+                if math.isfinite(s):
+                    rules.append("fold_add_consts")
+                    return _bin("add", a.a, Const(s))
             if isinstance(b, Const) and isinstance(a, Binary) and a.op == "sub" and isinstance(a.b, Const):
-                rules.append("fold_add_consts")
-                return _bin("sub", a.a, Const(a.b.val + b.val))
+                s = a.b.val + b.val
+                if math.isfinite(s):
+                    rules.append("fold_add_consts")
+                    return _bin("sub", a.a, Const(s))
         elif op in ("min", "max") and a == b:
             rules.append(f"fold_idempotent_{op}")
             return a
         return _bin(op, a, b)
     return expr
+
+
+def _score_expr_to_sexpr(expr: ScoreExpr) -> tuple[Any, ...]:
+    if isinstance(expr, Var):
+        return ("var", expr.name)
+    if isinstance(expr, Const):
+        return ("const", float(expr.val))
+    if isinstance(expr, Unary):
+        return (expr.op, _score_expr_to_sexpr(expr.x))
+    if isinstance(expr, Binary):
+        return (expr.op, _score_expr_to_sexpr(expr.a), _score_expr_to_sexpr(expr.b))
+    if isinstance(expr, WhereExpr):
+        return ("where", ("cond", expr.cond), _score_expr_to_sexpr(expr.t), _score_expr_to_sexpr(expr.f))
+    raise EmitError("E-SCORE-MOD", f"unknown ScoreExpr node {type(expr).__name__}", Where.here(), "")
+
+
+def _sexpr_to_score_expr(sexpr: tuple[Any, ...]) -> ScoreExpr:
+    op = sexpr[0]
+    if op == "var":
+        return Var(str(sexpr[1]))
+    if op == "const":
+        return Const(float(sexpr[1]))
+    if op in _VALID_UNARY:
+        return Unary(op, _sexpr_to_score_expr(sexpr[1]))
+    if op in _VALID_BINARY:
+        return Binary(op, _sexpr_to_score_expr(sexpr[1]), _sexpr_to_score_expr(sexpr[2]))
+    if op == "where":
+        cond_leaf = sexpr[1]
+        cond = cond_leaf[1] if isinstance(cond_leaf, tuple) and cond_leaf[0] == "cond" else cond_leaf
+        return WhereExpr(cond, _sexpr_to_score_expr(sexpr[2]), _sexpr_to_score_expr(sexpr[3]))
+    raise EmitError("E-SCORE-MOD", f"unsupported e-graph op {op!r} for ScoreExpr", Where.here(), "")
+
+
+def _supercompile_cond(
+    cond: ScoreCond,
+    *,
+    allow_fast_contract: bool,
+    max_iters: int,
+    proofs_out: list[RewriteProof],
+) -> ScoreCond:
+    if cond.op == "not":
+        return ScoreCond(
+            "not",
+            _supercompile_cond(cond.lhs, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out),
+            None,
+        )
+    if cond.op in ("and", "or"):
+        return ScoreCond(
+            cond.op,
+            _supercompile_cond(cond.lhs, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out),
+            _supercompile_cond(cond.rhs, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out),
+        )
+    lhs_opt, p_lhs = supercompile_score_expr(cond.lhs, allow_fast_contract=allow_fast_contract, max_iters=max_iters)
+    rhs_opt, p_rhs = supercompile_score_expr(cond.rhs, allow_fast_contract=allow_fast_contract, max_iters=max_iters)
+    proofs_out.extend(p_lhs)
+    proofs_out.extend(p_rhs)
+    return ScoreCond(cond.op, lhs_opt, rhs_opt)
+
+
+def _rewrite_where_conds(
+    expr: ScoreExpr,
+    *,
+    allow_fast_contract: bool,
+    max_iters: int,
+    proofs_out: list[RewriteProof],
+) -> ScoreExpr:
+    if isinstance(expr, (Var, Const)):
+        return expr
+    if isinstance(expr, Unary):
+        nx = _rewrite_where_conds(expr.x, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        return expr if nx is expr.x else Unary(expr.op, nx)
+    if isinstance(expr, Binary):
+        na = _rewrite_where_conds(expr.a, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        nb = _rewrite_where_conds(expr.b, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        return expr if (na is expr.a and nb is expr.b) else Binary(expr.op, na, nb)
+    if isinstance(expr, WhereExpr):
+        nc = _supercompile_cond(expr.cond, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        nt = _rewrite_where_conds(expr.t, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        nf = _rewrite_where_conds(expr.f, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=proofs_out)
+        return WhereExpr(nc, nt, nf)
+    return expr
+
+
+def score_expr_cost(expr: ScoreExpr) -> float:
+    """Return Blackwell DAG-aware cost of ``expr`` (shared subexpressions credited once)."""
+    return BLACKWELL_COST_MODEL.expr_dag_cost(_score_expr_to_sexpr(expr))
+
+
+def score_pair_cost(fwd: ScoreExpr, bwd: ScoreExpr) -> float:
+    """Return joint Blackwell DAG-aware cost of ``(fwd, bwd)`` (shared subexpressions credited once)."""
+    return BLACKWELL_COST_MODEL.multi_expr_dag_cost((_score_expr_to_sexpr(fwd), _score_expr_to_sexpr(bwd)))
+
+
+def supercompile_score_expr(
+    expr: ScoreExpr,
+    *,
+    allow_fast_contract: bool = False,
+    max_iters: int = 8,
+) -> tuple[ScoreExpr, list[RewriteProof]]:
+    """Run Tier-1 proof-carrying e-graph equality saturation on a ``ScoreExpr``.
+
+    - ``allow_fast_contract=False`` (default): applies only ``contract="exact"``
+      bit-exact IEEE-754 identities (``*1``, ``*-1``, ``/1``, ``--x``, exact FP32
+      normal power-of-2 reciprocal, constant folding, and CSE canonicalization)
+      preserving float64 oracle exactness (0 ULP, NaN/Inf/signed-zero safe).
+    - ``allow_fast_contract=True``: additionally enables opt-in ``contract="fast_contract"``
+      rewrites (zero-absorbing/signed-zero identities, non-pow2 reciprocal multiply,
+      associative constant folding such as Gemma-2
+      ``cap * tanh((s * scale) / cap) -> cap * tanh(s * (scale / cap))``).
+
+    Returns ``(supercompiled_expr, proofs)`` where ``proofs`` is a deterministic list
+    of ``RewriteProof`` entries suitable for ``sleek.explain()``.
+    """
+    cond_proofs: list[RewriteProof] = []
+    prepped = _rewrite_where_conds(
+        expr,
+        allow_fast_contract=allow_fast_contract,
+        max_iters=max_iters,
+        proofs_out=cond_proofs,
+    )
+    sexpr = _score_expr_to_sexpr(prepped)
+    rules = build_scalar_rules(include_fma=False, include_exp=False)
+    eg = EGraph()
+    res = eg.run(
+        sexpr,
+        rules,
+        cost_model=BLACKWELL_COST_MODEL,
+        allow_fast_contract=allow_fast_contract,
+        max_iters=max_iters,
+    )
+    # Filter out pure-cosmetic operand swaps when cost did not decrease and no real rewrite fired
+    meaningful_proofs = [
+        p for p in res.proofs if p.rule_name != "comm_const_rhs" or res.cost_after < res.cost_before
+    ]
+    if not meaningful_proofs and res.cost_after >= res.cost_before:
+        return prepped, cond_proofs
+    opt_expr = _sexpr_to_score_expr(res.extracted_expr)
+    return opt_expr, cond_proofs + meaningful_proofs
+
+
+def supercompile_score_pair(
+    fwd: ScoreExpr,
+    bwd: ScoreExpr,
+    *,
+    allow_fast_contract: bool = False,
+    max_iters: int = 8,
+) -> tuple[ScoreExpr, ScoreExpr, list[RewriteProof], tuple[str, ...]]:
+    """Jointly supercompile ``(fwd, bwd)`` (e.g. ``score_mod`` and ``diff_score()``) in one EGraph.
+
+    Interning both trees into the same e-graph guarantees that algebraically equivalent
+    subexpressions (such as ``tanh((s * scale) / cap)`` in ``fwd`` and ``tanh(s * (scale / cap))``
+    in ``diff_score()``) land in the same e-class and extract identically for maximal CSE sharing.
+
+    Returns ``(opt_fwd, opt_bwd, proofs, shared_subexprs)``.
+    """
+    cond_proofs: list[RewriteProof] = []
+    p_fwd = _rewrite_where_conds(fwd, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=cond_proofs)
+    p_bwd = _rewrite_where_conds(bwd, allow_fast_contract=allow_fast_contract, max_iters=max_iters, proofs_out=cond_proofs)
+    sf = _score_expr_to_sexpr(p_fwd)
+    sb = _score_expr_to_sexpr(p_bwd)
+    cost_before = BLACKWELL_COST_MODEL.multi_expr_dag_cost((sf, sb))
+
+    eg = EGraph()
+    rf = eg.add_expr(sf)
+    rb = eg.add_expr(sb)
+    rules = build_scalar_rules(include_fma=False, include_exp=False)
+    eg.saturate(rules, max_iters=max_iters, allow_fast_contract=allow_fast_contract)
+    best_nodes, _ = BLACKWELL_COST_MODEL._compute_best_nodes(eg)
+    memo: dict[int, tuple[Any, ...]] = {}
+    ef = BLACKWELL_COST_MODEL._materialize(eg, rf, best_nodes, memo)
+    eb = BLACKWELL_COST_MODEL._materialize(eg, rb, best_nodes, memo)
+    cost_after = BLACKWELL_COST_MODEL.multi_expr_dag_cost((ef, eb))
+
+    all_proofs = eg.build_proofs(BLACKWELL_COST_MODEL, roots=(rf, rb), best_nodes=best_nodes)
+    meaningful_proofs = [
+        p for p in all_proofs if p.rule_name != "comm_const_rhs" or cost_after < cost_before
+    ]
+    if not meaningful_proofs and cost_after >= cost_before:
+        opt_fwd, opt_bwd = p_fwd, p_bwd
+        final_proofs = cond_proofs
+    else:
+        opt_fwd = _sexpr_to_score_expr(ef)
+        opt_bwd = _sexpr_to_score_expr(eb)
+        final_proofs = cond_proofs + meaningful_proofs
+    shared = shared_score_subexprs(opt_fwd, opt_bwd)
+    return opt_fwd, opt_bwd, final_proofs, shared
 
 
 def simplify_score_expr(expr: ScoreExpr) -> tuple[ScoreExpr, tuple[str, ...]]:
@@ -843,6 +1078,7 @@ def _emit_cute_exprs(
     ex2_fn: str = "_ex2_hw",
     lg2_fn: str = "_lg2_approx",
     simplify: bool = True,
+    allow_fast_contract: bool = False,
 ) -> tuple[list[str], list[str], tuple[str, ...]]:
     """Shared CSE SSA emitter for one or more ``ScoreExpr`` trees."""
     opt_exprs = tuple(simplify_score_expr(e)[0] if simplify else e for e in exprs)
@@ -891,7 +1127,16 @@ def _emit_cute_exprs(
                 res = _fresh(f"({av} * {bv})")
             elif e.op == "div":
                 if isinstance(e.b, Const) and e.b.val != 0.0:
-                    res = _fresh(f"({av} * {float_type}({(1.0 / e.b.val)!r}))")
+                    inv = 1.0 / e.b.val
+                    can_recip = (
+                        _is_exact_pow2(e.b.val)
+                        if not allow_fast_contract
+                        else (math.isfinite(inv) and abs(inv) <= _FP32_MAX_FINITE)
+                    )
+                    if can_recip:
+                        res = _fresh(f"({av} * {float_type}({inv!r}))")
+                    else:
+                        res = _fresh(f"({av} / {bv})")
                 else:
                     res = _fresh(f"({av} / {bv})")
             elif e.op == "min":
@@ -904,6 +1149,7 @@ def _emit_cute_exprs(
             clines, cvar = emit_cute_cond(
                 e.cond, var_map, float_type=float_type, prefix=f"{prefix}c_{counter[0]}",
                 tanh_fn=tanh_fn, ex2_fn=ex2_fn, lg2_fn=lg2_fn,
+                allow_fast_contract=allow_fast_contract,
             )
             lines.extend(clines)
             tv = _emit(e.t, track_reuse=track_reuse)
@@ -932,6 +1178,7 @@ def emit_cute_expr(
     ex2_fn: str = "_ex2_hw",
     lg2_fn: str = "_lg2_approx",
     simplify: bool = True,
+    allow_fast_contract: bool = False,
 ) -> tuple[list[str], str]:
     """Emit simplified, CSE-deduplicated CuTe DSL SSA lines computing ``expr`` in float32.
 
@@ -946,6 +1193,7 @@ def emit_cute_expr(
         ex2_fn=ex2_fn,
         lg2_fn=lg2_fn,
         simplify=simplify,
+        allow_fast_contract=allow_fast_contract,
     )
     return lines, outs[0]
 
@@ -961,6 +1209,7 @@ def emit_cute_expr_pair(
     ex2_fn: str = "_ex2_hw",
     lg2_fn: str = "_lg2_approx",
     simplify: bool = True,
+    allow_fast_contract: bool = False,
 ) -> tuple[list[str], str, str, tuple[str, ...]]:
     """Emit simplified CuTe DSL SSA for ``(first, second)`` sharing one CSE table.
 
@@ -977,6 +1226,7 @@ def emit_cute_expr_pair(
         ex2_fn=ex2_fn,
         lg2_fn=lg2_fn,
         simplify=simplify,
+        allow_fast_contract=allow_fast_contract,
     )
     return lines, outs[0], outs[1], shared
 
@@ -986,6 +1236,8 @@ _BIN_SYM = {"add": "+", "sub": "-", "mul": "*", "div": "/"}
 
 
 def _fmt_const(v: float) -> str:
+    if not math.isfinite(v):
+        return repr(v)
     if v == int(v) and abs(v) < 1e9:
         return f"{v:.1f}"
     return f"{v:.6g}"
@@ -1063,6 +1315,10 @@ __all__ = [
     "uses_vars",
     "uses_ops",
     "simplify_score_expr",
+    "supercompile_score_expr",
+    "supercompile_score_pair",
+    "score_expr_cost",
+    "score_pair_cost",
     "shared_score_subexprs",
     "emit_cute_expr",
     "emit_cute_expr_pair",

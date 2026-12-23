@@ -1220,3 +1220,299 @@ def rope(x: Var, cos: Var, sin: Var) -> Var:
     )
     out_ref.append(out.name)
     return out
+
+
+def stop_gradient(x: Var) -> Var:
+    """Identity in forward pass that stops gradient flow in backward (truncated BPTT, STE, actor-critic).
+
+    Emits ``kind="stop_gradient"`` with ``bwd_numpy=None`` so backward reachability terminates
+    cleanly while forward still executes and immediately frees earlier transient slab buffers.
+    """
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = ctx[xn].astype(ctx[on].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "stop_gradient",
+        inputs=(x,),
+        out_specs=(("sg", x.shape, x.dtype),),
+        saved=(),
+        fwd_numpy=_fwd,
+        bwd_numpy=None,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def mamba2_ssd_chunk_scan(
+    x: Var,
+    dt: Var,
+    A: Var,
+    B: Var,
+    C: Var,
+    *,
+    chunk_size: int = 64,
+    D: Var | None = None,
+    z: Var | None = None,
+    dt_bias: Var | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
+    initial_states: Var | None = None,
+) -> Var:
+    """Differentiable Mamba-2 Structured State Space Duality (SSD) chunked scan inside ``sleek.autograd``.
+
+    Backed by pure-PTX 8.8/9.5 Blackwell ``sleek.ssm.{mamba2_ssd_chunk_scan, mamba2_ssd_chunk_scan_bwd}``
+    on GPU (0 B spills, 0-bit deterministic, static-slab workspaces) and exact ``float64`` unchunked
+    sequential recurrence oracle on CPU for tracing & ``check_grad``.
+    """
+    from ..ssm import mamba2_ssd_bwd_reference_f64, mamba2_ssd_reference_f64
+
+    if x.ndim != 4:
+        raise ValueError(f"mamba2_ssd_chunk_scan expects x:[B, T, H, P], got {x.shape}")
+    b_dim, t_dim, h_dim, p_dim = (int(v) for v in x.shape)
+    if dt.shape != (b_dim, t_dim, h_dim):
+        raise ValueError(f"mamba2_ssd_chunk_scan expects dt:{(b_dim, t_dim, h_dim)}, got {dt.shape}")
+    if A.shape != (h_dim,):
+        raise ValueError(f"mamba2_ssd_chunk_scan expects A:{(h_dim,)}, got {A.shape}")
+    if B.ndim != 4 or C.ndim != 4 or B.shape[:2] != (b_dim, t_dim) or C.shape != B.shape:
+        raise ValueError(f"mamba2_ssd_chunk_scan expects B, C:[B, T, G, N], got B={B.shape}, C={C.shape}")
+    g_dim, n_dim = int(B.shape[2]), int(B.shape[3])
+    if g_dim <= 0 or n_dim <= 0 or (h_dim % g_dim) != 0:
+        raise ValueError(f"mamba2_ssd_chunk_scan requires H ({h_dim}) divisible by G ({g_dim}) and N ({n_dim}) > 0")
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, (int, np.integer)) or int(chunk_size) <= 0:
+        raise ValueError(f"mamba2_ssd_chunk_scan: chunk_size must be a positive int, got {chunk_size!r}")
+    q_dim = int(chunk_size)
+
+    dt_lo, dt_hi = float(dt_limit[0]), float(dt_limit[1])
+    if dt_lo > dt_hi:
+        raise ValueError(f"mamba2_ssd_chunk_scan: dt_limit lo ({dt_lo}) > hi ({dt_hi})")
+
+    inputs_list: list[Var] = [x, dt, A, B, C]
+    idx_D: int | None = None
+    idx_z: int | None = None
+    idx_dt_bias: int | None = None
+    idx_init: int | None = None
+    if D is not None:
+        if D.shape != (h_dim,):
+            raise ValueError(f"mamba2_ssd_chunk_scan expects D:{(h_dim,)}, got {D.shape}")
+        idx_D = len(inputs_list)
+        inputs_list.append(D)
+    if z is not None:
+        if z.shape != (b_dim, t_dim, h_dim, p_dim):
+            raise ValueError(f"mamba2_ssd_chunk_scan expects z:{(b_dim, t_dim, h_dim, p_dim)}, got {z.shape}")
+        idx_z = len(inputs_list)
+        inputs_list.append(z)
+    if dt_bias is not None:
+        if dt_bias.shape != (h_dim,):
+            raise ValueError(f"mamba2_ssd_chunk_scan expects dt_bias:{(h_dim,)}, got {dt_bias.shape}")
+        idx_dt_bias = len(inputs_list)
+        inputs_list.append(dt_bias)
+    if initial_states is not None:
+        if initial_states.shape != (b_dim, h_dim, p_dim, n_dim):
+            raise ValueError(
+                f"mamba2_ssd_chunk_scan expects initial_states:{(b_dim, h_dim, p_dim, n_dim)}, "
+                f"got {initial_states.shape}"
+            )
+        idx_init = len(inputs_list)
+        inputs_list.append(initial_states)
+
+    builder = _active_trace()
+    xn, dtn, an, bn, cn = x.name, dt.name, A.name, B.name, C.name
+    dn = D.name if D is not None else None
+    zn = z.name if z is not None else None
+    dbn = dt_bias.name if dt_bias is not None else None
+    initn = initial_states.name if initial_states is not None else None
+    sp_flag = bool(dt_softplus)
+    lim_t = (dt_lo, dt_hi)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        y = mamba2_ssd_reference_f64(
+            ctx[xn],
+            ctx[dtn],
+            ctx[an],
+            ctx[bn],
+            ctx[cn],
+            D=(ctx[dn] if dn is not None else None),
+            z=(ctx[zn] if zn is not None else None),
+            dt_bias=(ctx[dbn] if dbn is not None else None),
+            dt_softplus=sp_flag,
+            dt_limit=lim_t,
+            initial_states=(ctx[initn] if initn is not None else None),
+        )
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        grads = mamba2_ssd_bwd_reference_f64(
+            ctx[douts[0]],
+            ctx[xn],
+            ctx[dtn],
+            ctx[an],
+            ctx[bn],
+            ctx[cn],
+            D=(ctx[dn] if dn is not None else None),
+            z=(ctx[zn] if zn is not None else None),
+            dt_bias=(ctx[dbn] if dbn is not None else None),
+            dt_softplus=sp_flag,
+            dt_limit=lim_t,
+            initial_states=(ctx[initn] if initn is not None else None),
+        )
+        slot_keys: list[tuple[int | None, str]] = [
+            (0, "dx"),
+            (1, "ddt"),
+            (2, "dA"),
+            (3, "dB"),
+            (4, "dC"),
+            (idx_D, "dD"),
+            (idx_z, "dz"),
+            (idx_dt_bias, "ddt_bias"),
+            (idx_init, "dinitial_states"),
+        ]
+        for slot, gkey in slot_keys:
+            if slot is not None and slot < len(dins) and dins[slot] is not None:
+                gv = grads[gkey]
+                assert gv is not None
+                ctx[dins[slot]][...] = gv.astype(ctx[dins[slot]].dtype)
+
+    in_tuple = tuple(inputs_list)
+    saved_tuple = tuple(v.name for v in in_tuple)
+    (out,) = builder.emit(
+        "mamba2_ssd_chunk_scan",
+        inputs=in_tuple,
+        out_specs=(("ssd_y", x.shape, x.dtype),),
+        saved=saved_tuple,
+        attrs={
+            "chunk_size": q_dim,
+            "dt_softplus": sp_flag,
+            "dt_limit": lim_t,
+            "idx_D": idx_D,
+            "idx_z": idx_z,
+            "idx_dt_bias": idx_dt_bias,
+            "idx_init": idx_init,
+        },
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def linear_logprobs(
+    hidden: Var,
+    weight: Var,
+    targets: Var,
+    *,
+    chunk_size: int | str = "auto",
+    ignore_index: int = -100,
+    temperature: float = 1.0,
+    softcap: float = 0.0,
+    return_entropy: bool = False,
+) -> Var | tuple[Var, Var]:
+    """Fused chunked Linear projection + selected-token log-probs (and optional Shannon entropy).
+
+    Streams token chunks ``B_c`` through a single static ``[B_c, V]`` scratch buffer without ever
+    materializing full ``[M, V]`` logits or ``d_logits``. Useful for perplexity scoring, distillation,
+    calibration, and custom token-level loss objectives built from log-probabilities and entropy.
+    """
+    from ._linear_xent import (
+        choose_chunk_size,
+        linear_logprobs_bwd_numpy,
+        linear_logprobs_fwd_numpy,
+    )
+
+    if hidden.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
+        raise ValueError(
+            f"linear_logprobs expects hidden:[M, D], weight:[V, D], targets:[M], "
+            f"got {hidden.shape}, {weight.shape}, {targets.shape}"
+        )
+    m, d = int(hidden.shape[0]), int(hidden.shape[1])
+    v = int(weight.shape[0])
+    if int(weight.shape[1]) != d or int(targets.shape[0]) != m:
+        raise ValueError(
+            f"linear_logprobs shape mismatch: hidden={hidden.shape}, weight={weight.shape}, targets={targets.shape}"
+        )
+    temp = float(temperature)
+    if not (temp > 0.0 and math.isfinite(temp)):
+        raise ValueError(f"linear_logprobs: temperature must be finite and > 0, got {temp}")
+    sc = float(softcap)
+    if sc < 0.0 or not math.isfinite(sc):
+        raise ValueError(f"linear_logprobs: softcap must be finite and >= 0, got {sc}")
+
+    bc = choose_chunk_size(m, v, chunk_size)
+    ign = int(ignore_index)
+    ret_ent = bool(return_entropy)
+
+    builder = _active_trace()
+    hn, wn, tn = hidden.name, weight.name, targets.name
+    out_refs: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        logp, ent, _lse, _valid = linear_logprobs_fwd_numpy(
+            ctx[hn],
+            ctx[wn],
+            ctx[tn],
+            ignore_index=ign,
+            temperature=temp,
+            softcap=sc,
+        )
+        ctx[out_refs[0]][...] = logp.astype(ctx[out_refs[0]].dtype)
+        if ret_ent:
+            ctx[out_refs[1]][...] = ent.astype(ctx[out_refs[1]].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        need_dh = dins[0] is not None
+        need_dw = dins[1] is not None
+        if not (need_dh or need_dw):
+            return
+        lp_key = f"d_{out_refs[0]}"
+        dlp = ctx[lp_key] if lp_key in douts else None
+        dent = None
+        if ret_ent:
+            ent_key = f"d_{out_refs[1]}"
+            if ent_key in douts:
+                dent = ctx[ent_key]
+        dh, dw = linear_logprobs_bwd_numpy(
+            ctx[hn],
+            ctx[wn],
+            ctx[tn],
+            dlp,
+            dent,
+            ignore_index=ign,
+            temperature=temp,
+            softcap=sc,
+            need_dh=need_dh,
+            need_dw=need_dw,
+        )
+        if need_dh and dh is not None:
+            ctx[dins[0]][...] = dh.astype(ctx[dins[0]].dtype)
+        if need_dw and dw is not None:
+            ctx[dins[1]][...] = dw.astype(ctx[dins[1]].dtype)
+
+    out_specs: tuple[tuple[str, tuple[int, ...], str], ...] = (
+        (("lin_logp", (m,), "float32"), ("lin_ent", (m,), "float32"))
+        if ret_ent
+        else (("lin_logp", (m,), "float32"),)
+    )
+    outs = builder.emit(
+        "linear_logprobs",
+        inputs=(hidden, weight, targets),
+        out_specs=out_specs,
+        saved=(hn, wn, tn),
+        saved_output_indices=((1,) if ret_ent else ()),
+        attrs={
+            "chunk_size": bc,
+            "ignore_index": ign,
+            "temperature": temp,
+            "softcap": sc,
+            "return_entropy": ret_ent,
+        },
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_refs.extend(o.name for o in outs)
+    return (outs[0], outs[1]) if ret_ent else outs[0]

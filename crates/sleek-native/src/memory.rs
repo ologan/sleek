@@ -55,6 +55,24 @@ pub fn run_or_defer<F: FnOnce() + Send + 'static>(f: F) {
     f();
 }
 
+/// Keeps an arbitrary Python owner object alive for the lifetime of a foreign `Storage`,
+/// safely attaching to the Python interpreter when dropped.
+pub struct PyKeep(Option<Py<PyAny>>);
+
+impl PyKeep {
+    pub fn new(owner: Py<PyAny>) -> Self {
+        Self(Some(owner))
+    }
+}
+
+impl Drop for PyKeep {
+    fn drop(&mut self) {
+        if let Some(obj) = self.0.take() {
+            Python::attach(|_py| drop(obj));
+        }
+    }
+}
+
 pub enum Kind {
     Empty,
     Device {
@@ -64,9 +82,10 @@ pub enum Kind {
         requested_locality_domain: Option<u8>,
     },
     Pinned,
-    /// Memory owned by someone else (a DLPack producer): dropping `keep` releases it.
+    /// Memory owned by someone else (a DLPack producer or VMM multicast rank): dropping `keep` releases it.
     Foreign {
         keep: Box<dyn Send + Sync>,
+        on_device: bool,
     },
 }
 
@@ -233,17 +252,27 @@ impl Storage {
         })
     }
 
-    pub fn foreign(ptr: u64, nbytes: usize, keep: Box<dyn Send + Sync>) -> Storage {
+    pub fn foreign_with_pin(ptr: u64, nbytes: usize, keep: Box<dyn Send + Sync>, address_pinned: bool) -> Storage {
+        Self::foreign_with_meta(ptr, nbytes, keep, address_pinned, true)
+    }
+
+    pub fn foreign_with_meta(
+        ptr: u64,
+        nbytes: usize,
+        keep: Box<dyn Send + Sync>,
+        address_pinned: bool,
+        on_device: bool,
+    ) -> Storage {
         Storage {
             ptr,
             nbytes,
-            kind: Kind::Foreign { keep },
-            address_pinned: AtomicBool::new(false),
+            kind: Kind::Foreign { keep, on_device },
+            address_pinned: AtomicBool::new(address_pinned),
         }
     }
 
     pub fn is_device(&self) -> bool {
-        matches!(self.kind, Kind::Device { .. })
+        matches!(self.kind, Kind::Device { .. } | Kind::Foreign { on_device: true, .. })
     }
 
     pub fn is_address_pinned(&self) -> bool {
@@ -273,7 +302,7 @@ impl Drop for Storage {
                 }
                 let _ = driver::host_free(self.ptr);
             }
-            Kind::Foreign { keep } => drop(keep),
+            Kind::Foreign { keep, .. } => drop(keep),
             Kind::Empty => {}
         }
     }

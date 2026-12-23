@@ -27,7 +27,7 @@ from typing import Any
 from ._compile import CompiledAttention, CompiledKernel, _resolve_default_target, compile as _sleek_compile
 from .dsl._core.base import EmitError, Where
 from .dsl._core.score_mod import ScoreCond, trace_mask_mod, trace_score_mod, uses_vars
-from .dsl.attention import AttentionVariant
+from .dsl.attention import AttentionVariant, validate_fp8_causal_scale_safety
 from .dsl.block_mask import (
     BlockMask,
     causal_block_mask,
@@ -149,7 +149,9 @@ def _variant_cache_key(variant: AttentionVariant, target: str) -> str:
         f"sm={variant.score_mod.to_canonical_json() if variant.score_mod is not None else ''}|"
         f"mm={variant.mask_mod.to_canonical_json() if variant.mask_mod is not None else ''}|"
         f"b={variant.batched}|bm={variant.block_mask}|dm={variant.doc_mask}|km={variant.key_mask}|"
-        f"hb={variant.head_bias}|sb={variant.score_bias}|sbg={variant.score_bias_grad}|fs={variant.fast_softmax}|t={target}"
+        f"hb={variant.head_bias}|sb={variant.score_bias}|sbg={variant.score_bias_grad}|fs={variant.fast_softmax}|"
+        f"pr={variant.precision}|vg={variant.v_scale_granularity}|bd={variant.bf16_diagonal_band}|"
+        f"al={variant.allow_causal_scale_leak}|t={target}"
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
@@ -243,6 +245,10 @@ def _check_variant_args(
     score_mod: Any,
     mask_mod: Any,
     fast_softmax: bool,
+    precision: str | None = None,
+    v_scale_granularity: str | None = None,
+    bf16_diagonal_band: bool = False,
+    allow_causal_scale_leak: bool = False,
     caller: str,
 ) -> AttentionVariant:
     if not isinstance(variant, AttentionVariant):
@@ -266,6 +272,14 @@ def _check_variant_args(
         conflicts.append("mask_mod")
     if fast_softmax:
         conflicts.append("fast_softmax")
+    if precision is not None:
+        conflicts.append("precision")
+    if v_scale_granularity is not None:
+        conflicts.append("v_scale_granularity")
+    if bf16_diagonal_band:
+        conflicts.append("bf16_diagonal_band")
+    if allow_causal_scale_leak:
+        conflicts.append("allow_causal_scale_leak")
     if conflicts:
         raise ValueError(
             f"{caller}: pass either variant=... or individual variant kwargs ({', '.join(conflicts)}), not both"
@@ -302,6 +316,14 @@ def attention(
     scale: float | None = None,
     q_offset: int = 0,
     fast_softmax: bool = False,
+    precision: str | None = None,
+    q_scale: Any = None,
+    k_scale: Any = None,
+    v_scale: Any = None,
+    v_scale_granularity: str | None = None,
+    bf16_diagonal_band: bool = False,
+    v_bf16: Any = None,
+    allow_causal_scale_leak: bool = False,
     return_lse: bool = False,
     out: Any = None,
     lse: Any = None,
@@ -373,6 +395,188 @@ def attention(
         )
 
     batched, B, Hq, _Hkv, T, TKV, D = _validate_qkv_layout(q, k, v, caller="sleek.attention")
+    from .ptx import dtype_name as _dtype_name
+
+    q_dt = _dtype_name(q) if hasattr(q, "dtype") else ""
+    k_dt = _dtype_name(k) if hasattr(k, "dtype") else ""
+    v_dt = _dtype_name(v) if hasattr(v, "dtype") else ""
+    want_fp8 = (
+        q_dt == "float8_e4m3fn"
+        or precision == "fp8_e4m3"
+        or (variant is not None and variant.precision == "fp8_e4m3")
+    )
+    if want_fp8:
+        if variant is not None:
+            variant = _check_variant_args(
+                variant,
+                D=D,
+                batched=batched,
+                causal=causal,
+                window=window,
+                softcap=softcap,
+                alibi=alibi,
+                alibi_scale=alibi_scale,
+                sink_logit=sink_logit,
+                score_mod=score_mod,
+                mask_mod=mask_mod,
+                fast_softmax=fast_softmax,
+                precision=precision,
+                v_scale_granularity=v_scale_granularity,
+                bf16_diagonal_band=bf16_diagonal_band,
+                allow_causal_scale_leak=allow_causal_scale_leak,
+                caller="sleek.attention",
+            )
+            if variant.precision != "fp8_e4m3":
+                raise ValueError(
+                    f"sleek.attention: variant.precision={variant.precision!r} does not match float8_e4m3fn inputs "
+                    "(pass AttentionVariant(precision='fp8_e4m3', ...))"
+                )
+        eff_causal_fp8 = (
+            bool(variant.causal)
+            if variant is not None
+            else _resolve_causal(causal, mask_mod=mask_mod, block_mask=block_mask, caller="sleek.attention")
+        )
+        eff_v_gran = (
+            variant.v_scale_granularity
+            if variant is not None
+            else ("per_channel" if v_scale_granularity is None else str(v_scale_granularity))
+        )
+        eff_diag = bool(variant.bf16_diagonal_band) if variant is not None else bool(bf16_diagonal_band)
+        eff_allow_leak = bool(variant.allow_causal_scale_leak) if variant is not None else bool(allow_causal_scale_leak)
+
+        # Enforce causal scale-leak safety invariant BEFORE any kernel compilation or launch!
+        validate_fp8_causal_scale_safety(
+            precision="fp8_e4m3",
+            causal=eff_causal_fp8,
+            v_scale_granularity=eff_v_gran,
+            bf16_diagonal_band=eff_diag,
+            allow_causal_scale_leak=eff_allow_leak,
+        )
+        if (
+            isinstance(v_scale, (int, float))
+            and not isinstance(v_scale, bool)
+            and float(v_scale) != 1.0
+            and eff_causal_fp8
+            and eff_v_gran in ("per_channel", "per_block")
+            and not eff_allow_leak
+        ):
+            raise EmitError(
+                "E-ATTN-CAUSAL-SCALE-LEAK",
+                f"causal FP8 attention with v_scale_granularity={eff_v_gran!r} refuses non-1.0 scalar "
+                f"v_scale={float(v_scale)!r}: a scalar acts as a shared per-tensor V scale across future keys",
+                Where.here(),
+                "pass a per-channel/per-block CUDA float32 v_scale tensor, use v_scale=None/1.0, "
+                "set causal=False, or explicitly opt in with allow_causal_scale_leak=True "
+                "(OPT_CONTRACT('attn_fp8_shared_v_scale'))",
+            )
+        if q_dt != "float8_e4m3fn" or k_dt != "float8_e4m3fn" or v_dt != "float8_e4m3fn":
+            raise TypeError(
+                f"sleek.attention (fp8_e4m3) expects float8_e4m3fn q/k/v tensors, "
+                f"got q={q_dt}, k={k_dt}, v={v_dt}"
+            )
+        if D not in (64, 128):
+            raise ValueError(f"sleek.attention (fp8_e4m3) supports head_dim in (64, 128), got {D}")
+        if not (
+            hasattr(q, "is_cuda") and q.is_cuda and hasattr(k, "is_cuda") and k.is_cuda and hasattr(v, "is_cuda") and v.is_cuda
+        ):
+            raise TypeError(
+                "sleek.attention (fp8_e4m3) expects CUDA tensors (sleek.Tensor or torch.Tensor on device='cuda')"
+            )
+        for nm, tens in (("q", q), ("k", k), ("v", v)):
+            if hasattr(tens, "is_contiguous") and not tens.is_contiguous():
+                raise ValueError(f"sleek.attention (fp8_e4m3): {nm} must be contiguous")
+        if eff_diag and eff_causal_fp8:
+            if v_bf16 is None:
+                raise ValueError("sleek.attention (fp8_e4m3): bf16_diagonal_band=True requires v_bf16 tensor")
+            if not getattr(v_bf16, "is_cuda", False) or _dtype_name(v_bf16) != "bfloat16":
+                raise TypeError("sleek.attention (fp8_e4m3): v_bf16 must be a CUDA bfloat16 tensor")
+            if tuple(int(x) for x in v_bf16.shape) != tuple(int(x) for x in v.shape):
+                raise ValueError(
+                    f"sleek.attention (fp8_e4m3): v_bf16 shape {tuple(v_bf16.shape)} != v shape {tuple(v.shape)}"
+                )
+            if hasattr(v_bf16, "is_contiguous") and not v_bf16.is_contiguous():
+                raise ValueError("sleek.attention (fp8_e4m3): v_bf16 must be contiguous")
+        unsupported_fp8 = [
+            nm
+            for nm, val in (
+                ("score_mod", score_mod if score_mod is not None else (variant.score_mod if variant is not None else None)),
+                ("mask_mod", mask_mod if mask_mod is not None else (variant.mask_mod if variant is not None else None)),
+                ("block_mask", block_mask if block_mask is not None else (True if (variant is not None and variant.block_mask) else None)),
+                ("doc_id", doc_id if doc_id is not None else (True if (variant is not None and variant.doc_mask) else None)),
+                ("key_mask", key_mask if key_mask is not None else (True if (variant is not None and variant.key_mask) else None)),
+                ("head_bias", head_bias if head_bias is not None else (True if (variant is not None and variant.head_bias) else None)),
+                ("score_bias", score_bias if score_bias is not None else (True if (variant is not None and variant.score_bias) else None)),
+                ("sink_logit", sink_logit if sink_logit is not None else (variant.sink_logit if variant is not None else None)),
+            )
+            if val is not None
+        ]
+        if window or (variant is not None and int(variant.window) > 0):
+            unsupported_fp8.append("window")
+        if softcap or (variant is not None and float(variant.softcap) > 0.0):
+            unsupported_fp8.append("softcap")
+        if alibi or (variant is not None and variant.alibi):
+            unsupported_fp8.append("alibi")
+        if unsupported_fp8:
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                f"sleek.attention (fp8_e4m3) does not yet support {', '.join(unsupported_fp8)}",
+                Where.here(),
+                "use standard BF16 sleek.attention for custom score_mod/mask_mod/softcap/alibi/window/sinks",
+            )
+        eff_target = _resolve_default_target(target)
+        if eff_target.startswith("sm_12"):
+            from ._attn_fp8 import launch_fp8_attn_sm12x
+
+            return launch_fp8_attn_sm12x(
+                q,
+                k,
+                v,
+                q_scale=q_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                v_scale_granularity=eff_v_gran,
+                bf16_diagonal_band=eff_diag,
+                v_bf16=v_bf16,
+                allow_causal_scale_leak=eff_allow_leak,
+                causal=eff_causal_fp8,
+                scale=scale,
+                q_offset=int(q_offset),
+                return_lse=return_lse,
+                out=out,
+                lse=lse,
+                target=eff_target,
+                stream=stream,
+            )
+        if eff_target.startswith(("sm_100", "sm_103")):
+            from ._attn_fp8 import launch_fp8_attn_tcgen05
+
+            return launch_fp8_attn_tcgen05(
+                q,
+                k,
+                v,
+                q_scale=q_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                v_scale_granularity=eff_v_gran,
+                bf16_diagonal_band=eff_diag,
+                v_bf16=v_bf16,
+                allow_causal_scale_leak=eff_allow_leak,
+                causal=eff_causal_fp8,
+                scale=scale,
+                q_offset=int(q_offset),
+                return_lse=return_lse,
+                out=out,
+                lse=lse,
+                target=eff_target,
+                stream=stream,
+            )
+        raise EmitError(
+            "E-TARGET",
+            f"sleek.attention (fp8_e4m3) requires Blackwell sm_120*/sm_121* or sm_100*/sm_103*, got {eff_target!r}",
+            Where.here(),
+            "target sm_120a, sm_100f, or sm_103f",
+        )
+
     eff_causal: bool | None = None
     if variant is None:
         eff_causal = _resolve_causal(causal, mask_mod=mask_mod, block_mask=block_mask, caller="sleek.attention")
@@ -403,6 +607,10 @@ def attention(
             score_mod=score_mod,
             mask_mod=mask_mod,
             fast_softmax=fast_softmax,
+            precision=precision,
+            v_scale_granularity=v_scale_granularity,
+            bf16_diagonal_band=bf16_diagonal_band,
+            allow_causal_scale_leak=allow_causal_scale_leak,
             caller="sleek.attention",
         )
         _, compiled = _get_or_compile(variant, target=target)

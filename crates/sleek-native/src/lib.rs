@@ -4,7 +4,8 @@
 //! dtypes live in Python (`python/sleek`). Modules:
 //!
 //! - `centry`: `CEntry` & `CEntryBatch` direct C entry-point launch wrappers (FFI);
-//! - `driver`: the CUDA driver (FFI; primary context, memory/pools, VMM, streams, events, modules, graphs, locality);
+//! - `dist`: Multi-GPU topology, CUDA VMM Multicast (`MulticastGroup`), dynamic NCCL (`NcclComm`), and multi-device launch helpers;
+//! - `driver`: the CUDA driver (FFI; primary context, memory/pools, VMM, multicast, dynamic NCCL, streams, events, modules, graphs, locality);
 //! - `ffi`: DLPack capsules and the DLPack C exchange table (FFI);
 //! - `files`: file reads and overlapped host-to-device staging into device memory (FFI to the OS);
 //! - `graph_ops`: symbolic expressions/guards, `NativeKernel`, graph introspection/diffing, `NativePatchExecutor`,
@@ -21,6 +22,7 @@
 //! Every function here may be called from any thread; blocking waits release the GIL.
 
 mod centry;
+mod dist;
 mod driver;
 mod ffi;
 mod files;
@@ -92,6 +94,23 @@ fn device_storage(nbytes: usize, address_pinned: bool) -> PyResult<Storage> {
 #[pyfunction]
 fn pinned_storage(nbytes: usize) -> PyResult<Storage> {
     Storage::pinned(nbytes).map_err(err)
+}
+
+/// Zero-copy foreign CUDA storage keeping `owner` alive until the last view drops.
+#[pyfunction]
+#[pyo3(signature = (ptr, nbytes, owner, address_pinned = true))]
+pub fn foreign_device_storage(ptr: u64, nbytes: usize, owner: Py<PyAny>, address_pinned: bool) -> PyResult<Storage> {
+    if nbytes > 0 && ptr == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "foreign_device_storage: non-empty storage requires a non-null device pointer",
+        ));
+    }
+    Ok(Storage::foreign_with_pin(
+        ptr,
+        nbytes,
+        Box::new(memory::PyKeep::new(owner)),
+        address_pinned,
+    ))
 }
 
 /// Copy `nbytes` between two unified addresses on `stream` (default: current); `sync` waits for it.
@@ -177,10 +196,17 @@ fn memset2d(
 }
 
 /// Set a stream-scoped L2 cache persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
+/// `miss_prop`: `0` (`CU_ACCESS_PROPERTY_NORMAL`) or `1` (`CU_ACCESS_PROPERTY_STREAMING`).
 #[pyfunction]
-#[pyo3(signature = (ptr, num_bytes, hit_ratio = 1.0, stream = None))]
-fn set_l2_persist_window(ptr: u64, num_bytes: usize, hit_ratio: f32, stream: Option<u64>) -> PyResult<()> {
-    driver::stream_set_l2_window(stream_or_current(stream), ptr, num_bytes, hit_ratio).map_err(err)
+#[pyo3(signature = (ptr, num_bytes, hit_ratio = 1.0, stream = None, miss_prop = 0))]
+fn set_l2_persist_window(
+    ptr: u64,
+    num_bytes: usize,
+    hit_ratio: f32,
+    stream: Option<u64>,
+    miss_prop: u32,
+) -> PyResult<()> {
+    driver::stream_set_l2_window(stream_or_current(stream), ptr, num_bytes, hit_ratio, miss_prop).map_err(err)
 }
 
 /// Reset a stream's L2 cache persistence window back to normal.
@@ -188,6 +214,25 @@ fn set_l2_persist_window(ptr: u64, num_bytes: usize, hit_ratio: f32, stream: Opt
 #[pyo3(signature = (stream = None))]
 fn reset_l2_persist_window(stream: Option<u64>) -> PyResult<()> {
     driver::stream_reset_l2_window(stream_or_current(stream)).map_err(err)
+}
+
+/// Set the primary context's L2 persisting cache carve-out (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`), clamped to hardware max.
+#[pyfunction]
+fn set_persisting_l2_cache_size(nbytes: usize) -> PyResult<usize> {
+    driver::set_persisting_l2_cache_size(nbytes).map_err(err)
+}
+
+/// Query the primary context's current L2 persisting cache carve-out (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) in bytes.
+#[pyfunction]
+fn get_persisting_l2_cache_size() -> PyResult<usize> {
+    driver::get_persisting_l2_cache_size().map_err(err)
+}
+
+/// Trim unused device memory reserved for CUDA graph memory nodes (`cuDeviceGraphMemTrim`).
+/// Returns `True` if trimmed, or `False` gracefully on older drivers lacking `cuDeviceGraphMemTrim`.
+#[pyfunction]
+fn device_graph_mem_trim() -> PyResult<bool> {
+    driver::device_graph_mem_trim().map_err(err)
 }
 
 /// The calling thread's current stream handle (an int; no object).
@@ -220,6 +265,11 @@ fn is_initialized() -> bool {
 #[pyfunction]
 fn device_count() -> i32 {
     driver::device_count()
+}
+
+#[pyfunction]
+fn primary_device_ordinal() -> i32 {
+    driver::primary_device_ordinal()
 }
 
 #[pyfunction]
@@ -452,6 +502,31 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vmm::VmmArena>()?;
     m.add_class::<locality::GreenContext>()?;
     m.add_class::<locality::MemoryPool>()?;
+    m.add_class::<dist::NcclComm>()?;
+    m.add_class::<dist::MulticastGroup>()?;
+    m.add_class::<dist::MulticastRank>()?;
+    m.add_function(wrap_pyfunction!(dist::dist_topology, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::multicast_granularity, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::nccl_available, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::nccl_version, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::nccl_get_unique_id, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::nccl_group_start, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::nccl_group_end, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_set_current, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_enable_peer_access, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_stream_create, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_stream_destroy, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_stream_sync, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_synchronize, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_module_load, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_module_unload, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_module_get_function, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_launch_kernel, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_alloc, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_free, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_memcpy, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_memcpy_htod, m)?)?;
+    m.add_function(wrap_pyfunction!(dist::device_memcpy_dtoh, m)?)?;
     m.add_function(wrap_pyfunction!(locality::locality_topology, m)?)?;
     m.add_function(wrap_pyfunction!(locality::discover_sm_split, m)?)?;
     m.add_function(wrap_pyfunction!(locality::split_sms, m)?)?;
@@ -466,6 +541,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ffi::DLMeta>()?;
     m.add_function(wrap_pyfunction!(device_storage, m)?)?;
     m.add_function(wrap_pyfunction!(pinned_storage, m)?)?;
+    m.add_function(wrap_pyfunction!(foreign_device_storage, m)?)?;
     m.add_function(wrap_pyfunction!(memcpy, m)?)?;
     m.add_function(wrap_pyfunction!(memcpy_batch, m)?)?;
     m.add_function(wrap_pyfunction!(driver_version, m)?)?;
@@ -475,11 +551,18 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(memset2d, m)?)?;
     m.add_function(wrap_pyfunction!(set_l2_persist_window, m)?)?;
     m.add_function(wrap_pyfunction!(reset_l2_persist_window, m)?)?;
+    m.add_function(wrap_pyfunction!(set_persisting_l2_cache_size, m)?)?;
+    m.add_function(wrap_pyfunction!(get_persisting_l2_cache_size, m)?)?;
+    m.add_function(wrap_pyfunction!(device_graph_mem_trim, m)?)?;
+    m.add("CU_ACCESS_PROPERTY_NORMAL", driver::CU_ACCESS_PROPERTY_NORMAL)?;
+    m.add("CU_ACCESS_PROPERTY_STREAMING", driver::CU_ACCESS_PROPERTY_STREAMING)?;
+    m.add("CU_ACCESS_PROPERTY_PERSISTING", driver::CU_ACCESS_PROPERTY_PERSISTING)?;
     m.add_function(wrap_pyfunction!(synchronize, m)?)?;
     m.add_function(wrap_pyfunction!(synchronize_current, m)?)?;
     m.add_function(wrap_pyfunction!(init, m)?)?;
     m.add_function(wrap_pyfunction!(is_initialized, m)?)?;
     m.add_function(wrap_pyfunction!(device_count, m)?)?;
+    m.add_function(wrap_pyfunction!(primary_device_ordinal, m)?)?;
     m.add_function(wrap_pyfunction!(device_attribute, m)?)?;
     m.add_function(wrap_pyfunction!(max_active_clusters, m)?)?;
     m.add_function(wrap_pyfunction!(device_name, m)?)?;

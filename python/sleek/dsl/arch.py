@@ -10,11 +10,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from ._core.base import CARDS, TARGETS, Target, default_card_for
+from ._core.base import (
+    CARDS,
+    NEXTGEN_TARGETS,
+    RUNTIME_TARGETS,
+    TARGETS,
+    Target,
+    default_card_for,
+)
 from ._core.emit.arch import (
     BlackwellArch,
     Sm10xArch,
     Sm103Arch,
+    Sm107Arch,
+    Sm110Arch,
     Sm12xArch,
     Sm121Arch,
     arch_for_target,
@@ -39,9 +48,11 @@ def hardware_budget(target: str | Target) -> dict[str, Any]:
         "arch_class": type(arch).__name__,
         "family": t.family,
         "parent": t.parent,
+        "compile_only": bool(arch.compile_only),
         "default_card": card_key,
         "card_name": getattr(card_info, "name", card_key),
         "smem_capacity_bytes": int(arch.smem_capacity),
+        "max_cluster_smem_cap_bytes": int(t.max_cluster_smem_cap),
         "tmem_cols": int(t.tmem_cols),
         "cta_reg_pool": int(TCGEN05_REG_POOL),
         "max_cta_threads": int(TCGEN05_MAX_CTA_THREADS),
@@ -64,13 +75,29 @@ def hardware_budget(target: str | Target) -> dict[str, Any]:
         "has_atom_b16": bool(arch.has_atom_b16),
         "has_atom_b128": bool(arch.has_atom_b128),
         "has_cp_wait_sync_restrict": bool(arch.has_cp_wait_sync_restrict),
+        "has_trace_mark": bool(arch.has_trace_mark),
         "features": sorted(t.features),
     }
 
 
-def capability_matrix(targets: tuple[str, ...] = ("sm_120a", "sm_121a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")) -> dict[str, dict[str, bool]]:
-    """Return a structured Blackwell ISA capability matrix across sub-architectures (ptxas 13.5 verified)."""
+_DEFAULT_BLACKWELL_TARGETS = ("sm_120a", "sm_121a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")
+_NEXTGEN_TARGET_NAMES = ("sm_107f", "sm_107a", "sm_110f", "sm_110a")
+
+
+def capability_matrix(
+    targets: tuple[str, ...] | None = None,
+    *,
+    include_nextgen: bool = False,
+) -> dict[str, dict[str, bool]]:
+    """Return a structured Blackwell/Rubin/Thor ISA capability matrix (ptxas 13.5.79 verified)."""
+    if targets is None:
+        targets = (
+            _DEFAULT_BLACKWELL_TARGETS + _NEXTGEN_TARGET_NAMES
+            if include_nextgen
+            else _DEFAULT_BLACKWELL_TARGETS
+        )
     caps = (
+        "compile_only",
         "has_tcgen05",
         "has_tmem",
         "supports_2cta",
@@ -86,6 +113,7 @@ def capability_matrix(targets: tuple[str, ...] = ("sm_120a", "sm_121a", "sm_100f
         "has_atom_b16",
         "has_atom_b128",
         "has_cp_wait_sync_restrict",
+        "has_trace_mark",
     )
     out: dict[str, dict[str, bool]] = {}
     for tgt in targets:
@@ -95,7 +123,7 @@ def capability_matrix(targets: tuple[str, ...] = ("sm_120a", "sm_121a", "sm_100f
 
 
 def describe_target(target: str | Target) -> str:
-    """Return a concise human-readable summary of Blackwell capabilities & budgets for ``target``."""
+    """Return a concise human-readable summary of ISA capabilities & budgets for ``target``."""
     b = hardware_budget(target)
     flags = [
         k
@@ -113,12 +141,14 @@ def describe_target(target: str | Target) -> str:
             ("trig.2pi", b["has_ptx95_trig_2pi"]),
             ("loc-sregs", b["has_ptx95_locality_sregs"]),
             ("atom.b16/b128", b["has_atom_b16"] and b["has_atom_b128"]),
+            ("trace.mark", b["has_trace_mark"]),
         )
         if v
     ]
     parent_s = f" (parent={b['parent']})" if b["parent"] else ""
+    mode_s = ", compile-only" if b["compile_only"] else ""
     return (
-        f"{b['target']} [{b['arch_class']}, family={b['family']}{parent_s}] — "
+        f"{b['target']} [{b['arch_class']}, family={b['family']}{mode_s}{parent_s}] — "
         f"card={b['card_name']}\n"
         f"  SMEM: {b['smem_capacity_bytes']:,} B ({b['smem_capacity_bytes'] / 1024:.1f} KiB) | "
         f"TMEM: {b['tmem_cols']} cols | RegPool: {b['cta_reg_pool']:,} | MUFU: {b['mufu_ops_per_clk']} ops/clk\n"
@@ -128,10 +158,14 @@ def describe_target(target: str | Target) -> str:
 
 __all__ = [
     "CARDS",
+    "NEXTGEN_TARGETS",
+    "RUNTIME_TARGETS",
     "TARGETS",
     "BlackwellArch",
     "Sm10xArch",
     "Sm103Arch",
+    "Sm107Arch",
+    "Sm110Arch",
     "Sm12xArch",
     "Sm121Arch",
     "Target",

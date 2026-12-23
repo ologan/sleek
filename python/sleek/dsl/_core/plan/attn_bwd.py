@@ -96,6 +96,8 @@ def _extract_head_dim(prog: Any, head_dim: int | None, binding: Any = None) -> i
         if val is not None:
             return int(val)
     nm = str(getattr(prog, "name", ""))
+    if "_d256" in nm:
+        return 256
     if "_d128" in nm:
         return 128
     if "_d64" in nm:
@@ -104,7 +106,7 @@ def _extract_head_dim(prog: Any, head_dim: int | None, binding: Any = None) -> i
         "E-SHAPE",
         f"cannot infer head_dim for attention backward program {nm!r}",
         getattr(prog, "where", None),
-        "pass head_dim=64 or head_dim=128 (or name program *_d64 / *_d128)",
+        "pass head_dim=64, head_dim=128, or head_dim=256 (or name program *_d64 / *_d128 / *_d256)",
     )
 
 
@@ -179,7 +181,7 @@ def build_attn_bwd_schema(facts: AttnBwdFacts) -> PlanSchema:
             DefaultRule("attn_bwd_op", lambda _f: True, "bwd_tc_gqa", "derived",
                         "5-MMA KV-outer causal GQA attention backward primitive"),
         )),
-        PlanField("attn.head_dim", legal=ChoiceSet((64, 128)), pinnable=False, rules=(
+        PlanField("attn.head_dim", legal=ChoiceSet((64, 128, 256)), pinnable=False, rules=(
             DefaultRule("attn_bwd_head_dim", lambda _f: True, d_val, "derived",
                         f"compiled head dimension D={d_val} for 5-MMA tcgen05 backward"),
         )),
@@ -194,10 +196,10 @@ def build_attn_bwd_schema(facts: AttnBwdFacts) -> PlanSchema:
                     lambda _f: True,
                     lambda f, _r: 2 if f.head_dim == 128 else 1,
                     "derived",
-                    lambda _f, v, _r: (
+                    lambda f, v, _r: (
                         "2-CTA 256x128 cluster tcgen05 backward for D=128 (halves Q/dO TMA traffic per CTA)"
                         if int(v) == 2 else
-                        "1-CTA 128x128 tcgen05 backward"
+                        ("1-CTA 128x64 tcgen05 backward for D=256" if f.head_dim == 256 else "1-CTA 128x128 tcgen05 backward")
                     ),
                 ),
             ),
@@ -606,7 +608,7 @@ def plan_attn_bwd_schema(
             "E-SHAPE",
             f"tcgen05 attention backward supports head_dim in {sorted(ATTN_BWD_VALID_HEAD_DIMS)}, got {d_val}",
             getattr(prog, "where", None),
-            "use head_dim=64 or head_dim=128",
+            "use head_dim=64, head_dim=128, or head_dim=256",
         )
     facts = AttnBwdFacts(
         prog=prog,

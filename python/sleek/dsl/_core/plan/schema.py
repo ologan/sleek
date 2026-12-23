@@ -202,7 +202,7 @@ class DefaultRule:
     name: str
     when: Callable[[Any], bool]
     value: Any  # literal or Callable[[PlanFacts, dict[str, Any]], Any]
-    provenance: Literal["derived", "measured", "arbitrary"]
+    provenance: Literal["derived", "measured", "arbitrary", "synthesised"]
     reason: str | Callable[[Any, Any, dict[str, Any]], str]
     evidence_card: str | None = None
     evidence_ref: str | None = None
@@ -582,6 +582,8 @@ class PlanSchema:
             take_reads()
             rule_name: str | None = None
             ev_card: str | None = None
+            ev_ref: str | None = None
+            orig_prov: str | None = None
             if is_pinned:
                 val, pwhy = ov.pop(fname)
                 prov = "pinned"
@@ -607,8 +609,11 @@ class PlanSchema:
                     )
                 val = matched.value(facts, resolved) if callable(matched.value) else matched.value
                 prov = matched.provenance
+                orig_prov = prov
                 why = matched.reason(facts, val, resolved) if callable(matched.reason) else matched.reason
                 rule_name = matched.name
+                if isinstance(matched.evidence_ref, str) and matched.evidence_ref.strip():
+                    ev_ref = matched.evidence_ref
                 if prov == "measured":
                     card = matched.evidence_card
                     if card is None or card not in CARDS:
@@ -622,12 +627,36 @@ class PlanSchema:
                     if card != card_key:
                         prov = "inherited"
                         why = f"inherited on {card_name} (evidence from {CARDS[card].name}): {why}"
+                elif prov == "synthesised":
+                    raw_ev_ref = matched.evidence_ref
+                    if not isinstance(raw_ev_ref, str) or not raw_ev_ref.strip():
+                        raise EmitError(
+                            "E-PROV",
+                            f"plan field {fname!r} (rule {rule_name!r}) is labelled synthesised without a non-empty evidence_ref (got {raw_ev_ref!r})",
+                            prog_where,
+                            "set evidence_ref to a non-empty synthesis provenance string (e.g. '[synth:...]')",
+                        )
+                    ev_ref = raw_ev_ref
+                    card = matched.evidence_card
+                    if card is not None:
+                        if card not in CARDS:
+                            raise EmitError(
+                                "E-PROV",
+                                f"plan field {fname!r} (rule {rule_name!r}) is labelled synthesised with invalid evidence_card (got {card!r})",
+                                prog_where,
+                                f"set evidence_card to None (compile-only) or one of {sorted(CARDS)}",
+                            )
+                        ev_card = card
+                        if card != card_key:
+                            prov = "inherited"
+                            why = f"inherited on {card_name} (synthesised on {CARDS[card].name}): {why}"
 
             reads = take_reads()
-            if prov == "derived" and reads:
+            if (prov == "derived" or orig_prov == "synthesised") and reads:
+                lbl = "derived" if prov == "derived" else "synthesised"
                 raise EmitError(
                     "E-PROV",
-                    f"plan field {fname!r} is labelled derived but its rule read the reference table ({', '.join(reads)})",
+                    f"plan field {fname!r} is labelled {lbl} but its rule read the reference table ({', '.join(reads)})",
                     prog_where,
                     "compute it from the program, target and other plan fields, or label it arbitrary",
                 )
@@ -643,7 +672,7 @@ class PlanSchema:
                     raise EmitError(pf.error_code, err, w, hint)
 
             resolved[fname] = val
-            entry_map[fname] = Field(val, prov, why, reads if prov != "pinned" else (), ev_card, rule_name)
+            entry_map[fname] = Field(val, prov, why, reads if prov != "pinned" else (), ev_card, rule_name, ev_ref)
 
         # Evaluate field-level + schema-level resource constraints
         all_constraints = list(self.constraints)

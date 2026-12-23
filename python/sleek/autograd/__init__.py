@@ -14,6 +14,7 @@ from typing import Callable
 from ..dsl._core.graph.slabs import CheckpointRegionSummary, LivenessReport, TensorLivenessEntry
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._compiled import AutogradStep, GradCheckEntry, GradCheckReport
+from ._ddp import NoOpDDPGroup, SimulatedDDPRank, SimulatedDDPTeam, StaticDDPBucket
 from ._gpu import GpuAutogradRunner
 from ._gpu_runner import GraphParityReport
 from ._ops import (
@@ -29,7 +30,9 @@ from ._ops import (
     layer_norm,
     linear,
     linear_cross_entropy,
+    linear_logprobs,
     log,
+    mamba2_ssd_chunk_scan,
     matmul,
     mean_all,
     mse_loss,
@@ -46,6 +49,7 @@ from ._ops import (
     sigmoid,
     silu,
     softmax,
+    stop_gradient,
     sub,
     sum_all,
     swiglu,
@@ -95,6 +99,10 @@ __all__ = [
     "AdamW",
     "StaticArenaOptimizer",
     "Trainer",
+    "StaticDDPBucket",
+    "NoOpDDPGroup",
+    "SimulatedDDPRank",
+    "SimulatedDDPTeam",
     "save_checkpoint",
     "load_checkpoint",
     "GpuAutogradRunner",
@@ -149,4 +157,7 @@ __all__ = [
     "mse_loss",
     "cross_entropy",
     "linear_cross_entropy",
+    "linear_logprobs",
+    "mamba2_ssd_chunk_scan",
+    "stop_gradient",
 ]

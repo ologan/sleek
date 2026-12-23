@@ -130,8 +130,9 @@ class Target:
     mufu_ops_per_clk: int = 16            # Published SFU/MUFU ops/clk/SM (16 on SM100/SM120; 32 on SM103)
     max_cluster_smem_cap: int = 0         # Configurable per-CTA SMEM cap (bytes)
     rate_provenance: str = "published"    # Explicit provenance tag for unmeasured architecture rates
-    family: str = "sm12x"                 # Blackwell ISA family: "sm10x" (datacenter tcgen05) | "sm12x" (workstation/edge warp MMA)
+    family: str = "sm12x"                 # ISA family: "sm10x" | "sm12x" | "rubin" (sm_107) | "thor" (sm_110)
     parent: str | None = None             # Parent target in the NVIDIA ISA feature tree (e.g. "sm_100f" -> "sm_103f")
+    compile_only: bool = False            # True for next-gen targets with offline PTX/SASS compilation only (no local GPU)
 
     def has(self, feature):
         return feature in self.features
@@ -143,6 +144,14 @@ class Target:
     @property
     def is_sm12x(self) -> bool:
         return self.family == "sm12x"
+
+    @property
+    def is_rubin(self) -> bool:
+        return self.family == "rubin"
+
+    @property
+    def is_thor(self) -> bool:
+        return self.family == "thor"
 
 
 @dataclass(frozen=True)
@@ -161,6 +170,9 @@ CARDS = {
     "b200": Card("B200", "sm_100a", 148, 126 << 20),
     # Measured on Modal NVIDIA B300 SXM6 AC (results/modal/goldens/b300.json, 2026-12-10: 148 SMs, CC 10.3)
     "b300": Card("B300", "sm_103a", 148, 126 << 20),
+    # Compile-only next-generation targets probed via ptxas 13.5.79 / CUTLASS 4.9.0 (unmeasured silicon)
+    "rubin": Card("Vera Rubin", "sm_107a", 148, 128 << 20),
+    "thor": Card("Jetson Thor", "sm_110a", 48, 32 << 20),
 }
 DEFAULT_CARD = "rtx5070ti"      # the card every measured provenance in plan.py names
 
@@ -174,6 +186,10 @@ def default_card_for(arch: str) -> str:
         return "b200"
     if arch == "sm_103f":
         return "b300"
+    if arch == "sm_107f":
+        return "rubin"
+    if arch == "sm_110f":
+        return "thor"
     return DEFAULT_CARD
 
 
@@ -208,6 +224,19 @@ _SM103F_PROBED = _target_caps.features_for_target("sm_103f")
 _SM103F_FEATURES = ((_SM100_BASE_FEATURES - {"warp_mma_f16bf16"})
                     | (_target_caps.features_for_target("sm_103a")
                        & _SM103F_PROBED))
+# Empirically probed sm_107 (Vera Rubin) & sm_110 (Thor) via ptxas 13.5.79:
+# - sm_107a/f: tcgen05 + tcgen05.ld.red + redux_f32 + trace.mark; cvt.rs.bf16x2 on sm_107a only; no kind::i8.
+# - sm_110a/f: tcgen05 + tcgen05.ld.red; NO redux_f32, NO cvt.rs.bf16x2, NO trace.mark; kind::i8 on sm_110a only.
+_SM107_TCGEN05_BASE = BLACKWELL_COMMON_FEATURES | frozenset({"tcgen05", "redux_f32"})
+_SM107A_FEATURES = _SM107_TCGEN05_BASE | _target_caps.features_for_target("sm_107a")
+_SM107F_FEATURES = _SM107_TCGEN05_BASE | (
+    _target_caps.features_for_target("sm_107a") & _target_caps.features_for_target("sm_107f")
+)
+_SM110_TCGEN05_BASE = BLACKWELL_COMMON_FEATURES | frozenset({"tcgen05"})
+_SM110A_FEATURES = _SM110_TCGEN05_BASE | _target_caps.features_for_target("sm_110a")
+_SM110F_FEATURES = _SM110_TCGEN05_BASE | (
+    _target_caps.features_for_target("sm_110a") & _target_caps.features_for_target("sm_110f")
+)
 
 TARGETS = {
     "sm_120a": Target(
@@ -251,7 +280,41 @@ TARGETS = {
         mufu_ops_per_clk=32, max_cluster_smem_cap=232448,
         family="sm10x", parent="sm_100f",
     ),
+    # Compile-only Vera Rubin (SM107) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.0:
+    # 576 TMEM cols (TMEM_MAX_ALLOC_COLUMNS_MAP['sm_107']), 334,848 B configurable SMEM cap
+    # (get_smem_capacity_in_bytes('sm_107'); conservative 232,448 B floor kept for tcgen05 planner compat),
+    # tcgen05.ld.red.max + redux_f32 + hardware trace.mark.
+    "sm_107f": Target(
+        "sm_107f", 232448, 148, _SM107F_FEATURES,
+        tmem_cols=576, smem_read_bytes_per_clk=128, tc_bf16_flops_per_clk=8192,
+        mufu_ops_per_clk=32, max_cluster_smem_cap=334848,
+        family="rubin", parent="sm_103f", compile_only=True,
+    ),
+    "sm_107a": Target(
+        "sm_107a", 232448, 148, _SM107A_FEATURES,
+        tmem_cols=576, smem_read_bytes_per_clk=128, tc_bf16_flops_per_clk=8192,
+        mufu_ops_per_clk=32, max_cluster_smem_cap=334848,
+        family="rubin", parent="sm_107f", compile_only=True,
+    ),
+    # Compile-only Jetson Thor (SM110) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.0:
+    # 512 TMEM cols, 232,448 B SMEM, tcgen05 + tcgen05.ld.red.max; NO redux_f32, NO cvt.rs.bf16x2, NO trace.mark;
+    # tcgen05.mma.kind::i8 on sm_110a only.
+    "sm_110f": Target(
+        "sm_110f", 232448, 48, _SM110F_FEATURES,
+        tmem_cols=512, smem_read_bytes_per_clk=128, tc_bf16_flops_per_clk=8192,
+        mufu_ops_per_clk=16, max_cluster_smem_cap=232448,
+        family="thor", parent="sm_100f", compile_only=True,
+    ),
+    "sm_110a": Target(
+        "sm_110a", 232448, 48, _SM110A_FEATURES,
+        tmem_cols=512, smem_read_bytes_per_clk=128, tc_bf16_flops_per_clk=8192,
+        mufu_ops_per_clk=16, max_cluster_smem_cap=232448,
+        family="thor", parent="sm_110f", compile_only=True,
+    ),
 }
+
+RUNTIME_TARGETS = {k: v for k, v in TARGETS.items() if not v.compile_only}
+NEXTGEN_TARGETS = {k: v for k, v in TARGETS.items() if v.compile_only}
 
 # MMA ops the generator knows: name -> (operand dtypes, accumulator dtype, inst shape, feature)
 MMA_OPS = {
@@ -302,6 +365,6 @@ def resolve_compile_target(prog, target: str) -> str:
     targeting B300 native so portable/native comparisons work seamlessly.
     """
     t = str(target or "")
-    if t == "sm_103f" and is_blockscaled_program(prog):
-        return "sm_103a"
+    if t in ("sm_103f", "sm_107f", "sm_110f") and is_blockscaled_program(prog):
+        return t[:-1] + "a"
     return t

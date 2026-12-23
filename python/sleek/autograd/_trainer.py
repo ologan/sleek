@@ -3,8 +3,10 @@
 """Ergonomic zero-PyTorch ``Trainer`` wrapping ``value_and_grad``, static slabs, ``AdamW``, and checkpoints."""
 from __future__ import annotations
 
+import contextlib
 import inspect
 import math
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -16,6 +18,13 @@ from ..arena import Layout
 from ..dsl._core.graph.slabs import LivenessReport
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._compiled import AutogradStep
+from ._ddp import (
+    _f64_to_orig_dtype,
+    _np_to_f64,
+    dist_backend_name,
+    estimate_ddp_bucket_bytes,
+    validate_dist_group,
+)
 from ._ops import cosine_lr
 from ._optim import AdamW
 from ._optim_base import StaticArenaOptimizer
@@ -123,6 +132,7 @@ def _compute_vram_breakdown(
     batch_keys: Sequence[str],
     opt_bytes: int,
     accum_bytes: int,
+    ddp_bucket_bytes: int = 0,
 ) -> dict[str, Any]:
     """Compute the canonical 100%-accounted VRAM breakdown shared by ``Trainer.plan_memory`` and ``summary``."""
     planned = int(plan.planned_transient_bytes)
@@ -134,7 +144,8 @@ def _compute_vram_breakdown(
     batch_b = sum(sg_specs[k].nbytes for k in batch_keys)
     opt_b = int(opt_bytes)
     accum_b = int(accum_bytes)
-    total_b = int(plan.persistent_bytes) + planned + opt_b + accum_b
+    ddp_b = int(ddp_bucket_bytes)
+    total_b = int(plan.persistent_bytes) + planned + opt_b + accum_b + ddp_b
     return {
         "num_params": len(param_keys),
         "params_bytes": params_b,
@@ -147,6 +158,7 @@ def _compute_vram_breakdown(
         "slab_savings_pct": round(100.0 * (1.0 - planned / max(1, naive)), 1),
         "optimizer_state_bytes": opt_b,
         "accum_arena_bytes": accum_b,
+        "ddp_bucket_bytes": ddp_b,
         "cuda_graph_private_pool_bytes": 0,
         "total_accounted_bytes": total_b,
         "checkpoint_regions": [r.name for r in compiled.checkpoint_regions],
@@ -191,6 +203,8 @@ class Trainer:
         allow_unused_params: bool = False,
         optimize: bool = True,
         post_step_fn: Callable[[], None] | None = None,
+        dist_group: Any = None,
+        broadcast_init: bool = True,
         name: str | None = None,
     ) -> None:
         if not params:
@@ -200,6 +214,10 @@ class Trainer:
             raise ValueError(f"micro_steps must be >= 1, got {k_steps}")
         if total_steps is not None and int(total_steps) < 1:
             raise ValueError(f"total_steps must be >= 1 when set, got {total_steps}")
+
+        self.rank, self.world_size = validate_dist_group(dist_group)
+        self.dist_group: Any = dist_group
+        self.dist_backend: str | None = dist_backend_name(dist_group)
 
         static_map = dict(static_inputs or {})
 
@@ -241,52 +259,85 @@ class Trainer:
                 f"{list(self.compiled.unused_wrt_names)}. Wire them into loss_fn, remove them from params, "
                 "or pass allow_unused_params=True"
             )
-        opt_kw = dict(optimizer_kwargs or {})
-        if isinstance(optimizer, str):
-            opt_kind = optimizer.strip().lower()
-            opt_kw.setdefault("locality_domain", self.locality_domain)
-            if opt_kind == "adamw":
-                eff_sr = False if stochastic_rounding is None else bool(stochastic_rounding)
-                opt_kw.setdefault("stochastic_rounding", eff_sr)
-                self.optimizer: Any = AdamW(
-                    self.params,
-                    lr=self.base_lr,
-                    betas=betas,
-                    eps=eps,
-                    weight_decay=weight_decay,
-                    max_grad_norm=max_grad_norm,
-                    master_weights=master_weights,
-                    target=target,
-                    allow_spill=allow_spill,
-                    **opt_kw,
+
+        # Broadcast initial parameters from root=0 BEFORE optimizer construction so any FP32 master
+        # weights copied by AdamW start bit-identical across every rank (supports both GPU and CPU).
+        broadcast_skipped_warning: str | None = None
+        if self.world_size > 1 and bool(broadcast_init):
+            bcast_fn = getattr(self.dist_group, "broadcast", None)
+            if callable(bcast_fn):
+                ordered_keys = list(self.compiled.wrt_names) + sorted(
+                    k for k in self.params if k not in self.compiled.wrt_names
                 )
-            elif opt_kind == "adamw_sr":
-                opt_kw.setdefault("stochastic_rounding", True)
-                self.optimizer = AdamW(
-                    self.params,
-                    lr=self.base_lr,
-                    betas=betas,
-                    eps=eps,
-                    weight_decay=weight_decay,
-                    max_grad_norm=max_grad_norm,
-                    master_weights=False,
-                    target=target,
-                    allow_spill=allow_spill,
-                    **opt_kw,
-                )
+                if self.is_gpu:
+                    import sleek
+
+                    bcast_stream = sleek.cuda.Stream()
+                    sleek.cuda.synchronize()
+                    with sleek.cuda.stream(bcast_stream):
+                        for pk in ordered_keys:
+                            bcast_fn(self.params[pk], root=0, stream=bcast_stream)
+                    with self._gpu_lock():
+                        bcast_stream.synchronize()
+                else:
+                    for pk in ordered_keys:
+                        bcast_fn(self.params[pk], root=0)
             else:
-                raise ValueError(
-                    f"Trainer: unknown optimizer {optimizer!r}; expected 'adamw', 'adamw_sr', "
-                    "a StaticArenaOptimizer instance, or a callable(params) -> optimizer"
+                broadcast_skipped_warning = (
+                    f"Trainer(broadcast_init=True) with {type(self.dist_group).__name__} "
+                    "(no .broadcast() method): skipped initial parameter broadcast; ensure all ranks "
+                    "initialize weights identically or pass broadcast_init=False."
                 )
-        elif isinstance(optimizer, type) or (
-            callable(optimizer) and not isinstance(optimizer, StaticArenaOptimizer) and not hasattr(optimizer, "step")
-        ):
-            self.optimizer = optimizer(self.params)
-        else:
-            self.optimizer = optimizer
+
+        with self._gpu_lock():
+            opt_kw = dict(optimizer_kwargs or {})
+            if isinstance(optimizer, str):
+                opt_kind = optimizer.strip().lower()
+                opt_kw.setdefault("locality_domain", self.locality_domain)
+                if opt_kind == "adamw":
+                    eff_sr = False if stochastic_rounding is None else bool(stochastic_rounding)
+                    opt_kw.setdefault("stochastic_rounding", eff_sr)
+                    self.optimizer: Any = AdamW(
+                        self.params,
+                        lr=self.base_lr,
+                        betas=betas,
+                        eps=eps,
+                        weight_decay=weight_decay,
+                        max_grad_norm=max_grad_norm,
+                        master_weights=master_weights,
+                        target=target,
+                        allow_spill=allow_spill,
+                        **opt_kw,
+                    )
+                elif opt_kind == "adamw_sr":
+                    opt_kw.setdefault("stochastic_rounding", True)
+                    self.optimizer = AdamW(
+                        self.params,
+                        lr=self.base_lr,
+                        betas=betas,
+                        eps=eps,
+                        weight_decay=weight_decay,
+                        max_grad_norm=max_grad_norm,
+                        master_weights=False,
+                        target=target,
+                        allow_spill=allow_spill,
+                        **opt_kw,
+                    )
+                else:
+                    raise ValueError(
+                        f"Trainer: unknown optimizer {optimizer!r}; expected 'adamw', 'adamw_sr', "
+                        "a StaticArenaOptimizer instance, or a callable(params) -> optimizer"
+                    )
+            elif isinstance(optimizer, type) or (
+                callable(optimizer) and not isinstance(optimizer, StaticArenaOptimizer) and not hasattr(optimizer, "step")
+            ):
+                self.optimizer = optimizer(self.params)
+            else:
+                self.optimizer = optimizer
 
         diag_warnings: list[str] = list(getattr(self.compiled, "warnings", ()))
+        if broadcast_skipped_warning is not None:
+            diag_warnings.append(broadcast_skipped_warning)
         if isinstance(self.optimizer, AdamW) and (not self.optimizer.master_weights) and (not self.optimizer.stochastic_rounding):
             bf16_params = [k for k, (_sh, dt_nm) in p_specs.items() if dt_nm == "bfloat16"]
             if bf16_params:
@@ -308,9 +359,17 @@ class Trainer:
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
                 and p.default is inspect.Parameter.empty
             )
-            self._post_step_fn: Callable[[], None] | None = (
-                (lambda _fn=post_step_fn: _fn(self)) if n_pos == 1 else post_step_fn
-            )
+            if n_pos == 1:
+                self_ref = weakref.ref(self)
+
+                def _bound_post_step(_fn=post_step_fn, _ref=self_ref) -> None:
+                    obj = _ref()
+                    if obj is not None:
+                        _fn(obj)
+
+                self._post_step_fn = _bound_post_step
+            else:
+                self._post_step_fn = post_step_fn
         else:
             self._post_step_fn = None
         self._can_memcpy_batch: bool = False
@@ -318,35 +377,70 @@ class Trainer:
         if self.is_gpu:
             import sleek
 
-            self._can_memcpy_batch = bool(sleek.cuda.graph_capabilities().get("memcpy_batch", False))
             dev = device or "cuda"
-            for bk, (sh, dt_name) in self.batch_specs.items():
-                self.batch_slots[bk] = sleek.zeros(
-                    sh,
-                    dtype=_dtype_by_name(dt_name),
+            with self._gpu_lock():
+                self._can_memcpy_batch = bool(sleek.cuda.graph_capabilities().get("memcpy_batch", False))
+                for bk, (sh, dt_name) in self.batch_specs.items():
+                    self.batch_slots[bk] = sleek.zeros(
+                        sh,
+                        dtype=_dtype_by_name(dt_name),
+                        device=dev,
+                        locality_domain=self.locality_domain,
+                    )
+
+                persistent: dict[str, Any] = {}
+                persistent.update(self.params)
+                persistent.update(self.static_inputs)
+                persistent.update(self.batch_slots)
+                self.runner = self.compiled.compile_gpu(
+                    persistent,
                     device=dev,
+                    target=target,
+                    strict_ctx=strict_ctx,
+                    poison_freed=poison_freed,
+                    allow_spill=allow_spill,
                     locality_domain=self.locality_domain,
                 )
-
-            persistent: dict[str, Any] = {}
-            persistent.update(self.params)
-            persistent.update(self.static_inputs)
-            persistent.update(self.batch_slots)
-            self.runner = self.compiled.compile_gpu(
-                persistent,
-                device=dev,
-                target=target,
-                strict_ctx=strict_ctx,
-                poison_freed=poison_freed,
-                allow_spill=allow_spill,
-                locality_domain=self.locality_domain,
-            )
             if self.micro_steps == 1:
-                self.runner.capture_train_step(self.optimizer, post_step_fn=self._post_step_fn)
+                self.runner.capture_train_step(
+                    self.optimizer, post_step_fn=self._post_step_fn, dist_group=self.dist_group
+                )
             else:
                 self.runner.capture_accum_step(
-                    self.optimizer, micro_steps=self.micro_steps, post_step_fn=self._post_step_fn
+                    self.optimizer,
+                    micro_steps=self.micro_steps,
+                    post_step_fn=self._post_step_fn,
+                    dist_group=self.dist_group,
                 )
+
+    def _gpu_lock(self):
+        lock = getattr(self.dist_group, "_gpu_lock", None) if self.is_gpu else None
+        return lock if lock is not None else contextlib.nullcontext()
+
+    def close(self) -> None:
+        """Destroy captured training ``CUDAGraph``s immediately (safe before closing ``dist_group``)."""
+        if self.runner is not None and hasattr(self.runner, "close"):
+            self.runner.close()
+
+    def __enter__(self) -> "Trainer":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _all_reduce_cpu_grads(self, grads: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        if callable(getattr(self.dist_group, "all_reduce_numpy", None)):
+            return self.dist_group.all_reduce_numpy(grads)
+        if callable(getattr(self.dist_group, "all_reduce", None)):
+            inv_w = 1.0 / float(self.world_size)
+            out: dict[str, np.ndarray] = {}
+            for wn in sorted(grads.keys()):
+                orig_dt = np.asarray(grads[wn]).dtype
+                buf = _np_to_f64(grads[wn]).copy()
+                self.dist_group.all_reduce(buf, op="sum")
+                out[wn] = _f64_to_orig_dtype(buf * inv_w, orig_dt)
+            return out
+        raise TypeError("CPU DDP Trainer requires dist_group.all_reduce_numpy(...) or dist_group.all_reduce(...)")
 
     @property
     def step_count(self) -> int:
@@ -415,15 +509,25 @@ class Trainer:
         if self.micro_steps == 1:
             if batch is not None and not isinstance(batch, dict):
                 raise TypeError("when micro_steps == 1, batch must be a dict[str, Tensor | ndarray] or None")
-            self._update_scheduled_lr()
             if self.is_gpu:
-                self._load_batch_gpu(batch)
+                import sleek
+
+                ddp_st = getattr(self.runner, "ddp_stream", None)
+                with self._gpu_lock():
+                    with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                        self._update_scheduled_lr()
+                        self._load_batch_gpu(batch)
                 self.runner.train_step()
-                return float(self.runner.loss())
+                with self._gpu_lock():
+                    with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                        return float(self.runner.loss())
+            self._update_scheduled_lr()
             if batch is None:
                 raise ValueError("CPU Trainer.step(batch) requires a batch dict")
             inputs = {**self.params, **self.static_inputs, **batch}
             loss, grads = self.compiled.run_numpy(inputs)
+            if self.world_size > 1:
+                grads = self._all_reduce_cpu_grads(grads)
             self.optimizer.step(grads)
             if self._post_step_fn is not None:
                 self._post_step_fn()
@@ -432,12 +536,21 @@ class Trainer:
         if batch is None or isinstance(batch, dict) or len(batch) != self.micro_steps:
             raise ValueError(f"when micro_steps == {self.micro_steps}, batch must be a sequence of {self.micro_steps} dicts")
         if self.is_gpu:
+            import sleek
+
+            ddp_st = getattr(self.runner, "ddp_stream", None)
             total_loss = 0.0
             for mb in batch:
-                self._load_batch_gpu(mb)
+                with self._gpu_lock():
+                    with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                        self._load_batch_gpu(mb)
                 self.runner.accum_step()
-                total_loss += float(self.runner.loss())
-            self._update_scheduled_lr()
+                with self._gpu_lock():
+                    with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                        total_loss += float(self.runner.loss())
+            with self._gpu_lock():
+                with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                    self._update_scheduled_lr()
             self.runner.apply_accum()
             return total_loss / float(self.micro_steps)
 
@@ -448,12 +561,15 @@ class Trainer:
             loss, grads = self.compiled.run_numpy(inputs)
             total_loss += float(loss)
             for wn, g in grads.items():
+                gf64 = _np_to_f64(g)
                 if wn not in acc_grads:
-                    acc_grads[wn] = np.array(g, dtype=np.float64, copy=True)
+                    acc_grads[wn] = gf64.copy()
                 else:
-                    acc_grads[wn] += np.asarray(g, dtype=np.float64)
+                    acc_grads[wn] += gf64
         inv_k = 1.0 / float(self.micro_steps)
-        avg_grads = {wn: (g * inv_k).astype(self.params[wn].dtype) for wn, g in acc_grads.items()}
+        avg_grads = {wn: _f64_to_orig_dtype(g * inv_k, np.asarray(self.params[wn]).dtype) for wn, g in acc_grads.items()}
+        if self.world_size > 1:
+            avg_grads = self._all_reduce_cpu_grads(avg_grads)
         self._update_scheduled_lr()
         self.optimizer.step(avg_grads)
         if self._post_step_fn is not None:
@@ -505,6 +621,7 @@ class Trainer:
         optimizer_state_bytes_per_param: float | None = None,
         max_grad_norm: float | None = None,
         micro_steps: int = 1,
+        world_size: int = 1,
         allow_unused_params: bool = False,
         optimize: bool = True,
         reserve_bytes: int = 512 << 20,
@@ -513,9 +630,10 @@ class Trainer:
         """Pure-CPU, $0.00 hero-run VRAM predictor for a ``Trainer`` configuration on a target Blackwell GPU.
 
         Traces ``loss_fn`` on CPU, computes the exact static ``SlabPlan``, ``LivenessReport``, optimizer
-        arena bytes, optional gradient-accumulation arena bytes, persistent params/grads/batch/static
-        bytes, and ``cuda_graph_private_pool_bytes = 0``, and checks headroom against ``device`` (a
-        ``memory_plan.device_preset(...)`` name such as ``"b200"`` / ``"b300"`` or a ``device_record()`` dict).
+        arena bytes, optional gradient-accumulation arena bytes, optional static FP32 DDP bucket bytes,
+        persistent params/grads/batch/static bytes, and ``cuda_graph_private_pool_bytes = 0``, and checks
+        headroom against ``device`` (a ``memory_plan.device_preset(...)`` name such as ``"b200"`` /
+        ``"b300"`` or a ``device_record()`` dict).
         """
         from .. import memory_plan
 
@@ -524,6 +642,9 @@ class Trainer:
         k_steps = int(micro_steps)
         if k_steps < 1:
             raise ValueError(f"micro_steps must be >= 1, got {k_steps}")
+        ws = int(world_size)
+        if isinstance(world_size, bool) or ws < 1:
+            raise ValueError(f"world_size must be >= 1, got {world_size!r}")
         static_map = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in (static_specs or {}).items()}
         p_specs = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in param_specs.items()}
         b_specs = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in batch_specs.items()}
@@ -596,6 +717,7 @@ class Trainer:
         if k_steps > 1:
             acc_items = [(wn, tuple(int(d) for d in sg_specs[f"d_{wn}"].shape)) for wn in compiled.wrt_names]
             accum_b = int(Layout([("accum", acc_items)], align=16).total) * 4
+        ddp_b = estimate_ddp_bucket_bytes(sg_specs, compiled.wrt_names, ws)
 
         breakdown = _compute_vram_breakdown(
             sg_specs=sg_specs,
@@ -606,6 +728,7 @@ class Trainer:
             batch_keys=tuple(b_specs.keys()),
             opt_bytes=opt_b,
             accum_bytes=accum_b,
+            ddp_bucket_bytes=ddp_b,
         )
         dev_total = int(dev_rec["total_memory"])
         usable = max(0, dev_total - int(reserve_bytes))
@@ -631,6 +754,7 @@ class Trainer:
             "device_total_memory": dev_total,
             "reserve_bytes": int(reserve_bytes),
             "micro_steps": k_steps,
+            "world_size": ws,
             **breakdown,
             "headroom_bytes": headroom,
             "fits": headroom >= 0,
@@ -647,12 +771,25 @@ class Trainer:
             accum_b = int(self.runner._accum_arena.storage("acc").numel()) * 4
         elif self.micro_steps > 1 and not self.is_gpu:
             accum_b = sum(int(self.params[wn].size) * 8 for wn in self.compiled.wrt_names)
+        ddp_b = (
+            int(self.runner.ddp_bucket_bytes)
+            if self.runner is not None
+            else estimate_ddp_bucket_bytes(sg_specs, self.compiled.wrt_names, self.world_size)
+        )
+        ddp_vmm_b = (
+            int(getattr(self.dist_group, "aligned_size", 0))
+            if (self.is_gpu and self.dist_backend == "multimem" and self.dist_group is not None)
+            else 0
+        )
         graph_nodes: int | None = None
+        has_graph = False
         if self.runner is not None:
             if self.runner.train_graph is not None:
                 graph_nodes = int(self.runner.train_graph.nodes)
+                has_graph = True
             elif self.runner.accum_graph is not None and self.runner.apply_graph is not None:
                 graph_nodes = int(self.runner.accum_graph.nodes) + int(self.runner.apply_graph.nodes)
+                has_graph = True
         breakdown = _compute_vram_breakdown(
             sg_specs=sg_specs,
             plan=plan,
@@ -662,15 +799,20 @@ class Trainer:
             batch_keys=tuple(self.batch_specs.keys()),
             opt_bytes=int(self.optimizer.state_bytes),
             accum_bytes=accum_b,
+            ddp_bucket_bytes=ddp_b,
         )
         return {
             "name": self.compiled.name,
             "backend": "cuda" if self.is_gpu else "cpu",
             "micro_steps": self.micro_steps,
+            "world_size": self.world_size,
+            "rank": self.rank,
+            "dist_backend": self.dist_backend,
             "step_count": self.step_count,
             "lr": self.lr,
             **breakdown,
-            "cuda_graph": bool(self.is_gpu),
+            "ddp_vmm_aligned_bytes": ddp_vmm_b,
+            "cuda_graph": has_graph,
             "graph_nodes": graph_nodes,
             "warnings": list(self.warnings),
         }
@@ -717,14 +859,20 @@ class Trainer:
         s = self.summary()
         nodes_s = f", graph_nodes={s['graph_nodes']}" if s["graph_nodes"] is not None else ""
         regs_s = f", regions={s['checkpoint_regions']}" if s["checkpoint_regions"] else ""
+        dist_s = (
+            f", world_size={s['world_size']}, rank={s['rank']}, dist={s['dist_backend']}"
+            if s["world_size"] > 1 or s["dist_backend"] is not None
+            else f", world_size={s['world_size']}, rank={s['rank']}"
+        )
         lines = [
             f"Trainer({s['name']!r}, backend={s['backend']}, micro_steps={s['micro_steps']}, "
-            f"step={s['step_count']}, lr={s['lr']:g}, cuda_graph={s['cuda_graph']}{nodes_s}{regs_s})",
+            f"step={s['step_count']}, lr={s['lr']:g}, cuda_graph={s['cuda_graph']}{nodes_s}{regs_s}{dist_s})",
             f"  total VRAM  : {s['total_accounted_bytes']:,} B ({s['total_accounted_bytes'] / (1 << 20):.3f} MiB) "
             f"| graph_private_pool=0 B",
             f"  breakdown   : params={s['params_bytes']:,} B, grads={s['grads_bytes']:,} B, "
             f"slab={s['slab_peak_bytes']:,} B ({s['slab_savings_pct']}% vs {s['slab_naive_bytes']:,} B naive), "
             f"opt={s['optimizer_state_bytes']:,} B, accum={s['accum_arena_bytes']:,} B, "
+            f"ddp_bucket={s['ddp_bucket_bytes']:,} B, "
             f"batch+static={s['batch_slots_bytes'] + s['static_inputs_bytes']:,} B",
         ]
         for w in self.warnings:

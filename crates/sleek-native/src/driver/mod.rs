@@ -22,6 +22,8 @@ mod graph_nodes;
 mod locality;
 mod memory;
 mod module;
+mod multicast;
+mod nccl;
 mod streams;
 mod vmm;
 
@@ -29,7 +31,8 @@ use ffi::cu;
 use std::ffi::{CStr, c_char};
 
 pub use context::{
-    attribute, bind, device_count, device_name, is_initialized, mem_get_info, synchronize, total_memory,
+    attribute, bind, bind_if_available, device_count, device_graph_mem_trim, device_name, get_persisting_l2_cache_size,
+    is_initialized, mem_get_info, primary_device_ordinal, set_persisting_l2_cache_size, synchronize, total_memory,
 };
 pub use graph::{
     GraphEdgeMeta, begin_capture, end_capture, graph_add_dependencies, graph_create, graph_debug_dot_print,
@@ -59,6 +62,18 @@ pub use memory::{
 };
 pub use module::{
     func_param_layout, launch_kernel_bytes, max_active_clusters, module_get_function, module_load_data, module_unload,
+};
+pub use multicast::{
+    CU_MEM_HANDLE_TYPE_NONE, MulticastGroupHandle, MulticastRankHandle, alloc_on_device, device_can_access_peer,
+    device_enable_peer_access, device_multicast_supported, device_name_for, device_set_current, device_synchronize_on,
+    device_unified_addressing, free_on_device, launch_on_device_packed, launch_on_device_params, memcpy_dtoh_on_device,
+    memcpy_htod_on_device, memcpy_on_device, module_get_function_on_device, module_load_on_device,
+    module_unload_on_device, multicast_granularity, multicast_symbols_available, stream_create_on_device,
+    stream_destroy_on_device, stream_synchronize_on_device,
+};
+pub use nccl::{
+    NcclCommHandle, NcclError, nccl_available, nccl_get_unique_id, nccl_group_end, nccl_group_start, nccl_version,
+    parse_nccl_dtype, parse_nccl_redop,
 };
 pub use streams::{
     event_create, event_destroy, event_elapsed_ms, event_query, event_record, event_synchronize, stream_capture_status,
@@ -138,6 +153,9 @@ pub const CU_MEMPOOL_ATTR_RESERVED_MEM_HIGH: i32 = cu::CU_MEMPOOL_ATTR_RESERVED_
 pub const CU_MEMPOOL_ATTR_USED_MEM_CURRENT: i32 = cu::CU_MEMPOOL_ATTR_USED_MEM_CURRENT;
 pub const CU_MEMPOOL_ATTR_USED_MEM_HIGH: i32 = cu::CU_MEMPOOL_ATTR_USED_MEM_HIGH;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: i32 = cu::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+pub const CU_ACCESS_PROPERTY_NORMAL: u32 = cu::CU_ACCESS_PROPERTY_NORMAL;
+pub const CU_ACCESS_PROPERTY_STREAMING: u32 = cu::CU_ACCESS_PROPERTY_STREAMING;
+pub const CU_ACCESS_PROPERTY_PERSISTING: u32 = cu::CU_ACCESS_PROPERTY_PERSISTING;
 pub const CU_GRAPH_NODE_TYPE_KERNEL: u32 = cu::CU_GRAPH_NODE_TYPE_KERNEL;
 pub const CU_GRAPH_COND_TYPE_IF: u32 = cu::CU_GRAPH_COND_TYPE_IF;
 pub const CU_GRAPH_COND_TYPE_WHILE: u32 = cu::CU_GRAPH_COND_TYPE_WHILE;
@@ -227,5 +245,9 @@ pub fn graph_capabilities() -> Vec<(&'static str, bool)> {
             "workqueue_config",
             has("cuDeviceGetDevResource") && has("cuDevResourceGenerateDesc"),
         ),
+        ("graph_mem_trim", has("cuDeviceGraphMemTrim")),
+        ("l2_persist_limit", has("cuCtxSetLimit") && has("cuCtxGetLimit")),
+        ("multicast", multicast_symbols_available()),
+        ("nccl", nccl_available()),
     ]
 }

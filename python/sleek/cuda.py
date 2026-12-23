@@ -9,7 +9,9 @@ driver pool's reserved bytes (Sleek allocates stream-ordered from the device's d
 import contextlib
 import ctypes
 import functools
+import math
 import threading
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,7 @@ __all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "Graph
            "graph_capabilities", "memcpy_batch", "get_device_capability", "get_device_properties",
            "mem_get_info", "memory_stats", "memory_allocated", "max_memory_allocated", "memory_reserved",
            "max_memory_reserved", "reset_peak_memory_stats", "empty_cache", "l2_persist_window",
+           "set_persisting_l2_cache_size", "get_persisting_l2_cache_size", "device_graph_mem_trim",
            "max_active_clusters"]
 
 _REGION_TLS = threading.local()
@@ -103,6 +106,11 @@ class GraphRegion:
     @property
     def node_count(self) -> int:
         return max(0, self.end_node - self.start_node)
+
+
+def _active_graph():
+    """Return the thread's currently capturing ``CUDAGraph``, or ``None``."""
+    return getattr(_REGION_TLS, "active_graph", None)
 
 
 def current_graph_region() -> str | None:
@@ -278,16 +286,40 @@ def default_stream(device=None):
 
 
 def current_device():
-    """Sleek drives one device: 0 (as torch's `current_device`, for code that keys per-device state on it)."""
-    return 0
+    """Active primary CUDA device ordinal for this process (default 0; configurable via ``SLEEK_CUDA_DEVICE``)."""
+    return int(_native.primary_device_ordinal())
 
 
 def set_device(device):
-    """Only device 0 exists for Sleek; another index raises (as torch's `set_device`)."""
-    from ._dtype import device as _device
-    d = _device(device) if not isinstance(device, int) else _device("cuda", device)
-    if d.type != "cuda":
+    """Validate ``device`` matches this process's primary CUDA device (``current_device()``); other indices raise."""
+    cur = current_device()
+    if isinstance(device, bool):
         raise ValueError(f"set_device needs a CUDA device, not {device!r}")
+    if isinstance(device, int):
+        if device != cur:
+            raise ValueError(f"sleek drives one CUDA device ({cur}) in this process, not {device}")
+        return
+    if isinstance(device, str):
+        t, sep, idx_s = device.strip().partition(":")
+        if t != "cuda":
+            raise ValueError(f"set_device needs a CUDA device, not {device!r}")
+        if sep:
+            try:
+                idx = int(idx_s)
+            except ValueError as exc:
+                raise ValueError(f"invalid CUDA device specification: {device!r}") from exc
+            if idx != cur:
+                raise ValueError(f"sleek drives one CUDA device ({cur}) in this process, not {idx}")
+        return
+    dev_type = getattr(device, "type", None)
+    if dev_type is not None:
+        if dev_type != "cuda":
+            raise ValueError(f"set_device needs a CUDA device, not {device!r}")
+        idx = getattr(device, "index", None)
+        if idx is not None and int(idx) != cur:
+            raise ValueError(f"sleek drives one CUDA device ({cur}) in this process, not {idx}")
+        return
+    raise ValueError(f"set_device needs a CUDA device, not {device!r}")
 
 
 @contextlib.contextmanager
@@ -350,7 +382,7 @@ class CUDAGraph:
     The graph keeps alive everything its captured work touches: every Sleek tensor handed to a kernel during the
     capture, the tensors of Sleek's own copies and fills, and every `PreparedCall` launched in it. Dropping the
     last reference to the graph releases them (after waiting for the device if the graph was replayed)."""
-    __slots__ = ("_g", "_stream", "_regions")
+    __slots__ = ("_g", "_stream", "_regions", "__weakref__")
 
     def __init__(self):
         self._g = _native.Graph()
@@ -374,6 +406,20 @@ class CUDAGraph:
                 _capture.depth -= 1
                 if getattr(_REGION_TLS, "active_graph", None) is self:
                     _REGION_TLS.active_graph = None
+
+    def reset(self) -> None:
+        """Destroy the captured ``CUgraphExec`` and ``CUgraph`` immediately (idempotent).
+
+        Safe to call before closing a ``sleek.dist.ProcessGroup`` (releases NCCL persistent graph
+        references so ``ncclCommDestroy`` never deadlocks) or ``MulticastRank``.
+        """
+        self._g.reset()
+        self._stream = None
+        self._regions = []
+
+    def close(self) -> None:
+        """Alias for :meth:`reset`."""
+        self.reset()
 
     def upload(self, stream=None):
         """Pre-upload the instantiated graph executable to the GPU (eliminates first-replay cold spike)."""
@@ -677,6 +723,8 @@ class _DeviceProperties:
         self.L2_cache_size = a(38)
         self.max_threads_per_multi_processor = a(39)
         self.shared_memory_per_block_optin = a(97)
+        self.persisting_l2_cache_max_size = a(108)
+        self.access_policy_max_window_size = a(109)
         self.warp_size = a(10)
         self.clock_rate = a(13)
 
@@ -752,20 +800,113 @@ def max_active_clusters(
     return int(_native.max_active_clusters(int(cluster_m), int(cluster_n), int(threads), smem_bytes))
 
 
+def set_persisting_l2_cache_size(nbytes: int) -> int:
+    """Configure the primary context's persisting L2 cache carve-out (``CU_LIMIT_PERSISTING_L2_CACHE_SIZE``).
+
+    Clamps ``nbytes`` to ``get_device_properties().persisting_l2_cache_max_size`` and returns the
+    effective limit read back via ``cuCtxGetLimit``. Without a non-zero carve-out, stream L2 access
+    policy windows silently persist ``0 B``.
+    """
+    nb = int(nbytes)
+    if nb < 0:
+        raise ValueError(f"set_persisting_l2_cache_size: nbytes must be >= 0, got {nb}")
+    return int(_native.set_persisting_l2_cache_size(nb))
+
+
+def get_persisting_l2_cache_size() -> int:
+    """Return the primary CUDA context's current persisting L2 cache carve-out in bytes."""
+    return int(_native.get_persisting_l2_cache_size())
+
+
+def device_graph_mem_trim() -> bool:
+    """Trim unused device memory reserved for CUDA graph memory nodes (``cuDeviceGraphMemTrim``).
+
+    Returns ``True`` if trimmed, or ``False`` gracefully on older drivers lacking ``cuDeviceGraphMemTrim``.
+    """
+    return bool(_native.device_graph_mem_trim())
+
+
+_L2_MISS_PROP_MAP: dict[str, int] = {
+    "normal": 0,     # CU_ACCESS_PROPERTY_NORMAL
+    "streaming": 1,  # CU_ACCESS_PROPERTY_STREAMING
+}
+
+
+def _resolve_l2_miss_prop(miss_prop: str | int) -> int:
+    if isinstance(miss_prop, bool):
+        raise ValueError(f"l2_persist_window miss_prop must be 'normal' or 'streaming', got {miss_prop!r}")
+    if isinstance(miss_prop, int):
+        if miss_prop in (0, 1):
+            return int(miss_prop)
+        raise ValueError(
+            f"l2_persist_window miss_prop must be 0 (CU_ACCESS_PROPERTY_NORMAL) or "
+            f"1 (CU_ACCESS_PROPERTY_STREAMING), got {miss_prop!r}"
+        )
+    key = str(miss_prop).strip().lower()
+    if key not in _L2_MISS_PROP_MAP:
+        raise ValueError(f"l2_persist_window miss_prop must be 'normal' or 'streaming', got {miss_prop!r}")
+    return _L2_MISS_PROP_MAP[key]
+
+
 @contextlib.contextmanager
-def l2_persist_window(ptr: int, num_bytes: int, *, hit_ratio: float = 1.0, stream=None):
+def l2_persist_window(
+    ptr: int,
+    num_bytes: int,
+    *,
+    hit_ratio: float = 1.0,
+    miss_prop: str | int = "normal",
+    auto_limit: bool = True,
+    stream=None,
+):
     """Stream-scoped L2 persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
 
     Pins up to ``num_bytes`` at device address ``ptr`` with ``CU_ACCESS_PROPERTY_PERSISTING`` on the
     active stream for the duration of the block, then resets the stream's policy window to normal.
-    Implemented directly in ``sleek._native`` (zero ``cuda-python`` dependency) and graph-safe when
-    called outside or inside capture on the same stream.
+    Set ``miss_prop="streaming"`` (``CU_ACCESS_PROPERTY_STREAMING``) so non-pinned streaming accesses
+    avoid thrashing the persisted L2 carve-out.
+
+    When ``auto_limit=True`` (the default), automatically raises the context persisting L2 limit
+    (``CU_LIMIT_PERSISTING_L2_CACHE_SIZE``) to at least ``min(num_bytes, persisting_l2_cache_max_size)``
+    (fixing the silent ``0 B`` persistence trap) and clamps ``num_bytes`` to
+    ``access_policy_max_window_size`` with a warning if exceeded. Implemented directly in
+    ``sleek._native`` and graph-safe when called outside or inside capture on the same stream.
     """
-    if num_bytes <= 0 or hit_ratio <= 0.0:
+    miss_code = _resolve_l2_miss_prop(miss_prop)
+    ratio = float(hit_ratio)
+    if not math.isfinite(ratio):
+        raise ValueError(f"l2_persist_window hit_ratio must be finite, got {hit_ratio!r}")
+    eff_bytes = int(num_bytes)
+    if eff_bytes <= 0 or ratio <= 0.0:
         yield
         return
+    if auto_limit:
+        prop = get_device_properties()
+        max_window = int(getattr(prop, "access_policy_max_window_size", 0))
+        if max_window > 0 and eff_bytes > max_window:
+            warnings.warn(
+                f"l2_persist_window: requested {eff_bytes} B exceeds hardware "
+                f"access_policy_max_window_size ({max_window} B); clamping window to {max_window} B.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            eff_bytes = max_window
+        max_persist = int(getattr(prop, "persisting_l2_cache_max_size", 0))
+        want_limit = min(eff_bytes, max_persist) if max_persist > 0 else 0
+        if want_limit > 0:
+            cur_limit = get_persisting_l2_cache_size()
+            if cur_limit < want_limit:
+                if _capture.depth > 0:
+                    warnings.warn(
+                        f"l2_persist_window: persisting L2 limit ({cur_limit} B) is below requested "
+                        f"{want_limit} B during CUDA graph capture; call "
+                        f"sleek.cuda.set_persisting_l2_cache_size({want_limit}) before capture.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                else:
+                    set_persisting_l2_cache_size(want_limit)
     raw = _raw_stream_handle(stream)
-    _native.set_l2_persist_window(int(ptr), int(num_bytes), float(min(1.0, hit_ratio)), raw)
+    _native.set_l2_persist_window(int(ptr), eff_bytes, float(min(1.0, ratio)), raw, miss_code)
     try:
         yield
     finally:

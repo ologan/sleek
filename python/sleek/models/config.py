@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -175,6 +175,44 @@ class TransformerConfig:
             if lt != "sliding_attention":
                 return 0
         return int(self.sliding_window)
+
+    def sharded_for_tp(self, tp_rank: int, tp_world_size: int) -> "TransformerConfig":
+        """Return a tensor-parallel sharded ``TransformerConfig`` for ``tp_rank`` of ``tp_world_size``.
+
+        Shards ``num_attention_heads``, ``num_key_value_heads``, and ``intermediate_size`` evenly
+        across ``tp_world_size`` ranks (Megatron-LM column/row-parallel layout). All other fields
+        (``hidden_size``, ``head_dim``, ``vocab_size``, ``num_hidden_layers``, RoPE, norms) stay
+        unchanged.
+        """
+        if isinstance(tp_world_size, bool) or not isinstance(tp_world_size, int) or tp_world_size < 1:
+            raise ValueError(f"tp_world_size must be an int >= 1, got {tp_world_size!r}")
+        if isinstance(tp_rank, bool) or not isinstance(tp_rank, int) or not (0 <= tp_rank < tp_world_size):
+            raise ValueError(
+                f"tp_rank must satisfy 0 <= tp_rank < tp_world_size ({tp_world_size}), got {tp_rank!r}"
+            )
+        if tp_world_size == 1:
+            return self
+        if self.num_attention_heads % tp_world_size != 0:
+            raise ValueError(
+                f"num_attention_heads ({self.num_attention_heads}) is not divisible by "
+                f"tp_world_size ({tp_world_size})"
+            )
+        if self.num_key_value_heads % tp_world_size != 0:
+            raise ValueError(
+                f"num_key_value_heads ({self.num_key_value_heads}) is not divisible by "
+                f"tp_world_size ({tp_world_size})"
+            )
+        if self.intermediate_size % tp_world_size != 0:
+            raise ValueError(
+                f"intermediate_size ({self.intermediate_size}) is not divisible by "
+                f"tp_world_size ({tp_world_size})"
+            )
+        return replace(
+            self,
+            num_attention_heads=self.num_attention_heads // tp_world_size,
+            num_key_value_heads=self.num_key_value_heads // tp_world_size,
+            intermediate_size=self.intermediate_size // tp_world_size,
+        )
 
     @classmethod
     def from_hf_json(cls, path: str | os.PathLike[str]) -> "TransformerConfig":

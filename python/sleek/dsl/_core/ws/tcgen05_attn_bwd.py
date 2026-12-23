@@ -34,7 +34,7 @@ from . import (
     TmemResident,
 )
 
-ATTN_BWD_VALID_HEAD_DIMS: frozenset[int] = frozenset({64, 128})
+ATTN_BWD_VALID_HEAD_DIMS: frozenset[int] = frozenset({64, 128, 256})
 ATTN_BWD_VALID_CTA_GROUPS: frozenset[int] = frozenset({1, 2})
 ATTN_BWD_TMEM_COLS: int = 512
 ATTN_BWD_TMEM_USED_COLS: int = 512
@@ -53,20 +53,21 @@ def attn_bwd_tile_shape(
     *,
     cta_group: int = 1,
 ) -> tuple[int, int, int]:
-    """Return ``(BM_KV_CLUSTER, BN_Q, BD)`` tile geometry for ``head_dim`` in ``{64, 128}``.
+    """Return ``(BM_KV_CLUSTER, BN_Q, BD)`` tile geometry for ``head_dim`` in ``{64, 128, 256}``.
 
     - 1-CTA ``D=64``:  ``(128, 128, 64)``
     - 1-CTA ``D=128``: ``(128, 128, 128)``
     - 2-CTA ``D=128``: ``(256, 128, 128)`` (128 KV rows per CTA across 2-CTA cluster)
+    - 1-CTA ``D=256``: ``(128, 64, 256)``
     """
     d = int(head_dim)
     cg = int(cta_group)
     if d not in ATTN_BWD_VALID_HEAD_DIMS:
         raise EmitError(
             "E-SHAPE",
-            f"tcgen05 attention backward supports head_dim in {{64, 128}}, got {head_dim}",
+            f"tcgen05 attention backward supports head_dim in {{64, 128, 256}}, got {head_dim}",
             None,
-            "use head_dim=64 or head_dim=128",
+            "use head_dim=64, head_dim=128, or head_dim=256",
         )
     if cg not in ATTN_BWD_VALID_CTA_GROUPS:
         raise EmitError(
@@ -81,9 +82,11 @@ def attn_bwd_tile_shape(
                 "E-SHAPE",
                 f"tcgen05 2-CTA attention backward requires head_dim=128, got {d}",
                 None,
-                "use cta_group=1 for head_dim=64 or head_dim=128 for cta_group=2",
+                "use cta_group=1 for head_dim=64/256 or head_dim=128 for cta_group=2",
             )
         return (256, 128, 128)
+    if d == 256:
+        return (128, 64, 256)
     return (128, 128, d)
 
 
@@ -104,6 +107,11 @@ def attn_bwd_reg_budget(
     cg = int(cta_group)
     d = int(head_dim)
     _ = nondet_dq
+    if d == 256:
+        # Exact 65,536-reg CTAPOOL for 1-CTA D=256 (128-float register dK accumulators in compute_0/1):
+        # 32 + 224 + 224 + 32 = 512 (65,536 regs exact; dq_reduce & wg3 fit in 32 R-regs + UR-regs with 0 B spills,
+        # giving compute_0/1 224 regs for 0 B spills across all AttentionVariant combinations!).
+        return (32, 224, 224, 32)
     if has_score_bias:
         # Exact 65,536-reg CTAPOOL (88+184+184+56=512): 64-bit score_bias / d_score_bias pointer
         # arithmetic in compute_0/1 requires 184 regs to compile with 0 B local stack spills.
@@ -122,7 +130,7 @@ def attn_bwd_default_stages(head_dim: int, *, cta_group: int = 1) -> tuple[int, 
     """Return default ``(q_stages, do_stages)`` fitting within the SM100 232,448 B SMEM cap."""
     cg = int(cta_group)
     d = int(head_dim)
-    if cg == 2:
+    if cg == 2 or d == 256:
         return (1, 1)
     if d == 64:
         # 1-CTA D=64 fits Q_stages=2, dO_stages=2 (128 KiB lower MMA -> 0 B upper pad!)
@@ -180,6 +188,10 @@ def attn_bwd_smem_layout_bytes(
             # Full-tile 32 KiB double-buffered sdQaccum (4x8 KiB chunks/stage x 2 stages = 64 KiB):
             # 1 bulk reduce + 2 BAR.SYNC per step instead of 4 reduces + 8 BAR.SYNC!
             dq_stage_bytes = 128 * 64 * 4    # 32,768 B per stage (2 stages = 64 KiB)
+            dq_stages = 2
+        elif bd == 256:
+            # 1-CTA D=256 (BN_Q=64): 2 stages x (64 x 16) FP32 = 8 KiB upper-SMEM sdQaccum
+            dq_stage_bytes = 64 * 16 * 4     # 4,096 B per stage (2 stages = 8 KiB)
             dq_stages = 2
         else:
             dq_stage_bytes = 128 * 16 * 4    # 8,192 B per stage (2 stages = 16 KiB)
@@ -269,6 +281,7 @@ def build_tcgen05_attn_bwd_spec(
 
     split_p_ds = (cg == 1 and bd == 64)
     is_2cta = (cg == 2)
+    is_d256 = (bd == 256)
     scope = "cluster" if is_2cta else "cta"
     cluster_shape = (2, 1, 1) if is_2cta else (1, 1, 1)
     spec_name = name or (
@@ -304,8 +317,24 @@ def build_tcgen05_attn_bwd_spec(
         NamedBarrierSpec(3, 128, "dq_reduce sdQaccum R->S staging before TMA bulk reduce"),
     )
 
-    # Exact 512/512 TMEM column maps with explicit sub-residents for compute_0 (cols 0..63) & compute_1 (cols 64..127)
-    if split_p_ds:
+    # Exact 512/512 TMEM column maps with explicit sub-residents for compute_0 & compute_1
+    if is_d256:
+        # 1-CTA D=256 (128x64x256): tST/tPT[0..64) + tDPT/tDST[64..128) aliased with tDQ[0..128),
+        # persistent tDV[128..384) (128x256), per-step scratch tDK_step[384..512) (128x128).
+        tmem_res = (
+            TmemResident("tST", col_start=0, cols=64, dtype="f32", layout="acc", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tPT", col_start=0, cols=32, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tPT0", col_start=0, cols=16, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tPT1", col_start=16, cols=16, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDPT", col_start=64, cols=64, dtype="f32", layout="acc", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDST", col_start=64, cols=32, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDST0", col_start=64, cols=16, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDST1", col_start=80, cols=16, dtype="bf16", layout="operand_a", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDQ", col_start=0, cols=128, dtype="f32", layout="acc", stages=1, alias_group="st_dpt_dq"),
+            TmemResident("tDV", col_start=128, cols=256, dtype="f32", layout="acc", stages=1),
+            TmemResident("tDK_step", col_start=384, cols=128, dtype="f32", layout="acc", stages=1),
+        )
+    elif split_p_ds:
         # 1-CTA D=64 (128x128): tST[0..128), tDV[128..192), tDPT/tDQ[192..320), tDK[320..384),
         # dedicated tPT[384..448) (tPT0[384..416), tPT1[416..448)), dedicated tDST[448..512) (tDST0[448..480), tDST1[480..512))
         tmem_res = (
@@ -360,7 +389,28 @@ def build_tcgen05_attn_bwd_spec(
     dpsum_bytes = bn_q * 4                   # sdPsum (512 B)
     ds_bytes = (bn_q // cg) * bm_cl * 2      # 32,768 B per CTA
 
-    if is_2cta:
+    if is_d256:
+        # 1-CTA D=256: sK folded into q(0), sV folded into do(0), async warp-13 stats,
+        # per-step tDK_step scratch (dk0 -> compute_0, dk1 -> compute_1), 2-half tDQ_chunk -> dq_reduce.
+        chans = [
+            Tcgen05Channel("q", "tma_to_mma", "tma", ("mma",), qs, "cta", q_bytes, 1, resource="sQ"),
+            Tcgen05Channel("do", "tma_to_mma", "tma", ("mma",), do_stages, "cta", q_bytes, 1, resource="sDO"),
+            Tcgen05Channel("lse", "threads_to_threads", "tma", ("compute_0", "compute_1"), 2, "cta", 0, 1, resource="sLSE"),
+            Tcgen05Channel("dpsum", "threads_to_threads", "tma", ("compute_0", "compute_1"), 2, "cta", 0, 1, resource="sdPsum"),
+            Tcgen05Channel("st", "mma_to_threads", "mma", ("compute_0", "compute_1"), 1, "cta", 0, 1, resource="tST"),
+            Tcgen05Channel("dpt", "mma_to_threads", "mma", ("compute_0", "compute_1"), 1, "cta", 0, 1, resource="tDPT"),
+            Tcgen05Channel("pt0", "threads_to_mma", "compute_0", ("mma",), 1, "cta", 0, 1, resource="tPT0"),
+            Tcgen05Channel("pt1", "threads_to_mma", "compute_1", ("mma",), 1, "cta", 0, 1, resource="tPT1"),
+            Tcgen05Channel("dst0", "threads_to_mma", "compute_0", ("mma",), 1, "cta", 0, 1, resource="tDST0"),
+            Tcgen05Channel("dst1", "threads_to_mma", "compute_1", ("mma",), 1, "cta", 0, 1, resource="tDST1"),
+            Tcgen05Channel("ds0", "threads_to_mma", "compute_0", ("mma",), 1, "cta", 0, 1, resource="sDS0", stage_bytes=ds_bytes // 2),
+            Tcgen05Channel("ds1", "threads_to_mma", "compute_1", ("mma",), 1, "cta", 0, 1, resource="sDS1", stage_bytes=ds_bytes // 2),
+            Tcgen05Channel("dk0", "mma_to_threads", "mma", ("compute_0",), 1, "cta", 0, 1, resource="tDK_step"),
+            Tcgen05Channel("dk1", "mma_to_threads", "mma", ("compute_1",), 1, "cta", 0, 1, resource="tDK_step"),
+            Tcgen05Channel("dq", "mma_to_threads", "mma", ("dq_reduce",), 1, "cta", 0, 1, resource="tDQ"),
+            Tcgen05Channel("dv", "mma_to_threads", "mma", ("compute_0", "compute_1"), 1, "cta", 0, 1, resource="tDV"),
+        ]
+    elif is_2cta:
         kt_bytes = (bd // 2) * bm_cl * 2     # 32,768 B
         qt_bytes = (bd // 2) * bn_q * 2      # 16,384 B
         # v2.4 2-CTA folded TMA pipes: sK folded into q(0), sV+sDOt folded into do, sKt folded into qt(0)
@@ -424,6 +474,18 @@ def build_tcgen05_attn_bwd_spec(
             SchedStep("tail_drain", "do"), SchedStep("tail_drain", "dpsum"),
             SchedStep("tail_drain", "qt"),
         ]
+    elif is_d256:
+        tma_per_tile = []
+        tma_per_k = [
+            SchedStep("acquire", "q"), SchedStep("issue_tma", "q", bytes=q_bytes, operand="q"), SchedStep("commit", "q"),
+            SchedStep("acquire", "lse"), SchedStep("commit", "lse"),
+            SchedStep("acquire", "do"), SchedStep("issue_tma", "do", bytes=q_bytes, operand="do"), SchedStep("commit", "do"),
+            SchedStep("acquire", "dpsum"), SchedStep("commit", "dpsum"),
+        ]
+        tma_tail = [
+            SchedStep("tail_drain", "q"), SchedStep("tail_drain", "lse"),
+            SchedStep("tail_drain", "do"), SchedStep("tail_drain", "dpsum"),
+        ]
     else:
         tma_per_tile = []
         tma_per_k = [
@@ -445,13 +507,75 @@ def build_tcgen05_attn_bwd_spec(
     )
 
     # ---- Role 3: MMA warp (warp 12, leader CTA only in 2-CTA)
-    mma_per_tile: list[SchedStep] = [
-        SchedStep("acquire", "dv"), SchedStep("acquire", "dk"),
-    ]
-    mma_tile_epi: list[SchedStep] = [
-        SchedStep("commit", "dv"), SchedStep("commit", "dk"),
-    ]
-    if is_2cta:
+    if is_d256:
+        mma_per_tile: list[SchedStep] = [SchedStep("acquire", "dv")]
+        mma_tile_epi: list[SchedStep] = [SchedStep("commit", "dv")]
+        mma_per_k: tuple[SchedStep, ...] = (
+            SchedStep("wait", "q"),
+            SchedStep("acquire", "st"),
+            SchedStep("issue_mma", sources=("q",), dest="st"),
+            SchedStep("commit", "st"),
+            SchedStep("wait", "do"),
+            SchedStep("acquire", "dpt"),
+            SchedStep("issue_mma", sources=("do",), dest="dpt"),
+            SchedStep("commit", "dpt"),
+            SchedStep("wait", "pt0"),
+            SchedStep("wait", "pt1"),
+            SchedStep("issue_mma", sources=("pt0", "pt1", "do"), dest="dv", multiplicity=2),
+            SchedStep("release", "pt0"),
+            SchedStep("release", "pt1"),
+            SchedStep("release", "do"),
+            SchedStep("wait", "dst0"),
+            SchedStep("wait", "dst1"),
+            SchedStep("acquire", "dk0"),
+            SchedStep("issue_mma", sources=("dst0", "dst1", "q"), dest="dk0"),
+            SchedStep("commit", "dk0"),
+            SchedStep("tail_drain", "dk0"),
+            SchedStep("acquire", "dk1"),
+            SchedStep("issue_mma", sources=("dst0", "dst1", "q"), dest="dk1"),
+            SchedStep("commit", "dk1"),
+            SchedStep("release", "dst0"),
+            SchedStep("release", "dst1"),
+            SchedStep("release", "q"),
+            SchedStep("wait", "ds0"),
+            SchedStep("wait", "ds1"),
+            SchedStep("acquire", "dq"),
+            SchedStep("issue_mma", sources=("ds0", "ds1"), dest="dq"),
+            SchedStep("commit", "dq"),
+            SchedStep("tail_drain", "dq"),
+            SchedStep("acquire", "dq"),
+            SchedStep("issue_mma", sources=("ds0", "ds1"), dest="dq"),
+            SchedStep("commit", "dq"),
+            SchedStep("release", "ds0"),
+            SchedStep("release", "ds1"),
+            SchedStep("tail_drain", "dq"),
+            SchedStep("tail_drain", "dk1"),
+        )
+        mma_tail_chans: tuple[SchedStep, ...] = (
+            SchedStep("tail_drain", "st"),
+            SchedStep("tail_drain", "dpt"),
+            SchedStep("tail_drain", "dq"),
+            SchedStep("tail_drain", "dk0"),
+            SchedStep("tail_drain", "dk1"),
+            SchedStep("tail_drain", "dv"),
+        )
+    else:
+        mma_per_tile = [
+            SchedStep("acquire", "dv"), SchedStep("acquire", "dk"),
+        ]
+        mma_tile_epi = [
+            SchedStep("commit", "dv"), SchedStep("commit", "dk"),
+        ]
+        mma_tail_chans = (
+            SchedStep("tail_drain", "st"),
+            SchedStep("tail_drain", "dpt"),
+            SchedStep("tail_drain", "dq"),
+            SchedStep("tail_drain", "dv"),
+            SchedStep("tail_drain", "dk"),
+        )
+    if is_d256:
+        pass
+    elif is_2cta:
         # v2.4 2-CTA pipelined order: dQ(t) waits ONLY on st_pipe (tST load done) + ds/ds_cl,
         # overlapping ALL 64 MUFU.EX2 of P(t+1), followed by dV(t+1) -> unified do release!
         mma_per_k: tuple[SchedStep, ...] = (
@@ -527,13 +651,7 @@ def build_tcgen05_attn_bwd_spec(
         per_tile=tuple(mma_per_tile),
         per_k=mma_per_k,
         per_tile_epilogue=tuple(mma_tile_epi),
-        tail=(
-            SchedStep("tail_drain", "st"),
-            SchedStep("tail_drain", "dpt"),
-            SchedStep("tail_drain", "dq"),
-            SchedStep("tail_drain", "dv"),
-            SchedStep("tail_drain", "dk"),
-        ) + tail_sync + (SchedStep("tmem_dealloc", "tST"),) + post_dealloc,
+        tail=mma_tail_chans + tail_sync + (SchedStep("tmem_dealloc", "tST"),) + post_dealloc,
     )
 
     # ---- Roles 1 & 2: Compute Warpgroups 0 & 1 (warps 4..7 and 8..11)
@@ -549,6 +667,59 @@ def build_tcgen05_attn_bwd_spec(
             if (is_2cta and ci == 0) else ()
         )
         rx_tail = (SchedStep("tail_drain", "ds_rx"),) if (is_2cta and ci == 0) else ()
+        if is_d256:
+            dk_ch = f"dk{ci}"
+            per_k_steps = (
+                SchedStep("wait", "lse"),
+                SchedStep("wait", "st"),
+                SchedStep("tmem_load", "st", multiplicity=2 * m),
+                SchedStep("wait_tmem_ld", "st", multiplicity=m),
+                SchedStep("release", "st"),
+            ) + st_bar + (
+                SchedStep("acquire", pt_ch),
+                SchedStep("tmem_store", pt_ch, multiplicity=2 * m),
+                SchedStep("wait_tmem_st", pt_ch, multiplicity=m),
+                SchedStep("release", "lse"),
+                SchedStep("commit", pt_ch),
+                SchedStep("wait", "dpsum"),
+                SchedStep("wait", "dpt"),
+                SchedStep("tmem_load", "dpt", multiplicity=2 * m),
+                SchedStep("wait_tmem_ld", "dpt", multiplicity=m),
+                SchedStep("release", "dpt"),
+            ) + dpt_bar + (
+                SchedStep("acquire", dst_ch),
+                SchedStep("acquire", ds_ch),
+                SchedStep("tmem_store", dst_ch, multiplicity=2 * m),
+                SchedStep("wait_tmem_st", dst_ch, multiplicity=m),
+                SchedStep("fence_proxy", "sDS", multiplicity=m),
+                SchedStep("release", "dpsum"),
+                SchedStep("commit", dst_ch),
+                SchedStep("commit", ds_ch),
+                SchedStep("wait", dk_ch),
+                SchedStep("tmem_load", dk_ch, multiplicity=8 * m),
+                SchedStep("wait_tmem_ld", dk_ch, multiplicity=m),
+                SchedStep("release", dk_ch),
+            )
+            epi_steps = (
+                SchedStep("wait", "dv"),
+                SchedStep("tmem_load", "dv", multiplicity=8 * m),
+                SchedStep("wait_tmem_ld", "dv", multiplicity=m),
+                SchedStep("release", "dv"),
+                SchedStep("fence_proxy", "sDKV", multiplicity=m),
+                SchedStep("tma_store_commit", "sDKV", multiplicity=4 * m),
+            )
+            return RoleSchedule(
+                role=f"compute_{ci}",
+                prologue=pro_sync,
+                per_k=per_k_steps,
+                per_tile_epilogue=epi_steps,
+                tail=(
+                    SchedStep("tail_drain", pt_ch),
+                    SchedStep("tail_drain", dst_ch),
+                    SchedStep("tail_drain", ds_ch),
+                    SchedStep("tma_store_wait", "sDKV", multiplicity=m, wait_group=0),
+                ) + tail_sync + post_dealloc,
+            )
         per_k_steps = (
             SchedStep("wait", "lse"),
             SchedStep("wait", "st"),
@@ -619,24 +790,43 @@ def build_tcgen05_attn_bwd_spec(
         )
 
     # ---- Role 0: Dedicated dQ reduce warpgroup (warps 0..3)
-    dq_ld_chunks = 2 if (is_2cta or bd == 64) else 4
-    dq_red_chunks = 1 if (not is_2cta and bd == 64) else (4 if is_2cta else 8)
-    dq_sched = RoleSchedule(
-        role="dq_reduce",
-        prologue=pro_sync,
-        per_k=(
+    if is_d256:
+        dq_half = (
             SchedStep("wait", "dq"),
-            SchedStep("tmem_load", "dq", multiplicity=dq_ld_chunks),
+            SchedStep("tmem_load", "dq", multiplicity=4),
             SchedStep("wait_tmem_ld", "dq", multiplicity=1),
             SchedStep("release", "dq"),
-            SchedStep("fence_proxy", "sdQaccum", multiplicity=dq_red_chunks),
-            SchedStep("tma_store_commit", "sdQaccum", multiplicity=dq_red_chunks),
+            SchedStep("fence_proxy", "sdQaccum", multiplicity=8),
+            SchedStep("tma_store_commit", "sdQaccum", multiplicity=8),
             SchedStep("tma_store_wait", "sdQaccum", multiplicity=1, wait_group=1),
-        ),
-        tail=(
-            SchedStep("tma_store_wait", "sdQaccum", wait_group=0),
-        ) + tail_sync + post_dealloc,
-    )
+        )
+        dq_sched = RoleSchedule(
+            role="dq_reduce",
+            prologue=pro_sync,
+            per_k=dq_half + dq_half,
+            tail=(
+                SchedStep("tma_store_wait", "sdQaccum", wait_group=0),
+            ) + tail_sync + post_dealloc,
+        )
+    else:
+        dq_ld_chunks = 2 if (is_2cta or bd == 64) else 4
+        dq_red_chunks = 1 if (not is_2cta and bd == 64) else (4 if is_2cta else 8)
+        dq_sched = RoleSchedule(
+            role="dq_reduce",
+            prologue=pro_sync,
+            per_k=(
+                SchedStep("wait", "dq"),
+                SchedStep("tmem_load", "dq", multiplicity=dq_ld_chunks),
+                SchedStep("wait_tmem_ld", "dq", multiplicity=1),
+                SchedStep("release", "dq"),
+                SchedStep("fence_proxy", "sdQaccum", multiplicity=dq_red_chunks),
+                SchedStep("tma_store_commit", "sdQaccum", multiplicity=dq_red_chunks),
+                SchedStep("tma_store_wait", "sdQaccum", multiplicity=1, wait_group=1),
+            ),
+            tail=(
+                SchedStep("tma_store_wait", "sdQaccum", wait_group=0),
+            ) + tail_sync + post_dealloc,
+        )
 
     # ---- Role 5: Relay warp (warp 14; 2-CTA tiny cluster mbarrier forwarder, idle early-exit in 1-CTA)
     if is_2cta:
@@ -665,11 +855,14 @@ def build_tcgen05_attn_bwd_spec(
         tail=tail_sync + post_dealloc,
     )
 
-    provenance: list[tuple[str, str]] = [
-        ("q", "static"), ("do", "static"), ("lse", "static"), ("dpsum", "static"),
-    ]
-    if is_2cta:
-        provenance.append(("qt", "static"))
+    if is_d256:
+        provenance: list[tuple[str, str]] = [("q", "static"), ("do", "static")]
+    else:
+        provenance = [
+            ("q", "static"), ("do", "static"), ("lse", "static"), ("dpsum", "static"),
+        ]
+        if is_2cta:
+            provenance.append(("qt", "static"))
 
     return Tcgen05Spec(
         name=spec_name,

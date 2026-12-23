@@ -53,6 +53,9 @@ from ._ops import (
     _rs_ws_layout,
     _scan_ws_bytes,
     batched_topk_impl,
+    gather_rows_bounded_impl,
+    gather_rows_bounded_numpy,
+    gather_rows_bounded_ptx,
     grid_for,
     histogram_even_impl,
     max_blocks,
@@ -66,6 +69,9 @@ from ._ops import (
     rle_impl,
     scan_by_key_impl,
     scan_impl,
+    scatter_rows_bounded_impl,
+    scatter_rows_bounded_numpy,
+    scatter_rows_bounded_ptx,
     segmented_radix_sort_impl,
     select_flagged_impl,
     select_if_impl,
@@ -82,6 +88,9 @@ __all__ = [
     "WatchdogError",
     "Workspace",
     "batched_topk",
+    "gather_rows_bounded",
+    "gather_rows_bounded_numpy",
+    "gather_rows_bounded_ptx",
     "graph_value",
     "grid_for",
     "histogram",
@@ -96,6 +105,9 @@ __all__ = [
     "run_length_encode",
     "scan",
     "scan_by_key",
+    "scatter_rows_bounded",
+    "scatter_rows_bounded_numpy",
+    "scatter_rows_bounded_ptx",
     "segmented_radix_sort",
     "select",
     "select_flagged",
@@ -482,3 +494,21 @@ def segmented_radix_sort(keys, offsets, end_offsets=None, *, values=None, out=No
         keys, offsets, end_offsets=end_offsets, values=values, out=out, values_out=values_out,
         descending=descending, workspace=workspace,
     )
+
+
+def gather_rows_bounded(x, indices, count=None, *, out=None, stream=None, target=None):
+    """CUDAGraph-safe ragged row gather ``out[0..count[0]) = x[indices[0..count[0])]`` (zero host sync).
+
+    Accepts either separate ``(indices, count)`` tensors or a ``Bounded(data, count)`` from
+    ``select_flagged`` / ``partition_flagged``.
+    """
+    return gather_rows_bounded_impl(x, indices, count, out=out, stream=stream, target=target)
+
+
+def scatter_rows_bounded(dst, src, indices, count=None, *, accumulate: bool = False, stream=None, target=None):
+    """CUDAGraph-safe deterministic ragged row scatter ``dst[indices[i]] = src[i]`` (or ``+=``) for ``i < count[0]``.
+
+    Accepts either separate ``(indices, count)`` tensors or a ``Bounded(data, count)`` from
+    ``select_flagged`` / ``partition_flagged``. Zero host sync and zero float atomics.
+    """
+    return scatter_rows_bounded_impl(dst, src, indices, count, accumulate=accumulate, stream=stream, target=target)

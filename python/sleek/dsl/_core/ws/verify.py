@@ -30,6 +30,7 @@ from .spec import (
     Tcgen05Spec,
     TmemResident,
     _ranges_overlap,
+    tmem_alloc_chunks,
 )
 
 
@@ -52,14 +53,22 @@ class _Tcgen05Verifier:
     ) -> dict[str, Any]:
         """Run all 9 static checks plus bounded explicit-state BFS interleaving verification."""
         tgt = TARGETS.get(self.target)
-        is_tcgen05_target = self.target.startswith(("sm_100", "sm_103"))
+        is_tcgen05_target = (
+            bool(tgt.has("tcgen05"))
+            if tgt is not None
+            else self.target.startswith(("sm_100", "sm_103", "sm_107", "sm_110"))
+        )
         is_tcgen05_tmem = (
             self.tmem_cols > 0
             or bool(self.tmem_residents)
             or any(c.kind in ("tma_to_mma", "mma_to_threads", "threads_to_mma") for c in self.channels)
         )
         tmem_max = tgt.tmem_cols if tgt is not None and tgt.tmem_cols > 0 else (512 if is_tcgen05_target else 0)
-        hw_smem = tgt.smem_capacity if tgt is not None else (232448 if is_tcgen05_target else 101376)
+        hw_smem = (
+            max(tgt.smem_capacity, tgt.max_cluster_smem_cap)
+            if tgt is not None
+            else (232448 if is_tcgen05_target else 101376)
+        )
 
         # ---- Check 1: Capacity (threads, register pool + warpgroup consistency, SMEM, TMEM cols)
         if not self.roles:
@@ -118,19 +127,17 @@ class _Tcgen05Verifier:
         min_smem_cap = min(self.smem_cap, eff_smem_cap)
         if self.smem_bytes > min_smem_cap:
             raise EmitError("E-WS", f"{self.name}: SMEM overflow: {self.smem_bytes} B > {min_smem_cap} B", None, "reduce stages or tile size")
+        tmem_chunks: tuple[int, ...] = ()
         if is_tcgen05_tmem:
-            if self.tmem_cols > tmem_max:
+            try:
+                tmem_chunks = tmem_alloc_chunks(self.tmem_cols, max_cols=tmem_max)
+            except EmitError as exc:
                 raise EmitError(
-                    "E-WS",
-                    f"{self.name}: TMEM over-allocation: {self.tmem_cols} cols > {tmem_max} max ({self.target})",
-                    None, f"reduce TMEM allocation to <= {tmem_max} columns",
-                )
-            if self.tmem_cols not in TCGEN05_VALID_TMEM_COLS:
-                raise EmitError(
-                    "E-WS",
-                    f"{self.name}: illegal TMEM column allocation {self.tmem_cols} (must be power of 2 in {sorted(TCGEN05_VALID_TMEM_COLS)})",
-                    None, "choose a valid tcgen05.alloc column count (32, 64, 128, 256, or 512)",
-                )
+                    exc.code,
+                    f"{self.name}: {exc.message} ({self.target})",
+                    exc.where,
+                    exc.fix,
+                ) from None
 
         res_map: dict[str, TmemResident] = {}
         for tr in self.tmem_residents:
@@ -234,7 +241,13 @@ class _Tcgen05Verifier:
         self._verify_bracketing_and_waits(rmap, cmap, smap, allow_racy=allow_racy)
 
         # ---- Check 7: Exit protocol (tail drain, TMA store wait(0), epilogue sync, TMEM alloc/dealloc, 2CTA cluster sync)
-        self._verify_exit_protocol(rmap, cmap, smap, is_tcgen05_tmem=is_tcgen05_tmem)
+        self._verify_exit_protocol(
+            rmap,
+            cmap,
+            smap,
+            is_tcgen05_tmem=is_tcgen05_tmem,
+            tmem_chunks=tmem_chunks,
+        )
 
         # ---- Check 8: CLC structural rules
         if self.use_clc:
@@ -471,20 +484,82 @@ class _Tcgen05Verifier:
         smap: dict[str, RoleSchedule],
         *,
         is_tcgen05_tmem: bool = True,
+        tmem_chunks: tuple[int, ...] = (),
     ) -> None:
-        # TMEM alloc & dealloc ownership + balance
-        alloc_roles = [rn for rn, rs in smap.items() for st in rs.all_steps() if st.op == "tmem_alloc"]
-        dealloc_roles = [rn for rn, rs in smap.items() for st in rs.all_steps() if st.op == "tmem_dealloc"]
+        # TMEM alloc & dealloc ownership, placement (prologue/tail), balance, and handle parity
+        alloc_sites: list[tuple[str, str, SchedStep]] = []
+        dealloc_sites: list[tuple[str, str, SchedStep]] = []
+        for rn, rs in smap.items():
+            for sec_name, steps in (
+                ("prologue", rs.prologue),
+                ("per_tile", rs.per_tile),
+                ("per_k", rs.per_k),
+                ("per_tile_epilogue", rs.per_tile_epilogue),
+                ("tail", rs.tail),
+            ):
+                for st in steps:
+                    if st.op == "tmem_alloc":
+                        alloc_sites.append((rn, sec_name, st))
+                    elif st.op == "tmem_dealloc":
+                        dealloc_sites.append((rn, sec_name, st))
+        alloc_roles = [rn for rn, _, _ in alloc_sites]
+        dealloc_roles = [rn for rn, _, _ in dealloc_sites]
         if is_tcgen05_tmem:
-            if len(alloc_roles) != 1:
-                raise EmitError("E-WS", f"{self.name}: expected 1 tmem_alloc, found {len(alloc_roles)} ({alloc_roles})", None, "allocate TMEM once on allocator_role")
-            if len(dealloc_roles) != 1:
-                raise EmitError("E-WS", f"{self.name}: expected 1 tmem_dealloc, found {len(dealloc_roles)} ({dealloc_roles})", None, "deallocate TMEM once on allocator_role")
-            if alloc_roles[0] != self.allocator_role or dealloc_roles[0] != self.allocator_role:
+            if self.allocator_role not in smap:
                 raise EmitError(
                     "E-WS",
-                    f"{self.name}: TMEM alloc/dealloc warp mismatch: allocator_role={self.allocator_role!r}, alloc={alloc_roles[0]!r}, dealloc={dealloc_roles[0]!r}",
-                    None, "allocate and free TMEM from the same allocator_role",
+                    f"{self.name}: unknown allocator_role {self.allocator_role!r}",
+                    None,
+                    "set allocator_role to a declared role name",
+                )
+            if len(alloc_sites) != 1:
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: expected 1 tmem_alloc, found {len(alloc_sites)} ({alloc_roles})",
+                    None,
+                    "allocate TMEM once in allocator_role.prologue",
+                )
+            if len(dealloc_sites) != 1:
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: expected 1 tmem_dealloc, found {len(dealloc_sites)} ({dealloc_roles})",
+                    None,
+                    "deallocate TMEM once in allocator_role.tail",
+                )
+            if any(r != self.allocator_role for r in alloc_roles) or any(r != self.allocator_role for r in dealloc_roles):
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: TMEM alloc/dealloc warp mismatch: allocator_role={self.allocator_role!r}, "
+                    f"alloc_roles={alloc_roles!r}, dealloc_roles={dealloc_roles!r}",
+                    None,
+                    "allocate and free TMEM from the same allocator_role",
+                )
+            bad_alloc_secs = [(rn, sec) for rn, sec, _ in alloc_sites if sec != "prologue"]
+            if bad_alloc_secs:
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: tmem_alloc must appear strictly in {self.allocator_role!r}.prologue, "
+                    f"found in {bad_alloc_secs}",
+                    None,
+                    "place tmem_alloc in allocator_role.prologue",
+                )
+            bad_dealloc_secs = [(rn, sec) for rn, sec, _ in dealloc_sites if sec != "tail"]
+            if bad_dealloc_secs:
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: tmem_dealloc must appear strictly in {self.allocator_role!r}.tail, "
+                    f"found in {bad_dealloc_secs}",
+                    None,
+                    "place tmem_dealloc in allocator_role.tail",
+                )
+            alloc_target = alloc_sites[0][2].target
+            dealloc_target = dealloc_sites[0][2].target
+            if alloc_target and dealloc_target and alloc_target != dealloc_target:
+                raise EmitError(
+                    "E-WS",
+                    f"{self.name}: tmem_alloc target {alloc_target!r} != tmem_dealloc target {dealloc_target!r}",
+                    None,
+                    "deallocate the same TMEM handle allocated in prologue",
                 )
         elif alloc_roles or dealloc_roles:
             raise EmitError(
@@ -529,8 +604,17 @@ class _Tcgen05Verifier:
 
         # Allocator role must sync BEFORE tmem_dealloc, and in 2CTA must cluster_sync in prologue and after tmem_dealloc
         alloc_tail = smap[self.allocator_role].tail
-        dealloc_idx = next(i for i, st in enumerate(alloc_tail) if st.op == "tmem_dealloc")
-        if not any(st.op in ("named_barrier", "cluster_sync") for st in alloc_tail[:dealloc_idx]):
+        dealloc_idxs = [i for i, st in enumerate(alloc_tail) if st.op == "tmem_dealloc"]
+        if not dealloc_idxs:
+            raise EmitError(
+                "E-WS",
+                f"{self.name}: allocator role {self.allocator_role!r} missing tmem_dealloc in tail",
+                None,
+                "place tmem_dealloc in allocator_role.tail",
+            )
+        first_dealloc_idx = dealloc_idxs[0]
+        last_dealloc_idx = dealloc_idxs[-1]
+        if not any(st.op in ("named_barrier", "cluster_sync") for st in alloc_tail[:first_dealloc_idx]):
             raise EmitError(
                 "E-WS",
                 f"{self.name}: allocator role {self.allocator_role!r} calls tmem_dealloc before exit thread sync",
@@ -539,7 +623,7 @@ class _Tcgen05Verifier:
         if self.cta_group == 2:
             if not any(st.op == "cluster_sync" for st in smap[self.allocator_role].prologue):
                 raise EmitError("E-WS", f"{self.name}: 2CTA kernel missing prologue cluster_sync", None, "sync cluster after mbarrier init")
-            if not any(st.op == "cluster_sync" for st in alloc_tail[dealloc_idx + 1:]):
+            if not any(st.op == "cluster_sync" for st in alloc_tail[last_dealloc_idx + 1:]):
                 raise EmitError("E-WS", f"{self.name}: 2CTA kernel missing post-dealloc cluster_sync in tail", None, "sync cluster after tmem_dealloc")
 
     def _verify_clc_static(

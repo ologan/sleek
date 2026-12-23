@@ -104,6 +104,26 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "TmemAuxRequest": ("._core.ws.tmem_plan", "TmemAuxRequest"),
     "TmemBufferPlan": ("._core.ws.tmem_plan", "TmemBufferPlan"),
     "plan_tmem_layout": ("._core.ws.tmem_plan", "plan_tmem_layout"),
+    # Tier-2 Peled-POR offline schedule synthesizer (loaded lazily on access)
+    "synthesize": (".synthesize", None),
+    "ScheduleCandidate": ("._core.ws.synthesize", "ScheduleCandidate"),
+    "PrunedCandidate": ("._core.ws.synthesize", "PrunedCandidate"),
+    "ScheduleSpace": ("._core.ws.synthesize", "ScheduleSpace"),
+    "SynthesisFilterStats": ("._core.ws.synthesize", "SynthesisFilterStats"),
+    "SynthesizedResult": (".synthesize", "SynthesizedResult"),
+    "SynthesisReport": (".synthesize", "SynthesisReport"),
+    "enumerate_reg_splits": ("._core.ws.synthesize", "enumerate_reg_splits"),
+    "prune_and_verify_space": ("._core.ws.synthesize", "prune_and_verify_space"),
+    "gemm_schedule_space": ("._core.ws.synthesize", "gemm_schedule_space"),
+    "attention_fwd_schedule_space": ("._core.ws.synthesize", "attention_fwd_schedule_space"),
+    "attention_bwd_schedule_space": ("._core.ws.synthesize", "attention_bwd_schedule_space"),
+    "blockwise_fp8_schedule_space": ("._core.ws.synthesize", "blockwise_fp8_schedule_space"),
+    "fp8_attn_schedule_space": ("._core.ws.synthesize", "fp8_attn_schedule_space"),
+    "synthesize_schedules": (".synthesize", "synthesize_schedules"),
+    "synthesize_blockwise_fp8_schedules": (".synthesize", "synthesize_blockwise_fp8_schedules"),
+    "synthesize_fp8_attn_schedules": (".synthesize", "synthesize_fp8_attn_schedules"),
+    "synthesize_attn_bwd_reg_splits": (".synthesize", "synthesize_attn_bwd_reg_splits"),
+    "synthesize_program_schedules": (".synthesize", "synthesize_program_schedules"),
 }
 
 __all__ = [
@@ -127,6 +147,15 @@ __all__ = [
     "prefix_lm_block_mask", "document_block_mask", "strided_block_mask",
     "external", "inspect", "schedule", "emit_schedule_skeleton",
     "TmemAuxRequest", "TmemBufferPlan", "plan_tmem_layout",
+    # Tier-2 Peled-POR offline schedule synthesizer
+    "synthesize", "ScheduleCandidate", "PrunedCandidate", "ScheduleSpace",
+    "SynthesisFilterStats", "SynthesizedResult", "SynthesisReport",
+    "enumerate_reg_splits", "prune_and_verify_space",
+    "gemm_schedule_space", "attention_fwd_schedule_space", "attention_bwd_schedule_space",
+    "blockwise_fp8_schedule_space", "fp8_attn_schedule_space",
+    "synthesize_schedules", "synthesize_blockwise_fp8_schedules",
+    "synthesize_fp8_attn_schedules", "synthesize_attn_bwd_reg_splits",
+    "synthesize_program_schedules",
 ]
 
 

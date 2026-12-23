@@ -583,7 +583,7 @@ def build_autograd_step(
     # 2. Backward reachability: which tensors actually contribute to out_var?
     needed: set[str] = {out_var.name} if out_var.name in active else set()
     for op in reversed(builder.ops):
-        if any(o in needed for o in op.outputs):
+        if op.bwd_numpy is not None and any(o in needed for o in op.outputs):
             for inp in op.inputs:
                 if inp in active:
                     needed.add(inp)
@@ -609,22 +609,14 @@ def build_autograd_step(
     loss_sh, loss_dt = builder.specs[loss_name]
     sg.declare(seed_grad_name, loss_sh, "float32", persistent=False)
 
-    # Declare gradient tensors (final d_<t> and any fan-out partial buffers d_<t>__p<i>)
+    # Declare final gradient tensors d_<t> (in-place running accumulation avoids O(K) live partials)
     grad_dtype_of: dict[str, str] = {loss_name: "float32"}
-    partial_names: dict[str, list[str]] = {}
-    for tname, count in grad_writers.items():
+    for tname in grad_writers:
         sh, dt = builder.specs[tname]
         # Accumulate gradients in float32 for precision on BF16/F16 weights & activations
         gdt = "float32" if dt in ("bfloat16", "float16", "float32") else dt
         grad_dtype_of[tname] = gdt
         sg.declare(f"d_{tname}", sh, gdt, persistent=(tname in wrt_set))
-        if count > 1:
-            plist: list[str] = []
-            for p_idx in range(count):
-                pname = f"d_{tname}__p{p_idx}"
-                sg.declare(pname, sh, gdt, persistent=False)
-                plist.append(pname)
-            partial_names[tname] = plist
 
     # Declare zero-grad persistent buffers for any wrt input that did not affect loss
     for wn in wrt_names:
@@ -634,32 +626,18 @@ def build_autograd_step(
             gdt = "float32" if dt in ("bfloat16", "float16", "float32") else dt
             sg.declare(gname, sh, gdt, persistent=True)
 
-    # 5. Wire reverse-mode backward ops + explicit fan-out accumulation blocks
+    # 5. Wire reverse-mode backward ops + in-place running fan-out accumulation blocks
     # StepGraph runs forward blocks in order [0..N-1], then backward blocks in reverse [N-1..0].
-    # We map each forward op to its own Block (with its forward_fn and its paired backward_fn),
-    # and insert a trailing seed-init block (loss seed = 1.0) plus fan-out accum blocks as needed.
-    # To handle fan-out cleanly inside StepGraph's reverse-order schedule:
-    # A tensor `t` written by forward op `i` and read by forward ops `j1 < j2 < ... < jk`:
-    # During reverse pass, `jk` runs first (writing `d_t__p0`), ..., `j1` runs last (writing `d_t__p{k-1}`),
-    # and immediately after `j1`'s backward (i.e. inside a zero-op-forward helper block placed just BEFORE `j1`),
-    # the `grad_accum` backward op sums `[d_t__p0, ..., d_t__p{k-1}] -> d_t` BEFORE `i`'s backward reads `d_t`!
-
-    # Track for each fan-out tensor which forward op index is its EARLIEST consumer `j1`
-    earliest_consumer: dict[str, int] = {}
-    for idx, op in enumerate(builder.ops):
-        if op.bwd_numpy is None or not any(o in needed for o in op.outputs):
-            continue
-        for inp in op.inputs:
-            if inp in partial_names and inp not in earliest_consumer:
-                earliest_consumer[inp] = idx
-
-    # Group fan-out accumulators by the earliest consumer index (so they run right AFTER that consumer in bwd)
-    accum_before_fwd_idx: dict[int, list[str]] = {}
-    for tname, fidx in earliest_consumer.items():
-        accum_before_fwd_idx.setdefault(fidx, []).append(tname)
-
-    # Pre-assign partial write slots in reverse order of op execution
-    next_partial_idx: dict[str, int] = {t: 0 for t in partial_names}
+    # For a tensor `t` with K > 1 backward writes (e.g. tied weights across K loop iterations or
+    # residual fan-out):
+    #   - The FIRST reverse-order writer initializes `d_<t>` directly (0 extra transient buffer).
+    #   - Every SUBSEQUENT write (including additional occurrences within the same op, e.g. `x * x`)
+    #     writes into a short-lived transient `d_<t>__tmp{s}` which is immediately summed into
+    #     `d_<t>` by a `grad_accum` block placed right before that op (so it executes right AFTER
+    #     that op in reverse order), releasing `d_<t>__tmp{s}` immediately for O(1) slab packing!
+    initialized_grad: set[str] = set()
+    tmp_counter: dict[str, int] = {}
+    accum_before_fwd_idx: dict[int, list[tuple[str, tuple[str, ...]]]] = {}
     op_bwd_targets: dict[int, tuple[str | None, ...]] = {}
     for idx in range(len(builder.ops) - 1, -1, -1):
         op = builder.ops[idx]
@@ -667,35 +645,46 @@ def build_autograd_step(
             op_bwd_targets[idx] = tuple(None for _ in op.inputs)
             continue
         targets: list[str | None] = []
+        op_extras: dict[str, list[str]] = {}
         for inp in op.inputs:
             if inp not in needed:
                 targets.append(None)
-            elif inp in partial_names:
-                pidx = next_partial_idx[inp]
-                next_partial_idx[inp] = pidx + 1
-                targets.append(partial_names[inp][pidx])
-            else:
+            elif inp not in initialized_grad:
+                initialized_grad.add(inp)
                 targets.append(f"d_{inp}")
+            else:
+                k_tmp = tmp_counter.get(inp, 0)
+                tmp_counter[inp] = k_tmp + 1
+                tmp_name = f"d_{inp}__tmp{k_tmp}"
+                sh, _ = builder.specs[inp]
+                sg.declare(tmp_name, sh, grad_dtype_of[inp], persistent=False)
+                targets.append(tmp_name)
+                op_extras.setdefault(inp, []).append(tmp_name)
         op_bwd_targets[idx] = tuple(targets)
+        if op_extras:
+            accum_before_fwd_idx[idx] = [(tn, tuple(bufs)) for tn, bufs in op_extras.items()]
 
     # Record block metadata for GPU compilation later
     block_meta: list[dict[str, Any]] = []
+    accum_seq_counter: dict[str, int] = {}
 
     def _emit_grad_accum_before(op_idx: int) -> None:
-        for tname in accum_before_fwd_idx.get(op_idx, ()):
-            p_in = tuple(partial_names[tname])
+        for tname, tmp_bufs in accum_before_fwd_idx.get(op_idx, ()):
             g_out = f"d_{tname}"
+            p_in = (g_out, *tmp_bufs)
 
             def _make_accum(partials: tuple[str, ...], dst: str):
                 def _bwd(ctx: dict[str, np.ndarray]) -> None:
-                    acc = np.zeros_like(ctx[dst], dtype=np.float64)
-                    for pn in partials:
-                        acc += ctx[pn].astype(np.float64)
+                    acc = ctx[partials[0]].astype(np.float64)
+                    for pn in partials[1:]:
+                        acc = acc + ctx[pn].astype(np.float64)
                     ctx[dst][...] = acc.astype(ctx[dst].dtype)
 
                 return _bwd
 
-            acc_blk_name = f"grad_accum_{tname}"
+            seq_i = accum_seq_counter.get(tname, 0)
+            accum_seq_counter[tname] = seq_i + 1
+            acc_blk_name = f"grad_accum_{tname}_{seq_i}"
             sg.add_block(
                 Block(
                     name=acc_blk_name,

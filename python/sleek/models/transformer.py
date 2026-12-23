@@ -1026,5 +1026,42 @@ class CausalLM:
             st.synchronize()
             return [int(x) for x in ws.out_tokens[t_len - 1 : t_len - 1 + eff_max].cpu().numpy().tolist()]
 
+    def create_serving_engine(
+        self,
+        *,
+        max_batch: int = 8,
+        num_blocks: int = 256,
+        block_size: int = 16,
+        max_prefill_chunk: int = 256,
+        max_seq: int | None = None,
+        weights_quant: str | None = None,
+        quant_group_size: int = 64,
+        quantize_lm_head: bool | None = None,
+        prefill_green_ctx=None,
+        decode_green_ctx=None,
+        locality_domain: int | None = None,
+        use_graph: bool = True,
+        target: str | None = None,
+    ):
+        """Wrap this ``CausalLM`` in a zero-PyTorch ``ContinuousBatchEngine`` with paged KV & prefix sharing."""
+        from .serving import ContinuousBatchEngine
+
+        return ContinuousBatchEngine(
+            self,
+            max_batch=max_batch,
+            num_blocks=num_blocks,
+            block_size=block_size,
+            max_prefill_chunk=max_prefill_chunk,
+            max_seq=max_seq,
+            weights_quant=weights_quant,
+            quant_group_size=quant_group_size,
+            quantize_lm_head=quantize_lm_head,
+            prefill_green_ctx=prefill_green_ctx,
+            decode_green_ctx=decode_green_ctx,
+            locality_domain=locality_domain,
+            use_graph=use_graph,
+            target=target,
+        )
+
 
 LlamaModel = CausalLM

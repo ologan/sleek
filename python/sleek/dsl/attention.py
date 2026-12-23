@@ -17,6 +17,102 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ._core.base import EmitError, Where
+from ._core.softmax_order import (
+    FP8_P_BIAS_LOG2,
+    FP8_P_BIAS_SCALE,
+    SoftmaxOrder,
+)
+
+VALID_ATTN_PRECISIONS = ("bf16", "fp8_e4m3")
+VALID_V_SCALE_GRANULARITIES = ("per_channel", "per_head", "per_tensor", "per_block")
+ATTN_FP8_SHARED_V_SCALE_CONTRACT = "attn_fp8_shared_v_scale"
+_CAUSAL_SHARED_V_GRANULARITIES = frozenset({"per_head", "per_tensor", "per_block"})
+
+
+def validate_fp8_causal_scale_safety(
+    *,
+    precision: str = "bf16",
+    causal: bool = True,
+    v_scale_granularity: str = "per_channel",
+    bf16_diagonal_band: bool = False,
+    allow_causal_scale_leak: bool = False,
+    where: Where | None = None,
+) -> None:
+    """Enforce the FP8 causal V-scale leak safety invariant (``E-ATTN-CAUSAL-SCALE-LEAK``).
+
+    When ``precision == 'fp8_e4m3'`` and ``causal=True`` with a V scale shared across key positions
+    (``v_scale_granularity in ('per_head', 'per_tensor', 'per_block')``), future keys' magnitudes
+    change the shared V quantization scale and leak information into earlier causal query rows.
+    Refuses unless ``bf16_diagonal_band=True`` or explicit opt-in ``allow_causal_scale_leak=True``
+    (``OPT_CONTRACT('attn_fp8_shared_v_scale')``).
+    """
+    w = where or Where.here()
+    if precision not in VALID_ATTN_PRECISIONS:
+        raise EmitError(
+            "E-ATTN-VARIANT",
+            f"unsupported AttentionVariant.precision={precision!r}",
+            w,
+            f"use one of {VALID_ATTN_PRECISIONS}",
+        )
+    if v_scale_granularity not in VALID_V_SCALE_GRANULARITIES:
+        raise EmitError(
+            "E-ATTN-VARIANT",
+            f"unsupported AttentionVariant.v_scale_granularity={v_scale_granularity!r}",
+            w,
+            f"use one of {VALID_V_SCALE_GRANULARITIES}",
+        )
+    if (
+        precision == "fp8_e4m3"
+        and bool(causal)
+        and v_scale_granularity in _CAUSAL_SHARED_V_GRANULARITIES
+        and not bool(allow_causal_scale_leak)
+    ):
+        # bf16_diagonal_band=True ONLY eliminates causal leak for per_block (strictly-past blocks use
+        # past-only scales); per_head / per_tensor scales span the entire sequence [0..TKV) including
+        # strictly-past tiles, so they require explicit allow_causal_scale_leak=True regardless.
+        if v_scale_granularity == "per_block" and bool(bf16_diagonal_band):
+            return
+        if v_scale_granularity in ("per_head", "per_tensor") and bool(bf16_diagonal_band):
+            msg = (
+                f"causal FP8 attention with v_scale_granularity={v_scale_granularity!r} and "
+                "bf16_diagonal_band=True still leaks future-token magnitudes through the sequence-wide "
+                "V scale applied to strictly-past blocks (bf16_diagonal_band only isolates per_block V scales)"
+            )
+            hint = (
+                "use v_scale_granularity='per_block' with bf16_diagonal_band=True, "
+                "v_scale_granularity='per_channel', set causal=False, or explicitly opt in with "
+                f"allow_causal_scale_leak=True (OPT_CONTRACT({ATTN_FP8_SHARED_V_SCALE_CONTRACT!r}))"
+            )
+        else:
+            msg = (
+                f"causal FP8 attention with v_scale_granularity={v_scale_granularity!r} shares a V scale "
+                "across future keys, leaking future-token magnitude information into earlier causal query rows"
+            )
+            hint = (
+                "use v_scale_granularity='per_channel', set causal=False, "
+                "use v_scale_granularity='per_block' with bf16_diagonal_band=True, "
+                "or explicitly opt in with allow_causal_scale_leak=True "
+                f"(OPT_CONTRACT({ATTN_FP8_SHARED_V_SCALE_CONTRACT!r}))"
+            )
+        raise EmitError("E-ATTN-CAUSAL-SCALE-LEAK", msg, w, hint)
+
+
+def _fp8_causal_safety_status(
+    *,
+    causal: bool,
+    v_scale_granularity: str,
+    bf16_diagonal_band: bool,
+    allow_causal_scale_leak: bool,
+) -> str:
+    if not causal:
+        return "safe (bidirectional: no causal future-key boundary)"
+    if v_scale_granularity == "per_channel":
+        return "safe (per_channel V scales: zero cross-key scale coupling)"
+    if v_scale_granularity == "per_block" and bf16_diagonal_band:
+        return "safe (per_block + bf16_diagonal_band=True: diagonal tiles in BF16, zero future-key leak)"
+    if allow_causal_scale_leak:
+        return f"OPT_CONTRACT({ATTN_FP8_SHARED_V_SCALE_CONTRACT!r}): explicit causal scale-leak opt-in"
+    return "unsafe (refused)"
 from ._core.score_mod import (
     BATCH,
     HEAD_BIAS,
@@ -164,8 +260,59 @@ class AttentionVariant:
     fast_softmax: bool = False
     extra_pins: dict[str, Any] = field(default_factory=dict)
     name: str = ""
+    precision: str = "bf16"
+    v_scale_granularity: str = "per_channel"
+    bf16_diagonal_band: bool = False
+    allow_causal_scale_leak: bool = False
 
     def __post_init__(self) -> None:
+        validate_fp8_causal_scale_safety(
+            precision=self.precision,
+            causal=self.causal,
+            v_scale_granularity=self.v_scale_granularity,
+            bf16_diagonal_band=self.bf16_diagonal_band,
+            allow_causal_scale_leak=self.allow_causal_scale_leak,
+        )
+        if self.precision == "fp8_e4m3":
+            if self.head_dim not in (64, 128):
+                raise EmitError(
+                    "E-ATTN-VARIANT",
+                    f"AttentionVariant(precision='fp8_e4m3', head_dim={self.head_dim!r}) only supports head_dim in (64, 128)",
+                    Where.here(),
+                    "use head_dim=64 or 128 for FP8 E4M3 attention",
+                )
+            unsupported_fp8: list[str] = []
+            if float(self.softcap) > 0.0:
+                unsupported_fp8.append("softcap")
+            if self.alibi:
+                unsupported_fp8.append("alibi")
+            if int(self.window) > 0:
+                unsupported_fp8.append("window")
+            if self.sink_logit is not None:
+                unsupported_fp8.append("sink_logit")
+            if self.score_mod is not None:
+                unsupported_fp8.append("score_mod")
+            if self.mask_mod is not None:
+                unsupported_fp8.append("mask_mod")
+            if self.block_mask:
+                unsupported_fp8.append("block_mask")
+            if self.doc_mask:
+                unsupported_fp8.append("doc_mask")
+            if self.key_mask:
+                unsupported_fp8.append("key_mask")
+            if self.head_bias:
+                unsupported_fp8.append("head_bias")
+            if self.score_bias:
+                unsupported_fp8.append("score_bias")
+            if self.score_bias_grad:
+                unsupported_fp8.append("score_bias_grad")
+            if unsupported_fp8:
+                raise EmitError(
+                    "E-ATTN-VARIANT",
+                    f"AttentionVariant(precision='fp8_e4m3') does not support {', '.join(unsupported_fp8)}",
+                    Where.here(),
+                    "use precision='bf16' for custom score_mod/mask_mod/softcap/alibi/window/sinks/biases",
+                )
         if self.head_dim not in (64, 128, 256):
             raise EmitError(
                 "E-ATTN-VARIANT",
@@ -263,6 +410,13 @@ class AttentionVariant:
             out["attn.score_bias"] = True
         if self.fast_softmax and target.startswith(("sm_100", "sm_103")):
             out["attn.fast_softmax"] = True
+        if self.precision != "bf16":
+            out["attn.precision"] = self.precision
+            out["attn.v_scale_granularity"] = self.v_scale_granularity
+            if self.bf16_diagonal_band:
+                out["attn.bf16_diagonal_band"] = True
+            if self.allow_causal_scale_leak:
+                out["attn.allow_causal_scale_leak"] = True
         if self.extra_pins:
             out.update(self.extra_pins)
         return out
@@ -271,6 +425,10 @@ class AttentionVariant:
         if self.name:
             return self.name
         parts = [f"attn_d{self.head_dim}"]
+        if self.precision == "fp8_e4m3":
+            parts.append("fp8")
+        if self.bf16_diagonal_band:
+            parts.append("bf16diag")
         if not self.causal:
             parts.append("full")
         if int(self.window) > 0:
@@ -314,6 +472,15 @@ class AttentionVariant:
         catalog: str | None = None,
     ):
         """Materialize a verified Sleek ``Program`` for ``target`` (``sm_120a``, ``sm_100f``, ``sm_103f``)."""
+        if self.precision == "fp8_e4m3":
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                "AttentionVariant(precision='fp8_e4m3').program() is not materialized through the BF16 DSL PlanSchema; "
+                "FP8 E4M3 attention compiles via pure-PTX 8.8 kernels",
+                Where.here(),
+                "call sleek.attention(q_fp8, k_fp8, v_fp8, variant=variant, ...) or use "
+                "fp8_attn_tcgen05_ptx / fp8_attn_sm12x_ptx directly",
+            )
         from ._core.catalog import load_catalog
 
         bc = self.resolved_block_kv(target)
@@ -397,6 +564,55 @@ class AttentionVariant:
     ) -> str:
         """Render a clear, inspectable explanation of score/mask algebra, symbolic backward derivative,
         target schedule, ``BlockMask`` sparsity, and empty-row / preflight guarantees."""
+        if self.precision == "fp8_e4m3":
+            is_sm12 = str(target).startswith("sm_12")
+            bm = 64 if is_sm12 else 128
+            bs = 64 if is_sm12 else int(self.block_kv or 128)
+            sm_order = SoftmaxOrder(block=bs, p_round="e4m3")
+            safety_s = _fp8_causal_safety_status(
+                causal=self.causal,
+                v_scale_granularity=self.v_scale_granularity,
+                bf16_diagonal_band=self.bf16_diagonal_band,
+                allow_causal_scale_leak=self.allow_causal_scale_leak,
+            )
+            if is_sm12:
+                sched_label = (
+                    "sm_12x pure-PTX 8.8 warp-MMA mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "(128 threads, 4 warps)"
+                )
+            else:
+                from ._core.emit.sm10x.attn.fp8 import fp8_attn_tcgen05_smem_bytes
+
+                use_diag = bool(self.bf16_diagonal_band and self.causal)
+                two_o_buf = (self.v_scale_granularity == "per_block") or use_diag
+                tmem_cols = 512 if (two_o_buf and self.head_dim == 128) else 256
+                smem_bytes = fp8_attn_tcgen05_smem_bytes(
+                    head_dim=self.head_dim,
+                    kv_stages=4,
+                    bf16_diagonal_band=use_diag,
+                )
+                sched_label = (
+                    f"sm_10x pure-PTX 8.8 tcgen05.mma.cta_group::1.kind::f8f6f4 FA4 "
+                    f"(192 threads, {tmem_cols} TMEM cols, "
+                    f"tP=32 cols E4M3, smem={smem_bytes} B)"
+                )
+            mask_s = "causal (k_pos <= q_pos)" if self.causal else "bidirectional (all valid k_pos)"
+            if self.bf16_diagonal_band:
+                mask_s += " ; bf16_diagonal_band (diagonal tiles evaluated in BF16)"
+            lines = [
+                f"Attention: {self.default_name()}  [target={target}, layout={'4-D (B,H,T,D)' if self.batched else '3-D (T,H,D)'}]",
+                "  precision     : fp8_e4m3 (E4M3FN Q/K/V, BF16 out, FP32 LSE)",
+                f"  softmax order : {sm_order.canonical_text()}  (2^{int(FP8_P_BIAS_LOG2)}={FP8_P_BIAS_SCALE:g} P bias)",
+                f"  v_scale       : {self.v_scale_granularity}",
+                f"  causal safety : {safety_s}",
+                f"  schedule      : {sched_label}",
+                f"  physical tiles: Br={bm}, Bc={bs}, D={self.head_dim}",
+                f"  masking       : {mask_s}",
+                "  empty rows    : guaranteed finite O = 0.0, LSE = -inf (zero NaN)",
+                "  preflight     : enforced 0 B local-memory stack + sleek-ptx fence_lint + uncapped Peled-POR",
+            ]
+            return "\n".join(lines)
+
         from ._core.plan.core import make_plan
 
         prog = self.program(target=target)
@@ -496,8 +712,9 @@ class AttentionVariant:
             )
         bwd_mode = "nondet_red (OPT_CONTRACT)" if nondet_dq else "deterministic (semaphore-ordered)"
         if target.startswith("sm_12"):
+            bwd_tile = "Br=32/Bc=32" if self.head_dim == 256 else "Br=64/Bc=64"
             lines.append(
-                f"  backward      : 3-kernel sm_12x warp-MMA 5-MMA ({bwd_mode}, Br=64/Bc=64, symbolic diff_score())"
+                f"  backward      : 3-kernel sm_12x warp-MMA 5-MMA ({bwd_mode}, {bwd_tile}, symbolic diff_score())"
             )
         else:
             lines.append(f"  backward      : 3-kernel tcgen05 5-MMA ({bwd_mode}, symbolic diff_score())")
@@ -524,8 +741,37 @@ class AttentionVariant:
         key_mask: Any = None,
         head_bias: Any = None,
         score_bias: Any = None,
+        q_scale: Any = None,
+        k_scale: Any = None,
+        v_scale: Any = None,
+        v_bf16: Any = None,
+        target: str | None = None,
+        block_q: int | None = None,
+        block_kv: int | None = None,
     ):
         """Pure-NumPy float64 reference oracle matching this variant's exact mathematical semantics."""
+        if self.precision == "fp8_e4m3":
+            is_sm10 = bool(target is not None and str(target).startswith(("sm_100", "sm_103")))
+            default_blk = 128 if is_sm10 else 64
+            eff_bq = int(block_q if block_q is not None else default_blk)
+            eff_bkv = int(block_kv if block_kv is not None else (self.block_kv if self.block_kv is not None else default_blk))
+            return fp8_attention_oracle_f64(
+                q,
+                k,
+                v,
+                q_scale=q_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                sm_scale=scale,
+                causal=self.causal,
+                p_round="e4m3",
+                v_scale_granularity=self.v_scale_granularity,
+                bf16_diagonal_band=self.bf16_diagonal_band,
+                v_bf16=v_bf16,
+                block_q=eff_bq,
+                block_kv=eff_bkv,
+                q_offset=q_offset,
+            )
         from ._oracle.model_oracles import attention_prefill_oracle
 
         eff_win = int(self.window if window is None else window)
@@ -571,6 +817,13 @@ class AttentionVariant:
 
         Returns ``(module_source, tcgen05_spec_or_none, plan)``.
         """
+        if self.precision == "fp8_e4m3":
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                "AttentionVariant(precision='fp8_e4m3').backward_module() is not yet supported (forward-only)",
+                Where.here(),
+                "use precision='bf16' for Blackwell attention backward",
+            )
         eff_sbg = self.score_bias_grad if score_bias_grad is None else bool(score_bias_grad)
         if str(target).startswith("sm_12"):
             from ._core.emit.sm12x.attn_bwd import emit_sm12x_attn_bwd_module
@@ -593,6 +846,14 @@ class AttentionVariant:
                 score_bias_grad=eff_sbg,
                 target=str(target),
                 name=name or f"{self.default_name()}_bwd",
+            )
+        if int(self.window) > 0 and not self.block_mask:
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                f"AttentionVariant(window={int(self.window)}) backward on {target} requires block_mask=True "
+                "(tcgen05 backward does not support raw window without a BlockMask)",
+                Where.here(),
+                "use sliding_window_block_mask(...) or mask_mod with block_mask=True for sm_100*/sm_103* sliding-window backward",
             )
         from ._core.emit.sm10x.attn_bwd import emit_tcgen05_attn_bwd_module
         from ._core.ws.tcgen05_attn_bwd import ATTN_BWD_NONDET_CONTRACT
@@ -695,6 +956,10 @@ def attention_program(
     score_bias: bool = False,
     score_bias_grad: bool = False,
     fast_softmax: bool = False,
+    precision: str = "bf16",
+    v_scale_granularity: str = "per_channel",
+    bf16_diagonal_band: bool = False,
+    allow_causal_scale_leak: bool = False,
     extra_pins: dict[str, Any] | None = None,
 ):
     """One-call convenience constructor returning a Sleek ``Program`` for a Tier-1 attention variant."""
@@ -717,10 +982,38 @@ def attention_program(
         score_bias=score_bias,
         score_bias_grad=score_bias_grad,
         fast_softmax=fast_softmax,
+        precision=precision,
+        v_scale_granularity=v_scale_granularity,
+        bf16_diagonal_band=bf16_diagonal_band,
+        allow_causal_scale_leak=allow_causal_scale_leak,
         extra_pins=dict(extra_pins or {}),
         name=name or "",
     )
     return var.program(name=name, target=target)
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy float64 bound-mode FP8 (E4M3FN) attention oracle (lazily imported
+# so importing ``sleek.dsl.attention`` stays 100% Python-stdlib-only)
+# ---------------------------------------------------------------------------
+
+
+def _get_e4m3fn_tables() -> Any:
+    from ._oracle.fp8_attention import _get_e4m3fn_tables as _impl
+
+    return _impl()
+
+
+def _quantize_e4m3fn_f64(x_f64: Any) -> Any:
+    from ._oracle.fp8_attention import _quantize_e4m3fn_f64 as _impl
+
+    return _impl(x_f64)
+
+
+def fp8_attention_oracle_f64(*args: Any, **kwargs: Any) -> Any:
+    from ._oracle.fp8_attention import fp8_attention_oracle_f64 as _impl
+
+    return _impl(*args, **kwargs)
 
 
 def attention_shape(
@@ -758,12 +1051,15 @@ def attention_shape(
 
 
 __all__ = [
+    "ATTN_FP8_SHARED_V_SCALE_CONTRACT",
     "AttentionVariant",
     "BATCH",
     "BlockMask",
     "HEAD_BIAS",
     "ScoreCond",
     "ScoreExpr",
+    "VALID_ATTN_PRECISIONS",
+    "VALID_V_SCALE_GRANULARITIES",
     "attention_program",
     "attention_shape",
     "causal_block_mask",
@@ -773,6 +1069,7 @@ __all__ = [
     "exp2",
     "format_score_cond",
     "format_score_expr",
+    "fp8_attention_oracle_f64",
     "log2",
     "maximum",
     "minimum",
@@ -781,5 +1078,6 @@ __all__ = [
     "strided_block_mask",
     "tanh",
     "trace_mask_mod",
+    "validate_fp8_causal_scale_safety",
     "where",
 ]

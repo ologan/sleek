@@ -9,7 +9,9 @@ entire emitter modules:
 
     BlackwellArch
     ├── Sm10xArch  (sm_100f / sm_100a — datacenter tcgen05 + TMEM + 2-CTA + CLC)
-    │   └── Sm103Arch  (sm_103f / sm_103a — + tcgen05.ld.red.max, 2x SFU)
+    │   ├── Sm103Arch  (sm_103f / sm_103a — + tcgen05.ld.red.max, 2x SFU)
+    │   │   └── Sm107Arch  (sm_107f / sm_107a — Vera Rubin [compile-only]: + trace.mark, 576 TMEM cols)
+    │   └── Sm110Arch  (sm_110f / sm_110a — Jetson Thor [compile-only]: tcgen05 + ld.red, no redux_f32/cvt.rs)
     └── Sm12xArch  (sm_120a — workstation/edge warp mma.sync, 101 KB SMEM)
         └── Sm121Arch  (sm_121a — DGX Spark / GB10, inherits sm_120a ISA)
 """
@@ -91,6 +93,14 @@ class BlackwellArch:
         return self.target.has("cp_wait_sync_restrict")
 
     @property
+    def has_trace_mark(self) -> bool:
+        return self.target.has("trace_mark")
+
+    @property
+    def compile_only(self) -> bool:
+        return bool(self.target.compile_only)
+
+    @property
     def mufu_ops_per_clk(self) -> int:
         return self.target.mufu_ops_per_clk
 
@@ -122,6 +132,20 @@ class Sm103Arch(Sm10xArch):
 
 
 @dataclass(frozen=True)
+class Sm107Arch(Sm103Arch):
+    """Vera Rubin (SM107, compile-only): inherits SM103 ISA + ``trace.mark`` + 576 TMEM cols."""
+
+
+@dataclass(frozen=True)
+class Sm110Arch(Sm10xArch):
+    """Jetson Thor (SM110, compile-only): ``tcgen05`` + ``tcgen05.ld.red.max``, no ``redux_f32`` / ``cvt.rs``."""
+
+    @property
+    def supports_reducing_tmem_load(self) -> bool:
+        return self.has_ld_red_max
+
+
+@dataclass(frozen=True)
 class Sm12xArch(BlackwellArch):
     """Workstation/Edge Blackwell (SM120/SM121): warp-level ``mma.sync``, 101 KB SMEM."""
 
@@ -136,8 +160,12 @@ class Sm121Arch(Sm12xArch):
 
 
 def arch_for_target(target_or_name: str | Target) -> BlackwellArch:
-    """Resolve the Blackwell architecture policy subclass for a target string or ``Target``."""
+    """Resolve the Blackwell/Rubin/Thor architecture policy subclass for a target string or ``Target``."""
     t = target_or_name if isinstance(target_or_name, Target) else TARGETS[str(target_or_name)]
+    if t.arch.startswith("sm_107"):
+        return Sm107Arch(t)
+    if t.arch.startswith("sm_110"):
+        return Sm110Arch(t)
     if t.is_sm10x:
         if t.arch.startswith("sm_103"):
             return Sm103Arch(t)
@@ -151,6 +179,8 @@ __all__ = [
     "BlackwellArch",
     "Sm10xArch",
     "Sm103Arch",
+    "Sm107Arch",
+    "Sm110Arch",
     "Sm12xArch",
     "Sm121Arch",
     "arch_for_target",

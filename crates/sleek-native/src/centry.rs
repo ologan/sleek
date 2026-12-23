@@ -89,6 +89,7 @@ impl CEntry {
 
     /// One call on the current stream; returns the entry point's result slot (0: launched).
     fn __call__(&self) -> PyResult<i32> {
+        driver::bind_if_available().map_err(crate::err)?;
         self.spec.invoke(streams::current_handle()).map_err(crate::err)
     }
 }
@@ -119,6 +120,7 @@ impl CEntryBatch {
 
     /// Execute every entry in order on the current stream; stops and returns the first non-zero result code (or 0).
     fn __call__(&self) -> PyResult<i32> {
+        driver::bind_if_available().map_err(crate::err)?;
         let s = streams::current_handle();
         for spec in &self.specs {
             let rc = spec.invoke(s).map_err(crate::err)?;

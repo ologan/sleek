@@ -8,19 +8,21 @@
     lint_text(text)              the fence lint's report per function; verdict() and reasons() read it
     inspect_object(path)         registers, stack and SASS instruction counts of a compiled object (needs the CUDA tools)
 
-The command line is ``sleek-ptx`` (``python -m sleek_ptx``): ``lint``, ``fingerprint``, ``diff``, ``sass``.
+The command line is ``sleek-ptx`` (``python -m sleek_ptx``): ``lint``, ``check``, ``rules``, ``mcp``, ``fingerprint``, ``diff``, ``sass``, ``symbols``.
 """
 
 import hashlib
 
-from .fence_lint import async_free, lint_accepts, lint_text, pdl_lint_text, reasons, verdict
+from ._rules import RULES, Rule, get_rule, list_rules
+from ._sarif import to_sarif
+from .fence_lint import async_free, diagnostics, lint_accepts, lint_text, pdl_lint_text, reasons, verdict
 from .ptx_fingerprint import bag_diff, fingerprint
 from .sass_stats import inspect_object, inspect_symbols, parse_elf_symbols
 
-__version__ = "0.1.4"
-__all__ = ["__version__", "async_free", "bag_diff", "fingerprint", "inspect_object", "inspect_symbols",
-           "lint_accepts", "lint_text", "module_fingerprint", "parse_elf_symbols", "pdl_lint_text",
-           "reasons", "verdict"]
+__version__ = "0.2.0"
+__all__ = ["RULES", "Rule", "__version__", "async_free", "bag_diff", "diagnostics", "fingerprint", "get_rule",
+           "inspect_object", "inspect_symbols", "lint_accepts", "lint_text", "list_rules", "module_fingerprint",
+           "parse_elf_symbols", "pdl_lint_text", "reasons", "to_sarif", "verdict"]
 
 
 def module_fingerprint(*paths) -> tuple[str, str]:

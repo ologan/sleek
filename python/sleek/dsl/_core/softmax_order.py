@@ -22,13 +22,15 @@ VALID_BLOCKS = (32, 64, 128)
 VALID_ROW_SUMS = ("thread_chain+quad", "linear", "f32x2_quad")
 VALID_RESCALES = ("every_block", "skip_unit", "threshold", "rescale_skip")
 VALID_EXPS = ("hardware", "fma_emu_4", "fma_emu_3", "fma_emu_f32x2", "fma_emu_f32x2_25", "fma_emu_f32x2_fast")
-VALID_P_ROUNDS = ("bf16", "f16")
+VALID_P_ROUNDS = ("bf16", "f16", "e4m3")
 VALID_SCALES = ("scores", "exponent", "fused_fma")
 VALID_FINISHES = ("rcp_rn_mul", "div_rn", "rcp_approx_mul")
 VALID_FMA_SITE_NAMES = ("denom_update",)
 
 LOG2_E_F32 = 1.4426950408889634
 LN2_F32 = 0.6931471805599453
+FP8_P_BIAS_LOG2 = 8.0
+FP8_P_BIAS_SCALE = 256.0
 THRESHOLD_RESCALE_DELTA = 0.25
 RESCALE_SKIP_DELTA = 8.0
 
@@ -208,6 +210,7 @@ class SoftmaxOrder:
 
 DEFAULT_SOFTMAX_ORDER = SoftmaxOrder()
 DEFAULT_SOFTMAX_ORDER_B128 = SoftmaxOrder(block=128)
+DEFAULT_SOFTMAX_ORDER_FP8 = SoftmaxOrder(block=128, p_round="e4m3")
 
 
 def default_softmax_order_for_op(op: str) -> SoftmaxOrder | None:
@@ -263,6 +266,23 @@ def validate_tcgen05_attn_order(order: SoftmaxOrder, where=None) -> None:
         supported_p_rounds=("bf16",),
         supported_scales=("scores", "exponent", "fused_fma"),
         supported_finishes=("rcp_rn_mul", "div_rn", "rcp_approx_mul"),
+        supported_fma_sites=(("denom_update",), ()),
+        where=where,
+    )
+
+
+def validate_tcgen05_attn_fp8_order(order: SoftmaxOrder, where=None) -> None:
+    """Explicitly refuse any ``SoftmaxOrder`` value not implemented by the FP8 ``tcgen05`` attention emitter."""
+    validate_emitter_support(
+        order,
+        emitter="sm_100f tcgen05 fp8 attention",
+        supported_blocks=(64, 128),
+        supported_row_sums=("thread_chain+quad", "linear"),
+        supported_rescales=("every_block", "skip_unit", "threshold", "rescale_skip"),
+        supported_exps=("hardware",),
+        supported_p_rounds=("e4m3",),
+        supported_scales=("scores", "exponent"),
+        supported_finishes=("rcp_rn_mul", "div_rn"),
         supported_fma_sites=(("denom_update",), ()),
         where=where,
     )

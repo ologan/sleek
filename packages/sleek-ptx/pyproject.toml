@@ -6,8 +6,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sleek-ptx"
-version = "0.1.4"
-description = "PTX checks for GPU kernels: fence and barrier order, and a structural fingerprint"
+version = "0.2.0"
+description = "Blackwell PTX static verifier, MCP server & SARIF 2.1.0 CI gate: 26 SLK-* fence, mbarrier, tcgen05, PDL, ISA & spill checks, plus structural fingerprinting"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]

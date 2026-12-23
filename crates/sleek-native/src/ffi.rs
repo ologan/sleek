@@ -102,10 +102,15 @@ impl DLMeta {
 
 impl DLMeta {
     fn fill(&self, out: &mut DLTensor) {
+        let dev_id = if self.device_type == KDL_CUDA {
+            crate::driver::primary_device_ordinal()
+        } else {
+            0
+        };
         out.data = self.data as *mut c_void;
         out.device = DLDevice {
             device_type: self.device_type,
-            device_id: 0,
+            device_id: dev_id,
         };
         out.ndim = self.shape.len() as i32;
         out.dtype = DLDataType {
@@ -351,7 +356,7 @@ pub fn import_capsule(cap: &Bound<'_, PyAny>) -> PyResult<Imported> {
         let dt = (t.dtype.code, t.dtype.bits, t.dtype.lanes);
         let (dev, id) = (t.device.device_type, t.device.device_id);
         Ok((
-            Storage::foreign(data, nbytes, Box::new(producer)),
+            Storage::foreign_with_meta(data, nbytes, Box::new(producer), false, dev == KDL_CUDA),
             data,
             shape,
             strides,
@@ -550,7 +555,7 @@ unsafe extern "C" fn api_alloc(
             data: ctx._storage.ptr as *mut c_void,
             device: DLDevice {
                 device_type: KDL_CUDA,
-                device_id: 0,
+                device_id: crate::driver::primary_device_ordinal(),
             },
             ndim: p.ndim,
             dtype: p.dtype,

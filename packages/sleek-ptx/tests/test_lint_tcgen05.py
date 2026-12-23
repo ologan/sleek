@@ -24,18 +24,24 @@ _CLEAN_1CTA_PTX = textwrap.dedent("""\
     .address_size 64
     .visible .entry k_tcgen05_1cta(.param .u64 p0)
     {
-        mbarrier.init.shared.b64 [%r1], 1;
+        .reg .b32 %r<24>;
+        .reg .b64 %rd<8>;
+        .reg .pred %p<4>;
+        mov.u32 %r0, %tid.x;
+        setp.eq.u32 %p0, %r0, 0;
+        @%p0 mbarrier.init.shared.b64 [%r1], 1;
         fence.mbarrier_init.release.cluster;
         tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 128;
-        cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd1, {%r4, %r5}], [%r1];
-        tcgen05.mma.cta_group::1.kind::f16.collector::a::discard [%r6], %rd2, %rd3, %r7, {%r8, %r9, %r10, %r11}, %p1;
-        tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r12];
+        @%p0 cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%r3], [%rd1, {%r4, %r5}], [%r1];
+        @%p0 tcgen05.mma.cta_group::1.kind::f16.collector::a::discard [%r6], %rd2, %rd3, %r7, {%r8, %r9, %r10, %r11}, %p1;
+        @%p0 tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r12];
         tcgen05.ld.sync.aligned.32x32b.x32.b32 {%r20}, [%r6];
         tcgen05.wait::ld.sync.aligned;
         st.shared.b32 [%r21], %r20;
         fence.proxy.async.shared::cta;
-        cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {%r4, %r5}], [%r21];
+        @%p0 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {%r4, %r5}], [%r21];
         mbarrier.arrive.shared::cta.b64 %rd5, [%r13];
+        bar.sync 0;
         tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;
         tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r6, 128;
         ret;
@@ -49,18 +55,25 @@ _CLEAN_2CTA_PTX = textwrap.dedent("""\
     .address_size 64
     .visible .entry k_tcgen05_2cta(.param .u64 p0)
     {
-        mbarrier.init.shared.b64 [%r1], 1;
+        .reg .b32 %r<24>;
+        .reg .b64 %rd<8>;
+        .reg .pred %p<4>;
+        mov.u32 %r0, %tid.x;
+        setp.eq.u32 %p0, %r0, 0;
+        @%p0 mbarrier.init.shared.b64 [%r1], 1;
         fence.mbarrier_init.release.cluster;
         tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%r2], 256;
-        cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.cta_group::2 [%r3], [%rd1, {%r4, %r5}], [%r1];
-        tcgen05.mma.cta_group::2.kind::f16.collector::a::discard [%r6], %rd2, %rd3, %r7, {%r8, %r9, %r10, %r11}, %p1;
-        tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r12], %h1;
+        @%p0 cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.cta_group::2 [%r3], [%rd1, {%r4, %r5}], [%r1];
+        @%p0 tcgen05.mma.cta_group::2.kind::f16.collector::a::discard [%r6], %rd2, %rd3, %r7, {%r8, %r9, %r10, %r11}, %p1;
+        @%p0 tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%r12], %h1;
         tcgen05.ld.sync.aligned.32x32b.x32.b32 {%r20}, [%r6];
         tcgen05.wait::ld.sync.aligned;
         st.shared.b32 [%r21], %r20;
         fence.proxy.async.shared::cta;
-        cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {%r4, %r5}], [%r21];
+        @%p0 cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd4, {%r4, %r5}], [%r21];
         mbarrier.arrive.shared::cta.b64 %rd5, [%r13];
+        barrier.cluster.arrive.relaxed.aligned;
+        barrier.cluster.wait.acquire.aligned;
         tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;
         tcgen05.dealloc.cta_group::2.sync.aligned.b32 %r6, 256;
         ret;
@@ -72,6 +85,7 @@ def test_clean_tcgen05_1cta_and_2cta_pass():
     for txt in (_CLEAN_1CTA_PTX, _CLEAN_2CTA_PTX):
         reps = fl.lint_text(txt)
         assert fl.verdict(reps) == "pass", fl.reasons(reps)
+        assert fl.verdict(reps, strict=True) == "pass", fl.diagnostics(reps, strict=True)
         assert fl.async_free(txt) is False
 
 
@@ -83,11 +97,6 @@ def test_clean_tcgen05_1cta_and_2cta_pass():
     ("missing_tma_store_fence", lambda s: re.sub(r".*fence\.proxy\.async.*\n", "", s), "fence.proxy.async.shared::cta"),
     ("missing_mbar_init_fence", lambda s: re.sub(r".*fence\.mbarrier_init.*\n", "", s), "fence.mbarrier_init.release.cluster"),
     ("mismatched_cta_group", lambda s: s.replace("tcgen05.dealloc.cta_group::1", "tcgen05.dealloc.cta_group::2"), "mismatched tcgen05 cta_group"),
-    ("missing_wait_ld", lambda s: re.sub(r".*tcgen05\.wait::ld.*\n", "", s), "tcgen05.wait::ld missing"),
-    ("wait_ld_after_arrive", lambda s: s.replace("tcgen05.wait::ld.sync.aligned;\n", "").replace(
-        "mbarrier.arrive.shared::cta.b64 %rd5, [%r13];",
-        "mbarrier.arrive.shared::cta.b64 %rd5, [%r13];\n        tcgen05.wait::ld.sync.aligned;",
-    ), "tcgen05.wait::ld between tcgen05.ld and mbarrier.arrive"),
 ])
 def test_tcgen05_fault_controls_fail_1cta(name, mutator, expect_substr):
     bad = mutator(_CLEAN_1CTA_PTX)
@@ -95,6 +104,28 @@ def test_tcgen05_fault_controls_fail_1cta(name, mutator, expect_substr):
     assert fl.verdict(reps) == "fail", f"control {name} unexpectedly passed"
     why = " | ".join(w for _, _, w in fl.reasons(reps))
     assert expect_substr in why, f"control {name}: expected {expect_substr!r} in {why!r}"
+
+
+@pytest.mark.parametrize("name,mutator,expect_substr", [
+    ("missing_wait_ld", lambda s: re.sub(r".*tcgen05\.wait::ld.*\n", "", s), "tcgen05.wait::ld missing"),
+    ("wait_ld_after_arrive", lambda s: s.replace("tcgen05.wait::ld.sync.aligned;\n", "").replace(
+        "mbarrier.arrive.shared::cta.b64 %rd5, [%r13];",
+        "mbarrier.arrive.shared::cta.b64 %rd5, [%r13];\n        tcgen05.wait::ld.sync.aligned;",
+    ), "tcgen05.wait::ld between tcgen05.ld and mbarrier.arrive"),
+])
+def test_tcgen05_wait_ld_advice_default_and_error_under_strict(name, mutator, expect_substr):
+    """SLK-TCGEN05-005 defaults to advice (PASS) in default/ci mode and escalates to error (FAIL) under --strict."""
+    bad = mutator(_CLEAN_1CTA_PTX)
+    reps = fl.lint_text(bad)
+    assert fl.verdict(reps) == "pass", f"{name} should pass as advice by default"
+    assert fl.verdict(reps, severity_mode="ci") == "pass"
+    diags = fl.diagnostics(reps)
+    assert any(d["rule_id"] == "SLK-TCGEN05-005" and d["severity"] == "advice" and expect_substr in d["message"] for d in diags), diags
+
+    assert fl.verdict(reps, strict=True) == "fail", f"{name} must fail under strict=True"
+    assert fl.verdict(reps, severity_mode="ci", strict=True) == "fail"
+    why_strict = " | ".join(w for _, _, w in fl.reasons(reps, strict=True))
+    assert expect_substr in why_strict, why_strict
 
 
 def test_tcgen05_2cta_missing_multicast_fails():

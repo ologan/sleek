@@ -47,11 +47,23 @@ pub fn stream_wait_event(s: Stream, e: Event) -> Res<()> {
     )
 }
 
+/// Validate an L2 access property value for `CUaccessPolicyWindow::missProp` (`NORMAL=0` or `STREAMING=1`).
+#[inline]
+pub(crate) fn validate_l2_miss_prop(miss_prop: u32) -> Res<u32> {
+    match miss_prop {
+        cu::CU_ACCESS_PROPERTY_NORMAL | cu::CU_ACCESS_PROPERTY_STREAMING => Ok(miss_prop),
+        _ => Err(CuError::invalid_value(
+            "l2_persist_window miss_prop (expected CU_ACCESS_PROPERTY_NORMAL=0 or CU_ACCESS_PROPERTY_STREAMING=1)",
+        )),
+    }
+}
+
 /// Set a stream-scoped L2 cache persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
-pub fn stream_set_l2_window(s: Stream, ptr: u64, num_bytes: usize, hit_ratio: f32) -> Res<()> {
+pub fn stream_set_l2_window(s: Stream, ptr: u64, num_bytes: usize, hit_ratio: f32, miss_prop: u32) -> Res<()> {
     if !hit_ratio.is_finite() {
         return Err(CuError::invalid_value("l2_persist_window hit_ratio"));
     }
+    let validated_miss = validate_l2_miss_prop(miss_prop)?;
     bind()?;
     let mut val = cu::CUstreamAttrValue { pad: [0u8; 64] };
     val.accessPolicyWindow = cu::CUaccessPolicyWindow {
@@ -59,7 +71,7 @@ pub fn stream_set_l2_window(s: Stream, ptr: u64, num_bytes: usize, hit_ratio: f3
         num_bytes,
         hitRatio: hit_ratio.clamp(0.0, 1.0),
         hitProp: cu::CU_ACCESS_PROPERTY_PERSISTING,
-        missProp: cu::CU_ACCESS_PROPERTY_NORMAL,
+        missProp: validated_miss,
     };
     check(
         unsafe { cu::cuStreamSetAttribute(s as cu::CUstream, cu::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW, &val) },
@@ -170,4 +182,25 @@ pub fn event_elapsed_ms(start: Event, end: Event) -> Res<f32> {
         "cuEventElapsedTime",
     )?;
     Ok(ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_l2_miss_prop_accepts_normal_and_streaming_only() {
+        assert_eq!(validate_l2_miss_prop(cu::CU_ACCESS_PROPERTY_NORMAL).unwrap(), 0);
+        assert_eq!(validate_l2_miss_prop(cu::CU_ACCESS_PROPERTY_STREAMING).unwrap(), 1);
+        assert_eq!(
+            validate_l2_miss_prop(cu::CU_ACCESS_PROPERTY_PERSISTING)
+                .unwrap_err()
+                .code,
+            cu::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            validate_l2_miss_prop(99).unwrap_err().code,
+            cu::CUDA_ERROR_INVALID_VALUE
+        );
+    }
 }

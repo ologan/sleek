@@ -377,3 +377,155 @@ def test_pdl_entry_wait_lint_accepts_ordered_and_rejects_missing_or_late_wait():
     assert fl.verdict(reps_np) == "vacuous"
     v_np, why_np = judge_pdl(non_pdl)
     assert v_np == "fail" and any("griddepcontrol.wait" in w for w in why_np), (v_np, why_np)
+
+
+# --- bulk TMA stores & reduce-stores (SLK-FENCE-001) -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fence_line",
+    [
+        "fence.proxy.async.shared::cta;",
+        "fence.proxy.async.shared::cluster;",
+        "fence.proxy.async;",
+    ],
+)
+def test_bulk_reduce_store_clean_fenced_passes(fence_line):
+    """Clean fenced cp.reduce.async.bulk.tensor.2d...add after st.shared passes with 0 diagnostics."""
+    ptx = entry(
+        "\tst.shared.v2.f32 [%r1], {%r2, %r3};\n"
+        "\tbar.sync 0;\n"
+        f"\t{fence_line}\n"
+        "\t@%p0 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group "
+        "[%rd1, {%r4, %r5}], [%r1];\n"
+        "\t@%p0 cp.async.bulk.commit_group;\n"
+        "\t@%p0 cp.async.bulk.wait_group.read 0;\n"
+        "\tret;"
+    )
+    reps = fl.lint_text(ptx)
+    assert reps[0]["bulk"]["stores"] == 1
+    assert fl.verdict(reps) == "pass", fl.reasons(reps)
+    assert fl.diagnostics(reps) == []
+
+
+@pytest.mark.parametrize(
+    "label,bad_fence",
+    [
+        ("unfenced", ""),
+        ("global_only_fence", "\tfence.proxy.async.global;\n"),
+        ("predicated_fence", "\t@%p1 fence.proxy.async.shared::cta;\n"),
+        ("neg_predicated_fence", "\t@!%p1 fence.proxy.async.shared::cta;\n"),
+    ],
+)
+def test_bulk_reduce_store_missing_global_or_predicated_fence_fails_slk_fence_001(label, bad_fence):
+    """Missing fence, .global-only fence, and predicated fence all fail SLK-FENCE-001."""
+    ptx = entry(
+        "\tst.shared.v2.f32 [%r1], {%r2, %r3};\n"
+        "\tbar.sync 0;\n"
+        f"{bad_fence}"
+        "\t@%p0 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group "
+        "[%rd1, {%r4, %r5}], [%r1];\n"
+        "\t@%p0 cp.async.bulk.commit_group;\n"
+        "\t@%p0 cp.async.bulk.wait_group.read 0;\n"
+        "\tret;"
+    )
+    reps = fl.lint_text(ptx)
+    assert fl.verdict(reps) == "fail", label
+    diags = fl.diagnostics(reps)
+    assert any(d["rule_id"] == "SLK-FENCE-001" for d in diags), (label, diags)
+
+
+@pytest.mark.parametrize(
+    "async_store",
+    [
+        "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%r1], %r2, [%r3];",
+        "st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%r1], {%r2, %r3}, [%r4];",
+        "red.async.relaxed.cluster.shared::cluster.mbarrier::complete_tx::bytes.inc.u32 [%r1], %r2, [%r3];",
+    ],
+)
+def test_st_async_and_red_async_do_not_false_positive_as_generic_smem_write(async_store):
+    """Async-proxy st.async / red.async writes are NOT generic-proxy SMEM writes and must not false-positive."""
+    ptx = entry(
+        f"\t{async_store}\n"
+        "\tbar.sync 0;\n"
+        "\t@%p0 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group "
+        "[%rd1, {%r4, %r5}], [%r1];\n"
+        "\tret;"
+    )
+    reps = fl.lint_text(ptx)
+    assert reps[0]["bulk"]["stores"] == 1
+    assert fl.verdict(reps) == "pass", fl.reasons(reps)
+
+
+@pytest.mark.parametrize(
+    "smem_write",
+    [
+        "red.shared.add.f32 [%r1], %r2;",
+        "red.relaxed.cta.shared::cta.add.f32 [%r1], %r2;",
+        "atom.shared.add.f32 %r3, [%r1], %r2;",
+        "atom.relaxed.cta.shared::cta.cas.b32 %r3, [%r1], %r2, %r4;",
+        "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%r1], {%r2, %r3, %r4, %r5};",
+    ],
+)
+def test_red_atom_and_stmatrix_shared_writes_caught_when_unfenced(smem_write):
+    """Generic-proxy red.shared / atom.shared / stmatrix writes before bulk TMA store must be fenced."""
+    bad = entry(
+        f"\t{smem_write}\n"
+        "\tbar.sync 0;\n"
+        "\t@%p0 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group "
+        "[%rd1, {%r4, %r5}], [%r1];\n"
+        "\tret;"
+    )
+    reps_bad = fl.lint_text(bad)
+    assert fl.verdict(reps_bad) == "fail", smem_write
+    assert any(d["rule_id"] == "SLK-FENCE-001" for d in fl.diagnostics(reps_bad)), smem_write
+
+    good = entry(
+        f"\t{smem_write}\n"
+        "\tbar.sync 0;\n"
+        "\tfence.proxy.async.shared::cta;\n"
+        "\t@%p0 cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group "
+        "[%rd1, {%r4, %r5}], [%r1];\n"
+        "\tret;"
+    )
+    assert fl.verdict(fl.lint_text(good)) == "pass", smem_write
+
+
+@pytest.mark.parametrize(
+    "bulk_store_ins",
+    [
+        "cp.reduce.async.bulk.relaxed.gpu.global.shared::cta.bulk_group.add.f32 [%rd1], [%r1], 256;",
+        "cp.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes [%r2], [%r1], 256, [%r3];",
+        "cp.reduce.async.bulk.shared::cluster.shared::cta.mbarrier::complete_tx::bytes.add.f32 [%r2], [%r1], 256, [%r3];",
+    ],
+)
+def test_bulk_store_sem_scope_and_shared_cluster_dest_caught_when_unfenced(bulk_store_ins):
+    """Bulk stores with .sem.scope qualifiers and .shared::cluster.shared::cta destinations are checked."""
+    bad = entry(
+        "\tst.shared.b32 [%r1], %r4;\n"
+        "\tbar.sync 0;\n"
+        f"\t{bulk_store_ins}\n"
+        "\tret;"
+    )
+    reps_bad = fl.lint_text(bad)
+    assert reps_bad[0]["bulk"]["stores"] == 1
+    assert fl.verdict(reps_bad) == "fail", bulk_store_ins
+    assert any(d["rule_id"] == "SLK-FENCE-001" for d in fl.diagnostics(reps_bad)), bulk_store_ins
+
+    good = entry(
+        "\tst.shared.b32 [%r1], %r4;\n"
+        "\tbar.sync 0;\n"
+        "\tfence.proxy.async.shared::cta;\n"
+        f"\t{bulk_store_ins}\n"
+        "\tret;"
+    )
+    assert fl.verdict(fl.lint_text(good)) == "pass", bulk_store_ins
+
+
+def test_slk_fence_001_catalog_covers_both_stage_refill_and_bulk_store():
+    """SLK-FENCE-001 catalog entry documents both generic reads before refill and generic writes before bulk store."""
+    rule = fl.get_rule("SLK-FENCE-001")
+    for tok in ("ld.shared", "ldmatrix", "st.shared", "stmatrix", "red.shared", "atom.shared"):
+        assert tok in rule.summary, (tok, rule.summary)
+        assert tok in rule.fix, (tok, rule.fix)
+

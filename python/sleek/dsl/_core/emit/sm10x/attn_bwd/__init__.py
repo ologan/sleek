@@ -89,6 +89,7 @@ from .roles import (
 )
 
 
+from .d256 import emit_bwd_d256_kernel
 from .kernel import emit_bwd_kernel
 
 
@@ -187,7 +188,7 @@ def emit_tcgen05_attn_bwd(
             contracts = tuple(plan.get("contracts", ()) or getattr(prog, "contracts", ()) or ())
     else:
         if head_dim is None:
-            raise EmitError("E-SHAPE", "emit_tcgen05_attn_bwd requires head_dim or plan", None, "pass head_dim=64 or head_dim=128")
+            raise EmitError("E-SHAPE", "emit_tcgen05_attn_bwd requires head_dim or plan", None, "pass head_dim=64, head_dim=128, or head_dim=256")
         cta_group = 1 if cta_group is None else int(cta_group)
         if q_stages is None:
             q_stages = attn_bwd_default_stages(int(head_dim), cta_group=cta_group)[0]
@@ -213,7 +214,7 @@ def emit_tcgen05_attn_bwd(
             "E-SHAPE",
             f"emit_tcgen05_attn_bwd supports head_dim in {sorted(ATTN_BWD_VALID_HEAD_DIMS)}, got {head_dim}",
             None,
-            "use head_dim=64 or head_dim=128",
+            "use head_dim=64, head_dim=128, or head_dim=256",
         )
     if nondet_dq and ATTN_BWD_NONDET_CONTRACT not in tuple(contracts):
         raise EmitError(
@@ -304,6 +305,32 @@ def emit_tcgen05_attn_bwd(
     )
     tc_spec.verify(allow_racy=allow_racy, stage_cap=None)
 
+    if d_val == 256:
+        return emit_bwd_d256_kernel(
+            w,
+            nondet_dq=bool(nondet_dq),
+            use_spt=bool(use_spt),
+            allow_racy=allow_racy,
+            tc_spec=tc_spec,
+            pack_factor=int(pack_factor),
+            pack_gqa_5d=bool(pack_gqa_5d),
+            fast_exp2_mode=str(fast_exp2_mode),
+            dq_fp16=bool(dq_fp16),
+            fixed_shift_bwd=bool(fixed_shift_bwd),
+            causal=bool(causal),
+            softcap=float(softcap or 0.0),
+            alibi=bool(alibi),
+            alibi_scale=float(alibi_scale),
+            score_mod=sm_expr,
+            block_mask=use_bm,
+            mask_mod=mm_cond,
+            doc_mask=bool(doc_mask),
+            key_mask=bool(key_mask),
+            head_bias=bool(head_bias),
+            score_bias=bool(score_bias),
+            score_bias_grad=bool(score_bias_grad),
+        )
+
     return emit_bwd_kernel(
         w,
         head_dim=d_val,
@@ -376,7 +403,7 @@ def emit_tcgen05_attn_bwd_module(
     Returns ``(module_source, tcgen05_spec, plan)``.
     """
     d_val = int(head_dim)
-    eff_cg = (1 if d_val == 64 else 2) if cta_group is None else int(cta_group)
+    eff_cg = (2 if d_val == 128 else 1) if cta_group is None else int(cta_group)
     kname = name or (f"attn_bwd_tc_gqa_d{d_val}_{eff_cg}cta" + ("_nondet" if nondet_dq else "_det"))
     eff_contracts = tuple(contracts)
     plan = plan_attn_bwd(

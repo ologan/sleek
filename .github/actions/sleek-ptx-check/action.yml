@@ -1,0 +1,532 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+name: "Sleek PTX Static Check"
+description: >-
+  Run sleek-ptx static Blackwell PTX verification (26 SLK-* fence, mbarrier,
+  tcgen05, PDL, ISA, and local-memory stack-spill rules) with OASIS SARIF 2.1.0
+  output and optional GitHub Code Scanning upload.
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  files:
+    description: >-
+      Required glob or space/newline-separated list of .ptx, .cubin, .o, .so,
+      or .fatbin files to verify (e.g. "build/**/*.ptx").
+    required: true
+  strict:
+    description: "Promote advice-level diagnostics (e.g. SLK-FENCE-002) to errors ('true' or 'false')."
+    required: false
+    default: "false"
+  max-stack:
+    description: "Maximum allowed local-memory stack bytes per function (0 enforces zero spills; -1 disables)."
+    required: false
+    default: "0"
+  pdl-entry-wait:
+    description: "Enforce SLK-PDL-001 unpredicated griddepcontrol.wait before first global read ('true' or 'false')."
+    required: false
+    default: "false"
+  rules:
+    description: "Optional comma-separated SLK-* rule ID filter (e.g. 'SLK-FENCE-001,SLK-TCGEN05-001')."
+    required: false
+    default: ""
+  baseline:
+    description: "Optional PTX fingerprint baseline lockfile JSON for drift checking."
+    required: false
+    default: ""
+  sarif-file:
+    description: "Destination path for the generated OASIS SARIF 2.1.0 report."
+    required: false
+    default: "sleek-ptx.sarif"
+  upload-sarif:
+    description: "Upload the SARIF 2.1.0 report to GitHub Code Scanning ('true' or 'false')."
+    required: false
+    default: "false"
+  sleek-ptx-version:
+    description: "Optional sleek-ptx version pin (e.g. '0.2.0'); pass 'local' to install ./packages/sleek-ptx."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to configure via actions/setup-python."
+    required: false
+    default: "3.12"
+
+outputs:
+  verdict:
+    description: "Overall static verification verdict ('pass' or 'fail')."
+    value: ${{ steps.check.outputs.verdict }}
+  sarif-path:
+    description: "Path to the generated OASIS SARIF 2.1.0 file."
+    value: ${{ steps.check.outputs.sarif-path }}
+  findings-count:
+    description: "Total number of diagnostics emitted into the SARIF report."
+    value: ${{ steps.check.outputs.findings-count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install sleek-ptx
+      shell: bash
+      env:
+        SLEEK_PTX_VERSION: ${{ inputs.sleek-ptx-version }}
+      run: |
+        set -euo pipefail
+        PYTHON_BIN="$(command -v python3 || command -v python || true)"
+        if [[ -z "${PYTHON_BIN}" ]]; then
+          echo "::error::sleek-ptx check: neither python3 nor python found in PATH" >&2
+          exit 2
+        fi
+        if [[ "${SLEEK_PTX_VERSION}" == "local" ]]; then
+          LOCAL_PKG=""
+          if [[ -d "./packages/sleek-ptx" ]]; then
+            LOCAL_PKG="./packages/sleek-ptx"
+          elif [[ -n "${GITHUB_ACTION_PATH:-}" && -d "${GITHUB_ACTION_PATH}/../../../packages/sleek-ptx" ]]; then
+            LOCAL_PKG="${GITHUB_ACTION_PATH}/../../../packages/sleek-ptx"
+          else
+            echo "::error::sleek-ptx check: local package directory not found at ./packages/sleek-ptx or GITHUB_ACTION_PATH/../../../packages/sleek-ptx" >&2
+            exit 2
+          fi
+          "${PYTHON_BIN}" -m pip install --quiet "${LOCAL_PKG}"
+        elif [[ -n "${SLEEK_PTX_VERSION}" ]]; then
+          "${PYTHON_BIN}" -m pip install --quiet "sleek-ptx==${SLEEK_PTX_VERSION}"
+        else
+          "${PYTHON_BIN}" -m pip install --quiet sleek-ptx
+        fi
+
+    - name: Run sleek-ptx static check
+      id: check
+      shell: bash
+      env:
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_MAX_STACK: ${{ inputs.max-stack }}
+        INPUT_PDL_ENTRY_WAIT: ${{ inputs.pdl-entry-wait }}
+        INPUT_RULES: ${{ inputs.rules }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+
+        gh_escape_cmd() {
+          local s="$1"
+          s="${s//%/%25}"
+          s="${s//$'\r'/%0D}"
+          s="${s//$'\n'/%0A}"
+          printf '%s' "${s}"
+        }
+
+        emit_error() {
+          printf '::error::%s\n' "$(gh_escape_cmd "$1")" >&2
+        }
+
+        write_kv_output() {
+          local key="$1"
+          local val="$2"
+          if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
+            local delim="SLEEK_PTX_EOF_$$_${RANDOM}"
+            while [[ "${val}" == *"${delim}"* ]]; do
+              delim="${delim}_${RANDOM}"
+            done
+            printf '%s<<%s\n%s\n%s\n' "${key}" "${delim}" "${val}" "${delim}"
+          else
+            printf '%s=%s\n' "${key}" "${val}"
+          fi
+        }
+
+        write_outputs() {
+          local verdict_val="$1"
+          local findings_val="$2"
+          local sarif_ready_val="$3"
+          local sarif_path_val="${4-${SARIF_FILE:-}}"
+          if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+            {
+              write_kv_output "verdict" "${verdict_val}"
+              write_kv_output "sarif-path" "${sarif_path_val}"
+              write_kv_output "findings-count" "${findings_val}"
+              write_kv_output "sarif-ready" "${sarif_ready_val}"
+            } >>"${GITHUB_OUTPUT}"
+          fi
+        }
+
+        PYTHON_BIN="$(command -v python3 || command -v python || true)"
+        if [[ -z "${PYTHON_BIN}" ]]; then
+          emit_error "sleek-ptx check: neither python3 nor python found in PATH"
+          write_outputs "fail" "0" "false" ""
+          exit 2
+        fi
+
+        SARIF_FILE="${INPUT_SARIF_FILE:-sleek-ptx.sarif}"
+        if [[ "${SARIF_FILE}" == *$'\n'* || "${SARIF_FILE}" == *$'\r'* ]]; then
+          emit_error "sleek-ptx check: invalid 'sarif-file' input containing newline characters"
+          write_outputs "fail" "0" "false" ""
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Sleek PTX Static Check — ERROR"
+              echo ""
+              echo "Invalid \`sarif-file\` input: newline characters are not permitted."
+            } >>"${GITHUB_STEP_SUMMARY}"
+          fi
+          exit 2
+        fi
+
+        mkdir -p -- "$(dirname -- "${SARIF_FILE}")"
+
+        MATCHES_TMP="$(mktemp)"
+        MATCHES_ERR="$(mktemp)"
+        STDERR_LOG="$(mktemp)"
+        trap 'rm -f -- "${MATCHES_TMP}" "${MATCHES_ERR}" "${STDERR_LOG}"' EXIT
+
+        set +e
+        "${PYTHON_BIN}" - >"${MATCHES_TMP}" 2>"${MATCHES_ERR}" <<'PY'
+        import glob
+        import os
+        import shlex
+        import sys
+
+        raw = os.environ.get("INPUT_FILES", "")
+        try:
+            tokens = shlex.split(raw)
+        except ValueError as exc:
+            print(f"sleek-ptx check: invalid 'files' input syntax: {exc}", file=sys.stderr)
+            sys.exit(2)
+
+        workspace_raw = os.environ.get("GITHUB_WORKSPACE", "").strip()
+        ws_abs = os.path.abspath(workspace_raw) if workspace_raw else ""
+        ws_real = os.path.realpath(workspace_raw) if workspace_raw else ""
+
+        def relativize(path: str) -> str:
+            if workspace_raw:
+                for base, target in ((ws_abs, os.path.abspath(path)), (ws_real, os.path.realpath(path))):
+                    try:
+                        if os.path.commonpath([base, target]) == base:
+                            rel = os.path.relpath(target, base)
+                            if rel != "." and os.path.isfile(rel) and os.path.samefile(rel, target):
+                                return rel.replace(os.sep, "/")
+                    except (OSError, ValueError):
+                        continue
+            return path
+
+        seen: set[str] = set()
+        matched: list[str] = []
+        for token in tokens:
+            if os.path.isfile(token):
+                candidates = [token]
+            else:
+                candidates = sorted(
+                    p for p in glob.glob(token, recursive=True) if os.path.isfile(p)
+                )
+            for path in candidates:
+                rel_path = relativize(path)
+                norm = os.path.normpath(rel_path)
+                if norm not in seen:
+                    seen.add(norm)
+                    matched.append(rel_path)
+        for path in matched:
+            sys.stdout.buffer.write(path.encode("utf-8") + b"\0")
+        PY
+        GLOB_RC=$?
+        set -e
+
+        if [[ "${GLOB_RC}" -ne 0 ]]; then
+          GLOB_ERR_MSG="$(cat -- "${MATCHES_ERR}")"
+          if [[ -n "${GLOB_ERR_MSG}" ]]; then
+            emit_error "${GLOB_ERR_MSG}"
+          else
+            emit_error "sleek-ptx check: failed to parse 'files' input"
+          fi
+          write_outputs "fail" "0" "false"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Sleek PTX Static Check — ERROR"
+              echo ""
+              echo "Failed to parse \`files\` input (invalid shell quoting or pattern)."
+            } >>"${GITHUB_STEP_SUMMARY}"
+          fi
+          exit 2
+        fi
+
+        MATCHED_FILES=()
+        while IFS= read -r -d '' file_path; do
+          MATCHED_FILES+=("${file_path}")
+        done <"${MATCHES_TMP}"
+
+        if [[ "${#MATCHED_FILES[@]}" -eq 0 ]]; then
+          emit_error "sleek-ptx check: no files matched input 'files' (${INPUT_FILES})"
+          write_outputs "fail" "0" "false"
+          if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            {
+              echo "### Sleek PTX Static Check — FAIL"
+              echo ""
+              echo "No files matched \`files\` pattern."
+            } >>"${GITHUB_STEP_SUMMARY}"
+          fi
+          exit 2
+        fi
+
+        CMD=("${PYTHON_BIN}" -m sleek_ptx check --sarif "--max-stack=${INPUT_MAX_STACK}")
+        if [[ "${INPUT_STRICT,,}" == "true" ]]; then
+          CMD+=(--strict)
+        fi
+        if [[ "${INPUT_PDL_ENTRY_WAIT,,}" == "true" ]]; then
+          CMD+=(--pdl-entry-wait)
+        fi
+        if [[ -n "${INPUT_BASELINE}" ]]; then
+          CMD+=("--baseline=${INPUT_BASELINE}")
+        fi
+        CMD+=(-- "${MATCHED_FILES[@]}")
+
+        set +e
+        "${CMD[@]}" >"${SARIF_FILE}" 2>"${STDERR_LOG}"
+        CHECK_RC=$?
+        set -e
+
+        if [[ -s "${STDERR_LOG}" ]]; then
+          cat -- "${STDERR_LOG}" >&2
+        fi
+
+        set +e
+        CHECK_RC="${CHECK_RC}" \
+        SARIF_FILE="${SARIF_FILE}" \
+        MATCHED_COUNT="${#MATCHED_FILES[@]}" \
+        STDERR_LOG="${STDERR_LOG}" \
+        "${PYTHON_BIN}" - <<'PY'
+        import json
+        import os
+        import re
+        import secrets
+        import sys
+        from pathlib import Path
+        from urllib.parse import quote as url_quote, unquote as url_unquote
+
+        from sleek_ptx import RULES
+
+        check_rc = int(os.environ["CHECK_RC"])
+        sarif_path = Path(os.environ["SARIF_FILE"])
+        matched_count = int(os.environ["MATCHED_COUNT"])
+        raw_rules = os.environ.get("INPUT_RULES", "").strip()
+        strict = os.environ.get("INPUT_STRICT", "false").strip().lower() == "true"
+        max_stack = os.environ.get("INPUT_MAX_STACK", "0").strip()
+        pdl_wait = os.environ.get("INPUT_PDL_ENTRY_WAIT", "false").strip().lower() == "true"
+        baseline = os.environ.get("INPUT_BASELINE", "").strip()
+        workspace_raw = os.environ.get("GITHUB_WORKSPACE", "").strip()
+        gh_output = os.environ.get("GITHUB_OUTPUT", "")
+        gh_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        stderr_log = Path(os.environ["STDERR_LOG"])
+
+
+        def gh_escape_cmd(text: object) -> str:
+            return (
+                str(text)
+                .replace("%", "%25")
+                .replace("\r", "%0D")
+                .replace("\n", "%0A")
+            )
+
+
+        def emit_error(msg: str) -> None:
+            print(f"::error::{gh_escape_cmd(msg)}", file=sys.stderr)
+
+
+        def _write_gh_kv(fh, key: str, value: object) -> None:
+            val = str(value)
+            if "\n" in val or "\r" in val:
+                delim = f"SLEEK_PTX_EOF_{secrets.token_hex(8)}"
+                while delim in val:
+                    delim = f"SLEEK_PTX_EOF_{secrets.token_hex(8)}"
+                fh.write(f"{key}<<{delim}\n{val}\n{delim}\n")
+            else:
+                fh.write(f"{key}={val}\n")
+
+
+        def write_gh_outputs(verdict: str, findings: int, sarif_ready: bool) -> None:
+            if not gh_output:
+                return
+            with open(gh_output, "a", encoding="utf-8") as fh:
+                _write_gh_kv(fh, "verdict", verdict)
+                _write_gh_kv(fh, "sarif-path", sarif_path)
+                _write_gh_kv(fh, "findings-count", findings)
+                _write_gh_kv(fh, "sarif-ready", "true" if sarif_ready else "false")
+
+
+        def md_cell(text: object) -> str:
+            s = str(text)
+            s = s.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+            s = s.replace("|", "\\|")
+            s = s.replace("`", "&#96;")
+            s = s.replace("<", "&lt;").replace(">", "&gt;")
+            return s.strip()
+
+
+        def md_fence(text: str) -> str:
+            longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+            return "`" * max(3, longest + 1)
+
+
+        sarif_doc = None
+        if check_rc in (0, 1) and sarif_path.is_file() and sarif_path.stat().st_size > 0:
+            try:
+                sarif_doc = json.loads(sarif_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                emit_error(f"sleek-ptx check emitted invalid SARIF JSON: {exc}")
+                sarif_doc = None
+
+        if sarif_doc is None or not isinstance(sarif_doc.get("runs"), list) or not sarif_doc["runs"]:
+            final_rc = check_rc if check_rc != 0 else 2
+            write_gh_outputs("fail", 0, False)
+            if gh_summary:
+                err_txt = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.is_file() else ""
+                with open(gh_summary, "a", encoding="utf-8") as fh:
+                    fh.write("### Sleek PTX Static Check — ERROR\n\n")
+                    fh.write(f"`sleek-ptx check` exited with code `{final_rc}` across {matched_count} file(s).\n")
+                    if err_txt:
+                        err_snip = err_txt.replace("\r\n", "\n").replace("\r", "\n")[:1500]
+                        fence = md_fence(err_snip)
+                        fh.write(f"\n{fence}\n{err_snip}\n{fence}\n")
+            sys.exit(final_rc)
+
+        run0 = sarif_doc["runs"][0]
+        driver = run0.get("tool", {}).get("driver", {})
+        driver_rules = list(driver.get("rules", []))
+        results = list(run0.get("results", []))
+
+        wanted_rules: set[str] | None = None
+        if raw_rules:
+            known = set(RULES.keys()) | {"SLK-BASELINE-DRIFT"} | {r.get("id") for r in driver_rules if r.get("id")}
+            wanted_rules = set()
+            for part in raw_rules.split(","):
+                tok = part.strip().upper()
+                if not tok:
+                    continue
+                if tok not in known:
+                    emit_error(f"sleek-ptx check: unknown rule ID {tok!r} in 'rules' input")
+                    write_gh_outputs("fail", 0, False)
+                    if gh_summary:
+                        with open(gh_summary, "a", encoding="utf-8") as fh:
+                            fh.write("### Sleek PTX Static Check — ERROR\n\n")
+                            fh.write(f"Unknown rule ID `{md_cell(tok)}` in `rules` input.\n")
+                    sys.exit(2)
+                wanted_rules.add(tok)
+            if not wanted_rules:
+                emit_error(f"sleek-ptx check: 'rules' input {raw_rules!r} contained no rule IDs")
+                write_gh_outputs("fail", 0, False)
+                if gh_summary:
+                    with open(gh_summary, "a", encoding="utf-8") as fh:
+                        fh.write("### Sleek PTX Static Check — ERROR\n\n")
+                        fh.write(f"Input `rules` (`{md_cell(raw_rules)}`) contained no rule IDs.\n")
+                sys.exit(2)
+
+        sarif_modified = False
+        if wanted_rules is not None:
+            kept_rules = [r for r in driver_rules if r.get("id") in wanted_rules]
+            rule_idx = {r["id"]: idx for idx, r in enumerate(kept_rules)}
+            kept_results = []
+            for res in results:
+                rid = res.get("ruleId")
+                if rid in wanted_rules:
+                    updated = dict(res)
+                    if rid in rule_idx:
+                        updated["ruleIndex"] = rule_idx[rid]
+                    kept_results.append(updated)
+            driver["rules"] = kept_rules
+            run0["results"] = kept_results
+            results = kept_results
+            sarif_modified = True
+            has_error = any(r.get("level") == "error" for r in results)
+            final_rc = 1 if has_error else 0
+        else:
+            final_rc = check_rc
+
+        if workspace_raw and results:
+            ws_abs = os.path.abspath(workspace_raw)
+            ws_real = os.path.realpath(workspace_raw)
+            for res in results:
+                for loc in res.get("locations") or []:
+                    art = (loc.get("physicalLocation") or {}).get("artifactLocation")
+                    if not isinstance(art, dict) or not isinstance(art.get("uri"), str):
+                        continue
+                    raw_uri = art["uri"]
+                    decoded = url_unquote(raw_uri)
+                    for base, target in ((ws_abs, os.path.abspath(decoded)), (ws_real, os.path.realpath(decoded))):
+                        try:
+                            if os.path.commonpath([base, target]) == base:
+                                rel = os.path.relpath(target, base)
+                                if rel != ".":
+                                    new_uri = url_quote(rel.replace(os.sep, "/"), safe="/:@-._~!$&'()*+,;=")
+                                    if new_uri != raw_uri:
+                                        art["uri"] = new_uri
+                                        sarif_modified = True
+                                break
+                        except (OSError, ValueError):
+                            continue
+
+        if sarif_modified:
+            sarif_path.write_text(json.dumps(sarif_doc, indent=2) + "\n", encoding="utf-8")
+
+        verdict = "pass" if final_rc == 0 else "fail"
+        findings_count = len(results)
+        err_count = sum(1 for r in results if r.get("level") == "error")
+        warn_count = findings_count - err_count
+
+        write_gh_outputs(verdict, findings_count, True)
+
+        if gh_summary:
+            flags = [f"files={matched_count}", f"max-stack={max_stack}B"]
+            if strict:
+                flags.append("strict=true")
+            if pdl_wait:
+                flags.append("pdl-entry-wait=true")
+            if wanted_rules is not None:
+                flags.append(f"rules={','.join(sorted(wanted_rules))}")
+            if baseline:
+                flags.append(f"baseline={baseline}")
+            with open(gh_summary, "a", encoding="utf-8") as fh:
+                fh.write(f"### Sleek PTX Static Check — {verdict.upper()}\n\n")
+                fh.write(
+                    f"- **Verdict:** `{md_cell(verdict)}` | **Errors:** `{err_count}` | "
+                    f"**Advice/Warnings:** `{warn_count}` | **SARIF:** `{md_cell(sarif_path)}`\n"
+                )
+                fh.write(f"- **Config:** {', '.join(f'`{md_cell(x)}`' for x in flags)}\n")
+                if results:
+                    fh.write("\n| Rule ID | Level | Artifact | Line | Function | Message |\n")
+                    fh.write("|---|---|---|---|---|---|\n")
+                    for res in results[:50]:
+                        loc0 = (res.get("locations") or [{}])[0]
+                        phys = loc0.get("physicalLocation") or {}
+                        uri = (phys.get("artifactLocation") or {}).get("uri", "")
+                        line_no = (phys.get("region") or {}).get("startLine", "")
+                        logical = (loc0.get("logicalLocations") or [{}])[0]
+                        fn = logical.get("name", "")
+                        msg = (res.get("message") or {}).get("text", "")
+                        fh.write(
+                            f"| `{md_cell(res.get('ruleId', ''))}` "
+                            f"| `{md_cell(res.get('level', ''))}` "
+                            f"| `{md_cell(uri)}` "
+                            f"| {md_cell(line_no)} "
+                            f"| `{md_cell(fn)}` "
+                            f"| {md_cell(msg[:180])} |\n"
+                        )
+                    if len(results) > 50:
+                        fh.write(
+                            f"\n*Showing first 50 of {len(results)} findings; "
+                            f"inspect `{md_cell(sarif_path)}` for full details.*\n"
+                        )
+
+        sys.exit(final_rc)
+        PY
+        FINAL_RC=$?
+        set -e
+
+        exit "${FINAL_RC}"
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: (success() || failure()) && inputs.upload-sarif == 'true' && steps.check.outputs.sarif-ready == 'true'
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.check.outputs.sarif-path }}

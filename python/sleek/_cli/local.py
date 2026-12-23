@@ -565,3 +565,76 @@ def cmd_skills(args) -> int:
         print(f"  {s.name:<24s} ({len(s.files)} file{'s' if len(s.files) != 1 else ''})  {desc}")
     print("Install into this repo: sleek skills install   (add --claude, --all, or --global)")
     return 0
+
+
+def cmd_synthesize(args) -> int:
+    from sleek.dsl._core.catalog import load_catalog
+    from sleek.dsl.synthesize import (
+        attention_bwd_schedule_space,
+        attention_fwd_schedule_space,
+        gemm_schedule_space,
+        synthesize_blockwise_fp8_schedules,
+        synthesize_fp8_attn_schedules,
+        synthesize_program_schedules,
+        synthesize_schedules,
+    )
+
+    spec = str(args.kind_or_program).strip()
+    target = str(args.target or "sm_100f")
+    head_dim = int(args.head_dim)
+    top_k = int(args.top_k)
+    do_compile = bool(args.compile)
+
+    if spec in ("gemm", "attn_fwd", "attn_bwd") and do_compile:
+        print(
+            f"[synthesize] --compile is not supported for abstract POR-only schedule space {spec!r}; "
+            "omit --compile for CPU resource/POR synthesis, or use a compilable emitter/program "
+            "(blockwise_fp8, fp8_attn, or a catalog program such as bf16_gemm)",
+            file=sys.stderr,
+        )
+        return 2
+
+    if spec == "gemm":
+        space = gemm_schedule_space(target=target)
+        report = synthesize_schedules(space, compile_top_k=top_k)
+    elif spec == "attn_fwd":
+        space = attention_fwd_schedule_space(target=target, head_dim=head_dim)
+        report = synthesize_schedules(space, compile_top_k=top_k)
+    elif spec == "attn_bwd":
+        space = attention_bwd_schedule_space(target=target, head_dim=head_dim)
+        report = synthesize_schedules(space, compile_top_k=top_k)
+    elif spec == "blockwise_fp8":
+        report = synthesize_blockwise_fp8_schedules(
+            target=target,
+            compile_top_k=top_k,
+            compile=do_compile,
+        )
+    elif spec == "fp8_attn":
+        report = synthesize_fp8_attn_schedules(
+            target=target,
+            head_dim=head_dim,
+            compile_top_k=top_k,
+            compile=do_compile,
+        )
+    else:
+        cat = load_catalog(args.catalog)
+        if spec not in set(cat.names()):
+            print(
+                f"[synthesize] unknown schedule kind or catalog program {spec!r} "
+                "(use one of gemm, attn_fwd, attn_bwd, blockwise_fp8, fp8_attn, or run `sleek catalog`)",
+                file=sys.stderr,
+            )
+            return 2
+        prog = cat.program(spec)
+        report = synthesize_program_schedules(
+            prog,
+            target=target,
+            compile_top_k=top_k,
+            compile=do_compile,
+        )
+
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.explain())
+    return 0 if len(report.survivors()) >= 1 else 1

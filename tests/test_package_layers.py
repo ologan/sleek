@@ -7,11 +7,12 @@ Enforces the layered DAG documented in ``docs/ARCHITECTURE.md`` (complementing `
   Layer 0 (pure leaves):          _dtype, _skills, envlock
   Layer 1 (runtime core):         _native, _errors, _capture, _cuda_locality, _cuda_trace, cuda, memory_plan,
                                   _tensor, arena, io, timing
-  Layer 2 (compile/DSL/host/PTX): __init__, ptx, quant, _kernel_store, _kernel_audit, _kernel_precompile,
+  Layer 2 (compile/DSL/host/PTX): __init__, ptx, quant, dist, _kernel_store, _kernel_audit, _kernel_precompile,
                                   _prepared, kernels, runlog, dsl, graph, hosted, _hosted_launch, kernel_handle
-  Layer 3 (feature libraries):    algorithms, models, fuse, paged_kv (mutually acyclic; may import Layers 0..2 only)
-  Layer 4 (tooling/engines):      autotune, remote, testing (mutually acyclic; may import Layers 0..2 only)
-  Layer 5 (compiled ops/models):  _compile, autograd, _attention (may import Layers 0..5; never L6)
+  Layer 3 (feature libraries):    algorithms, models, fuse, paged_kv, mla, ssm, splitk, blockwise_fp8, tma_reduce
+                                  (mutually acyclic; may import Layers 0..2 only)
+  Layer 4 (tooling/engines):      autotune, remote, testing (mutually acyclic; may import Layers 0..3 only)
+  Layer 5 (compiled ops/models):  _compile, autograd, _attention, _attn_fp8 (may import Layers 0..5; never L6)
   Layer 6 (top-level surfaces):   torch, _cli, __main__ (top-level leaves; never imported by Layers 0..5)
 """
 from __future__ import annotations
@@ -54,6 +55,7 @@ LAYER_OF = {
     "__init__": 2,
     "ptx": 2,
     "quant": 2,
+    "dist": 2,
     "_kernel_store": 2,
     "_kernel_audit": 2,
     "_kernel_precompile": 2,
@@ -67,9 +69,14 @@ LAYER_OF = {
     "kernel_handle": 2,
     # Layer 3: independent feature libraries (no cross-imports)
     "algorithms": 3,
-    "models": 3,
+    "blockwise_fp8": 3,
     "fuse": 3,
+    "mla": 3,
+    "models": 3,
     "paged_kv": 3,
+    "splitk": 3,
+    "ssm": 3,
+    "tma_reduce": 3,
     # Layer 4: tooling / remote / autotune engines (no cross-imports)
     "autotune": 4,
     "remote": 4,
@@ -78,6 +85,7 @@ LAYER_OF = {
     "_compile": 5,
     "autograd": 5,
     "_attention": 5,
+    "_attn_fp8": 5,
     # Layer 6: top-level user surfaces (PyTorch interop & CLI)
     "torch": 6,
     "_cli": 6,
@@ -140,7 +148,7 @@ def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
         if target == top or target not in LAYER_OF:
             continue
         dst_layer = LAYER_OF[target]
-        # Layer 3 feature libraries (algorithms, models, fuse, paged_kv) must not cross-import each other.
+        # Layer 3 feature libraries must not cross-import each other.
         if src_layer == 3 and dst_layer == 3:
             pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 3 cross-import {top!r} -> {target!r} is forbidden")
         # Layer 4 tooling leaves (autotune, remote, testing) must not cross-import each other.

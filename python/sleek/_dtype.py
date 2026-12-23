@@ -6,6 +6,9 @@ A `dtype` has torch's name and element size. On the host, types NumPy lacks (bfl
 are stored as raw unsigned integers of the same width: `Tensor.numpy()` returns those bits, never converted
 values. `str(dtype)` is `sleek.<name>`; a dtype pickles as a reference to this module's global.
 """
+import os
+import sys
+
 import numpy as np
 
 __all__ = [
@@ -123,9 +126,24 @@ def from_dl(dl):
     return d
 
 
+def _primary_cuda_index() -> int:
+    """Return this process's active CUDA device ordinal (default 0; set via ``SLEEK_CUDA_DEVICE``)."""
+    native = sys.modules.get("sleek._native")
+    if native is not None and hasattr(native, "primary_device_ordinal"):
+        return int(native.primary_device_ordinal())
+    raw = os.environ.get("SLEEK_CUDA_DEVICE", "").strip()
+    if not raw:
+        return 0
+    try:
+        v = int(raw)
+        return v if v >= 0 else 0
+    except ValueError:
+        return 0
+
+
 class device:
-    """`device("cuda")`, `device("cuda:0")`, `device("cpu")`. One CUDA device: index 0."""
-    __slots__ = ("type", "index")
+    """`device("cuda")`, `device("cuda:<N>")`, `device("cpu")`. One CUDA device per process (`SLEEK_CUDA_DEVICE`)."""
+    __slots__ = ("type", "_index")
 
     def __new__(cls, spec="cuda", index=None):
         if isinstance(spec, device):
@@ -136,8 +154,9 @@ class device:
         if i:
             index = int(i)
         if t == "cuda":
-            if index not in (None, 0):
-                raise ValueError(f"sleek drives one CUDA device (0), not {index}")
+            cur = _primary_cuda_index()
+            if index not in (None, cur):
+                raise ValueError(f"sleek drives one CUDA device ({cur}), not {index}")
             return CUDA
         if t == "cpu":
             return CPU
@@ -145,11 +164,17 @@ class device:
             return META
         raise ValueError(f"unknown device {spec!r}")
 
+    @property
+    def index(self):
+        return _primary_cuda_index() if self.type == "cuda" else self._index
+
     def __repr__(self):
-        return f"device(type='{self.type}'" + (f", index={self.index})" if self.index is not None else ")")
+        idx = self.index
+        return f"device(type='{self.type}'" + (f", index={idx})" if idx is not None else ")")
 
     def __str__(self):
-        return self.type if self.index is None else f"{self.type}:{self.index}"
+        idx = self.index
+        return self.type if idx is None else f"{self.type}:{idx}"
 
     def __eq__(self, other):
         if isinstance(other, str):
@@ -165,7 +190,7 @@ class device:
 
 def _make(t, i):
     d = object.__new__(device)
-    d.type, d.index = t, i
+    d.type, d._index = t, i
     return d
 
 

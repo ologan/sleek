@@ -28,6 +28,7 @@ pub(super) mod cu {
     pub type CUgraphDeviceNode = *mut c_void;
     pub type CUmemGenericAllocationHandle = u64;
     pub type CUdevice_attribute = c_int;
+    pub type CUlimit = c_uint;
     pub type CUmemPool_attribute = c_int;
     pub type CUpointer_attribute = c_int;
     pub type CUstreamCaptureMode = c_uint;
@@ -40,6 +41,7 @@ pub(super) mod cu {
     pub const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
     pub const CUDA_ERROR_OUT_OF_MEMORY: CUresult = 2;
     pub const CUDA_ERROR_NOT_INITIALIZED: CUresult = 3;
+    pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
     pub const CUDA_ERROR_NOT_READY: CUresult = 600;
     pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
     pub const CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION: CUresult = 915;
@@ -62,9 +64,12 @@ pub(super) mod cu {
     pub const CU_MEMPOOL_ATTR_LOCALITY_DOMAIN_ID: CUmemPool_attribute = 15;
     pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: CUdevice_attribute = 16;
     pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: CUdevice_attribute = 97;
+    pub const CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE: CUdevice_attribute = 108;
+    pub const CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE: CUdevice_attribute = 109;
     pub const CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT: CUdevice_attribute = 149;
     pub const CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT: CUdevice_attribute = 157;
     pub const CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_LOCALIZED_MEMORY_SUPPORTED: CUdevice_attribute = 161;
+    pub const CU_LIMIT_PERSISTING_L2_CACHE_SIZE: CUlimit = 0x06;
 
     // Green contexts & SM resource partitioning (CUDA 12.4+/13.5)
     pub const CU_GREEN_CTX_DEFAULT_STREAM: c_uint = 0x1;
@@ -82,9 +87,10 @@ pub(super) mod cu {
     pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_uint = 6;
     pub const CU_LAUNCH_ATTRIBUTE_DEVICE_UPDATABLE_KERNEL_NODE: c_uint = 13;
     pub const CU_ACCESS_PROPERTY_NORMAL: c_uint = 0;
+    pub const CU_ACCESS_PROPERTY_STREAMING: c_uint = 1;
     pub const CU_ACCESS_PROPERTY_PERSISTING: c_uint = 2;
     pub const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: c_int = 8;
-    pub const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: c_int = 12;
+    pub const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: c_int = 14;
 
     // Graph node types (CUDA 13.5 `CUgraphNodeType_enum`)
     pub const CU_GRAPH_NODE_TYPE_KERNEL: CUgraphNodeType = 0;
@@ -588,6 +594,7 @@ pub(super) mod cu {
             optional { $( $oname:ident = $osym:literal ( $($oarg:ident : $oty:ty),* ); )* }
         ) => {
             struct Api {
+                lib: usize,
                 $( $name: unsafe extern "C" fn($($ty),*) -> CUresult, )*
                 $( $oname: Option<unsafe extern "C" fn($($oty),*) -> CUresult>, )*
             }
@@ -606,6 +613,7 @@ pub(super) mod cu {
                         return Err(format!("libcuda.so.1 could not be loaded: {why}"));
                     }
                     Ok(Api {
+                        lib: lib as usize,
                         $( $name: {
                             let p = libc::dlsym(lib, concat!($sym, "\0").as_ptr() as *const c_char);
                             if p.is_null() {
@@ -670,6 +678,11 @@ pub(super) mod cu {
     /// Why the driver could not be loaded, if it could not.
     pub fn load_error() -> Option<&'static str> {
         API.get_or_init(load).as_ref().err().map(|s| s.as_str())
+    }
+
+    /// The already-loaded `libcuda.so.1` `dlopen` handle for sibling driver modules.
+    pub fn lib_handle() -> Option<*mut c_void> {
+        api().map(|a| a.lib as *mut c_void)
     }
 
     entry_points! {
@@ -837,6 +850,10 @@ pub(super) mod cu {
             cuGraphExecChildGraphNodeSetParams = "cuGraphExecChildGraphNodeSetParams" (e: CUgraphExec, n: CUgraphNode, child: CUgraph);
             cuGraphExecEventRecordNodeSetEvent = "cuGraphExecEventRecordNodeSetEvent" (e: CUgraphExec, n: CUgraphNode, ev: CUevent);
             cuGraphExecEventWaitNodeSetEvent = "cuGraphExecEventWaitNodeSetEvent" (e: CUgraphExec, n: CUgraphNode, ev: CUevent);
+            // L2 persisting cache carve-out limits & graph memory trim
+            cuCtxSetLimit = "cuCtxSetLimit" (limit: CUlimit, value: usize);
+            cuCtxGetLimit = "cuCtxGetLimit" (pvalue: *mut usize, limit: CUlimit);
+            cuDeviceGraphMemTrim = "cuDeviceGraphMemTrim" (device: CUdevice);
         }
     }
 }
@@ -856,6 +873,13 @@ mod tests {
         assert_eq!(offset_of!(cu::CUaccessPolicyWindow, hitProp), 20);
         assert_eq!(offset_of!(cu::CUaccessPolicyWindow, missProp), 24);
         assert_eq!(size_of::<cu::CUaccessPolicyWindow>(), 32);
+        // Verified against /usr/local/cuda/include/cuda.h (CUaccessProperty_enum, CUlimit_enum, CUdevice_attribute_enum)
+        assert_eq!(cu::CU_ACCESS_PROPERTY_NORMAL, 0);
+        assert_eq!(cu::CU_ACCESS_PROPERTY_STREAMING, 1);
+        assert_eq!(cu::CU_ACCESS_PROPERTY_PERSISTING, 2);
+        assert_eq!(cu::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0x06);
+        assert_eq!(cu::CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, 108);
+        assert_eq!(cu::CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE, 109);
     }
 
     #[test]
@@ -870,6 +894,9 @@ mod tests {
         assert_eq!(offset_of!(cu::CUlaunchConfig, attrs), 40);
         assert_eq!(offset_of!(cu::CUlaunchConfig, numAttrs), 48);
         assert_eq!(size_of::<cu::CUlaunchConfig>(), 56);
+        // Verified against /usr/local/cuda/include/cuda.h CUfunction_attribute_enum
+        assert_eq!(cu::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 8);
+        assert_eq!(cu::CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 14);
     }
 
     #[test]

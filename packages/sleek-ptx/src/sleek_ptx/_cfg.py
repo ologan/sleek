@@ -246,8 +246,12 @@ def _backward_reaches(
     barrier,
     target,
     mid=None,
+    unpredicated_barrier: bool = False,
 ) -> tuple[list[int], bool]:
     """Walk backwards over the CFG from ``start_idx - 1`` until ``barrier(op)`` or ``target(op)``.
+
+    When ``unpredicated_barrier=True``, predicate-guarded statements (``@%p ...`` / ``@!%p ...``)
+    do not satisfy ``barrier``.
 
     Returns ``(hits, mid_missing)``:
       * ``hits``: instruction indices where ``target(op)`` was reached without an intervening
@@ -268,7 +272,7 @@ def _backward_reaches(
             if kind != "ins":
                 continue
             op = opcode(stmt)[0]
-            if barrier(op):
+            if (not unpredicated_barrier or not stmt.lstrip().startswith("@")) and barrier(op):
                 if mid is not None and not saw_mid:
                     mid_missing = True
                 ended = True

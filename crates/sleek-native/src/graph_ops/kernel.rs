@@ -66,7 +66,8 @@ impl NativeKernel {
     }
 
     /// Launch kernel with typed `arg_specs = [(kind, value), ...]` (`u64`, `i64`, `i32`, `u32`, `f32`, `f64`, `bytes`).
-    #[pyo3(signature = (grid, block, arg_specs, smem = 0, stream = None, pdl = false))]
+    #[pyo3(signature = (grid, block, arg_specs, smem = 0, stream = None, pdl = false, cluster = None))]
+    #[allow(clippy::too_many_arguments)]
     fn launch(
         &self,
         grid: (u32, u32, u32),
@@ -75,6 +76,7 @@ impl NativeKernel {
         smem: u32,
         stream: Option<&Stream>,
         pdl: bool,
+        cluster: Option<(u32, u32, u32)>,
     ) -> PyResult<()> {
         let params = encode_arg_specs(arg_specs)?;
         let s = stream.map(|st| st.handle).unwrap_or_else(streams::current_handle);
@@ -86,6 +88,7 @@ impl NativeKernel {
             s,
             &params,
             pdl,
+            cluster.map(|(cx, cy, cz)| [cx, cy, cz]),
         )
         .map_err(crate::err)
     }

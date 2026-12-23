@@ -106,13 +106,13 @@ class _CObject:
         getattr(self.lib, init)(ctypes.byref(InitArgs(ctypes.cast(pp, voidp), ctypes.cast(ctypes.pointer(ret), voidp))))
         if ret.value:
             raise RuntimeError(f"sleek.hosted: loading the kernel library failed (cudaError {ret.value})")
-        dev = ctypes.c_int32(0)
-        for i in range(max(1, _native.device_count())):
-            dev.value = i
-            getattr(self.lib, load)(ctypes.byref(LoadArgs(ctypes.cast(pp, voidp), ctypes.cast(ctypes.pointer(dev), voidp),
-                                                          ctypes.cast(ctypes.pointer(ret), voidp))))
-            if ret.value:
-                raise RuntimeError(f"sleek.hosted: loading the kernel library on device {i} failed (cudaError {ret.value})")
+        dev = ctypes.c_int32(int(_native.primary_device_ordinal()) if hasattr(_native, "primary_device_ordinal") else 0)
+        getattr(self.lib, load)(ctypes.byref(LoadArgs(ctypes.cast(pp, voidp), ctypes.cast(ctypes.pointer(dev), voidp),
+                                                      ctypes.cast(ctypes.pointer(ret), voidp))))
+        if ret.value:
+            raise RuntimeError(
+                f"sleek.hosted: loading the kernel library on device {dev.value} failed (cudaError {ret.value})"
+            )
         self._keep = (libptr, pp)
 
 

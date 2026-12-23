@@ -17,6 +17,7 @@ from .local import (
     cmd_init,
     cmd_inspect,
     cmd_skills,
+    cmd_synthesize,
 )
 from .remote import (
     _build_executor,
@@ -29,6 +30,14 @@ from .remote import (
     cmd_tune,
     cmd_verify,
 )
+from .serve import (
+    add_serve_subparser,
+    cmd_serve,
+)
+from .verify_port import (
+    add_verify_port_subparser,
+    cmd_verify_port,
+)
 
 __all__ = [
     "_build_executor",
@@ -37,6 +46,8 @@ __all__ = [
     "_parse_pin_value",
     "_parse_pins",
     "_pkg_version",
+    "add_serve_subparser",
+    "add_verify_port_subparser",
     "cmd_audit",
     "cmd_batch",
     "cmd_bench",
@@ -49,8 +60,11 @@ __all__ = [
     "cmd_init",
     "cmd_inspect",
     "cmd_run",
+    "cmd_serve",
     "cmd_skills",
     "cmd_spend",
+    "cmd_synthesize",
     "cmd_tune",
     "cmd_verify",
+    "cmd_verify_port",
 ]

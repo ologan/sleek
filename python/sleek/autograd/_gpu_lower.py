@@ -1737,9 +1737,549 @@ def _lower_mse_loss(st: _GpuLowerState, meta: dict[str, Any]):
     return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, []
 
 
+def _lower_stop_gradient(st: _GpuLowerState, meta: dict[str, Any]):
+    ins, outs = meta["inputs"], meta["outputs"]
+
+    def _fsg(ctx, _x=ins[0], _y=outs[0]):
+        ctx[_y].copy_(ctx[_x])
+
+    return _fsg, None, (), [], []
+
+
+def _lower_linear_logprobs(st: _GpuLowerState, meta: dict[str, Any]):
+    from ._linear_xent import (
+        choose_chunk_size,
+        chunk_spans,
+        compile_chunk_logprobs_bwd_cubin,
+        compile_chunk_logprobs_fwd_cubin,
+        get_chunk_logprobs_kernels,
+        run_linear_logprobs_bwd,
+        run_linear_logprobs_fwd,
+    )
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    hn, wn, tn = ins[0], ins[1], ins[2]
+    sh, sw, stg = st.sg.specs[hn], st.sg.specs[wn], st.sg.specs[tn]
+    if sh.dtype != "bfloat16" or sw.dtype != "bfloat16":
+        raise TypeError(f"GPU linear_logprobs expects bfloat16 hidden/weight, got {sh.dtype}, {sw.dtype}")
+    m, d = int(sh.shape[0]), int(sh.shape[1])
+    v = int(sw.shape[0])
+    bc = choose_chunk_size(m, v, attrs.get("chunk_size", "auto"))
+    spans = chunk_spans(m, bc)
+    ign = int(attrs.get("ignore_index", -100))
+    temperature = float(attrs.get("temperature", 1.0))
+    softcap = float(attrs.get("softcap", 0.0))
+    ret_ent = bool(attrs.get("return_entropy", False))
+
+    src_bn = (
+        (meta.get("recompute_block_name") or meta.get("fwd_block_name") or bname)
+        if phase_mode == "bwd_only"
+        else bname
+    )
+    lse_n = f"_llp_lse_{src_bn}"
+    buf_n = f"_llp_buf_{bname}"
+    if buf_n not in st.sg.specs:
+        st.sg.declare(buf_n, (bc, v), "bfloat16", persistent=False)
+    if phase_mode != "bwd_only" and lse_n not in st.sg.specs:
+        st.sg.declare(lse_n, (m,), "float32", persistent=False)
+
+    k_fwd_gemm = _make_bf16_gemm(st.cache, "llp_fwd", "bfloat16", "K", "K", bc, v, d)
+    if st.precompile_only:
+        tgt = str(resolve_target(st.cache.target))
+        compile_chunk_logprobs_fwd_cubin(tgt, stg.dtype, st.cache.allow_spill)
+        compile_chunk_logprobs_bwd_cubin(tgt, stg.dtype, st.cache.allow_spill)
+        nk_fwd = nk_bwd = None
+    else:
+        nk_fwd, nk_bwd = get_chunk_logprobs_kernels(st.cache.target, stg.dtype, st.cache.allow_spill)
+
+    lp_out = outs[0]
+    ent_out = outs[1] if ret_ent else None
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        extra_fwd_writes.extend([buf_n, lse_n])
+
+        def _fllp(
+            ctx,
+            _h=hn,
+            _w=wn,
+            _tg=tn,
+            _buf=buf_n,
+            _lp=lp_out,
+            _lse=lse_n,
+            _ent=ent_out,
+            _spans=spans,
+            _v=v,
+            _ign=ign,
+            _temp=temperature,
+            _sc=softcap,
+            _kg=k_fwd_gemm,
+            _nkf=nk_fwd,
+        ):
+            run_linear_logprobs_fwd(
+                ctx[_h],
+                ctx[_w],
+                ctx[_tg],
+                buf=ctx[_buf],
+                logp=ctx[_lp],
+                lse=ctx[_lse],
+                entropy=(ctx[_ent] if _ent is not None else None),
+                k_fwd_gemm=_kg,
+                nk_fwd=_nkf,
+                spans=_spans,
+                vocab_size=_v,
+                ignore_index=_ign,
+                temperature=_temp,
+                softcap=_sc,
+            )
+
+        fwd_fn = _fllp
+
+    saved = tuple(dict.fromkeys((*meta["saved"], lse_n)))
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dlp_key = f"d_{_orig_name(lp_out)}"
+        dent_key = f"d_{_orig_name(ent_out)}" if ent_out is not None else None
+        dlp_n = dlp_key if dlp_key in bwd_ins else None
+        dent_n = dent_key if (dent_key is not None and dent_key in bwd_ins) else None
+        dh_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        extra_bwd_writes.append(buf_n)
+        k_dh = (
+            _make_bf16_gemm(st.cache, "llp_dh", st.sg.specs[dh_n].dtype, "K", "N", bc, d, v)
+            if dh_n is not None
+            else None
+        )
+        k_dw = (
+            _make_bf16_gemm(st.cache, "llp_dw", st.sg.specs[dw_n].dtype, "M", "N", v, d, bc, accum=False)
+            if dw_n is not None
+            else None
+        )
+        k_dw_acc = (
+            _make_bf16_gemm(st.cache, "llp_dw", st.sg.specs[dw_n].dtype, "M", "N", v, d, bc, accum=True)
+            if (dw_n is not None and len(spans) > 1)
+            else None
+        )
+
+        def _bllp(
+            ctx,
+            _h=hn,
+            _w=wn,
+            _tg=tn,
+            _buf=buf_n,
+            _lse=lse_n,
+            _ent=ent_out,
+            _dlp=dlp_n,
+            _dent=dent_n,
+            _dh=dh_n,
+            _dw=dw_n,
+            _spans=spans,
+            _v=v,
+            _ign=ign,
+            _temp=temperature,
+            _sc=softcap,
+            _kg=k_fwd_gemm,
+            _nkb=nk_bwd,
+            _kdh=k_dh,
+            _kdw=k_dw,
+            _kdw_acc=k_dw_acc,
+        ):
+            run_linear_logprobs_bwd(
+                ctx[_h],
+                ctx[_w],
+                ctx[_tg],
+                buf=ctx[_buf],
+                lse=ctx[_lse],
+                entropy=(ctx[_ent] if (_ent is not None and _dent is not None) else None),
+                d_logp=(ctx[_dlp] if _dlp is not None else None),
+                d_entropy=(ctx[_dent] if _dent is not None else None),
+                d_hidden=(ctx[_dh] if _dh is not None else None),
+                d_weight=(ctx[_dw] if _dw is not None else None),
+                k_fwd_gemm=_kg,
+                nk_bwd=_nkb,
+                k_dh=_kdh,
+                k_dw=_kdw,
+                k_dw_acc=_kdw_acc,
+                spans=_spans,
+                vocab_size=_v,
+                ignore_index=_ign,
+                temperature=_temp,
+                softcap=_sc,
+            )
+
+        bwd_fn = _bllp
+
+    return fwd_fn, bwd_fn, saved, extra_fwd_writes, extra_bwd_writes
+
+
+def _lower_mamba2_ssd_chunk_scan(st: _GpuLowerState, meta: dict[str, Any]):
+    from ..ptx import compile_ptx_to_cubin
+    from ..ssm import (
+        SSDBwdWorkspace,
+        SSDWorkspace,
+        mamba2_ssd_chunk_scan as _ssd_fwd,
+        mamba2_ssd_chunk_scan_bwd as _ssd_bwd,
+        ssd_bwd_db_ptx,
+        ssd_bwd_dc_ptx,
+        ssd_bwd_dcb_ptx,
+        ssd_bwd_ddt_dA_ptx,
+        ssd_bwd_dh_local_ptx,
+        ssd_bwd_dx_ptx,
+        ssd_bwd_reduce_head_ptx,
+        ssd_bwd_state_passing_ptx,
+        ssd_bwd_z_gate_ptx,
+        ssd_chunk_cb_ptx,
+        ssd_chunk_cumsum_ptx,
+        ssd_chunk_scan_output_ptx,
+        ssd_chunk_state_ptx,
+        ssd_state_passing_ptx,
+    )
+    from ..ssm._fwd import _validate_f32_or_bf16, _validate_ssd_dims
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    xn, dtn, an, bn, cn = ins[0], ins[1], ins[2], ins[3], ins[4]
+    idx_D = attrs.get("idx_D")
+    idx_z = attrs.get("idx_z")
+    idx_db = attrs.get("idx_dt_bias")
+    idx_init = attrs.get("idx_init")
+    dn = ins[idx_D] if idx_D is not None else None
+    zn = ins[idx_z] if idx_z is not None else None
+    dbn = ins[idx_db] if idx_db is not None else None
+    initn = ins[idx_init] if idx_init is not None else None
+
+    sx, sdt, sa, sb, sc = (
+        st.sg.specs[xn],
+        st.sg.specs[dtn],
+        st.sg.specs[an],
+        st.sg.specs[bn],
+        st.sg.specs[cn],
+    )
+    B, T, H, P = (int(v) for v in sx.shape)
+    G, N = int(sb.shape[2]), int(sb.shape[3])
+    Q = int(attrs.get("chunk_size", 64))
+    B, T, H, G, P, N, Q, nchunks = _validate_ssd_dims(B, T, H, G, P, N, Q, "GPU mamba2_ssd_chunk_scan")
+    if sx.dtype != "bfloat16" or sb.dtype != "bfloat16" or sc.dtype != "bfloat16":
+        raise TypeError(
+            f"GPU mamba2_ssd_chunk_scan expects bfloat16 x/B/C, got {sx.dtype}/{sb.dtype}/{sc.dtype}"
+        )
+    if sa.dtype != "float32":
+        raise TypeError(f"GPU mamba2_ssd_chunk_scan expects float32 A, got {sa.dtype}")
+    _validate_f32_or_bf16(sdt.dtype, "dt", "GPU mamba2_ssd_chunk_scan")
+    if zn is not None and st.sg.specs[zn].dtype != "bfloat16":
+        raise TypeError(f"GPU mamba2_ssd_chunk_scan expects bfloat16 z, got {st.sg.specs[zn].dtype}")
+    if dn is not None:
+        _validate_f32_or_bf16(st.sg.specs[dn].dtype, "D", "GPU mamba2_ssd_chunk_scan")
+    if dbn is not None:
+        _validate_f32_or_bf16(st.sg.specs[dbn].dtype, "dt_bias", "GPU mamba2_ssd_chunk_scan")
+    if initn is not None and st.sg.specs[initn].dtype != "float32":
+        raise TypeError(
+            f"GPU mamba2_ssd_chunk_scan expects float32 initial_states, got {st.sg.specs[initn].dtype}"
+        )
+    dt_softplus = bool(attrs.get("dt_softplus", False))
+    dt_limit = tuple(float(v) for v in attrs.get("dt_limit", (0.0, float("inf"))))
+    has_D = dn is not None
+    has_z = zn is not None
+    has_db = dbn is not None
+    has_init = initn is not None
+    d_dt = st.sg.specs[dn].dtype if dn is not None else "float32"
+    db_dt = st.sg.specs[dbn].dtype if dbn is not None else "float32"
+    has_dt_lim = dt_limit != (0.0, float("inf"))
+
+    def _decl(nm: str, shp: tuple[int, ...], dt: str) -> str:
+        if nm not in st.sg.specs:
+            st.sg.declare(nm, shp, dt, persistent=False)
+        return nm
+
+    fwd_fn = None
+    extra_fwd_writes: list[str] = []
+    if phase_mode != "bwd_only":
+        f_dt = _decl(f"_ssd_f_dt_{bname}", (B, nchunks, H, Q), "float32")
+        f_da = _decl(f"_ssd_f_da_{bname}", (B, nchunks, H, Q), "float32")
+        f_cs = _decl(f"_ssd_f_cs_{bname}", (B, nchunks, H, P, N), "float32")
+        f_cb = _decl(f"_ssd_f_cb_{bname}", (B, nchunks, G, Q, Q), "float32")
+        extra_fwd_writes.extend([f_dt, f_da, f_cs, f_cb])
+
+        if st.precompile_only:
+            tgt = str(resolve_target(st.cache.target))
+            for ptx_src in (
+                ssd_chunk_cumsum_ptx(
+                    tgt,
+                    chunk_size=Q,
+                    dt_dtype=sdt.dtype,
+                    has_dt_bias=has_db,
+                    dt_bias_dtype=db_dt,
+                    dt_softplus=dt_softplus,
+                    has_dt_limit=has_dt_lim,
+                ),
+                ssd_chunk_state_ptx(tgt, chunk_size=Q, headdim=P, dstate=N),
+                ssd_state_passing_ptx(tgt),
+                ssd_chunk_cb_ptx(tgt, chunk_size=Q, dstate=N),
+                ssd_chunk_scan_output_ptx(
+                    tgt,
+                    chunk_size=Q,
+                    headdim=P,
+                    dstate=N,
+                    has_D=has_D,
+                    d_dtype=d_dt,
+                    has_z=has_z,
+                ),
+            ):
+                compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+
+        def _fssd(
+            ctx,
+            _x=xn,
+            _dt=dtn,
+            _A=an,
+            _B=bn,
+            _C=cn,
+            _D=dn,
+            _z=zn,
+            _db=dbn,
+            _init=initn,
+            _out=outs[0],
+            _w_dt=f_dt,
+            _w_da=f_da,
+            _w_cs=f_cs,
+            _w_cb=f_cb,
+            _dims=(B, T, H, G, P, N, Q),
+            _sp=dt_softplus,
+            _lim=dt_limit,
+            _tgt=st.cache.target,
+        ):
+            ws = SSDWorkspace(
+                batch_size=_dims[0],
+                seq_len=_dims[1],
+                nheads=_dims[2],
+                ngroups=_dims[3],
+                headdim=_dims[4],
+                dstate=_dims[5],
+                chunk_size=_dims[6],
+                dt_eff=ctx[_w_dt],
+                dA_cumsum=ctx[_w_da],
+                chunk_states=ctx[_w_cs],
+                cb=ctx[_w_cb],
+            )
+            _ssd_fwd(
+                ctx[_x],
+                ctx[_dt],
+                ctx[_A],
+                ctx[_B],
+                ctx[_C],
+                chunk_size=_dims[6],
+                D=(ctx[_D] if _D is not None else None),
+                z=(ctx[_z] if _z is not None else None),
+                dt_bias=(ctx[_db] if _db is not None else None),
+                dt_softplus=_sp,
+                dt_limit=_lim,
+                initial_states=(ctx[_init] if _init is not None else None),
+                out=ctx[_out],
+                workspace=ws,
+                target=_tgt,
+            )
+
+        fwd_fn = _fssd
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        do_n = bwd_ins[0]
+        do_bf16 = do_n
+        cast_do = None
+        if st.sg.specs[do_n].dtype != "bfloat16":
+            do_bf16 = st.ensure_bf16_scratch(do_n)
+            extra_bwd_writes.append(do_bf16)
+            cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, "bfloat16", B * T * H, P)
+
+        # Forward intermediates recomputed inside bwd workspace
+        bf_dt = _decl(f"_ssd_bf_dt_{bname}", (B, nchunks, H, Q), "float32")
+        bf_da = _decl(f"_ssd_bf_da_{bname}", (B, nchunks, H, Q), "float32")
+        bf_cs = _decl(f"_ssd_bf_cs_{bname}", (B, nchunks, H, P, N), "float32")
+        bf_cb = _decl(f"_ssd_bf_cb_{bname}", (B, nchunks, G, Q, Q), "float32")
+        extra_bwd_writes.extend([bf_dt, bf_da, bf_cs, bf_cb])
+
+        pn_blocks = (P * N) // 512
+        n_tiles = N // min(N, 64)
+        d_tiles = (Q // 32) * (P // min(P, 64))
+        bw_map: dict[str, str | None] = {
+            "dstates": _decl(f"_ssd_bw_dst_{bname}", (B, nchunks, H, P, N), "float32"),
+            "dcb": _decl(f"_ssd_bw_dcb_{bname}", (B, nchunks, G, Q, Q), "float32"),
+            "ddA_sp_partials": _decl(f"_ssd_bw_dasp_{bname}", (B, nchunks, H, pn_blocks), "float32"),
+            "ddA_intra_0": _decl(f"_ssd_bw_dai0_{bname}", (B, nchunks, H, Q), "float32"),
+            "ddA_intra_1": _decl(f"_ssd_bw_dai1_{bname}", (B, nchunks, H, Q), "float32") if Q == 64 else None,
+            "ddt_intra_0": _decl(f"_ssd_bw_dti0_{bname}", (B, nchunks, H, Q), "float32"),
+            "ddt_intra_1": _decl(f"_ssd_bw_dti1_{bname}", (B, nchunks, H, 32), "float32") if Q == 64 else None,
+            "ddA_inter_partials": _decl(f"_ssd_bw_daip_{bname}", (B, nchunks, H, n_tiles, Q), "float32"),
+            "ddt_state_partials": _decl(f"_ssd_bw_dtsp_{bname}", (B, nchunks, H, n_tiles, Q), "float32"),
+            "dA_chunk_partials": _decl(f"_ssd_bw_dacp_{bname}", (B, nchunks, H), "float32"),
+            "ddt_bias_chunk_partials": _decl(f"_ssd_bw_dbcp_{bname}", (B, nchunks, H), "float32"),
+            "dx": _decl(f"_ssd_bw_dx_{bname}", (B, T, H, P), "bfloat16"),
+            "ddt": _decl(f"_ssd_bw_ddt_{bname}", (B, T, H), sdt.dtype),
+            "dA": _decl(f"_ssd_bw_dA_{bname}", (H,), "float32"),
+            "dB": _decl(f"_ssd_bw_dB_{bname}", (B, T, G, N), "bfloat16"),
+            "dC": _decl(f"_ssd_bw_dC_{bname}", (B, T, G, N), "bfloat16"),
+            "ddt_bias": _decl(f"_ssd_bw_ddb_{bname}", (H,), "float32"),
+            "dinitial_states": _decl(f"_ssd_bw_dinit_{bname}", (B, H, P, N), "float32") if has_init else None,
+            "dD_partials": _decl(f"_ssd_bw_dDp_{bname}", (B, nchunks, H, d_tiles), "float32") if has_D else None,
+            "dD": _decl(f"_ssd_bw_dD_{bname}", (H,), "float32") if has_D else None,
+            "y_pre": _decl(f"_ssd_bw_ypre_{bname}", (B, T, H, P), "bfloat16") if has_z else None,
+            "dy_pre": _decl(f"_ssd_bw_dypre_{bname}", (B, T, H, P), "bfloat16") if has_z else None,
+            "dz": _decl(f"_ssd_bw_dz_{bname}", (B, T, H, P), "bfloat16") if has_z else None,
+        }
+        extra_bwd_writes.extend(nm for nm in bw_map.values() if nm is not None)
+
+        if st.precompile_only:
+            tgt = str(resolve_target(st.cache.target))
+            bwd_ptxs = [
+                ssd_bwd_dh_local_ptx(tgt, chunk_size=Q, headdim=P, dstate=N),
+                ssd_bwd_state_passing_ptx(tgt),
+                ssd_bwd_dcb_ptx(tgt, chunk_size=Q, headdim=P),
+                ssd_bwd_dx_ptx(tgt, chunk_size=Q, headdim=P, dstate=N, has_D=has_D, d_dtype=d_dt),
+                ssd_bwd_dc_ptx(tgt, chunk_size=Q, headdim=P, dstate=N),
+                ssd_bwd_db_ptx(tgt, chunk_size=Q, headdim=P, dstate=N),
+                ssd_bwd_ddt_dA_ptx(
+                    tgt,
+                    chunk_size=Q,
+                    dt_dtype=sdt.dtype,
+                    has_dt_bias=has_db,
+                    dt_bias_dtype=db_dt,
+                    dt_softplus=dt_softplus,
+                    has_dt_limit=has_dt_lim,
+                    n_tiles=n_tiles,
+                ),
+                ssd_bwd_reduce_head_ptx(tgt, has_dt_bias=has_db, has_D=has_D),
+            ]
+            if has_z:
+                bwd_ptxs.append(ssd_bwd_z_gate_ptx(tgt))
+            for ptx_src in bwd_ptxs:
+                compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+
+        # Build copy/cast actions from SSDBwdWorkspace outputs into autograd gradient targets
+        slot_pairs: list[tuple[int | None, str]] = [
+            (0, "dx"),
+            (1, "ddt"),
+            (2, "dA"),
+            (3, "dB"),
+            (4, "dC"),
+            (idx_D, "dD"),
+            (idx_z, "dz"),
+            (idx_db, "ddt_bias"),
+            (idx_init, "dinitial_states"),
+        ]
+        copy_actions: list[tuple[str, str, Any]] = []
+        for slot, wkey in slot_pairs:
+            if slot is None or slot >= len(bwd_targets) or bwd_targets[slot] is None:
+                continue
+            dst_n = bwd_targets[slot]
+            src_n = bw_map[wkey]
+            assert src_n is not None and dst_n is not None
+            sp_src, sp_dst = st.sg.specs[src_n], st.sg.specs[dst_n]
+            if sp_src.dtype == sp_dst.dtype:
+                copy_actions.append((src_n, dst_n, None))
+            else:
+                rows = int(math.prod(sp_dst.shape[:-1])) if len(sp_dst.shape) > 1 else 1
+                cols = int(sp_dst.shape[-1])
+                ck = _make_cast_2d(st.cache, sp_src.dtype, sp_dst.dtype, rows, cols)
+                copy_actions.append((src_n, dst_n, ck))
+
+        def _bssd(
+            ctx,
+            _x=xn,
+            _dt=dtn,
+            _A=an,
+            _B=bn,
+            _C=cn,
+            _D=dn,
+            _z=zn,
+            _db=dbn,
+            _init=initn,
+            _do=do_n,
+            _do16=do_bf16,
+            _cdo=cast_do,
+            _bf=(bf_dt, bf_da, bf_cs, bf_cb),
+            _bw=bw_map,
+            _acts=tuple(copy_actions),
+            _dims=(B, T, H, G, P, N, Q),
+            _dt_dt=sdt.dtype,
+            _flags=(has_D, has_z, dt_softplus),
+            _lim=dt_limit,
+            _tgt=st.cache.target,
+        ):
+            if _cdo is not None:
+                _cdo(x=_to_2d(ctx[_do]), y=_to_2d(ctx[_do16]))
+            ws = SSDWorkspace(
+                batch_size=_dims[0],
+                seq_len=_dims[1],
+                nheads=_dims[2],
+                ngroups=_dims[3],
+                headdim=_dims[4],
+                dstate=_dims[5],
+                chunk_size=_dims[6],
+                dt_eff=ctx[_bf[0]],
+                dA_cumsum=ctx[_bf[1]],
+                chunk_states=ctx[_bf[2]],
+                cb=ctx[_bf[3]],
+            )
+            bws = SSDBwdWorkspace(
+                batch_size=_dims[0],
+                seq_len=_dims[1],
+                nheads=_dims[2],
+                ngroups=_dims[3],
+                headdim=_dims[4],
+                dstate=_dims[5],
+                chunk_size=_dims[6],
+                dt_dtype=_dt_dt,
+                has_D=_flags[0],
+                has_z=_flags[1],
+                **{k: (ctx[v] if v is not None else None) for k, v in _bw.items()},
+            )
+            _ssd_bwd(
+                ctx[_do16],
+                ctx[_x],
+                ctx[_dt],
+                ctx[_A],
+                ctx[_B],
+                ctx[_C],
+                chunk_size=_dims[6],
+                D=(ctx[_D] if _D is not None else None),
+                z=(ctx[_z] if _z is not None else None),
+                dt_bias=(ctx[_db] if _db is not None else None),
+                dt_softplus=_flags[2],
+                dt_limit=_lim,
+                initial_states=(ctx[_init] if _init is not None else None),
+                workspace=ws,
+                bwd_workspace=bws,
+                target=_tgt,
+            )
+            for src_n, dst_n, ck in _acts:
+                if ck is not None:
+                    ck(x=_to_2d(ctx[src_n]), y=_to_2d(ctx[dst_n]))
+                else:
+                    ctx[dst_n].copy_(ctx[src_n])
+
+        bwd_fn = _bssd
+
+    return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, extra_bwd_writes
+
+
 _OP_HANDLERS = {
     "_loss_seed": _lower_loss_seed,
     "grad_accum": _lower_grad_accum,
+    "stop_gradient": _lower_stop_gradient,
     "add": _lower_binary,
     "sub": _lower_binary,
     "mul": _lower_binary,
@@ -1765,6 +2305,8 @@ _OP_HANDLERS = {
     "softmax": _lower_softmax,
     "cross_entropy": _lower_cross_entropy,
     "linear_cross_entropy": _lower_linear_cross_entropy,
+    "linear_logprobs": _lower_linear_logprobs,
+    "mamba2_ssd_chunk_scan": _lower_mamba2_ssd_chunk_scan,
     "attention": _lower_attention,
     "rope": _lower_rope,
     "transpose": _lower_transpose,
