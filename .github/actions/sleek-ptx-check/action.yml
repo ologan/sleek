@@ -45,7 +45,7 @@ inputs:
     required: false
     default: "false"
   sleek-ptx-version:
-    description: "Optional sleek-ptx version pin (e.g. '0.2.0'); pass 'local' to install ./packages/sleek-ptx."
+    description: "Optional sleek-ptx version pin (e.g. '0.2.1'); pass 'local' to install ./packages/sleek-ptx."
     required: false
     default: ""
   python-version:

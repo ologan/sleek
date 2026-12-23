@@ -3,6 +3,7 @@
 """Static-arena, 100% CUDA-Graph-capturable Blackwell ``AdamW`` optimizer with fused global grad-norm clipping."""
 # NOTE: Omit `from __future__ import annotations` so Sleek `@kernel` decorators see live tensor-type annotations.
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,12 @@ from ._optim_base import (
     _to_2d,
 )
 from ._sr_ptx import compile_adamw_bf16_sr_cubin, compile_tick_u32_cubin
+
+
+def _needs_narrow(cols: int, *dtypes: str) -> bool:
+    """Return True if ``cols`` is not 16-byte aligned for all listed dtypes (8 for BF16/FP16, 4 for FP32)."""
+    align = 8 if any(dt in ("bfloat16", "float16") for dt in dtypes) else 4
+    return (int(cols) % align) != 0
 
 
 def _make_tick_kernel(
@@ -89,6 +96,31 @@ def _make_tick_kernel(
     return compiled
 
 
+class _AdamWKernelProxy:
+    """Thin proxy over compiled AdamW ``CompiledKernel`` defaulting ``lr_scale=1.0`` when omitted."""
+
+    __slots__ = ("_kernel",)
+
+    def __init__(self, compiled_kernel: Any) -> None:
+        self._kernel = compiled_kernel
+
+    def prepare(self, raster: str = "N", **tensors: Any):
+        if "lr_scale" not in tensors:
+            tensors["lr_scale"] = 1.0
+        return self._kernel.prepare(raster, **tensors)
+
+    def __call__(self, raster: str = "N", *, stream: int | None = None, **tensors: Any) -> None:
+        if "lr_scale" not in tensors:
+            tensors["lr_scale"] = 1.0
+        self._kernel(raster, stream=stream, **tensors)
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._kernel, item)
+
+    def __repr__(self) -> str:
+        return repr(self._kernel)
+
+
 def _make_adamw_kernel(
     cache: dict[tuple[Any, ...], Any],
     *,
@@ -127,6 +159,7 @@ def _make_adamw_kernel(
             inv_bc1: F32.device_scalar,
             inv_bc2: F32.device_scalar,
             clip_scale: F32.device_scalar,
+            lr_scale: F32.scalar,
             wd: F32.scalar,
             b1: F32.scalar,
             b2: F32.scalar,
@@ -138,7 +171,8 @@ def _make_adamw_kernel(
             vv = b2 * f32(v) + (1.0 - b2) * (gv * gv)
             m_hat = mv * inv_bc1
             v_hat = vv * inv_bc2
-            w_new = wv * (1.0 - lr * wd) - lr * (m_hat / (ex.sqrt(v_hat) + eps))
+            lr_eff = lr * lr_scale
+            w_new = wv * (1.0 - lr_eff * wd) - lr_eff * (m_hat / (ex.sqrt(v_hat) + eps))
             if dt_p == "bfloat16":
                 p_new = TP(round_to(w_new, dt.bf16))
             elif dt_p == "float16":
@@ -163,6 +197,7 @@ def _make_adamw_kernel(
             inv_bc1: F32.device_scalar,
             inv_bc2: F32.device_scalar,
             clip_scale: F32.device_scalar,
+            lr_scale: F32.scalar,
             wd: F32.scalar,
             b1: F32.scalar,
             b2: F32.scalar,
@@ -174,7 +209,8 @@ def _make_adamw_kernel(
             vv = b2 * f32(v) + (1.0 - b2) * (gv * gv)
             m_hat = mv * inv_bc1
             v_hat = vv * inv_bc2
-            p_new = pv * (1.0 - lr * wd) - lr * (m_hat / (ex.sqrt(v_hat) + eps))
+            lr_eff = lr * lr_scale
+            p_new = pv * (1.0 - lr_eff * wd) - lr_eff * (m_hat / (ex.sqrt(v_hat) + eps))
             if dt_p == "bfloat16":
                 p_out = TP(round_to(p_new, dt.bf16))
             elif dt_p == "float16":
@@ -183,7 +219,7 @@ def _make_adamw_kernel(
                 p_out = TP(p_new)
             return {"p_out": p_out, "m_out": F32(mv), "v_out": F32(vv)}
 
-    compiled = _sleek_compile(fn, target=target, allow_spill=allow_spill)
+    compiled = _AdamWKernelProxy(_sleek_compile(fn, target=target, allow_spill=allow_spill))
     cache[key] = compiled
     return compiled
 
@@ -232,6 +268,8 @@ class AdamW(StaticArenaOptimizer):
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         max_grad_norm: float | None = None,
         master_weights: bool = True,
         stochastic_rounding: bool = False,
@@ -250,6 +288,8 @@ class AdamW(StaticArenaOptimizer):
             betas=betas,
             eps=eps,
             weight_decay=weight_decay,
+            param_lr_scales=param_lr_scales,
+            param_wd_scales=param_wd_scales,
             max_grad_norm=max_grad_norm,
             seed=seed,
             use_hw_cvt_rs=use_hw_cvt_rs,
@@ -310,7 +350,7 @@ class AdamW(StaticArenaOptimizer):
                 if dt_p == "float32":
                     m2.copy_(p2)
                 else:
-                    narrow = (int(p2.shape[1]) % 4) != 0
+                    narrow = _needs_narrow(int(p2.shape[1]), dt_p)
                     ck = _make_cast_to_f32_kernel(
                         self._kernels,
                         dt_in=dt_p,
@@ -345,9 +385,10 @@ class AdamW(StaticArenaOptimizer):
         """Pure-CPU summary of optimizer state memory, layout, and hyperparameters."""
         clip_s = f", max_grad_norm={self.max_grad_norm:g}" if self.max_grad_norm is not None else ""
         sr_s = f", stochastic_rounding={self.stochastic_rounding}" if self.stochastic_rounding else ""
+        grp_s = self._param_groups_explain_suffix()
         return (
             f"AdamW(params={len(self.param_names)}, lr={self.lr:g}, betas=({self.beta1:g}, {self.beta2:g}), "
-            f"wd={self.weight_decay:g}, eps={self.eps:g}{clip_s}, master_weights={self.master_weights}{sr_s}, "
+            f"wd={self.weight_decay:g}, eps={self.eps:g}{clip_s}, master_weights={self.master_weights}{sr_s}{grp_s}, "
             f"state_bytes={self.state_bytes:,} B ({self.state_bytes / (1 << 20):.3f} MiB))"
         )
 
@@ -408,14 +449,16 @@ class AdamW(StaticArenaOptimizer):
             dt_p = str(p.dtype.name)
             dt_g = str(g.dtype.name)
             use_master = self._has_master and dt_p != "float32"
+            lr_scale = self.lr_scale_for(nm)
+            wd_eff = self.effective_wd_for(nm)
             if (not use_master) and self.stochastic_rounding and dt_p == "bfloat16":
                 assert sr_tgt is not None
                 kname, cubin, _, _ = compile_adamw_bf16_sr_cubin(
-                    sr_tgt, dt_g, self.use_hw_cvt_rs, self.allow_spill
+                    sr_tgt, dt_g, self.use_hw_cvt_rs, self.allow_spill, with_lr_scale=True
                 )
                 nk = get_native_kernel(
                     "optim",
-                    ("adamw_bf16_sr", sr_tgt, dt_g, self.use_hw_cvt_rs),
+                    ("adamw_bf16_sr_lrs", sr_tgt, dt_g, self.use_hw_cvt_rs),
                     kname,
                     cubin,
                 )
@@ -434,14 +477,15 @@ class AdamW(StaticArenaOptimizer):
                     ("u32", numel),
                     ("u32", self.seed),
                     ("u32", self._param_ids[nm]),
-                    ("f32", self.weight_decay),
+                    ("f32", lr_scale),
+                    ("f32", wd_eff),
                     ("f32", self.beta1),
                     ("f32", self.beta2),
                     ("f32", self.eps),
                 ]
                 updates.append(lambda _nk=nk, _gx=grid_x, _a=sr_args: _nk.launch((_gx, 1, 1), (256, 1, 1), _a))
                 continue
-            narrow = (int(p2.shape[1]) % 4) != 0
+            narrow = _needs_narrow(int(p2.shape[1]), dt_p, dt_g)
             k = _make_adamw_kernel(
                 self._kernels,
                 dt_p=dt_p,
@@ -463,7 +507,8 @@ class AdamW(StaticArenaOptimizer):
                         inv_bc1=self._s_inv_bc1,
                         inv_bc2=self._s_inv_bc2,
                         clip_scale=self._s_clip_scale,
-                        wd=self.weight_decay,
+                        lr_scale=lr_scale,
+                        wd=wd_eff,
                         b1=self.beta1,
                         b2=self.beta2,
                         eps=self.eps,
@@ -484,7 +529,8 @@ class AdamW(StaticArenaOptimizer):
                         inv_bc1=self._s_inv_bc1,
                         inv_bc2=self._s_inv_bc2,
                         clip_scale=self._s_clip_scale,
-                        wd=self.weight_decay,
+                        lr_scale=lr_scale,
+                        wd=wd_eff,
                         b1=self.beta1,
                         b2=self.beta2,
                         eps=self.eps,
@@ -531,10 +577,11 @@ class AdamW(StaticArenaOptimizer):
         for nm, (psh, dt_p) in param_specs.items():
             gsh, dt_g = g_specs[nm]
             cols = int(psh[-1])
-            narrow = (cols % 4) != 0
+            narrow_cast = _needs_narrow(cols, dt_p)
+            narrow = _needs_narrow(cols, dt_p, dt_g)
             use_master = need_master and dt_p != "float32"
             if use_master:
-                _make_cast_to_f32_kernel(cache, dt_in=dt_p, narrow=narrow, target=target, allow_spill=allow_spill)
+                _make_cast_to_f32_kernel(cache, dt_in=dt_p, narrow=narrow_cast, target=target, allow_spill=allow_spill)
             if with_clip:
                 g_rows = int(math.prod(gsh[:-1])) if len(gsh) > 1 else 1
                 g_cols = int(gsh[-1])
@@ -545,7 +592,9 @@ class AdamW(StaticArenaOptimizer):
                 assert sr_target is not None
                 sr_key = ("adamw_bf16_sr", sr_target, dt_g, use_hw_cvt_rs)
                 if sr_key not in cache:
-                    cache[sr_key] = compile_adamw_bf16_sr_cubin(sr_target, dt_g, use_hw_cvt_rs, allow_spill)
+                    cache[sr_key] = compile_adamw_bf16_sr_cubin(
+                        sr_target, dt_g, use_hw_cvt_rs, allow_spill, with_lr_scale=True
+                    )
             else:
                 _make_adamw_kernel(
                     cache,
@@ -671,8 +720,10 @@ class AdamW(StaticArenaOptimizer):
                 self._np_v[nm] = v
                 m_hat = m * inv_bc1
                 v_hat = v * inv_bc2
+                lr_eff = self.lr * self.lr_scale_for(nm)
+                wd_eff = self.effective_wd_for(nm)
                 if self.master_weights:
-                    w = self._np_master[nm] * (1.0 - self.lr * self.weight_decay) - self.lr * (
+                    w = self._np_master[nm] * (1.0 - lr_eff * wd_eff) - lr_eff * (
                         m_hat / (np.sqrt(v_hat) + self.eps)
                     )
                     self._np_master[nm] = w
@@ -686,20 +737,23 @@ class AdamW(StaticArenaOptimizer):
                         if p_arr.dtype == np.uint16
                         else np.asarray(p_arr, dtype=np.float64)
                     )
-                    w_new = w_cur * (1.0 - self.lr * self.weight_decay) - self.lr * (
+                    w_new = w_cur * (1.0 - lr_eff * wd_eff) - lr_eff * (
                         m_hat / (np.sqrt(v_hat) + self.eps)
                     )
                     if self.stochastic_rounding:
-                        idx_arr = np.arange(p_arr.size, dtype=np.uint32)
-                        r_w = lowbias32_np(self.seed, t, self._param_ids[nm], idx_arr, 0)
-                        sr_u16 = sr_f32_to_bf16_u16_np(
-                            w_new.astype(np.float32).reshape(-1),
-                            r_w & np.uint32(0xFFFF),
-                        )
-                        if p_arr.dtype == np.uint16:
-                            p_arr.reshape(-1)[:] = sr_u16
+                        if lr_eff == 0.0 and p_arr.dtype != np.uint16:
+                            p_arr[...] = w_new.astype(p_arr.dtype)
                         else:
-                            p_arr.reshape(-1)[:] = bf16_u16_to_f32(sr_u16).astype(p_arr.dtype)
+                            idx_arr = np.arange(p_arr.size, dtype=np.uint32)
+                            r_w = lowbias32_np(self.seed, t, self._param_ids[nm], idx_arr, 0)
+                            sr_u16 = sr_f32_to_bf16_u16_np(
+                                w_new.astype(np.float32).reshape(-1),
+                                r_w & np.uint32(0xFFFF),
+                            )
+                            if p_arr.dtype == np.uint16:
+                                p_arr.reshape(-1)[:] = sr_u16
+                            else:
+                                p_arr.reshape(-1)[:] = bf16_u16_to_f32(sr_u16).astype(p_arr.dtype)
                     elif p_arr.dtype == np.uint16:
                         p_arr.reshape(-1)[:] = f32_to_bf16_u16(w_new.astype(np.float32).reshape(-1))
                     else:

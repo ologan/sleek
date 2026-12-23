@@ -750,6 +750,56 @@ def cosine_lr(
     return float(min_lr) + 0.5 * (float(max_lr) - float(min_lr)) * (1.0 + math.cos(math.pi * prog))
 
 
+def wsd_lr(
+    step: int,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    max_lr: float,
+    min_lr: float = 0.0,
+    decay_fraction: float = 0.1,
+    decay_style: str = "1-sqrt",
+) -> float:
+    """Warmup-Stable-Decay learning-rate schedule (pairs cleanly with ``AdamW.set_lr`` and ``Trainer``)."""
+    if isinstance(total_steps, bool) or int(total_steps) <= 0:
+        raise ValueError(f"wsd_lr: total_steps must be > 0, got {total_steps!r}")
+    if isinstance(warmup_steps, bool) or int(warmup_steps) < 0:
+        raise ValueError(f"wsd_lr: warmup_steps must be >= 0, got {warmup_steps!r}")
+    max_lr_f = float(max_lr)
+    min_lr_f = float(min_lr)
+    decay_frac_f = float(decay_fraction)
+    if not math.isfinite(max_lr_f) or max_lr_f < 0.0:
+        raise ValueError(f"wsd_lr: max_lr must be finite and >= 0, got {max_lr!r}")
+    if not math.isfinite(min_lr_f) or min_lr_f < 0.0:
+        raise ValueError(f"wsd_lr: min_lr must be finite and >= 0, got {min_lr!r}")
+    if min_lr_f > max_lr_f:
+        raise ValueError(f"wsd_lr: min_lr ({min_lr_f}) must be <= max_lr ({max_lr_f})")
+    if not math.isfinite(decay_frac_f) or not (0.0 <= decay_frac_f <= 1.0):
+        raise ValueError(f"wsd_lr: decay_fraction must be finite and in [0, 1], got {decay_fraction!r}")
+    if decay_style not in ("1-sqrt", "linear", "cosine"):
+        raise ValueError(f"wsd_lr: decay_style must be '1-sqrt', 'linear', or 'cosine', got {decay_style!r}")
+
+    tot = int(total_steps)
+    w = int(warmup_steps)
+    s = max(0, int(step))
+    if w > 0 and s < w:
+        return max_lr_f * float(s + 1) / float(w)
+    if s >= tot:
+        return min_lr_f
+
+    decay_steps = max(0, int(round(tot * decay_frac_f)))
+    decay_start = max(w, tot - decay_steps)
+    if s <= decay_start or decay_start >= tot:
+        return max_lr_f
+
+    t = float(s - decay_start) / float(tot - decay_start)
+    if decay_style == "1-sqrt":
+        return min_lr_f + (max_lr_f - min_lr_f) * (1.0 - math.sqrt(t))
+    if decay_style == "linear":
+        return min_lr_f + (max_lr_f - min_lr_f) * (1.0 - t)
+    return min_lr_f + 0.5 * (max_lr_f - min_lr_f) * (1.0 + math.cos(math.pi * t))
+
+
 def attention(
     q: Var,
     k: Var,
@@ -1516,3 +1566,573 @@ def linear_logprobs(
     )
     out_refs.extend(o.name for o in outs)
     return (outs[0], outs[1]) if ret_ent else outs[0]
+
+
+def gated_ema_scan(
+    x: Var,
+    p: Var,
+    *,
+    seg_starts: Var | None = None,
+    doc_id: Var | None = None,
+    count: Var | None = None,
+    initial_state: Var | None = None,
+) -> Var:
+    """Differentiable segmented causal 1st-order gated EMA scan inside ``sleek.autograd``.
+
+    Computes ``h[b, t, d] = (1 - p[b, t, d]) * h_prev[b, t, d] + p[b, t, d] * x[b, t, d]``
+    with exact ``p = 0`` / ``p = 1`` semantics, optional segment/document resets, optional
+    active length ``count``, and optional ``initial_state``.
+    """
+    from ..algorithms._ema import (
+        _classify_p_shape,
+        gated_ema_scan_bwd_reference_f64,
+        gated_ema_scan_reference_f64,
+    )
+
+    if x.ndim != 3:
+        raise ValueError(f"gated_ema_scan expects x:[B, T, D], got {x.shape}")
+    b_dim, t_dim, d_dim = (int(v) for v in x.shape)
+    _classify_p_shape(tuple(int(v) for v in p.shape), b_dim, t_dim, d_dim, "gated_ema_scan")
+
+    inputs_list: list[Var] = [x, p]
+    idx_seg: int | None = None
+    idx_doc: int | None = None
+    idx_cnt: int | None = None
+    idx_init: int | None = None
+    if seg_starts is not None:
+        if seg_starts.shape != (b_dim, t_dim):
+            raise ValueError(f"gated_ema_scan expects seg_starts:{(b_dim, t_dim)}, got {seg_starts.shape}")
+        idx_seg = len(inputs_list)
+        inputs_list.append(seg_starts)
+    if doc_id is not None:
+        if doc_id.shape != (b_dim, t_dim):
+            raise ValueError(f"gated_ema_scan expects doc_id:{(b_dim, t_dim)}, got {doc_id.shape}")
+        idx_doc = len(inputs_list)
+        inputs_list.append(doc_id)
+    if count is not None:
+        if count.shape != (b_dim,):
+            raise ValueError(f"gated_ema_scan expects count:{(b_dim,)}, got {count.shape}")
+        idx_cnt = len(inputs_list)
+        inputs_list.append(count)
+    if initial_state is not None:
+        if initial_state.shape != (b_dim, d_dim):
+            raise ValueError(f"gated_ema_scan expects initial_state:{(b_dim, d_dim)}, got {initial_state.shape}")
+        idx_init = len(inputs_list)
+        inputs_list.append(initial_state)
+
+    builder = _active_trace()
+    xn, pn = x.name, p.name
+    segn = seg_starts.name if seg_starts is not None else None
+    docn = doc_id.name if doc_id is not None else None
+    cntn = count.name if count is not None else None
+    initn = initial_state.name if initial_state is not None else None
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        y = gated_ema_scan_reference_f64(
+            ctx[xn],
+            ctx[pn],
+            seg_starts=(ctx[segn] if segn is not None else None),
+            doc_id=(ctx[docn] if docn is not None else None),
+            count=(ctx[cntn] if cntn is not None else None),
+            initial_state=(ctx[initn] if initn is not None else None),
+        )
+        assert isinstance(y, np.ndarray)
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        need_dx = dins[0] is not None
+        need_dp = dins[1] is not None
+        need_dinit = (idx_init is not None) and (idx_init < len(dins)) and (dins[idx_init] is not None)
+        if not (need_dx or need_dp or need_dinit):
+            return
+        dx, dp, d_init = gated_ema_scan_bwd_reference_f64(
+            ctx[douts[0]],
+            ctx[xn],
+            ctx[pn],
+            ctx[out_ref[0]],
+            seg_starts=(ctx[segn] if segn is not None else None),
+            doc_id=(ctx[docn] if docn is not None else None),
+            count=(ctx[cntn] if cntn is not None else None),
+            initial_state=(ctx[initn] if initn is not None else None),
+        )
+        if need_dx:
+            assert dins[0] is not None
+            ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+        if need_dp:
+            assert dins[1] is not None
+            ctx[dins[1]][...] = dp.astype(ctx[dins[1]].dtype)
+        if need_dinit:
+            assert idx_init is not None and dins[idx_init] is not None and d_init is not None
+            ctx[dins[idx_init]][...] = d_init.astype(ctx[dins[idx_init]].dtype)
+
+    in_tuple = tuple(inputs_list)
+    saved_tuple = tuple(v.name for v in in_tuple)
+    (out,) = builder.emit(
+        "gated_ema_scan",
+        inputs=in_tuple,
+        out_specs=(("ema_h", x.shape, x.dtype),),
+        saved=saved_tuple,
+        saved_output_indices=(0,),
+        attrs={
+            "idx_seg": idx_seg,
+            "idx_doc": idx_doc,
+            "idx_cnt": idx_cnt,
+            "idx_init": idx_init,
+        },
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def causal_conv1d(
+    x: Var,
+    weight: Var,
+    bias: Var | None = None,
+    *,
+    silu: bool = True,
+    doc_id: Var | None = None,
+) -> Var:
+    """Differentiable channel-last ``[B, T, D]`` causal depthwise 1-D convolution inside ``sleek.autograd``.
+
+    Supports ``weight: [D, K]`` (``K in {2, 3, 4}``), optional ``bias: [D]``, optional fused SiLU,
+    and optional ``doc_id: int32[B, T]`` document boundary isolation.
+    """
+    from ..ssm._conv1d import causal_conv1d_bwd_reference_f64, causal_conv1d_reference_f64
+
+    if x.ndim != 3:
+        raise ValueError(f"causal_conv1d expects x:[B, T, D], got {x.shape}")
+    if weight.ndim != 2:
+        raise ValueError(f"causal_conv1d expects weight:[D, K], got {weight.shape}")
+    b_dim, t_dim, d_dim = (int(v) for v in x.shape)
+    dw_dim, k_dim = (int(v) for v in weight.shape)
+    if dw_dim != d_dim:
+        raise ValueError(f"causal_conv1d weight channels ({dw_dim}) != x channels ({d_dim})")
+    if k_dim not in (2, 3, 4):
+        raise ValueError(f"causal_conv1d expects kernel_size K in (2, 3, 4), got {k_dim}")
+
+    inputs_list: list[Var] = [x, weight]
+    idx_bias: int | None = None
+    idx_doc: int | None = None
+    if bias is not None:
+        if bias.shape != (d_dim,):
+            raise ValueError(f"causal_conv1d expects bias:{(d_dim,)}, got {bias.shape}")
+        idx_bias = len(inputs_list)
+        inputs_list.append(bias)
+    if doc_id is not None:
+        if doc_id.shape != (b_dim, t_dim):
+            raise ValueError(f"causal_conv1d expects doc_id:{(b_dim, t_dim)}, got {doc_id.shape}")
+        idx_doc = len(inputs_list)
+        inputs_list.append(doc_id)
+
+    builder = _active_trace()
+    xn, wn = x.name, weight.name
+    bn = bias.name if bias is not None else None
+    docn = doc_id.name if doc_id is not None else None
+    silu_f = bool(silu)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        y = causal_conv1d_reference_f64(
+            ctx[xn],
+            ctx[wn],
+            (ctx[bn] if bn is not None else None),
+            silu=silu_f,
+            doc_id=(ctx[docn] if docn is not None else None),
+        )
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        need_dx = dins[0] is not None
+        need_dw = dins[1] is not None
+        need_db = (idx_bias is not None) and (idx_bias < len(dins)) and (dins[idx_bias] is not None)
+        if not (need_dx or need_dw or need_db):
+            return
+        grads = causal_conv1d_bwd_reference_f64(
+            ctx[douts[0]],
+            ctx[xn],
+            ctx[wn],
+            (ctx[bn] if bn is not None else None),
+            silu=silu_f,
+            doc_id=(ctx[docn] if docn is not None else None),
+        )
+        if need_dx:
+            assert dins[0] is not None and grads["dx"] is not None
+            ctx[dins[0]][...] = grads["dx"].astype(ctx[dins[0]].dtype)
+        if need_dw:
+            assert dins[1] is not None and grads["dw"] is not None
+            ctx[dins[1]][...] = grads["dw"].astype(ctx[dins[1]].dtype)
+        if need_db:
+            assert idx_bias is not None and dins[idx_bias] is not None and grads["dbias"] is not None
+            ctx[dins[idx_bias]][...] = grads["dbias"].astype(ctx[dins[idx_bias]].dtype)
+
+    in_tuple = tuple(inputs_list)
+    saved_tuple = tuple(v.name for v in in_tuple)
+    (out,) = builder.emit(
+        "causal_conv1d",
+        inputs=in_tuple,
+        out_specs=(("conv1d_y", x.shape, x.dtype),),
+        saved=saved_tuple,
+        attrs={"silu": silu_f, "idx_bias": idx_bias, "idx_doc": idx_doc},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def gather_rows(x: Var, positions: Var, *, count: Var | None = None) -> Var:
+    """Batched ragged row gather ``[B, L, D] -> [B, M_cap, D]`` with deterministic atomic-free scatter backward."""
+    from ..algorithms._segment import gather_rows_batched_numpy, scatter_rows_batched_numpy
+
+    if x.ndim != 3:
+        raise ValueError(f"gather_rows expects x:[B, L, D], got {x.shape}")
+    if positions.ndim != 2:
+        raise ValueError(f"gather_rows expects positions:[B, M_cap], got {positions.shape}")
+    b_dim, l_dim, d_dim = (int(v) for v in x.shape)
+    if int(positions.shape[0]) != b_dim:
+        raise ValueError(f"gather_rows batch mismatch: x={x.shape}, positions={positions.shape}")
+    m_cap = int(positions.shape[1])
+
+    inputs_list: list[Var] = [x, positions]
+    idx_cnt: int | None = None
+    if count is not None:
+        if count.shape != (b_dim,):
+            raise ValueError(f"gather_rows expects count:{(b_dim,)}, got {count.shape}")
+        idx_cnt = len(inputs_list)
+        inputs_list.append(count)
+
+    builder = _active_trace()
+    xn, posn = x.name, positions.name
+    cntn = count.name if count is not None else None
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        cnt_arr = ctx[cntn] if cntn is not None else np.full((b_dim,), m_cap, dtype=np.int32)
+        y = gather_rows_batched_numpy(ctx[xn].astype(np.float64), ctx[posn], cnt_arr)
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        cnt_arr = ctx[cntn] if cntn is not None else np.full((b_dim,), m_cap, dtype=np.int32)
+        dx = scatter_rows_batched_numpy(
+            ctx[douts[0]].astype(np.float64),
+            ctx[posn],
+            cnt_arr,
+            l_dim,
+            zero_dst=True,
+            accumulate=False,
+        )
+        ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+
+    saved_tuple: tuple[str, ...] = (posn,) if cntn is None else (posn, cntn)
+    (out,) = builder.emit(
+        "gather_rows",
+        inputs=tuple(inputs_list),
+        out_specs=(("gather_rows", (b_dim, m_cap, d_dim), x.dtype),),
+        saved=saved_tuple,
+        attrs={"idx_cnt": idx_cnt},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def segment_broadcast(
+    src: Var,
+    chunk_idx: Var,
+    chunk_starts: Var,
+    chunk_ends: Var,
+    *,
+    chunk_counts: Var | None = None,
+) -> Var:
+    """Broadcast segment features ``[B, M_cap, D] -> [B, L, D]`` with deterministic atomic-free segment-sum backward."""
+    from ..algorithms._segment import segment_broadcast_numpy, segment_reduce_add_numpy
+
+    if src.ndim != 3:
+        raise ValueError(f"segment_broadcast expects src:[B, M_cap, D], got {src.shape}")
+    if chunk_idx.ndim != 2:
+        raise ValueError(f"segment_broadcast expects chunk_idx:[B, L], got {chunk_idx.shape}")
+    b_dim, m_cap, d_dim = (int(v) for v in src.shape)
+    if int(chunk_idx.shape[0]) != b_dim:
+        raise ValueError(f"segment_broadcast batch mismatch: src={src.shape}, chunk_idx={chunk_idx.shape}")
+    l_dim = int(chunk_idx.shape[1])
+    if chunk_starts.shape != (b_dim, m_cap) or chunk_ends.shape != (b_dim, m_cap):
+        raise ValueError(
+            f"segment_broadcast expects chunk_starts/chunk_ends:{(b_dim, m_cap)}, "
+            f"got {chunk_starts.shape} and {chunk_ends.shape}"
+        )
+
+    inputs_list: list[Var] = [src, chunk_idx, chunk_starts, chunk_ends]
+    idx_cnt: int | None = None
+    if chunk_counts is not None:
+        if chunk_counts.shape != (b_dim,):
+            raise ValueError(f"segment_broadcast expects chunk_counts:{(b_dim,)}, got {chunk_counts.shape}")
+        idx_cnt = len(inputs_list)
+        inputs_list.append(chunk_counts)
+
+    builder = _active_trace()
+    srcn, idxn, csn, cen = src.name, chunk_idx.name, chunk_starts.name, chunk_ends.name
+    cntn = chunk_counts.name if chunk_counts is not None else None
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        y = segment_broadcast_numpy(ctx[srcn].astype(np.float64), ctx[idxn])
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        cc_arr = ctx[cntn] if cntn is not None else np.full((b_dim,), m_cap, dtype=np.int32)
+        dsrc = segment_reduce_add_numpy(
+            ctx[douts[0]].astype(np.float64),
+            ctx[csn],
+            ctx[cen],
+            cc_arr,
+        )
+        ctx[dins[0]][...] = dsrc.astype(ctx[dins[0]].dtype)
+
+    saved_tuple: tuple[str, ...] = (csn, cen) if cntn is None else (csn, cen, cntn)
+    (out,) = builder.emit(
+        "segment_broadcast",
+        inputs=tuple(inputs_list),
+        out_specs=(("seg_bcast", (b_dim, l_dim, d_dim), src.dtype),),
+        saved=saved_tuple,
+        attrs={"idx_cnt": idx_cnt},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def pad_channels(x: Var, out_dim: int) -> Var:
+    """Zero-pad the last axis of ``x`` from ``D_in`` to ``out_dim >= D_in`` (adjoint of ``slice_channels``)."""
+    if x.ndim < 2:
+        raise ValueError(f"pad_channels expects x.ndim >= 2, got shape {x.shape}")
+    if isinstance(out_dim, bool) or not isinstance(out_dim, (int, np.integer)):
+        raise TypeError(f"pad_channels: out_dim must be an integer, got {type(out_dim).__name__}")
+    d_in = int(x.shape[-1])
+    d_out = int(out_dim)
+    if d_out < d_in:
+        raise ValueError(f"pad_channels expects out_dim ({d_out}) >= x.shape[-1] ({d_in})")
+
+    out_shape = (*x.shape[:-1], d_out)
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on].fill(0.0)
+        ctx[on][..., :d_in] = ctx[xn].astype(ctx[on].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]][...] = ctx[douts[0]][..., :d_in].astype(ctx[dins[0]].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "pad_channels",
+        inputs=(x,),
+        out_specs=(("pad_ch", out_shape, x.dtype),),
+        saved=(),
+        attrs={"out_dim": d_out},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def slice_channels(x: Var, out_dim: int) -> Var:
+    """Slice the last axis of ``x`` to ``0 < out_dim <= D_in`` (adjoint of ``pad_channels``)."""
+    if x.ndim < 2:
+        raise ValueError(f"slice_channels expects x.ndim >= 2, got shape {x.shape}")
+    if isinstance(out_dim, bool) or not isinstance(out_dim, (int, np.integer)):
+        raise TypeError(f"slice_channels: out_dim must be an integer, got {type(out_dim).__name__}")
+    d_in = int(x.shape[-1])
+    d_out = int(out_dim)
+    if d_out <= 0 or d_out > d_in:
+        raise ValueError(f"slice_channels expects 0 < out_dim ({d_out}) <= x.shape[-1] ({d_in})")
+
+    out_shape = (*x.shape[:-1], d_out)
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        ctx[on][...] = ctx[xn][..., :d_out].astype(ctx[on].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]].fill(0.0)
+            ctx[dins[0]][..., :d_out] = ctx[douts[0]].astype(ctx[dins[0]].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "slice_channels",
+        inputs=(x,),
+        out_specs=(("slice_ch", out_shape, x.dtype),),
+        saved=(),
+        attrs={"out_dim": d_out},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def l2_normalize(x: Var, *, eps: float = 1e-6) -> Var:
+    """Last-axis L2 normalization ``x / sqrt(sum(x^2, axis=-1, keepdims=True) + eps)`` for ``ndim >= 2``."""
+    if x.ndim < 2:
+        raise ValueError(f"l2_normalize expects x.ndim >= 2, got shape {x.shape}")
+    eps_f = float(eps)
+    if eps_f < 0.0 or not math.isfinite(eps_f):
+        raise ValueError(f"l2_normalize: eps must be finite and >= 0, got {eps}")
+
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64)
+        inv_n = 1.0 / np.sqrt(np.sum(xv * xv, axis=-1, keepdims=True) + eps_f)
+        ctx[on][...] = (xv * inv_n).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        xv = ctx[xn].astype(np.float64)
+        dy = ctx[douts[0]].astype(np.float64)
+        inv_n = 1.0 / np.sqrt(np.sum(xv * xv, axis=-1, keepdims=True) + eps_f)
+        y = xv * inv_n
+        dot = np.sum(dy * y, axis=-1, keepdims=True)
+        dx = inv_n * (dy - y * dot)
+        ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "l2_normalize",
+        inputs=(x,),
+        out_specs=(("l2_norm", x.shape, x.dtype),),
+        saved=(xn,),
+        attrs={"eps": eps_f},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def causal_shift(x: Var, *, doc_id: Var | None = None) -> Var:
+    """Lag-1 causal right shift along axis ``-2`` for ``x: [B, T, D]`` with optional ``doc_id: int32[B, T]``."""
+    if x.ndim != 3:
+        raise ValueError(f"causal_shift expects x:[B, T, D], got {x.shape}")
+    b_dim, t_dim, _d_dim = (int(v) for v in x.shape)
+    if doc_id is not None and doc_id.shape != (b_dim, t_dim):
+        raise ValueError(f"causal_shift expects doc_id:{(b_dim, t_dim)}, got {doc_id.shape}")
+
+    builder = _active_trace()
+    xn = x.name
+    docn = doc_id.name if doc_id is not None else None
+    inputs_t: tuple[Var, ...] = (x,) if doc_id is None else (x, doc_id)
+    saved_t: tuple[str, ...] = () if docn is None else (docn,)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64)
+        y = np.zeros_like(xv)
+        if t_dim > 1:
+            if docn is not None:
+                doc = ctx[docn].astype(np.int64)
+                valid = (doc[:, 1:] >= 0) & (doc[:, :-1] == doc[:, 1:])
+                y[:, 1:, :] = np.where(valid[:, :, None], xv[:, :-1, :], 0.0)
+            else:
+                y[:, 1:, :] = xv[:, :-1, :]
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        dy = ctx[douts[0]].astype(np.float64)
+        dx = np.zeros_like(dy)
+        if t_dim > 1:
+            if docn is not None:
+                doc = ctx[docn].astype(np.int64)
+                valid = (doc[:, 1:] >= 0) & (doc[:, :-1] == doc[:, 1:])
+                dx[:, :-1, :] = np.where(valid[:, :, None], dy[:, 1:, :], 0.0)
+            else:
+                dx[:, :-1, :] = dy[:, 1:, :]
+        ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "causal_shift",
+        inputs=inputs_t,
+        out_specs=(("cshift", x.shape, x.dtype),),
+        saved=saved_t,
+        attrs={"has_doc_id": doc_id is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def _reduce_last_op(kind: str, x: Var, *, keepdim: bool, scale_fac: float) -> Var:
+    kd = bool(keepdim)
+    if x.ndim < 2 and not kd:
+        raise ValueError(
+            f"{kind}: keepdim=False requires x.ndim >= 2, got shape {x.shape} "
+            "(use sum_all/mean_all or keepdim=True for 1-D tensors)"
+        )
+    out_shape = (*x.shape[:-1], 1) if kd else x.shape[:-1]
+    x_shape = x.shape
+    fac = float(scale_fac)
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xv = ctx[xn].astype(np.float64)
+        res = np.sum(xv, axis=-1, keepdims=kd) * fac
+        ctx[on][...] = res.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        dy = ctx[douts[0]].astype(np.float64)
+        dy_exp = dy if kd else dy[..., None]
+        dx = np.broadcast_to(dy_exp * fac, x_shape)
+        ctx[dins[0]][...] = dx.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        kind,
+        inputs=(x,),
+        out_specs=((kind, out_shape, x.dtype),),
+        saved=(),
+        attrs={"keepdim": kd},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def sum_last(x: Var, *, keepdim: bool = False) -> Var:
+    """Sum over the last axis ``[..., D] -> [...]`` (or ``[..., 1]`` when ``keepdim=True``)."""
+    return _reduce_last_op("sum_last", x, keepdim=keepdim, scale_fac=1.0)
+
+
+def mean_last(x: Var, *, keepdim: bool = False) -> Var:
+    """Mean over the last axis ``[..., D] -> [...]`` (or ``[..., 1]`` when ``keepdim=True``)."""
+    return _reduce_last_op("mean_last", x, keepdim=keepdim, scale_fac=1.0 / float(int(x.shape[-1])))

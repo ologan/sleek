@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import math
 import weakref
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -27,7 +28,7 @@ from ._ddp import (
 )
 from ._ops import cosine_lr
 from ._optim import AdamW
-from ._optim_base import StaticArenaOptimizer
+from ._optim_base import StaticArenaOptimizer, _normalize_param_scales
 from ._tracer import Var, build_autograd_step
 
 
@@ -43,12 +44,16 @@ def _is_gpu_tensor(val: Any) -> bool:
 
 
 def _bind_loss_fn(
-    loss_fn: Callable[..., Var],
+    loss_fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
     *,
     param_specs: dict[str, tuple[tuple[int, ...], str]],
     batch_specs: dict[str, tuple[tuple[int, ...], str]],
     static_specs: dict[str, tuple[tuple[int, ...], str]],
-) -> tuple[Callable[..., Var], dict[str, tuple[tuple[int, ...], str]], tuple[int, ...]]:
+) -> tuple[
+    Callable[..., Var | tuple[Var, Mapping[str, Var]]],
+    dict[str, tuple[tuple[int, ...], str]],
+    tuple[int, ...],
+]:
     """Validate disjoint input maps and match ``loss_fn`` positional/``**kwargs`` order once."""
     overlap = (
         (set(param_specs) & set(batch_specs))
@@ -142,6 +147,18 @@ def _compute_vram_breakdown(
     loss_b = sg_specs[compiled.loss_name].nbytes
     static_b = sum(sg_specs[k].nbytes for k in static_keys)
     batch_b = sum(sg_specs[k].nbytes for k in batch_keys)
+    already_counted = (
+        set(param_keys)
+        | set(static_keys)
+        | set(batch_keys)
+        | {compiled.loss_name}
+        | {f"d_{wn}" for wn in compiled.wrt_names}
+    )
+    aux_b = sum(
+        sg_specs[tname].nbytes
+        for tname in set(compiled.aux_names.values())
+        if tname not in already_counted and tname in sg_specs
+    )
     opt_b = int(opt_bytes)
     accum_b = int(accum_bytes)
     ddp_b = int(ddp_bucket_bytes)
@@ -151,6 +168,7 @@ def _compute_vram_breakdown(
         "params_bytes": params_b,
         "grads_bytes": grads_b,
         "loss_bytes": loss_b,
+        "aux_bytes": aux_b,
         "static_inputs_bytes": static_b,
         "batch_slots_bytes": batch_b,
         "slab_peak_bytes": planned,
@@ -176,7 +194,7 @@ class Trainer:
 
     def __init__(
         self,
-        loss_fn: Callable[..., Var],
+        loss_fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
         *,
         params: dict[str, Any],
         batch_specs: dict[str, tuple[tuple[int, ...], str]],
@@ -185,6 +203,8 @@ class Trainer:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         max_grad_norm: float | None = None,
         master_weights: bool = True,
         stochastic_rounding: bool | None = None,
@@ -193,6 +213,7 @@ class Trainer:
         warmup_steps: int = 0,
         total_steps: int | None = None,
         min_lr: float = 0.0,
+        lr_schedule: Callable[[int], float] | None = None,
         micro_steps: int = 1,
         device: str | None = None,
         target: str | None = None,
@@ -214,6 +235,8 @@ class Trainer:
             raise ValueError(f"micro_steps must be >= 1, got {k_steps}")
         if total_steps is not None and int(total_steps) < 1:
             raise ValueError(f"total_steps must be >= 1 when set, got {total_steps}")
+        if lr_schedule is not None and not callable(lr_schedule):
+            raise TypeError(f"Trainer: lr_schedule must be callable(step: int) -> float or None, got {type(lr_schedule).__name__}")
 
         self.rank, self.world_size = validate_dist_group(dist_group)
         self.dist_group: Any = dist_group
@@ -245,6 +268,8 @@ class Trainer:
         self.min_lr: float = float(min_lr)
         self.warmup_steps: int = int(warmup_steps)
         self.total_steps: int | None = int(total_steps) if total_steps is not None else None
+        self.lr_schedule: Callable[[int], float] | None = lr_schedule
+        self._last_cpu_aux: dict[str, np.ndarray] = {}
 
         self.compiled: AutogradStep = build_autograd_step(
             _traced_loss,
@@ -292,6 +317,16 @@ class Trainer:
         with self._gpu_lock():
             opt_kw = dict(optimizer_kwargs or {})
             if isinstance(optimizer, str):
+                if param_lr_scales is not None and "param_lr_scales" in opt_kw:
+                    raise ValueError(
+                        "Trainer: specify param_lr_scales either directly or in optimizer_kwargs, not both"
+                    )
+                if param_wd_scales is not None and "param_wd_scales" in opt_kw:
+                    raise ValueError(
+                        "Trainer: specify param_wd_scales either directly or in optimizer_kwargs, not both"
+                    )
+                eff_lr_scales = opt_kw.pop("param_lr_scales", param_lr_scales)
+                eff_wd_scales = opt_kw.pop("param_wd_scales", param_wd_scales)
                 opt_kind = optimizer.strip().lower()
                 opt_kw.setdefault("locality_domain", self.locality_domain)
                 if opt_kind == "adamw":
@@ -303,6 +338,8 @@ class Trainer:
                         betas=betas,
                         eps=eps,
                         weight_decay=weight_decay,
+                        param_lr_scales=eff_lr_scales,
+                        param_wd_scales=eff_wd_scales,
                         max_grad_norm=max_grad_norm,
                         master_weights=master_weights,
                         target=target,
@@ -317,6 +354,8 @@ class Trainer:
                         betas=betas,
                         eps=eps,
                         weight_decay=weight_decay,
+                        param_lr_scales=eff_lr_scales,
+                        param_wd_scales=eff_wd_scales,
                         max_grad_norm=max_grad_norm,
                         master_weights=False,
                         target=target,
@@ -328,12 +367,18 @@ class Trainer:
                         f"Trainer: unknown optimizer {optimizer!r}; expected 'adamw', 'adamw_sr', "
                         "a StaticArenaOptimizer instance, or a callable(params) -> optimizer"
                     )
-            elif isinstance(optimizer, type) or (
-                callable(optimizer) and not isinstance(optimizer, StaticArenaOptimizer) and not hasattr(optimizer, "step")
-            ):
-                self.optimizer = optimizer(self.params)
             else:
-                self.optimizer = optimizer
+                if param_lr_scales is not None or param_wd_scales is not None:
+                    raise ValueError(
+                        "Trainer: param_lr_scales / param_wd_scales cannot be passed alongside a custom "
+                        "optimizer instance or factory; configure per-parameter scales on the optimizer directly"
+                    )
+                if isinstance(optimizer, type) or (
+                    callable(optimizer) and not isinstance(optimizer, StaticArenaOptimizer) and not hasattr(optimizer, "step")
+                ):
+                    self.optimizer = optimizer(self.params)
+                else:
+                    self.optimizer = optimizer
 
         diag_warnings: list[str] = list(getattr(self.compiled, "warnings", ()))
         if broadcast_skipped_warning is not None:
@@ -450,8 +495,31 @@ class Trainer:
     def lr(self) -> float:
         return float(self.optimizer.lr)
 
+    @property
+    def aux_names(self) -> tuple[str, ...]:
+        """Ordered names of persistent auxiliary outputs declared by ``loss_fn``."""
+        return tuple(self.compiled.aux_names.keys())
+
+    def last_aux(self) -> dict[str, np.ndarray]:
+        """Return host NumPy copies of the most recent ``step()`` or ``eval_step()`` auxiliary outputs."""
+        if self.is_gpu and self.runner is not None:
+            import sleek
+
+            ddp_st = getattr(self.runner, "ddp_stream", None)
+            with self._gpu_lock():
+                with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                    return self.runner.aux_numpy()
+        return {k: v.copy() for k, v in self._last_cpu_aux.items()}
+
     def _update_scheduled_lr(self) -> None:
-        if self.total_steps is not None:
+        if self.lr_schedule is not None:
+            new_lr = float(self.lr_schedule(int(self.optimizer.step_count)))
+            if not math.isfinite(new_lr) or new_lr < 0.0:
+                raise ValueError(
+                    f"Trainer.lr_schedule({self.optimizer.step_count}) returned invalid lr={new_lr!r}"
+                )
+            self.optimizer.set_lr(new_lr)
+        elif self.total_steps is not None:
             new_lr = cosine_lr(
                 self.optimizer.step_count,
                 warmup_steps=self.warmup_steps,
@@ -525,7 +593,11 @@ class Trainer:
             if batch is None:
                 raise ValueError("CPU Trainer.step(batch) requires a batch dict")
             inputs = {**self.params, **self.static_inputs, **batch}
-            loss, grads = self.compiled.run_numpy(inputs)
+            if self.compiled.aux_names:
+                loss, grads, aux = self.compiled.run_numpy(inputs, return_aux=True)
+                self._last_cpu_aux = aux
+            else:
+                loss, grads = self.compiled.run_numpy(inputs)
             if self.world_size > 1:
                 grads = self._all_reduce_cpu_grads(grads)
             self.optimizer.step(grads)
@@ -558,7 +630,11 @@ class Trainer:
         acc_grads: dict[str, np.ndarray] = {}
         for mb in batch:
             inputs = {**self.params, **self.static_inputs, **mb}
-            loss, grads = self.compiled.run_numpy(inputs)
+            if self.compiled.aux_names:
+                loss, grads, aux = self.compiled.run_numpy(inputs, return_aux=True)
+                self._last_cpu_aux = aux
+            else:
+                loss, grads = self.compiled.run_numpy(inputs)
             total_loss += float(loss)
             for wn, g in grads.items():
                 gf64 = _np_to_f64(g)
@@ -575,6 +651,40 @@ class Trainer:
         if self._post_step_fn is not None:
             self._post_step_fn()
         return total_loss / float(self.micro_steps)
+
+    def eval_step(
+        self,
+        batch: dict[str, Any] | None = None,
+        *,
+        return_aux: bool = False,
+    ) -> float | tuple[float, dict[str, np.ndarray]]:
+        """Execute forward-only evaluation (captured ``CUDAGraph`` on GPU) without mutating params, grads, LR, or optimizer."""
+        if batch is not None and not isinstance(batch, dict):
+            raise TypeError("Trainer.eval_step: batch must be a dict[str, Tensor | ndarray] or None")
+        if self.is_gpu:
+            import sleek
+
+            ddp_st = getattr(self.runner, "ddp_stream", None)
+            with self._gpu_lock():
+                with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                    self._load_batch_gpu(batch)
+                if self.runner.eval_graph is None:
+                    self.runner.capture_eval_step(warmup=1)
+            self.runner.eval_step()
+            with self._gpu_lock():
+                with sleek.cuda.stream(ddp_st) if ddp_st is not None else contextlib.nullcontext():
+                    loss_val = float(self.runner.loss())
+                    if return_aux:
+                        return loss_val, self.runner.aux_numpy()
+                    return loss_val
+        if batch is None:
+            raise ValueError("CPU Trainer.eval_step(batch) requires a batch dict")
+        inputs = {**self.params, **self.static_inputs, **batch}
+        loss_val, aux = self.compiled.run_forward_numpy(inputs, return_aux=True)
+        self._last_cpu_aux = aux
+        if return_aux:
+            return float(loss_val), {k: v.copy() for k, v in aux.items()}
+        return float(loss_val)
 
     def save(self, path: str | Path, *, meta: dict[str, Any] | None = None) -> Path:
         """Save parameters and optimizer state into a zero-pickle ``.npz`` checkpoint."""
@@ -609,7 +719,7 @@ class Trainer:
     @classmethod
     def plan_memory(
         cls,
-        loss_fn: Callable[..., Var],
+        loss_fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
         *,
         param_specs: dict[str, tuple[tuple[int, ...], str]],
         batch_specs: dict[str, tuple[tuple[int, ...], str]],
@@ -619,6 +729,8 @@ class Trainer:
         stochastic_rounding: bool = False,
         optimizer: str | Any = "adamw",
         optimizer_state_bytes_per_param: float | None = None,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         max_grad_norm: float | None = None,
         micro_steps: int = 1,
         world_size: int = 1,
@@ -648,6 +760,21 @@ class Trainer:
         static_map = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in (static_specs or {}).items()}
         p_specs = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in param_specs.items()}
         b_specs = {k: (tuple(int(d) for d in sh), str(dt)) for k, (sh, dt) in batch_specs.items()}
+        if (
+            not isinstance(optimizer, str)
+            and not isinstance(optimizer, type)
+            and (param_lr_scales is not None or param_wd_scales is not None)
+        ):
+            raise ValueError(
+                "Trainer.plan_memory: param_lr_scales / param_wd_scales cannot be passed alongside "
+                "a custom pre-instantiated optimizer"
+            )
+        _normalize_param_scales(
+            tuple(p_specs.keys()),
+            param_lr_scales=param_lr_scales,
+            param_wd_scales=param_wd_scales,
+            name="Trainer.plan_memory",
+        )
         _traced_loss, specs, argnums = _bind_loss_fn(
             loss_fn,
             param_specs=p_specs,
@@ -864,6 +991,7 @@ class Trainer:
             if s["world_size"] > 1 or s["dist_backend"] is not None
             else f", world_size={s['world_size']}, rank={s['rank']}"
         )
+        aux_s = f", aux={s['aux_bytes']:,} B" if s.get("aux_bytes", 0) > 0 else ""
         lines = [
             f"Trainer({s['name']!r}, backend={s['backend']}, micro_steps={s['micro_steps']}, "
             f"step={s['step_count']}, lr={s['lr']:g}, cuda_graph={s['cuda_graph']}{nodes_s}{regs_s}{dist_s})",
@@ -873,7 +1001,7 @@ class Trainer:
             f"slab={s['slab_peak_bytes']:,} B ({s['slab_savings_pct']}% vs {s['slab_naive_bytes']:,} B naive), "
             f"opt={s['optimizer_state_bytes']:,} B, accum={s['accum_arena_bytes']:,} B, "
             f"ddp_bucket={s['ddp_bucket_bytes']:,} B, "
-            f"batch+static={s['batch_slots_bytes'] + s['static_inputs_bytes']:,} B",
+            f"batch+static={s['batch_slots_bytes'] + s['static_inputs_bytes']:,} B{aux_s}",
         ]
         for w in self.warnings:
             lines.append(f"  WARN        : {w}")

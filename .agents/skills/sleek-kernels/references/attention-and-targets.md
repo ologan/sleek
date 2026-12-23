@@ -4,7 +4,7 @@
 
 | Target | Silicon | Execution / Instructions | Portability & Notes |
 |---|---|---|---|
-| `sm_120a` | GeForce Blackwell (RTX 50xx, RTX PRO 6000, Spark) | Warp MMA (`mma.sync`), no `tcgen05`/TMEM | Local workstation development, full attention forward **and** deterministic 3-kernel backward (`D=64/128`, arbitrary `T`, `0 B` stack, `fence_lint=pass`), & oracle verification (`$0.00`). |
+| `sm_120a` | GeForce Blackwell (RTX 50xx, RTX PRO 6000, Spark) | Warp MMA (`mma.sync`), no `tcgen05`/TMEM | Local workstation development, full attention forward **and** deterministic 3-kernel backward (`D=64/128/256`, arbitrary `T`, `0 B` stack, `fence_lint=pass`), & oracle verification (`$0.00`). |
 | `sm_100f` | Datacenter Blackwell (B200 & B300) | 2-CTA `tcgen05` + 512-col TMEM + async TMA | **Portable default** for cloud: compiles once on CPU (`CUDA_VISIBLE_DEVICES=""`) and runs zero-recompile on both B200 (`sm_100a`) and B300 (`sm_103a`). |
 | `sm_103f` | Native NVIDIA B300 | `tcgen05` + native `tcgen05.ld.red` max reductions | Compare against `sm_100f` in one B300 container via `--targets sm_100f,sm_103f`. For block-scaled FP4/MXFP8 (`nvfp4_gemm`, `mx8_gemm`, `grouped_mx8_gemm`), Sleek resolves `sm_103f -> sm_103a` under CUTLASS 4.9.0. |
 
@@ -29,7 +29,7 @@ print(sleek.explain(variant))                                    # shows simplif
 print("plan:", make_plan(prog_b200).hash()[:12], "bwd tmem:", bwd_spec.tmem_cols)
 ```
 
-Supported built-in features: causal/bidirectional, GQA/MHA, Logit Softcap, ALiBi, Attention Sinks (virtual sink logit folded into online softmax), Sliding Window, `BlockMask` (`document_block_mask`, `prefix_lm_block_mask`, `sliding_window_block_mask`, `strided_block_mask`), zero-copy 5-D `key_mask` (`uint8`/`bool`) and `score_bias` (+ fused FP32 L2 `score_bias_grad` `dBias`), `head_bias`, and arbitrary pure-Python `score_mod` / `mask_mod` (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, arithmetic, comparisons). Call directly via `sleek.attention(q, k, v, ...)` (zero PyTorch), `sleek.torch.attention(q, k, v, ...)` (PyTorch autograd + `torch.compile`), or `sleek.autograd.attention(q, k, v, ...)` (static-slab autograd).
+Supported built-in features: causal/bidirectional, GQA/MHA, BF16 fwd + deterministic `D=64/128/256` bwd and FP8 `E4M3` forward (with `bf16_diagonal_band=True` causal V-scale isolation), Logit Softcap, ALiBi, Attention Sinks (virtual sink logit folded into online softmax), Sliding Window, `BlockMask` (`document_block_mask`, `prefix_lm_block_mask`, `sliding_window_block_mask`, `strided_block_mask`, plus zero-host-sync GPU dynamic CSR `allocate_document_block_mask_gpu` / `build_document_block_mask_gpu` with `doc_id < 0` padding), zero-copy 5-D `key_mask` (`uint8`/`bool`) and `score_bias` (+ fused FP32 L2 `score_bias_grad` `dBias`), `head_bias`, and arbitrary pure-Python `score_mod` / `mask_mod` (`tanh`, `log2`, `exp2`, `minimum`, `maximum`, `clamp`, `where`, arithmetic, comparisons). Call directly via `sleek.attention(q, k, v, ...)` (zero PyTorch), `sleek.torch.attention(q, k, v, ...)` (PyTorch autograd + `torch.compile`), or `sleek.autograd.attention(q, k, v, ...)` (static-slab autograd).
 
 Backward & end-to-end verification CLI flags:
 - `sleek verify my_attn.py --backward --backend modal:B200 --bench-dims T=2048 --max-usd 0.50`
@@ -49,7 +49,7 @@ res = verify_schedule(spec)
 assert res["ok"], res  # proves SMEM, 65,536-reg CTA pool, TMEM aliasing, mbarrier counts, Peled POR
 ```
 
-Lower-level primitives in `sleek.dsl.schedule`: `Tcgen05Spec`, `Tcgen05Role`, `TmemResident`, `Tcgen05Channel`, `RoleSchedule`, `verify_schedule`, `summarize_schedule`.
+Lower-level primitives in `sleek.dsl.schedule`: `Tcgen05Spec` (incl. `spec.emit_skeleton()`), `Tcgen05Role`, `TmemResident`, `Tcgen05Channel`, `RoleSchedule`, `verify_schedule`, `summarize_schedule`, plus offline 4-stage schedule synthesis via `sleek.dsl.synthesize` / `sleek synthesize`.
 
 ## Tier 3: Hand-Written CuTe DSL via `ExternalKernel.from_cute`
 

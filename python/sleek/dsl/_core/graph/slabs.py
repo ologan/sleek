@@ -591,6 +591,7 @@ class StepGraph:
         strict_ctx: bool = False,
         poison_fn: Callable[[ScheduledOp, tuple[BufferPlacement, ...]], None] | None = None,
         region_hook: Callable[[str], Any] | None = None,
+        forward_only: bool = False,
     ) -> None:
         """Execute the compiled forward + backward schedule in order against ``ctx``.
 
@@ -600,11 +601,16 @@ class StepGraph:
           whose ``death == op.index`` so debug runners can overwrite freed slab bytes with NaN/0xFF.
         * ``region_hook`` (when set) is a context-manager factory called once per contiguous run
           of executable ops sharing the same ``(phase_tag, block.region)`` label.
+        * ``forward_only=True`` executes only ``op.phase == "fwd"`` schedule entries (skipping
+          backward/recompute ops and any ``poison_fn`` events whose death occurs in backward).
         """
+        ops_to_run = tuple(op for op in plan.schedule if op.phase == "fwd") if forward_only else plan.schedule
         dying_at: dict[int, list[BufferPlacement]] = {}
         if poison_fn is not None:
+            valid_indices = {op.index for op in ops_to_run} if forward_only else None
             for pl in plan.placements.values():
-                dying_at.setdefault(pl.death, []).append(pl)
+                if valid_indices is None or pl.death in valid_indices:
+                    dying_at.setdefault(pl.death, []).append(pl)
         blocks_by_name = {b.name: b for b in self.blocks}
 
         def _exec_one(op: ScheduledOp, blk: Block, fn: Callable[[dict[str, Any]], None] | None) -> None:
@@ -628,7 +634,7 @@ class StepGraph:
                     poison_fn(op, tuple(dead))
 
         if region_hook is None:
-            for op in plan.schedule:
+            for op in ops_to_run:
                 blk = blocks_by_name.get(op.block.name, op.block)
                 fn = blk.forward_fn if op.phase == "fwd" else blk.backward_fn
                 _exec_one(op, blk, fn)
@@ -638,7 +644,7 @@ class StepGraph:
         active_label: str | None = None
         active_cm: Any = None
         try:
-            for op in plan.schedule:
+            for op in ops_to_run:
                 blk = blocks_by_name.get(op.block.name, op.block)
                 fn = blk.forward_fn if op.phase == "fwd" else blk.backward_fn
                 if fn is not None:

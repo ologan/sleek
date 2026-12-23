@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -515,7 +516,7 @@ def _wrap_remapped_fn(
 
 
 def build_autograd_step(
-    fn: Callable[..., Var],
+    fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
     *,
     specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
     argnums: tuple[int, ...] | list[int] | None = None,
@@ -551,12 +552,41 @@ def build_autograd_step(
         _TLS.stack = stack
     stack.append(builder)
     try:
-        out_var = fn(*in_vars)
+        raw_out = fn(*in_vars)
     finally:
         stack.pop()
 
+    aux_names: dict[str, str] = {}
+    if isinstance(raw_out, tuple):
+        if len(raw_out) != 2:
+            raise TypeError(
+                "sleek.autograd: forward function returning a tuple must return (loss, aux_dict), "
+                f"got tuple of length {len(raw_out)}"
+            )
+        out_var, aux_raw = raw_out
+        if not isinstance(aux_raw, Mapping):
+            raise TypeError(
+                f"sleek.autograd: auxiliary outputs must be a Mapping[str, Var], got {type(aux_raw).__name__}"
+            )
+        for k, v in aux_raw.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"sleek.autograd: auxiliary output key must be a non-empty str, got {k!r}")
+            if not isinstance(v, Var):
+                raise TypeError(
+                    f"sleek.autograd: auxiliary output {k!r} must be a traced Var, got {type(v).__name__}"
+                )
+            if v._builder is not builder:
+                raise ValueError(
+                    f"sleek.autograd: auxiliary output {k!r} ({v.name!r}) does not belong to the active trace"
+                )
+            aux_names[str(k)] = v.name
+    else:
+        out_var = raw_out
+
     if not isinstance(out_var, Var):
         raise TypeError(f"sleek.autograd: forward function must return a traced Var, got {type(out_var).__name__}")
+    if out_var._builder is not builder:
+        raise ValueError(f"sleek.autograd: loss output ({out_var.name!r}) does not belong to the active trace")
     out_numel = 1
     for d in out_var.shape:
         out_numel *= d
@@ -567,9 +597,15 @@ def build_autograd_step(
 
     wrt_names = tuple(spec_list[i][0] for i in wrt_indices)
     wrt_set = set(wrt_names)
+    aux_tensor_names = set(aux_names.values())
 
     optimizations = (
-        optimize_traced_ops(builder, loss_name=out_var.name, wrt_set=wrt_set)
+        optimize_traced_ops(
+            builder,
+            loss_name=out_var.name,
+            wrt_set=wrt_set,
+            protected_outputs=aux_tensor_names,
+        )
         if optimize
         else ()
     )
@@ -597,11 +633,11 @@ def build_autograd_step(
             if inp in needed:
                 grad_writers[inp] = grad_writers.get(inp, 0) + 1
 
-    # 4. Build StepGraph: declare all persistent inputs, loss output, and transient tensors
+    # 4. Build StepGraph: declare all persistent inputs, loss output, aux outputs, and transient tensors
     sg = StepGraph(name=name)
     loss_name = out_var.name
     for tname, (sh, dt) in builder.specs.items():
-        is_pers = (tname in builder.persistent_inputs) or (tname == loss_name)
+        is_pers = (tname in builder.persistent_inputs) or (tname == loss_name) or (tname in aux_tensor_names)
         sg.declare(tname, sh, dt, persistent=is_pers)
 
     # Declare upstream seed gradient buffer for loss (always 1.0, transient)
@@ -783,11 +819,11 @@ def build_autograd_step(
                 r_dins = op_bwd_targets[r_idx]
                 if r_op.bwd_numpy is not None and any(d is not None for d in r_dins):
                     for s in _effective_saved(r_op, r_dins):
-                        if s in droppable_tensors:
+                        if s in droppable_tensors and s not in persistent_set:
                             freed_internal.add(s)
                     if r_op.kind in ("attention", "softmax"):
                         for o in r_op.outputs:
-                            if o in droppable_tensors:
+                            if o in droppable_tensors and o not in persistent_set:
                                 freed_internal.add(o)
             boundary_inputs: set[str] = set()
             for r_idx in recomp_indices:
@@ -1089,4 +1125,5 @@ def build_autograd_step(
         checkpoint_regions=tuple(region_summaries),
         optimizations=optimizations,
         warnings=tuple(step_warnings),
+        aux_names=aux_names,
     )

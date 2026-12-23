@@ -90,6 +90,7 @@ class GpuAutogradRunner:
         self._accum_grads: dict[str, Any] = {}
         self._accum_graph: Any = None
         self._apply_graph: Any = None
+        self._eval_graph: Any = None
         self._accum_opt: Any = None
         self._accum_kernels: dict[tuple[Any, ...], Any] = {}
         self._accum_micro_steps: int = 0
@@ -105,8 +106,8 @@ class GpuAutogradRunner:
         self._accum_add_ops: list[Any] = []
 
     def close(self) -> None:
-        """Destroy captured training/accumulation ``CUDAGraph``s immediately (safe before closing ``dist_group``)."""
-        for attr in ("_train_graph", "_accum_graph", "_apply_graph"):
+        """Destroy captured training/accumulation/eval ``CUDAGraph``s immediately (safe before closing ``dist_group``)."""
+        for attr in ("_train_graph", "_accum_graph", "_apply_graph", "_eval_graph"):
             g = getattr(self, attr, None)
             setattr(self, attr, None)
             if g is not None:
@@ -149,6 +150,11 @@ class GpuAutogradRunner:
     def apply_graph(self):
         """Captured ``[scale+opt+zero_accum]`` ``CUDAGraph`` (or ``None`` before ``capture_accum_step()``)."""
         return self._apply_graph
+
+    @property
+    def eval_graph(self):
+        """Captured forward-only ``CUDAGraph`` (or ``None`` before ``capture_eval_step()``)."""
+        return self._eval_graph
 
     @property
     def ddp_bucket(self) -> StaticDDPBucket | None:
@@ -372,6 +378,63 @@ class GpuAutogradRunner:
     def loss(self) -> float:
         """Synchronize and return the scalar FP32 loss value on host."""
         return float(self.runner.ctx[self.step.loss_name].cpu().numpy().reshape(-1)[0])
+
+    def aux_tensors(self) -> dict[str, Any]:
+        """Return device views of all persistent auxiliary output tensors (zero host sync)."""
+        return {k: self.runner.ctx[tname] for k, tname in self.step.aux_names.items()}
+
+    def aux_numpy(self) -> dict[str, np.ndarray]:
+        """Copy all persistent auxiliary outputs to host as NumPy arrays.
+
+        ``bfloat16`` tensors are converted to ``float32``; other dtypes preserve their native NumPy dtype.
+        """
+        out: dict[str, np.ndarray] = {}
+        for k, tname in self.step.aux_names.items():
+            t = self.runner.ctx[tname]
+            arr = np.ascontiguousarray(t.cpu().numpy())
+            if str(t.dtype.name) == "bfloat16":
+                out[k] = bf16_u16_to_f32(arr)
+            else:
+                out[k] = arr.copy()
+        return out
+
+    def capture_eval_step(self, *, warmup: int = 1) -> None:
+        """Capture forward-only evaluation into a standalone uploaded ``CUDAGraph`` (zero param/grad/opt mutation)."""
+        import sleek
+
+        if self._eval_graph is not None:
+            self._eval_graph.reset()
+            self._eval_graph = None
+
+        st = self._ddp_stream
+        n_warm = max(0, int(warmup))
+        if st is not None:
+            sleek.cuda.synchronize()
+            with sleek.cuda.stream(st):
+                for _ in range(n_warm):
+                    self.runner.run_forward_eager()
+            st.synchronize()
+        else:
+            for _ in range(n_warm):
+                self.runner.run_forward_eager()
+            sleek.cuda.synchronize()
+
+        g = sleek.cuda.CUDAGraph()
+        with sleek.cuda.graph(g, stream=st, capture_error_mode="thread_local"):
+            with sleek.cuda.graph_region("eval_fwd"):
+                self.runner.run_forward_eager()
+        g.upload(st)
+        if st is not None:
+            st.synchronize()
+        else:
+            sleek.cuda.synchronize()
+        self._eval_graph = g
+
+    def eval_step(self) -> None:
+        """Replay the captured forward-only ``CUDAGraph`` once (zero allocations, zero param/grad/opt mutation)."""
+        if self._eval_graph is None:
+            raise RuntimeError("capture_eval_step() must be called before eval_step()")
+        self._eval_graph.replay(self._ddp_stream)
 
     def capture_train_step(self, opt, *, warmup: int = 1, post_step_fn=None, dist_group=None) -> None:
         """Capture ``[forward + backward[ + ddp] + opt.step(grads)[ + post_step_fn()]]`` into ONE ``CUDAGraph``.

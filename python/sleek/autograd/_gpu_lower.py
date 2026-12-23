@@ -9,7 +9,15 @@ from typing import Any
 
 from .._compile import compile as _sleek_compile
 from ..dsl._core.graph.slabs import StepGraph
-from ..ptx import resolve_target
+from ..ptx import (
+    compile_ptx_to_cubin,
+    emit_cta_reduce_sum_256,
+    emit_ld_elem,
+    emit_st_elem,
+    get_native_kernel,
+    resolve_stream,
+    resolve_target,
+)
 from ._fast_norms import (
     FAST_NORM_MAX_CTAS,
     compile_partial_dw_reduce_cubin,
@@ -1411,6 +1419,9 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
     mm_json = attrs.get("mask_mod", None)
     bm_obj = attrs.get("block_mask", None)
     use_bm = (bm_obj is not None) or (mm_json is not None)
+    use_doc = bool(bm_obj is not None and getattr(bm_obj, "doc_id", None) is not None)
+    eff_causal_v = bool(getattr(bm_obj, "doc_causal", causal_f)) if use_doc else causal_f
+    eff_win_v = int(getattr(bm_obj, "doc_window", 0) or win_v) if use_doc else win_v
     eff_scale = float(attrs.get("scale", 1.0 / math.sqrt(float(d_dim))))
     asc = st.attn_scratches[bname]
     lse_n = asc["lse"]
@@ -1423,19 +1434,19 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
     from ..dsl.attention import AttentionVariant
 
     var_key = (
-        "attn", d_dim, causal_f, win_v, round(softcap_v, 6),
-        alibi_f, round(alibi_sc, 6), sink_v, sm_json, mm_json, use_bm,
+        "attn", d_dim, eff_causal_v, eff_win_v, round(softcap_v, 6),
+        alibi_f, round(alibi_sc, 6), sink_v, sm_json, mm_json, use_bm, use_doc,
     )
     if var_key not in st.cache._cache:
         import hashlib as _hl
 
         tag = _hl.sha256(repr(var_key).encode("utf-8")).hexdigest()[:10]
-        vname = f"ag_attn_d{d_dim}_{'c' if causal_f else 'f'}_{tag}"
+        vname = f"ag_attn_d{d_dim}_{'c' if eff_causal_v else 'f'}_{tag}"
         variant = AttentionVariant(
             name=vname,
             head_dim=d_dim,
-            causal=causal_f,
-            window=win_v,
+            causal=eff_causal_v,
+            window=eff_win_v,
             softcap=softcap_v,
             alibi=alibi_f,
             alibi_scale=alibi_sc,
@@ -1443,6 +1454,7 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
             score_mod=sm_json,
             mask_mod=mm_json,
             block_mask=use_bm,
+            doc_mask=use_doc,
             batched=True,
         )
         st.cache._cache[var_key] = _sleek_compile(variant, target=st.cache.target, allow_spill=st.cache.allow_spill)
@@ -1475,11 +1487,22 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
             _o=outs[0],
             _lse=lse_n,
             _sc=eff_scale,
-            _win=win_v,
+            _win=eff_win_v,
             _bm=bm_obj,
+            _use_doc=use_doc,
             _fn=attn_fn,
         ):
-            _fn(ctx[_q], ctx[_k], ctx[_v], scale=_sc, window=_win, block_mask=_bm, out=ctx[_o], lse=ctx[_lse])
+            _fn(
+                ctx[_q],
+                ctx[_k],
+                ctx[_v],
+                scale=_sc,
+                window=_win,
+                block_mask=_bm,
+                doc_id=(_bm.doc_id if _use_doc else None),
+                out=ctx[_o],
+                lse=ctx[_lse],
+            )
 
         fwd_fn = _fattn
 
@@ -1541,6 +1564,7 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
             _sm=sem_n,
             _sc=eff_scale,
             _bm=bm_obj,
+            _use_doc=use_doc,
             _cg=eff_cg,
             _fn=attn_fn,
         ):
@@ -1558,6 +1582,7 @@ def _lower_attention(st: _GpuLowerState, meta: dict[str, Any]):
                 ctx[_do16],
                 scale=_sc,
                 block_mask=_bm,
+                doc_id=(_bm.doc_id if _use_doc else None),
                 cta_group=_cg,
                 out=(out_dq, out_dk, out_dv),
                 scratch=(ctx[_l2], ctx[_dl], ctx[_dqa], ctx[_sm]),
@@ -2163,7 +2188,35 @@ def _lower_mamba2_ssd_chunk_scan(st: _GpuLowerState, meta: dict[str, Any]):
                 ),
                 ssd_bwd_reduce_head_ptx(tgt, has_dt_bias=has_db, has_D=has_D),
             ]
+            if phase_mode == "bwd_only":
+                bwd_ptxs.extend(
+                    [
+                        ssd_chunk_cumsum_ptx(
+                            tgt,
+                            chunk_size=Q,
+                            dt_dtype=sdt.dtype,
+                            has_dt_bias=has_db,
+                            dt_bias_dtype=db_dt,
+                            dt_softplus=dt_softplus,
+                            has_dt_limit=has_dt_lim,
+                        ),
+                        ssd_chunk_state_ptx(tgt, chunk_size=Q, headdim=P, dstate=N),
+                        ssd_state_passing_ptx(tgt),
+                        ssd_chunk_cb_ptx(tgt, chunk_size=Q, dstate=N),
+                    ]
+                )
             if has_z:
+                bwd_ptxs.append(
+                    ssd_chunk_scan_output_ptx(
+                        tgt,
+                        chunk_size=Q,
+                        headdim=P,
+                        dstate=N,
+                        has_D=has_D,
+                        d_dtype=d_dt,
+                        has_z=False,
+                    )
+                )
                 bwd_ptxs.append(ssd_bwd_z_gate_ptx(tgt))
             for ptx_src in bwd_ptxs:
                 compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
@@ -2276,6 +2329,1460 @@ def _lower_mamba2_ssd_chunk_scan(st: _GpuLowerState, meta: dict[str, Any]):
     return fwd_fn, bwd_fn, meta["saved"], extra_fwd_writes, extra_bwd_writes
 
 
+# ---------------------------------------------------------------------------
+# Pure-PTX 8.8 / 9.5 Zero-Spill Sequence & Channel Helpers (0 atomics, 0 allocs)
+# ---------------------------------------------------------------------------
+
+_SEQ_FP32_OR_BF16 = ("float32", "bfloat16")
+
+
+def _seq_ptx_version(target: str) -> str:
+    tgt = str(target).strip()
+    if not tgt:
+        raise ValueError("target must be a non-empty SM architecture string")
+    return "9.5" if tgt.startswith(("sm_107", "sm_110")) else "8.8"
+
+
+def _seq_elem_shift(dt: str) -> int:
+    if dt == "float32":
+        return 2
+    if dt == "bfloat16":
+        return 1
+    raise TypeError(f"sleek.autograd GPU sequence op: unsupported dtype {dt!r} (expected float32 or bfloat16)")
+
+
+def _seq_check_dt(dt: str, name: str, op_name: str) -> str:
+    if dt not in _SEQ_FP32_OR_BF16:
+        raise TypeError(f"GPU {op_name} expects {name} in {_SEQ_FP32_OR_BF16}, got {dt!r}")
+    return dt
+
+
+def _seq_raw_copy_or_cvt(in_dt: str, out_dt: str, sptr: str, dptr: str) -> tuple[list[str], list[str], list[str]]:
+    """Return ``(reg_decls, copy_lines, zero_lines)`` for element copy/cast and zero fill."""
+    if in_dt == out_dt:
+        if in_dt == "float32":
+            return (
+                ["    .reg .b32 %r_val;"],
+                [
+                    f"    ld.global.b32 %r_val, [{sptr}];",
+                    f"    st.global.b32 [{dptr}], %r_val;",
+                ],
+                [
+                    "    mov.b32 %r_val, 0;",
+                    f"    st.global.b32 [{dptr}], %r_val;",
+                ],
+            )
+        return (
+            ["    .reg .u16 %h_val;"],
+            [
+                f"    ld.global.u16 %h_val, [{sptr}];",
+                f"    st.global.u16 [{dptr}], %h_val;",
+            ],
+            [
+                "    mov.u16 %h_val, 0;",
+                f"    st.global.u16 [{dptr}], %h_val;",
+            ],
+        )
+    return (
+        ["    .reg .f32 %f_val;", "    .reg .b16 %h0;"],
+        [*emit_ld_elem(in_dt, "%f_val", sptr, "%h0"), *emit_st_elem(out_dt, "%f_val", dptr, "%h0")],
+        ["    mov.f32 %f_val, 0f00000000;", *emit_st_elem(out_dt, "%f_val", dptr, "%h0")],
+    )
+
+
+def _resize_last_dim_ptx(target: str, *, in_dtype: str, out_dtype: str) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill last-axis zero-pad or slice kernel."""
+    ptx_ver = _seq_ptx_version(target)
+    in_sh = _seq_elem_shift(in_dtype)
+    out_sh = _seq_elem_shift(out_dtype)
+    kname = f"sleek_resize_last_dim_{in_dtype}_{out_dtype}"
+    val_decls, copy_lines, zero_lines = _seq_raw_copy_or_cvt(in_dtype, out_dtype, "%rd_sptr", "%rd_dptr")
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_in,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_d_in,",
+        "    .param .u32 p_d_out",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_zero;",
+        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_col, %r_din, %r_dout;",
+        "    .reg .u64 %rd_col, %rd_off, %rd_in, %rd_out, %rd_sptr, %rd_dptr;",
+        *val_decls,
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_col, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_dout, [p_d_out];",
+        "    setp.ge.u32 %p_oob, %r_col, %r_dout;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_col, %r_col;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_dout;",
+        "    add.u64 %rd_off, %rd_off, %rd_col;",
+        f"    shl.b64 %rd_off, %rd_off, {out_sh};",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    add.u64 %rd_dptr, %rd_out, %rd_off;",
+        "",
+        "    ld.param.u32 %r_din, [p_d_in];",
+        "    setp.ge.u32 %p_zero, %r_col, %r_din;",
+        "    @%p_zero bra WRITE_ZERO;",
+        "",
+        "    mul.wide.u32 %rd_off, %r_row, %r_din;",
+        "    add.u64 %rd_off, %rd_off, %rd_col;",
+        f"    shl.b64 %rd_off, %rd_off, {in_sh};",
+        "    ld.param.u64 %rd_in, [p_in];",
+        "    add.u64 %rd_sptr, %rd_in, %rd_off;",
+        *copy_lines,
+        "    bra DONE;",
+        "",
+        "WRITE_ZERO:",
+        *zero_lines,
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _l2_normalize_fwd_ptx(target: str, *, in_dtype: str, out_dtype: str) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill 256-thread CTA-per-row L2 normalization forward kernel."""
+    ptx_ver = _seq_ptx_version(target)
+    in_sh = _seq_elem_shift(in_dtype)
+    out_sh = _seq_elem_shift(out_dtype)
+    need_h16 = "bfloat16" in (in_dtype, out_dtype)
+    kname = f"sleek_l2_norm_fwd_{in_dtype}_{out_dtype}"
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_y,",
+        "    .param .u32 p_D,",
+        "    .param .f32 p_eps",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_x2[8];",
+        "    .reg .pred %p_done, %p_l0;",
+        "    .reg .u32 %r_row, %r_tid, %r_D, %r_d, %lane, %warp;",
+        "    .reg .u64 %rd_x, %rd_y, %rd_base, %rd_x_row, %rd_y_row, %rd_d64, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_eps, %f_acc, %f_x, %f_nrm, %f_invn, %f_y, %sh;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.f32 %f_eps, [p_eps];",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_y, [p_y];",
+        "",
+        "    mul.wide.u32 %rd_base, %r_row, %r_D;",
+        f"    shl.b64 %rd_off, %rd_base, {in_sh};",
+        "    add.u64 %rd_x_row, %rd_x, %rd_off;",
+        f"    shl.b64 %rd_off, %rd_base, {out_sh};",
+        "    add.u64 %rd_y_row, %rd_y, %rd_off;",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_NORM:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra END_NORM;",
+        "    cvt.u64.u32 %rd_d64, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d64, {in_sh};",
+        "    add.u64 %rd_ptr, %rd_x_row, %rd_off;",
+        *emit_ld_elem(in_dtype, "%f_x", "%rd_ptr", "%h0"),
+        "    fma.rn.f32 %f_acc, %f_x, %f_x, %f_acc;",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_NORM;",
+        "END_NORM:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_x2", label="AFTER_L2_FWD_RED"),
+        "    add.f32 %f_acc, %f_acc, %f_eps;",
+        "    sqrt.rn.f32 %f_nrm, %f_acc;",
+        "    div.rn.f32 %f_invn, 0f3F800000, %f_nrm;",
+        "",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_OUT:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra DONE;",
+        "    cvt.u64.u32 %rd_d64, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d64, {in_sh};",
+        "    add.u64 %rd_ptr, %rd_x_row, %rd_off;",
+        *emit_ld_elem(in_dtype, "%f_x", "%rd_ptr", "%h0"),
+        "    mul.f32 %f_y, %f_x, %f_invn;",
+        f"    shl.b64 %rd_off, %rd_d64, {out_sh};",
+        "    add.u64 %rd_ptr, %rd_y_row, %rd_off;",
+        *emit_st_elem(out_dtype, "%f_y", "%rd_ptr", "%h0"),
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_OUT;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _l2_normalize_bwd_ptx(target: str, *, x_dtype: str, dy_dtype: str, dx_dtype: str) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill 256-thread CTA-per-row L2 normalization backward kernel."""
+    ptx_ver = _seq_ptx_version(target)
+    x_sh = _seq_elem_shift(x_dtype)
+    dy_sh = _seq_elem_shift(dy_dtype)
+    dx_sh = _seq_elem_shift(dx_dtype)
+    need_h16 = "bfloat16" in (x_dtype, dy_dtype, dx_dtype)
+    kname = f"sleek_l2_norm_bwd_{x_dtype}_{dy_dtype}_{dx_dtype}"
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_x,",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_D,",
+        "    .param .f32 p_eps",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_x2[8];",
+        "    .shared .align 4 .f32 sm_dyx[8];",
+        "    .reg .pred %p_done, %p_l0;",
+        "    .reg .u32 %r_row, %r_tid, %r_D, %r_d, %lane, %warp;",
+        "    .reg .u64 %rd_x, %rd_dy, %rd_dx, %rd_base, %rd_x_row, %rd_dy_row, %rd_dx_row;",
+        "    .reg .u64 %rd_d64, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_eps, %f_x2, %f_dyx, %f_x, %f_dy, %f_nrm, %f_invn, %f_dot, %f_y, %f_ny, %f_t, %f_dx, %sh;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.f32 %f_eps, [p_eps];",
+        "    ld.param.u64 %rd_x, [p_x];",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    ld.param.u64 %rd_dx, [p_dx];",
+        "",
+        "    mul.wide.u32 %rd_base, %r_row, %r_D;",
+        f"    shl.b64 %rd_off, %rd_base, {x_sh};",
+        "    add.u64 %rd_x_row, %rd_x, %rd_off;",
+        f"    shl.b64 %rd_off, %rd_base, {dy_sh};",
+        "    add.u64 %rd_dy_row, %rd_dy, %rd_off;",
+        f"    shl.b64 %rd_off, %rd_base, {dx_sh};",
+        "    add.u64 %rd_dx_row, %rd_dx, %rd_off;",
+        "",
+        "    mov.f32 %f_x2, 0f00000000;",
+        "    mov.f32 %f_dyx, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_PASS1:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra END_PASS1;",
+        "    cvt.u64.u32 %rd_d64, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d64, {x_sh};",
+        "    add.u64 %rd_ptr, %rd_x_row, %rd_off;",
+        *emit_ld_elem(x_dtype, "%f_x", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_d64, {dy_sh};",
+        "    add.u64 %rd_ptr, %rd_dy_row, %rd_off;",
+        *emit_ld_elem(dy_dtype, "%f_dy", "%rd_ptr", "%h0"),
+        "    fma.rn.f32 %f_x2, %f_x, %f_x, %f_x2;",
+        "    fma.rn.f32 %f_dyx, %f_dy, %f_x, %f_dyx;",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_PASS1;",
+        "END_PASS1:",
+        *emit_cta_reduce_sum_256("%f_x2", "sm_x2", label="AFTER_L2_BWD_X2"),
+        *emit_cta_reduce_sum_256("%f_dyx", "sm_dyx", label="AFTER_L2_BWD_DYX"),
+        "    add.f32 %f_x2, %f_x2, %f_eps;",
+        "    sqrt.rn.f32 %f_nrm, %f_x2;",
+        "    div.rn.f32 %f_invn, 0f3F800000, %f_nrm;",
+        "    mul.f32 %f_dot, %f_dyx, %f_invn;",
+        "",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_PASS2:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra DONE;",
+        "    cvt.u64.u32 %rd_d64, %r_d;",
+        f"    shl.b64 %rd_off, %rd_d64, {x_sh};",
+        "    add.u64 %rd_ptr, %rd_x_row, %rd_off;",
+        *emit_ld_elem(x_dtype, "%f_x", "%rd_ptr", "%h0"),
+        f"    shl.b64 %rd_off, %rd_d64, {dy_sh};",
+        "    add.u64 %rd_ptr, %rd_dy_row, %rd_off;",
+        *emit_ld_elem(dy_dtype, "%f_dy", "%rd_ptr", "%h0"),
+        "    mul.f32 %f_y, %f_x, %f_invn;",
+        "    neg.f32 %f_ny, %f_y;",
+        "    fma.rn.f32 %f_t, %f_ny, %f_dot, %f_dy;",
+        "    mul.f32 %f_dx, %f_t, %f_invn;",
+        f"    shl.b64 %rd_off, %rd_d64, {dx_sh};",
+        "    add.u64 %rd_ptr, %rd_dx_row, %rd_off;",
+        *emit_st_elem(dx_dtype, "%f_dx", "%rd_ptr", "%h0"),
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_PASS2;",
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _causal_shift_ptx(
+    target: str,
+    *,
+    direction: str,
+    in_dtype: str,
+    out_dtype: str,
+    has_doc_id: bool,
+) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill lag-1 right-shift (fwd) or left-shift (bwd) kernel."""
+    ptx_ver = _seq_ptx_version(target)
+    in_sh = _seq_elem_shift(in_dtype)
+    out_sh = _seq_elem_shift(out_dtype)
+    doc_tag = "_doc" if has_doc_id else ""
+    kname = f"sleek_causal_shift_{direction}_{in_dtype}_{out_dtype}{doc_tag}"
+    val_decls, copy_lines, zero_lines = _seq_raw_copy_or_cvt(in_dtype, out_dtype, "%rd_sptr", "%rd_dptr")
+    doc_decls = (
+        ["    .reg .pred %p_dneg, %p_dne;", "    .reg .s32 %r_doc0, %r_doc1;", "    .reg .u64 %rd_doc, %rd_tmp;"]
+        if has_doc_id
+        else []
+    )
+
+    if direction == "fwd":
+        bound_lines = [
+            "    setp.eq.u32 %p_zero, %r_t, 0;",
+            "    @%p_zero bra WRITE_ZERO;",
+        ]
+        doc_lines = (
+            [
+                "    ld.param.u64 %rd_doc, [p_doc_id];",
+                "    cvt.u64.u32 %rd_tmp, %r_bt;",
+                "    shl.b64 %rd_tmp, %rd_tmp, 2;",
+                "    add.u64 %rd_doc, %rd_doc, %rd_tmp;",
+                "    ld.global.s32 %r_doc0, [%rd_doc];",
+                "    setp.lt.s32 %p_dneg, %r_doc0, 0;",
+                "    @%p_dneg bra WRITE_ZERO;",
+                "    sub.u64 %rd_tmp, %rd_doc, 4;",
+                "    ld.global.s32 %r_doc1, [%rd_tmp];",
+                "    setp.ne.s32 %p_dne, %r_doc1, %r_doc0;",
+                "    @%p_dne bra WRITE_ZERO;",
+            ]
+            if has_doc_id
+            else []
+        )
+        src_bt_line = "    sub.u32 %r_src_bt, %r_bt, 1;"
+    else:
+        bound_lines = [
+            "    add.u32 %r_tmp, %r_t, 1;",
+            "    setp.ge.u32 %p_zero, %r_tmp, %r_T;",
+            "    @%p_zero bra WRITE_ZERO;",
+        ]
+        doc_lines = (
+            [
+                "    ld.param.u64 %rd_doc, [p_doc_id];",
+                "    cvt.u64.u32 %rd_tmp, %r_bt;",
+                "    shl.b64 %rd_tmp, %rd_tmp, 2;",
+                "    add.u64 %rd_doc, %rd_doc, %rd_tmp;",
+                "    add.u64 %rd_tmp, %rd_doc, 4;",
+                "    ld.global.s32 %r_doc1, [%rd_tmp];",
+                "    setp.lt.s32 %p_dneg, %r_doc1, 0;",
+                "    @%p_dneg bra WRITE_ZERO;",
+                "    ld.global.s32 %r_doc0, [%rd_doc];",
+                "    setp.ne.s32 %p_dne, %r_doc0, %r_doc1;",
+                "    @%p_dne bra WRITE_ZERO;",
+            ]
+            if has_doc_id
+            else []
+        )
+        src_bt_line = "    add.u32 %r_src_bt, %r_bt, 1;"
+
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_in,",
+        "    .param .u64 p_doc_id,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_T,",
+        "    .param .u32 p_D",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob, %p_zero;",
+        "    .reg .u32 %r_bt, %r_db, %r_tid, %r_d, %r_T, %r_D, %r_b, %r_t, %r_tmp, %r_src_bt;",
+        "    .reg .u64 %rd_d, %rd_off, %rd_in, %rd_out, %rd_sptr, %rd_dptr;",
+        *val_decls,
+        *doc_decls,
+        "",
+        "    mov.u32 %r_bt, %ctaid.x;",
+        "    mov.u32 %r_db, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_d, %r_db, 256, %r_tid;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    setp.ge.u32 %p_oob, %r_d, %r_D;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    cvt.u64.u32 %rd_d, %r_d;",
+        "    mul.wide.u32 %rd_off, %r_bt, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {out_sh};",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    add.u64 %rd_dptr, %rd_out, %rd_off;",
+        "",
+        "    ld.param.u32 %r_T, [p_T];",
+        "    div.u32 %r_b, %r_bt, %r_T;",
+        "    mul.lo.u32 %r_tmp, %r_b, %r_T;",
+        "    sub.u32 %r_t, %r_bt, %r_tmp;",
+        *bound_lines,
+        *doc_lines,
+        src_bt_line,
+        "    mul.wide.u32 %rd_off, %r_src_bt, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_d;",
+        f"    shl.b64 %rd_off, %rd_off, {in_sh};",
+        "    ld.param.u64 %rd_in, [p_in];",
+        "    add.u64 %rd_sptr, %rd_in, %rd_off;",
+        *copy_lines,
+        "    bra DONE;",
+        "",
+        "WRITE_ZERO:",
+        *zero_lines,
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _reduce_last_ptx(target: str, *, in_dtype: str, out_dtype: str) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill 256-thread CTA-per-row scaled last-axis reduction kernel."""
+    ptx_ver = _seq_ptx_version(target)
+    in_sh = _seq_elem_shift(in_dtype)
+    out_sh = _seq_elem_shift(out_dtype)
+    need_h16 = "bfloat16" in (in_dtype, out_dtype)
+    kname = f"sleek_reduce_last_{in_dtype}_{out_dtype}"
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_in,",
+        "    .param .u64 p_out,",
+        "    .param .u32 p_D,",
+        "    .param .f32 p_scale",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .shared .align 4 .f32 sm_red[8];",
+        "    .reg .pred %p_done, %p_l0, %p_t0;",
+        "    .reg .u32 %r_row, %r_tid, %r_D, %r_d, %lane, %warp;",
+        "    .reg .u64 %rd_in, %rd_out, %rd_row_base, %rd_off, %rd_ptr, %tmp_rd0, %p_off;",
+        "    .reg .f32 %f_acc, %f_v, %f_sc, %sh;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    and.b32 %lane, %r_tid, 31;",
+        "    shr.u32 %warp, %r_tid, 5;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    ld.param.u64 %rd_in, [p_in];",
+        "    mul.wide.u32 %rd_row_base, %r_row, %r_D;",
+        f"    shl.b64 %rd_row_base, %rd_row_base, {in_sh};",
+        "    add.u64 %rd_row_base, %rd_in, %rd_row_base;",
+        "",
+        "    mov.f32 %f_acc, 0f00000000;",
+        "    mov.u32 %r_d, %r_tid;",
+        "LOOP_D:",
+        "    setp.ge.u32 %p_done, %r_d, %r_D;",
+        "    @%p_done bra END_D;",
+        "    cvt.u64.u32 %rd_off, %r_d;",
+        f"    shl.b64 %rd_off, %rd_off, {in_sh};",
+        "    add.u64 %rd_ptr, %rd_row_base, %rd_off;",
+        *emit_ld_elem(in_dtype, "%f_v", "%rd_ptr", "%h0"),
+        "    add.f32 %f_acc, %f_acc, %f_v;",
+        "    add.u32 %r_d, %r_d, 256;",
+        "    bra LOOP_D;",
+        "END_D:",
+        *emit_cta_reduce_sum_256("%f_acc", "sm_red", label="AFTER_RED_LAST"),
+        "    setp.eq.u32 %p_t0, %r_tid, 0;",
+        "    @!%p_t0 bra DONE;",
+        "    ld.param.f32 %f_sc, [p_scale];",
+        "    mul.f32 %f_acc, %f_acc, %f_sc;",
+        "    ld.param.u64 %rd_out, [p_out];",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        f"    shl.b64 %rd_off, %rd_off, {out_sh};",
+        "    add.u64 %rd_ptr, %rd_out, %rd_off;",
+        *emit_st_elem(out_dtype, "%f_acc", "%rd_ptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _broadcast_last_ptx(target: str, *, in_dtype: str, out_dtype: str) -> tuple[str, str]:
+    """Emit pure-PTX 8.8/9.5 zero-spill row-broadcast scaled backward kernel for ``sum_last``/``mean_last``."""
+    ptx_ver = _seq_ptx_version(target)
+    in_sh = _seq_elem_shift(in_dtype)
+    out_sh = _seq_elem_shift(out_dtype)
+    need_h16 = "bfloat16" in (in_dtype, out_dtype)
+    kname = f"sleek_broadcast_last_{in_dtype}_{out_dtype}"
+    lines = [
+        f".version {ptx_ver}",
+        f".target {target}",
+        ".address_size 64",
+        "",
+        f".visible .entry {kname}(",
+        "    .param .u64 p_dy,",
+        "    .param .u64 p_dx,",
+        "    .param .u32 p_D,",
+        "    .param .f32 p_scale",
+        ")",
+        ".maxntid 256, 1, 1",
+        "{",
+        "    .reg .pred %p_oob;",
+        "    .reg .u32 %r_row, %r_bx, %r_tid, %r_col, %r_D;",
+        "    .reg .u64 %rd_col, %rd_off, %rd_dy, %rd_dx, %rd_sptr, %rd_dptr;",
+        "    .reg .f32 %f_v, %f_sc;",
+        *(["    .reg .b16 %h0;"] if need_h16 else []),
+        "",
+        "    mov.u32 %r_row, %ctaid.x;",
+        "    mov.u32 %r_bx, %ctaid.y;",
+        "    mov.u32 %r_tid, %tid.x;",
+        "    mad.lo.u32 %r_col, %r_bx, 256, %r_tid;",
+        "    ld.param.u32 %r_D, [p_D];",
+        "    setp.ge.u32 %p_oob, %r_col, %r_D;",
+        "    @%p_oob bra DONE;",
+        "",
+        "    ld.param.u64 %rd_dy, [p_dy];",
+        "    cvt.u64.u32 %rd_off, %r_row;",
+        f"    shl.b64 %rd_off, %rd_off, {in_sh};",
+        "    add.u64 %rd_sptr, %rd_dy, %rd_off;",
+        *emit_ld_elem(in_dtype, "%f_v", "%rd_sptr", "%h0"),
+        "    ld.param.f32 %f_sc, [p_scale];",
+        "    mul.f32 %f_v, %f_v, %f_sc;",
+        "",
+        "    cvt.u64.u32 %rd_col, %r_col;",
+        "    mul.wide.u32 %rd_off, %r_row, %r_D;",
+        "    add.u64 %rd_off, %rd_off, %rd_col;",
+        f"    shl.b64 %rd_off, %rd_off, {out_sh};",
+        "    ld.param.u64 %rd_dx, [p_dx];",
+        "    add.u64 %rd_dptr, %rd_dx, %rd_off;",
+        *emit_st_elem(out_dtype, "%f_v", "%rd_dptr", "%h0"),
+        "DONE:",
+        "    ret;",
+        "}",
+        "",
+    ]
+    return kname, "\n".join(lines)
+
+
+def _compile_or_load_seq_kernel(st: _GpuLowerState, key: tuple[Any, ...], ptx_fn):
+    tgt = str(resolve_target(st.cache.target))
+    kname, ptx_src = ptx_fn(tgt)
+    cache_key = ("seq_ptx", *key, tgt)
+    if st.precompile_only:
+        compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+        st.cache._cache[cache_key] = None
+        return None
+
+    def _compile() -> bytes:
+        cubin, _ = compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+        return cubin
+
+    nk = get_native_kernel("autograd_seq", (*key, tgt), kname, _compile)
+    st.cache._cache[cache_key] = nk
+    return nk
+
+
+# ---------------------------------------------------------------------------
+# GPU Lowering Handlers for Track-1 Sequence / Segment / Channel Autograd Ops
+# ---------------------------------------------------------------------------
+
+
+def _lower_gated_ema_scan(st: _GpuLowerState, meta: dict[str, Any]):
+    from ..algorithms._ema import (
+        EMABwdWorkspace,
+        _classify_p_shape,
+        _get_dp_reduce_kernel,
+        _get_scan_bwd_kernel,
+        _get_scan_fwd_kernel,
+        gated_ema_dp_reduce_ptx,
+        gated_ema_scan as _ema_fwd,
+        gated_ema_scan_bwd as _ema_bwd,
+        gated_ema_scan_bwd_ptx,
+        gated_ema_scan_ptx,
+    )
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    xn, pn = ins[0], ins[1]
+    idx_seg = attrs.get("idx_seg")
+    idx_doc = attrs.get("idx_doc")
+    idx_cnt = attrs.get("idx_cnt")
+    idx_init = attrs.get("idx_init")
+    segn = ins[idx_seg] if idx_seg is not None else None
+    docn = ins[idx_doc] if idx_doc is not None else None
+    cntn = ins[idx_cnt] if idx_cnt is not None else None
+    initn = ins[idx_init] if idx_init is not None else None
+
+    sx, sp, so = st.sg.specs[xn], st.sg.specs[pn], st.sg.specs[outs[0]]
+    _seq_check_dt(sx.dtype, "x", "gated_ema_scan")
+    _seq_check_dt(sp.dtype, "p", "gated_ema_scan")
+    _seq_check_dt(so.dtype, "out", "gated_ema_scan")
+    B, T, D = (int(v) for v in sx.shape)
+    scalar_p = _classify_p_shape(tuple(int(v) for v in sp.shape), B, T, D, "gated_ema_scan (GPU)")
+    for opt_name, opt_k in (("seg_starts", segn), ("doc_id", docn), ("count", cntn)):
+        if opt_k is not None and st.sg.specs[opt_k].dtype != "int32":
+            raise TypeError(f"gated_ema_scan (GPU) expects int32 {opt_name}, got {st.sg.specs[opt_k].dtype}")
+    if initn is not None and st.sg.specs[initn].dtype != "float32":
+        raise TypeError(f"gated_ema_scan (GPU) expects float32 initial_state, got {st.sg.specs[initn].dtype}")
+
+    def _decl(nm: str, shp: tuple[int, ...], dt: str) -> str:
+        if nm not in st.sg.specs:
+            st.sg.declare(nm, shp, dt, persistent=False)
+        return nm
+
+    tgt = str(resolve_target(st.cache.target))
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        if st.precompile_only:
+            ptx_f = gated_ema_scan_ptx(
+                tgt, x_dtype=sx.dtype, p_dtype=sp.dtype, out_dtype=so.dtype, scalar_p=scalar_p
+            )
+            compile_ptx_to_cubin(ptx_f, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+        else:
+            _get_scan_fwd_kernel(tgt, sx.dtype, sp.dtype, so.dtype, scalar_p)
+
+        def _fema(
+            ctx,
+            _x=xn,
+            _p=pn,
+            _seg=segn,
+            _doc=docn,
+            _cnt=cntn,
+            _init=initn,
+            _out=outs[0],
+            _tgt=st.cache.target,
+        ):
+            _ema_fwd(
+                ctx[_x],
+                ctx[_p],
+                seg_starts=(ctx[_seg] if _seg is not None else None),
+                doc_id=(ctx[_doc] if _doc is not None else None),
+                count=(ctx[_cnt] if _cnt is not None else None),
+                initial_state=(ctx[_init] if _init is not None else None),
+                out=ctx[_out],
+                target=_tgt,
+            )
+
+        fwd_fn = _fema
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dp_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        dinit_n = bwd_targets[idx_init] if (idx_init is not None and idx_init < len(bwd_targets)) else None
+        if dx_n is not None or dp_n is not None or dinit_n is not None:
+            dh_n = bwd_ins[0]
+            sdh = st.sg.specs[dh_n]
+            _seq_check_dt(sdh.dtype, "dh", "gated_ema_scan")
+            dx_dst = dx_n
+            if dx_dst is None:
+                dx_dst = _decl(f"_ema_dx_sink_{bname}", (B, T, D), sx.dtype)
+                extra_bwd_writes.append(dx_dst)
+            dp_dst = dp_n
+            if dp_dst is None:
+                dp_dst = _decl(f"_ema_dp_sink_{bname}", sp.shape, sp.dtype)
+                extra_bwd_writes.append(dp_dst)
+            dinit_dst = dinit_n
+            if initn is not None and dinit_dst is None:
+                dinit_dst = _decl(f"_ema_dinit_sink_{bname}", (B, D), "float32")
+                extra_bwd_writes.append(dinit_dst)
+            dp_scr: str | None = None
+            if scalar_p:
+                n_d_tiles = (D + 127) // 128
+                dp_scr = _decl(f"_ema_dpscr_{bname}", (B, T, n_d_tiles), "float32")
+                extra_bwd_writes.append(dp_scr)
+
+            dx_dt = _seq_check_dt(st.sg.specs[dx_dst].dtype, "dx", "gated_ema_scan")
+            dp_dt = _seq_check_dt(st.sg.specs[dp_dst].dtype, "dp", "gated_ema_scan")
+            if dinit_dst is not None and st.sg.specs[dinit_dst].dtype != "float32":
+                raise TypeError(
+                    f"gated_ema_scan (GPU) expects float32 d_initial_state, got {st.sg.specs[dinit_dst].dtype}"
+                )
+
+            if st.precompile_only:
+                ptx_b = gated_ema_scan_bwd_ptx(
+                    tgt,
+                    x_dtype=sx.dtype,
+                    p_dtype=sp.dtype,
+                    h_dtype=so.dtype,
+                    dh_dtype=sdh.dtype,
+                    dx_dtype=dx_dt,
+                    dp_dtype=dp_dt,
+                    scalar_p=scalar_p,
+                )
+                compile_ptx_to_cubin(ptx_b, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+                if scalar_p:
+                    ptx_r = gated_ema_dp_reduce_ptx(tgt, out_dtype=dp_dt)
+                    compile_ptx_to_cubin(ptx_r, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+            else:
+                _get_scan_bwd_kernel(tgt, sx.dtype, sp.dtype, so.dtype, sdh.dtype, dx_dt, dp_dt, scalar_p)
+                if scalar_p:
+                    _get_dp_reduce_kernel(tgt, dp_dt)
+
+            def _bema(
+                ctx,
+                _dh=dh_n,
+                _x=xn,
+                _p=pn,
+                _h=outs[0],
+                _seg=segn,
+                _doc=docn,
+                _cnt=cntn,
+                _init=initn,
+                _dx=dx_dst,
+                _dp=dp_dst,
+                _dinit=dinit_dst,
+                _scr=dp_scr,
+                _dims=(B, T, D),
+                _tgt=st.cache.target,
+            ):
+                ws = (
+                    EMABwdWorkspace(
+                        batch_size=_dims[0],
+                        seq_len=_dims[1],
+                        hidden_dim=_dims[2],
+                        dp_scratch=ctx[_scr],
+                    )
+                    if _scr is not None
+                    else None
+                )
+                _ema_bwd(
+                    ctx[_dh],
+                    ctx[_x],
+                    ctx[_p],
+                    ctx[_h],
+                    seg_starts=(ctx[_seg] if _seg is not None else None),
+                    doc_id=(ctx[_doc] if _doc is not None else None),
+                    count=(ctx[_cnt] if _cnt is not None else None),
+                    initial_state=(ctx[_init] if _init is not None else None),
+                    dx=ctx[_dx],
+                    dp=ctx[_dp],
+                    d_initial_state=(ctx[_dinit] if _dinit is not None else None),
+                    workspace=ws,
+                    target=_tgt,
+                )
+
+            bwd_fn = _bema
+
+    return fwd_fn, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_causal_conv1d(st: _GpuLowerState, meta: dict[str, Any]):
+    from ..ssm._conv1d import (
+        Conv1dBwdWorkspace,
+        _get_bwd_dw_kernel,
+        _get_bwd_dx_kernel,
+        _get_fwd_kernel,
+        causal_conv1d as _conv1d_fwd,
+        causal_conv1d_bwd as _conv1d_bwd,
+        causal_conv1d_bwd_dw_ptx,
+        causal_conv1d_bwd_dx_ptx,
+        causal_conv1d_fwd_ptx,
+    )
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    xn, wn = ins[0], ins[1]
+    idx_bias = attrs.get("idx_bias")
+    idx_doc = attrs.get("idx_doc")
+    bn = ins[idx_bias] if idx_bias is not None else None
+    docn = ins[idx_doc] if idx_doc is not None else None
+    silu_f = bool(attrs.get("silu", True))
+
+    sx, sw = st.sg.specs[xn], st.sg.specs[wn]
+    x_dt = _seq_check_dt(sx.dtype, "x", "causal_conv1d")
+    w_dt = _seq_check_dt(sw.dtype, "weight", "causal_conv1d")
+    B, T, D = (int(v) for v in sx.shape)
+    K = int(sw.shape[1])
+    has_bias = bn is not None
+    b_dt = _seq_check_dt(st.sg.specs[bn].dtype, "bias", "causal_conv1d") if bn is not None else w_dt
+    has_doc = docn is not None
+    if has_doc and st.sg.specs[docn].dtype != "int32":
+        raise TypeError(f"GPU causal_conv1d expects int32 doc_id, got {st.sg.specs[docn].dtype}")
+
+    def _decl(nm: str, shp: tuple[int, ...], dt: str) -> str:
+        if nm not in st.sg.specs:
+            st.sg.declare(nm, shp, dt, persistent=False)
+        return nm
+
+    tgt = str(resolve_target(st.cache.target))
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        if st.precompile_only:
+            ptx_f = causal_conv1d_fwd_ptx(
+                tgt,
+                kernel_size=K,
+                dtype=x_dt,
+                weight_dtype=w_dt,
+                has_bias=has_bias,
+                bias_dtype=b_dt,
+                silu=silu_f,
+                has_doc_id=has_doc,
+            )
+            compile_ptx_to_cubin(ptx_f, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+        else:
+            _get_fwd_kernel(tgt, K, x_dt, w_dt, has_bias, b_dt, silu_f, has_doc)
+
+        def _fconv(
+            ctx,
+            _x=xn,
+            _w=wn,
+            _b=bn,
+            _doc=docn,
+            _out=outs[0],
+            _silu=silu_f,
+            _tgt=st.cache.target,
+        ):
+            _conv1d_fwd(
+                ctx[_x],
+                ctx[_w],
+                (ctx[_b] if _b is not None else None),
+                silu=_silu,
+                doc_id=(ctx[_doc] if _doc is not None else None),
+                out=ctx[_out],
+                target=_tgt,
+            )
+
+        fwd_fn = _fconv
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        dw_n = bwd_targets[1] if len(bwd_targets) > 1 else None
+        db_n = bwd_targets[idx_bias] if (idx_bias is not None and idx_bias < len(bwd_targets)) else None
+        if dx_n is not None or dw_n is not None or db_n is not None:
+            dy_n = bwd_ins[0]
+            sdy = st.sg.specs[dy_n]
+            dy_src = dy_n
+            cast_dy = None
+            if sdy.dtype != x_dt:
+                dy_src = _decl(f"_conv1d_dy_{bname}", (B, T, D), x_dt)
+                extra_bwd_writes.append(dy_src)
+                cast_dy = _make_cast_2d(st.cache, sdy.dtype, x_dt, B * T, D)
+
+            ws_dx = dx_n
+            cast_dx = None
+            if dx_n is None or st.sg.specs[dx_n].dtype != x_dt:
+                ws_dx = _decl(f"_conv1d_dx_{bname}", (B, T, D), x_dt)
+                extra_bwd_writes.append(ws_dx)
+                if dx_n is not None:
+                    cast_dx = _make_cast_2d(st.cache, x_dt, st.sg.specs[dx_n].dtype, B * T, D)
+
+            ws_dw = dw_n
+            if ws_dw is None:
+                ws_dw = _decl(f"_conv1d_dw_sink_{bname}", (D, K), "float32")
+                extra_bwd_writes.append(ws_dw)
+            ws_db = db_n
+            if has_bias and ws_db is None:
+                ws_db = _decl(f"_conv1d_db_sink_{bname}", (D,), "float32")
+                extra_bwd_writes.append(ws_db)
+
+            dw_dt = _seq_check_dt(st.sg.specs[ws_dw].dtype, "dw", "causal_conv1d")
+            db_dt = _seq_check_dt(st.sg.specs[ws_db].dtype, "dbias", "causal_conv1d") if ws_db is not None else "float32"
+
+            if st.precompile_only:
+                eff_dx_bias = has_bias and silu_f
+                eff_dx_b_dt = b_dt if eff_dx_bias else w_dt
+                eff_dw_w_dt = w_dt if silu_f else x_dt
+                eff_dw_b_dt = b_dt if (has_bias and silu_f) else eff_dw_w_dt
+                for ptx_src in (
+                    causal_conv1d_bwd_dx_ptx(
+                        tgt,
+                        kernel_size=K,
+                        dtype=x_dt,
+                        weight_dtype=w_dt,
+                        has_bias=eff_dx_bias,
+                        bias_dtype=eff_dx_b_dt,
+                        silu=silu_f,
+                        has_doc_id=has_doc,
+                    ),
+                    causal_conv1d_bwd_dw_ptx(
+                        tgt,
+                        kernel_size=K,
+                        dtype=x_dt,
+                        weight_dtype=eff_dw_w_dt,
+                        has_bias=has_bias,
+                        bias_dtype=eff_dw_b_dt,
+                        silu=silu_f,
+                        has_doc_id=has_doc,
+                        dw_dtype=dw_dt,
+                        dbias_dtype=db_dt,
+                    ),
+                ):
+                    compile_ptx_to_cubin(ptx_src, target=tgt, allow_spill=st.cache.allow_spill, lint=True)
+            else:
+                _get_bwd_dx_kernel(tgt, K, x_dt, w_dt, has_bias, b_dt, silu_f, has_doc)
+                _get_bwd_dw_kernel(tgt, K, x_dt, w_dt, has_bias, b_dt, silu_f, has_doc, dw_dt, db_dt)
+
+            def _bconv(
+                ctx,
+                _dy=dy_n,
+                _dy_s=dy_src,
+                _cdy=cast_dy,
+                _x=xn,
+                _w=wn,
+                _b=bn,
+                _doc=docn,
+                _ws_dx=ws_dx,
+                _ws_dw=ws_dw,
+                _ws_db=ws_db,
+                _dx_out=dx_n,
+                _cdx=cast_dx,
+                _dims=(B, T, D, K),
+                _dts=(x_dt, dw_dt, db_dt),
+                _has_b=has_bias,
+                _silu=silu_f,
+                _tgt=st.cache.target,
+            ):
+                if _cdy is not None:
+                    _cdy(x=_to_2d(ctx[_dy]), y=_to_2d(ctx[_dy_s]))
+                bws = Conv1dBwdWorkspace(
+                    batch_size=_dims[0],
+                    seq_len=_dims[1],
+                    channels=_dims[2],
+                    kernel_size=_dims[3],
+                    x_dtype=_dts[0],
+                    has_bias=_has_b,
+                    dw_dtype=_dts[1],
+                    dbias_dtype=_dts[2],
+                    dx=ctx[_ws_dx],
+                    dw=ctx[_ws_dw],
+                    dbias=(ctx[_ws_db] if _ws_db is not None else None),
+                )
+                _conv1d_bwd(
+                    ctx[_dy_s],
+                    ctx[_x],
+                    ctx[_w],
+                    (ctx[_b] if _b is not None else None),
+                    silu=_silu,
+                    doc_id=(ctx[_doc] if _doc is not None else None),
+                    bwd_workspace=bws,
+                    target=_tgt,
+                )
+                if _cdx is not None and _dx_out is not None:
+                    _cdx(x=_to_2d(ctx[_ws_dx]), y=_to_2d(ctx[_dx_out]))
+
+            bwd_fn = _bconv
+
+    return fwd_fn, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_gather_rows(st: _GpuLowerState, meta: dict[str, Any]):
+    import numpy as np
+
+    import sleek
+
+    from ..algorithms._segment import (
+        _get_gather_batched_kernel,
+        _get_scatter_batched_kernel,
+        gather_rows_batched as _gather_fwd,
+        gather_rows_batched_ptx,
+        scatter_rows_batched as _scatter_bwd,
+        scatter_rows_batched_ptx,
+    )
+
+    bname = meta["block_name"]
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    xn, posn = ins[0], ins[1]
+    idx_cnt = attrs.get("idx_cnt")
+    cntn = ins[idx_cnt] if idx_cnt is not None else None
+
+    sx, spos = st.sg.specs[xn], st.sg.specs[posn]
+    x_dt = _seq_check_dt(sx.dtype, "x", "gather_rows")
+    if spos.dtype != "int32":
+        raise TypeError(f"GPU gather_rows expects int32 positions, got {spos.dtype}")
+    if cntn is not None and st.sg.specs[cntn].dtype != "int32":
+        raise TypeError(f"GPU gather_rows expects int32 count, got {st.sg.specs[cntn].dtype}")
+    B, L, D = (int(v) for v in sx.shape)
+    M_cap = int(spos.shape[1])
+
+    default_cnt_g = (
+        None
+        if (cntn is not None or st.precompile_only)
+        else sleek.from_numpy(np.full((B,), M_cap, dtype=np.int32)).to(st.device)
+    )
+    tgt = str(resolve_target(st.cache.target))
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        if st.precompile_only:
+            compile_ptx_to_cubin(
+                gather_rows_batched_ptx(tgt, dtype=x_dt),
+                target=tgt,
+                allow_spill=st.cache.allow_spill,
+                lint=True,
+            )
+        else:
+            _get_gather_batched_kernel(tgt, x_dt)
+
+        def _fgather(
+            ctx,
+            _x=xn,
+            _pos=posn,
+            _cnt=cntn,
+            _dcnt=default_cnt_g,
+            _out=outs[0],
+            _tgt=st.cache.target,
+        ):
+            _gather_fwd(
+                ctx[_x],
+                ctx[_pos],
+                (ctx[_cnt] if _cnt is not None else _dcnt),
+                out=ctx[_out],
+                target=_tgt,
+            )
+
+        fwd_fn = _fgather
+
+    bwd_fn = None
+    extra_bwd_writes: list[str] = []
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", "gather_rows")
+            dx_dt = _seq_check_dt(st.sg.specs[dx_n].dtype, "dx", "gather_rows")
+            sc_dst = dx_n
+            cast_dx = None
+            if dy_dt != dx_dt:
+                sc_dst = f"_gather_dx_{bname}"
+                if sc_dst not in st.sg.specs:
+                    st.sg.declare(sc_dst, (B, L, D), dy_dt, persistent=False)
+                extra_bwd_writes.append(sc_dst)
+                cast_dx = _make_cast_2d(st.cache, dy_dt, dx_dt, B * L, D)
+
+            if st.precompile_only:
+                compile_ptx_to_cubin(
+                    scatter_rows_batched_ptx(tgt, dtype=dy_dt, accumulate=False),
+                    target=tgt,
+                    allow_spill=st.cache.allow_spill,
+                    lint=True,
+                )
+            else:
+                _get_scatter_batched_kernel(tgt, dy_dt, False)
+
+            def _bgather(
+                ctx,
+                _dy=dy_n,
+                _pos=posn,
+                _cnt=cntn,
+                _dcnt=default_cnt_g,
+                _L=L,
+                _dst=sc_dst,
+                _dx=dx_n,
+                _cdx=cast_dx,
+                _tgt=st.cache.target,
+            ):
+                _scatter_bwd(
+                    ctx[_dy],
+                    ctx[_pos],
+                    (ctx[_cnt] if _cnt is not None else _dcnt),
+                    _L,
+                    out=ctx[_dst],
+                    zero_dst=True,
+                    accumulate=False,
+                    target=_tgt,
+                )
+                if _cdx is not None:
+                    _cdx(x=_to_2d(ctx[_dst]), y=_to_2d(ctx[_dx]))
+
+            bwd_fn = _bgather
+
+    return fwd_fn, bwd_fn, meta["saved"], [], extra_bwd_writes
+
+
+def _lower_segment_broadcast(st: _GpuLowerState, meta: dict[str, Any]):
+    import numpy as np
+
+    import sleek
+
+    from ..algorithms._segment import (
+        _get_segment_broadcast_kernel,
+        _get_segment_reduce_add_kernel,
+        segment_broadcast as _seg_bcast_fwd,
+        segment_broadcast_ptx,
+        segment_reduce_add as _seg_red_bwd,
+        segment_reduce_add_ptx,
+    )
+
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    attrs = meta.get("attrs") or {}
+
+    srcn, idxn, csn, cen = ins[0], ins[1], ins[2], ins[3]
+    idx_cnt = attrs.get("idx_cnt")
+    cntn = ins[idx_cnt] if idx_cnt is not None else None
+
+    ssrc = st.sg.specs[srcn]
+    src_dt = _seq_check_dt(ssrc.dtype, "src", "segment_broadcast")
+    for m_name, m_k in (("chunk_idx", idxn), ("chunk_starts", csn), ("chunk_ends", cen), ("chunk_counts", cntn)):
+        if m_k is not None and st.sg.specs[m_k].dtype != "int32":
+            raise TypeError(f"GPU segment_broadcast expects int32 {m_name}, got {st.sg.specs[m_k].dtype}")
+    B, M_cap, _D = (int(v) for v in ssrc.shape)
+
+    default_cnt_g = (
+        None
+        if (cntn is not None or st.precompile_only)
+        else sleek.from_numpy(np.full((B,), M_cap, dtype=np.int32)).to(st.device)
+    )
+    tgt = str(resolve_target(st.cache.target))
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        if st.precompile_only:
+            compile_ptx_to_cubin(
+                segment_broadcast_ptx(tgt, dtype=src_dt),
+                target=tgt,
+                allow_spill=st.cache.allow_spill,
+                lint=True,
+            )
+        else:
+            _get_segment_broadcast_kernel(tgt, src_dt)
+
+        def _fsb(ctx, _src=srcn, _idx=idxn, _out=outs[0], _tgt=st.cache.target):
+            _seg_bcast_fwd(ctx[_src], ctx[_idx], out=ctx[_out], target=_tgt)
+
+        fwd_fn = _fsb
+
+    bwd_fn = None
+    if bwd_outs:
+        dsrc_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dsrc_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", "segment_broadcast")
+            dsrc_dt = _seq_check_dt(st.sg.specs[dsrc_n].dtype, "dsrc", "segment_broadcast")
+            if st.precompile_only:
+                compile_ptx_to_cubin(
+                    segment_reduce_add_ptx(tgt, dtype=dy_dt, out_dtype=dsrc_dt),
+                    target=tgt,
+                    allow_spill=st.cache.allow_spill,
+                    lint=True,
+                )
+            else:
+                _get_segment_reduce_add_kernel(tgt, dy_dt, dsrc_dt)
+
+            def _bsb(
+                ctx,
+                _dy=dy_n,
+                _cs=csn,
+                _ce=cen,
+                _cnt=cntn,
+                _dcnt=default_cnt_g,
+                _dsrc=dsrc_n,
+                _tgt=st.cache.target,
+            ):
+                _seg_red_bwd(
+                    ctx[_dy],
+                    ctx[_cs],
+                    ctx[_ce],
+                    (ctx[_cnt] if _cnt is not None else _dcnt),
+                    out=ctx[_dsrc],
+                    target=_tgt,
+                )
+
+            bwd_fn = _bsb
+
+    return fwd_fn, bwd_fn, meta["saved"], [], []
+
+
+def _lower_resize_channels(st: _GpuLowerState, meta: dict[str, Any]):
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    kind = meta["kind"]
+
+    xn, on = ins[0], outs[0]
+    sx, so = st.sg.specs[xn], st.sg.specs[on]
+    x_dt = _seq_check_dt(sx.dtype, "x", kind)
+    o_dt = _seq_check_dt(so.dtype, "out", kind)
+    rows = int(math.prod(sx.shape[:-1]))
+    d_in = int(sx.shape[-1])
+    d_out = int(so.shape[-1])
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        nk_f = _compile_or_load_seq_kernel(
+            st,
+            ("resize_last_dim", x_dt, o_dt),
+            lambda t: _resize_last_dim_ptx(t, in_dtype=x_dt, out_dtype=o_dt),
+        )
+        gy_f = (d_out + 255) // 256
+
+        def _fres(ctx, _x=xn, _o=on, _rows=rows, _gy=gy_f, _di=d_in, _do=d_out, _nk=nk_f):
+            _nk.launch(
+                grid=(_rows, _gy, 1),
+                block=(256, 1, 1),
+                args=[ctx[_x], ctx[_o], ("u32", _di), ("u32", _do)],
+                stream=resolve_stream(ref=ctx[_x]),
+            )
+
+        fwd_fn = _fres
+
+    bwd_fn = None
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", kind)
+            dx_dt = _seq_check_dt(st.sg.specs[dx_n].dtype, "dx", kind)
+            nk_b = _compile_or_load_seq_kernel(
+                st,
+                ("resize_last_dim", dy_dt, dx_dt),
+                lambda t: _resize_last_dim_ptx(t, in_dtype=dy_dt, out_dtype=dx_dt),
+            )
+            gy_b = (d_in + 255) // 256
+
+            def _bres(ctx, _dy=dy_n, _dx=dx_n, _rows=rows, _gy=gy_b, _di=d_out, _do=d_in, _nk=nk_b):
+                _nk.launch(
+                    grid=(_rows, _gy, 1),
+                    block=(256, 1, 1),
+                    args=[ctx[_dy], ctx[_dx], ("u32", _di), ("u32", _do)],
+                    stream=resolve_stream(ref=ctx[_dy]),
+                )
+
+            bwd_fn = _bres
+
+    return fwd_fn, bwd_fn, meta["saved"], [], []
+
+
+def _lower_l2_normalize(st: _GpuLowerState, meta: dict[str, Any]):
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    eps_f = float((meta.get("attrs") or {}).get("eps", 1e-6))
+
+    xn, on = ins[0], outs[0]
+    sx, so = st.sg.specs[xn], st.sg.specs[on]
+    x_dt = _seq_check_dt(sx.dtype, "x", "l2_normalize")
+    o_dt = _seq_check_dt(so.dtype, "out", "l2_normalize")
+    rows = int(math.prod(sx.shape[:-1]))
+    d_dim = int(sx.shape[-1])
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        nk_f = _compile_or_load_seq_kernel(
+            st,
+            ("l2_norm_fwd", x_dt, o_dt),
+            lambda t: _l2_normalize_fwd_ptx(t, in_dtype=x_dt, out_dtype=o_dt),
+        )
+
+        def _fl2(ctx, _x=xn, _o=on, _rows=rows, _d=d_dim, _eps=eps_f, _nk=nk_f):
+            _nk.launch(
+                grid=(_rows, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[_x], ctx[_o], ("u32", _d), ("f32", _eps)],
+                stream=resolve_stream(ref=ctx[_x]),
+            )
+
+        fwd_fn = _fl2
+
+    bwd_fn = None
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", "l2_normalize")
+            dx_dt = _seq_check_dt(st.sg.specs[dx_n].dtype, "dx", "l2_normalize")
+            nk_b = _compile_or_load_seq_kernel(
+                st,
+                ("l2_norm_bwd", x_dt, dy_dt, dx_dt),
+                lambda t: _l2_normalize_bwd_ptx(t, x_dtype=x_dt, dy_dtype=dy_dt, dx_dtype=dx_dt),
+            )
+
+            def _bl2(ctx, _x=xn, _dy=dy_n, _dx=dx_n, _rows=rows, _d=d_dim, _eps=eps_f, _nk=nk_b):
+                _nk.launch(
+                    grid=(_rows, 1, 1),
+                    block=(256, 1, 1),
+                    args=[ctx[_x], ctx[_dy], ctx[_dx], ("u32", _d), ("f32", _eps)],
+                    stream=resolve_stream(ref=ctx[_x]),
+                )
+
+            bwd_fn = _bl2
+
+    return fwd_fn, bwd_fn, meta["saved"], [], []
+
+
+def _lower_causal_shift(st: _GpuLowerState, meta: dict[str, Any]):
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    has_doc = bool((meta.get("attrs") or {}).get("has_doc_id", False))
+
+    xn, on = ins[0], outs[0]
+    docn = ins[1] if has_doc else None
+    sx, so = st.sg.specs[xn], st.sg.specs[on]
+    x_dt = _seq_check_dt(sx.dtype, "x", "causal_shift")
+    o_dt = _seq_check_dt(so.dtype, "out", "causal_shift")
+    if docn is not None and st.sg.specs[docn].dtype != "int32":
+        raise TypeError(f"GPU causal_shift expects int32 doc_id, got {st.sg.specs[docn].dtype}")
+    B, T, D = (int(v) for v in sx.shape)
+    gx = B * T
+    gy = (D + 255) // 256
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        nk_f = _compile_or_load_seq_kernel(
+            st,
+            ("causal_shift_fwd", x_dt, o_dt, has_doc),
+            lambda t: _causal_shift_ptx(t, direction="fwd", in_dtype=x_dt, out_dtype=o_dt, has_doc_id=has_doc),
+        )
+
+        def _fcs(ctx, _x=xn, _doc=docn, _o=on, _gx=gx, _gy=gy, _T=T, _D=D, _nk=nk_f):
+            _nk.launch(
+                grid=(_gx, _gy, 1),
+                block=(256, 1, 1),
+                args=[
+                    ctx[_x],
+                    ctx[_doc] if _doc is not None else ("u64", 0),
+                    ctx[_o],
+                    ("u32", _T),
+                    ("u32", _D),
+                ],
+                stream=resolve_stream(ref=ctx[_x]),
+            )
+
+        fwd_fn = _fcs
+
+    bwd_fn = None
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", "causal_shift")
+            dx_dt = _seq_check_dt(st.sg.specs[dx_n].dtype, "dx", "causal_shift")
+            nk_b = _compile_or_load_seq_kernel(
+                st,
+                ("causal_shift_bwd", dy_dt, dx_dt, has_doc),
+                lambda t: _causal_shift_ptx(t, direction="bwd", in_dtype=dy_dt, out_dtype=dx_dt, has_doc_id=has_doc),
+            )
+
+            def _bcs(ctx, _dy=dy_n, _doc=docn, _dx=dx_n, _gx=gx, _gy=gy, _T=T, _D=D, _nk=nk_b):
+                _nk.launch(
+                    grid=(_gx, _gy, 1),
+                    block=(256, 1, 1),
+                    args=[
+                        ctx[_dy],
+                        ctx[_doc] if _doc is not None else ("u64", 0),
+                        ctx[_dx],
+                        ("u32", _T),
+                        ("u32", _D),
+                    ],
+                    stream=resolve_stream(ref=ctx[_dy]),
+                )
+
+            bwd_fn = _bcs
+
+    return fwd_fn, bwd_fn, meta["saved"], [], []
+
+
+def _lower_reduce_last(st: _GpuLowerState, meta: dict[str, Any]):
+    phase_mode = meta.get("phase_mode", "both")
+    ins, outs = meta["inputs"], meta["outputs"]
+    bwd_ins, bwd_outs = meta["bwd_inputs"], meta["bwd_outputs"]
+    bwd_targets = meta.get("bwd_targets", ())
+    kind = meta["kind"]
+
+    xn, on = ins[0], outs[0]
+    sx, so = st.sg.specs[xn], st.sg.specs[on]
+    x_dt = _seq_check_dt(sx.dtype, "x", kind)
+    o_dt = _seq_check_dt(so.dtype, "out", kind)
+    rows = int(math.prod(sx.shape[:-1])) if len(sx.shape) > 1 else 1
+    d_dim = int(sx.shape[-1])
+    sc_fac = (1.0 / float(d_dim)) if kind == "mean_last" else 1.0
+
+    fwd_fn = None
+    if phase_mode != "bwd_only":
+        nk_f = _compile_or_load_seq_kernel(
+            st,
+            ("reduce_last", x_dt, o_dt),
+            lambda t: _reduce_last_ptx(t, in_dtype=x_dt, out_dtype=o_dt),
+        )
+
+        def _fred(ctx, _x=xn, _o=on, _rows=rows, _d=d_dim, _sc=sc_fac, _nk=nk_f):
+            _nk.launch(
+                grid=(_rows, 1, 1),
+                block=(256, 1, 1),
+                args=[ctx[_x], ctx[_o], ("u32", _d), ("f32", _sc)],
+                stream=resolve_stream(ref=ctx[_x]),
+            )
+
+        fwd_fn = _fred
+
+    bwd_fn = None
+    if bwd_outs:
+        dx_n = bwd_targets[0] if len(bwd_targets) > 0 else None
+        if dx_n is not None:
+            dy_n = bwd_ins[0]
+            dy_dt = _seq_check_dt(st.sg.specs[dy_n].dtype, "dy", kind)
+            dx_dt = _seq_check_dt(st.sg.specs[dx_n].dtype, "dx", kind)
+            nk_b = _compile_or_load_seq_kernel(
+                st,
+                ("broadcast_last", dy_dt, dx_dt),
+                lambda t: _broadcast_last_ptx(t, in_dtype=dy_dt, out_dtype=dx_dt),
+            )
+            gy = (d_dim + 255) // 256
+
+            def _bred(ctx, _dy=dy_n, _dx=dx_n, _rows=rows, _gy=gy, _d=d_dim, _sc=sc_fac, _nk=nk_b):
+                _nk.launch(
+                    grid=(_rows, _gy, 1),
+                    block=(256, 1, 1),
+                    args=[ctx[_dy], ctx[_dx], ("u32", _d), ("f32", _sc)],
+                    stream=resolve_stream(ref=ctx[_dy]),
+                )
+
+            bwd_fn = _bred
+
+    return fwd_fn, bwd_fn, meta["saved"], [], []
+
+
 _OP_HANDLERS = {
     "_loss_seed": _lower_loss_seed,
     "grad_accum": _lower_grad_accum,
@@ -2302,11 +3809,21 @@ _OP_HANDLERS = {
     "linear": _lower_linear,
     "reshape": _lower_reshape,
     "sum_all": _lower_sum_all,
+    "sum_last": _lower_reduce_last,
+    "mean_last": _lower_reduce_last,
     "softmax": _lower_softmax,
     "cross_entropy": _lower_cross_entropy,
     "linear_cross_entropy": _lower_linear_cross_entropy,
     "linear_logprobs": _lower_linear_logprobs,
     "mamba2_ssd_chunk_scan": _lower_mamba2_ssd_chunk_scan,
+    "gated_ema_scan": _lower_gated_ema_scan,
+    "causal_conv1d": _lower_causal_conv1d,
+    "gather_rows": _lower_gather_rows,
+    "segment_broadcast": _lower_segment_broadcast,
+    "pad_channels": _lower_resize_channels,
+    "slice_channels": _lower_resize_channels,
+    "l2_normalize": _lower_l2_normalize,
+    "causal_shift": _lower_causal_shift,
     "attention": _lower_attention,
     "rope": _lower_rope,
     "transpose": _lower_transpose,

@@ -9,6 +9,7 @@ verification, and single-``CUDAGraph`` GPU replay with zero allocations).
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Callable
 
 from ..dsl._core.graph.slabs import CheckpointRegionSummary, LivenessReport, TensorLivenessEntry
@@ -21,12 +22,17 @@ from ._ops import (
     add,
     add_rms_norm,
     attention,
+    causal_conv1d,
+    causal_shift,
     cosine_lr,
     cross_entropy,
     div,
     embedding,
     exp,
+    gated_ema_scan,
+    gather_rows,
     gelu,
+    l2_normalize,
     layer_norm,
     linear,
     linear_cross_entropy,
@@ -35,9 +41,11 @@ from ._ops import (
     mamba2_ssd_chunk_scan,
     matmul,
     mean_all,
+    mean_last,
     mse_loss,
     mul,
     neg,
+    pad_channels,
     prepare_embedding_segments,
     relu,
     relu2,
@@ -46,15 +54,19 @@ from ._ops import (
     rope,
     rope_cos_sin,
     scale,
+    segment_broadcast,
     sigmoid,
     silu,
+    slice_channels,
     softmax,
     stop_gradient,
     sub,
     sum_all,
+    sum_last,
     swiglu,
     tanh,
     transpose,
+    wsd_lr,
 )
 from ._opt import OptimizationRecord
 from ._optim import AdamW
@@ -76,7 +88,7 @@ from ._trainer import Trainer
 
 
 def value_and_grad(
-    fn: Callable[..., Var],
+    fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
     *,
     specs: dict[str, tuple[tuple[int, ...], str]] | list[tuple[str, tuple[int, ...], str]],
     argnums: tuple[int, ...] | list[int] | None = None,
@@ -151,13 +163,24 @@ __all__ = [
     "embedding",
     "prepare_embedding_segments",
     "cosine_lr",
+    "wsd_lr",
     "attention",
     "sum_all",
     "mean_all",
+    "sum_last",
+    "mean_last",
     "mse_loss",
     "cross_entropy",
     "linear_cross_entropy",
     "linear_logprobs",
     "mamba2_ssd_chunk_scan",
+    "gated_ema_scan",
+    "causal_conv1d",
+    "gather_rows",
+    "segment_broadcast",
+    "pad_channels",
+    "slice_channels",
+    "l2_normalize",
+    "causal_shift",
     "stop_gradient",
 ]

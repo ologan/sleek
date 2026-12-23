@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Reproducible release benchmark runner for Sleek (torch-free by default).
 
-Emits a single versioned JSON artifact (e.g. ``results/benchmarks/v0.2.0.json``) consumed by
+Emits a single versioned JSON artifact (e.g. ``results/benchmarks/v0.2.1.json``) consumed by
 ``ologan-website/tools/import_benchmarks.py`` to auto-generate the ``https://ologan.com/benchmarks/``
 tables on every release with zero hand-copied numbers.
 
 Usage:
-    python scripts/run_release_benchmarks.py --out results/benchmarks/v0.2.0.json \
+    python scripts/run_release_benchmarks.py --out results/benchmarks/v0.2.1.json \
         [--fastkernels-json path/to/fastkernels_results.json] \
         [--wheel-dir dist] \
         [--with-torch | --torch-only | --torch-json path/to/torch_h2h.json] \
@@ -34,9 +34,9 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Updated default fallback wheel sizes (v0.1.4 measured Linux x86_64 wheels) when dist/ is absent
-DEFAULT_WHEEL_SLEEK_MB = 3.70
-DEFAULT_WHEEL_PTX_KB = 35
+# Updated default fallback wheel sizes (v0.2.0 measured Linux x86_64 wheels) when dist/ is absent
+DEFAULT_WHEEL_SLEEK_MB = 4.23
+DEFAULT_WHEEL_PTX_KB = 82
 
 
 def _pkg_ver(names: tuple[str, ...]) -> str:

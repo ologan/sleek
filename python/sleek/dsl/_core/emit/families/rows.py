@@ -970,7 +970,7 @@ def emit_rows(w, prog, plan, tensors, scalars):
                         for i in range(len(reds)):
                             w(f"acc{i} = cutlass.Float32(0.0)")
                         # pass 1: the reductions
-                        if colcols:
+                        if colcols or not reds:
                             pass                                   # a program of column sums only: no reduction
                         elif cols is not None:
                             if sm100_mx_colred and not sm100_unroll_p1:

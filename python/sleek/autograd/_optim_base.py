@@ -15,6 +15,7 @@ automatically get:
 """
 # NOTE: Omit `from __future__ import annotations` so Sleek `@kernel` decorators see live tensor-type annotations.
 import math
+from collections.abc import Mapping
 from typing import Any, Callable
 
 import numpy as np
@@ -70,15 +71,19 @@ def _make_row_sumsq_kernel(
     allow_spill: bool,
 ):
     """Per-row sum of squares ``row_sq[r] = sum_c g[r, c]^2`` (reduction family, dynamic shape)."""
-    key = ("row_sumsq", dt_g)
+    align = 8 if dt_g in ("bfloat16", "float16") else 4
+    narrow = (int(cols) % align) != 0
+    key = ("row_sumsq", dt_g, narrow)
     if key in cache:
         return cache[key]
     from ..dsl import F32, dims, ex, f32, kernel
 
     M, N = dims(M=rows, N=cols)
     TG = _dsl_type(dt_g)
+    pins = [({"reduce.vec": 1}, "narrow width")] if narrow else ()
+    sfx = f"{dt_g}{'_s1' if narrow else ''}"
 
-    @kernel(name=f"ag_row_sumsq_{dt_g}")
+    @kernel(name=f"ag_row_sumsq_{sfx}", pins=pins)
     def fn(g: TG[M, N]):
         gv = f32(g)
         s = ex.sum(gv * gv)
@@ -97,14 +102,16 @@ def _make_sum_1d_kernel(
     allow_spill: bool,
 ):
     """Reduce a 1-row FP32 vector ``(1, cols)`` to scalar ``(1,)``."""
-    key = ("sum_1d_f32",)
+    narrow = (int(cols) % 4) != 0
+    key = ("sum_1d_f32", narrow)
     if key in cache:
         return cache[key]
     from ..dsl import F32, dims, ex, f32, kernel
 
     R, C = dims(R=1, C=cols)
+    pins = [({"reduce.vec": 1}, "narrow width")] if narrow else ()
 
-    @kernel(name="ag_opt_sum1d_f32")
+    @kernel(name=f"ag_opt_sum1d_f32{'_s1' if narrow else ''}", pins=pins)
     def fn(x: F32[R, C]):
         s = ex.sum(f32(x))
         return {"y": F32(s)}
@@ -162,6 +169,43 @@ def _estimate_scalar_and_clip_bytes(
     return int(sc_layout.total) * 4 + extra
 
 
+def _normalize_param_scales(
+    param_names: tuple[str, ...],
+    *,
+    param_lr_scales: Mapping[str, float] | None = None,
+    param_wd_scales: Mapping[str, float] | None = None,
+    name: str = "StaticArenaOptimizer",
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Validate and expand optional per-parameter LR / WD scale overrides for ``param_names``."""
+    valid = set(param_names)
+
+    def _expand(raw: Mapping[str, float] | None, label: str) -> dict[str, float]:
+        out = {nm: 1.0 for nm in param_names}
+        if raw is None:
+            return out
+        if not isinstance(raw, Mapping):
+            raise TypeError(f"{name}: {label} must be a mapping[str, float] or None, got {type(raw).__name__}")
+        unknown = sorted(k for k in raw if k not in valid)
+        if unknown:
+            raise ValueError(
+                f"{name}: unknown parameter(s) in {label}: {unknown}; valid parameters: {sorted(valid)}"
+            )
+        for k, raw_v in raw.items():
+            if isinstance(raw_v, bool):
+                raise ValueError(f"{name}: {label}[{k!r}] must be a finite number >= 0.0, got bool {raw_v!r}")
+            if not isinstance(raw_v, (int, float, np.integer, np.floating)):
+                raise TypeError(
+                    f"{name}: {label}[{k!r}] must be a real number >= 0.0, got {type(raw_v).__name__}"
+                )
+            v = float(raw_v)
+            if not math.isfinite(v) or v < 0.0:
+                raise ValueError(f"{name}: {label}[{k!r}] must be finite and >= 0.0, got {raw_v!r}")
+            out[k] = 0.0 if v == 0.0 else v
+        return out
+
+    return _expand(param_lr_scales, "param_lr_scales"), _expand(param_wd_scales, "param_wd_scales")
+
+
 class StaticArenaOptimizer:
     """Public base class for static-arena, single-``CUDAGraph``-capturable Blackwell optimizers.
 
@@ -192,6 +236,8 @@ class StaticArenaOptimizer:
         betas: tuple[float, float] = (0.9, 0.999),
         eps: float = 1e-8,
         weight_decay: float = 0.01,
+        param_lr_scales: Mapping[str, float] | None = None,
+        param_wd_scales: Mapping[str, float] | None = None,
         max_grad_norm: float | None = None,
         seed: int = 0,
         use_hw_cvt_rs: bool | None = None,
@@ -205,6 +251,12 @@ class StaticArenaOptimizer:
 
         self.params: dict[str, Any] = dict(params)
         self.param_names: tuple[str, ...] = tuple(self.params.keys())
+        self.param_lr_scales, self.param_wd_scales = _normalize_param_scales(
+            self.param_names,
+            param_lr_scales=param_lr_scales,
+            param_wd_scales=param_wd_scales,
+            name=name,
+        )
         self.lr: float = float(lr)
         self.beta1: float = float(betas[0])
         self.beta2: float = float(betas[1])
@@ -231,6 +283,33 @@ class StaticArenaOptimizer:
 
         first = next(iter(self.params.values()))
         self.is_numpy: bool = isinstance(first, np.ndarray)
+
+    def lr_scale_for(self, name: str) -> float:
+        """Return the multiplicative learning-rate scale configured for parameter ``name``."""
+        return self.param_lr_scales[name]
+
+    def wd_scale_for(self, name: str) -> float:
+        """Return the multiplicative weight-decay scale configured for parameter ``name``."""
+        return self.param_wd_scales[name]
+
+    def effective_wd_for(self, name: str) -> float:
+        """Return the effective decoupled weight decay ``weight_decay * wd_scale_for(name)``."""
+        return float(self.weight_decay * self.param_wd_scales[name])
+
+    def _param_groups_explain_suffix(self) -> str:
+        """Concise ``explain()`` clause when any parameter uses a non-unit LR or WD scale."""
+        parts: list[str] = []
+        n_lr = sum(1 for v in self.param_lr_scales.values() if v != 1.0)
+        if n_lr:
+            n_frozen = sum(1 for v in self.param_lr_scales.values() if v == 0.0)
+            frz_s = f", frozen={n_frozen}" if n_frozen else ""
+            parts.append(f"lr_scaled={n_lr}{frz_s}")
+        n_wd = sum(1 for v in self.param_wd_scales.values() if v != 1.0)
+        if n_wd:
+            n_nowd = sum(1 for v in self.param_wd_scales.values() if v == 0.0)
+            nowd_s = f", no_wd={n_nowd}" if n_nowd else ""
+            parts.append(f"wd_scaled={n_wd}{nowd_s}")
+        return f", param_groups=({'; '.join(parts)})" if parts else ""
 
     @property
     def total_params(self) -> int:
@@ -555,9 +634,10 @@ class StaticArenaOptimizer:
 
     def explain(self) -> str:
         """Human-readable summary of optimizer configuration and exact state byte budget."""
+        grp_s = self._param_groups_explain_suffix()
         return (
             f"{type(self).__name__}(params={len(self.param_names)}, elems={self.total_params:,}, "
-            f"lr={self.lr:g}, state_bytes={self.state_bytes:,} B ({self.bytes_per_param:.3f} B/param))"
+            f"lr={self.lr:g}{grp_s}, state_bytes={self.state_bytes:,} B ({self.bytes_per_param:.3f} B/param))"
         )
 
 
@@ -569,5 +649,6 @@ __all__ = [
     "_make_accum_scalar_kernel",
     "_make_row_sumsq_kernel",
     "_make_sum_1d_kernel",
+    "_normalize_param_scales",
     "_to_2d",
 ]

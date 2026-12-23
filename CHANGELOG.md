@@ -7,6 +7,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Added
+
+- **Pure-PTX Blackwell Gated EMA Scan & Deterministic Ragged Segment Ops (`sleek.algorithms`, `sleek.torch`):**
+  - Added segmented causal 1st-order gated EMA scan (`gated_ema_scan`, `gated_ema_scan_bwd`, `gated_ema_step`, `EMABwdWorkspace`, float64 oracles, and offline PTX 8.8/9.5 emitters) handling `doc_id` resets and `doc_id < 0` masked tails with zero `log(1 - p)` singularity, `0` global atomics, `0 B` spills, and clean `fence_lint` across `sm_120a`, `sm_100f`, `sm_103f`, and compile-only `sm_107f`.
+  - Added deterministic atomic-free ragged segment and chunk primitives (`prefix_chunk_indices`, `ChunkIndices`, `segment_broadcast`, `segment_reduce_add`, `gather_rows_batched`, `scatter_rows_batched`) for `CUDAGraph`-capturable hierarchical / variable-chunk sequence workloads (`0` `atom.*` instructions, bit-exact across Blackwell cards).
+  - Registered differentiable Layer-6 `sleek.torch.gated_ema_scan` (`register_autograd` + `gated_ema_scan_bwd` + `gated_ema_step` + `EMABwdWorkspace`), verified with `torch.library.opcheck`, `torch.compile(fullgraph=True)`, and `torch.cuda.CUDAGraph`.
+- **Pure-PTX Blackwell Causal Depthwise 1-D Convolution (`sleek.ssm`, `sleek.torch`):**
+  - Added `causal_conv1d`, `causal_conv1d_bwd`, `causal_conv1d_step`, `Conv1dBwdWorkspace`, float64 oracles, and offline PTX emitters (`K in {2, 3, 4}`, optional fused SiLU, optional `doc_id` resets, `BF16`/`FP16`/`FP32`), verified with `0 B` spills across all 4 targets and `< 1e-13` float64 prefill-vs-step parity.
+  - Registered differentiable Layer-6 `sleek.torch.causal_conv1d` (`register_autograd` + `causal_conv1d_bwd` + `causal_conv1d_step` + `Conv1dBwdWorkspace`), verified under `opcheck`, `torch.compile(fullgraph=True)`, and `CUDAGraph`.
+- **Zero-Host-Sync GPU Dynamic CSR `BlockMask` Builder (`sleek.dsl.block_mask`, `sleek._compile`, `sleek.ptx`):**
+  - Added a 4-kernel pure-PTX GPU dynamic CSR `BlockMask` pipeline (`allocate_document_block_mask_gpu`, `build_document_block_mask_gpu`, `doc_id < 0` padding masking, and zero-sync `CUDAGraph`-safe tile adaptation `_adapt_block_mask`) cleanly split across `_oracle/block_mask_gpu.py` and `_device/block_mask_gpu.py`, plus `sleek.ptx.alloc_empty` while preserving `sleek.dsl`'s pure-stdlib import invariant.
+- **Flat Depth-1 CUDA 13.5 Conditional `IF` & Mixed `IF+WHILE` Graph Runners (`sleek.graph`):**
+  - Added pure-PTX `0 B`-spill conditional graph runners (`IfGraphRunner`, `StageSpec`, `StagedIfPlan`, `StagedIfGraphRunner`, `StagedConditionalPlan`, `StagedConditionalGraphRunner`, `build_if_graph`, `plan_staged_if_graph`, `build_staged_if_graph`, `plan_staged_conditional_graph`, `build_staged_conditional_graph`) enforcing CUDA 13.5's `max_conditional_depth <= 1` rule for flat sibling `IF` and mixed `child` + `IF` + conditional `WHILE` single-graph execution (`14/14` 3-way bit-exact `RTX 5070 Ti == B200 == B300` async decode).
+- **Static-Slab Autograd Eval, Aux Telemetry, WSD Schedules & Per-Parameter Optimizer Scales (`sleek.autograd`):**
+  - Added forward-only `CUDAGraph` evaluation (`Trainer.eval_step`, `StepGraph.run(..., forward_only=True)`, `StepGraphRunner.run_forward_eager`), protected auxiliary telemetry outputs (`return loss, aux` / `aux_names` / `Trainer.last_aux`, guarded from DCE/fusion via `protected_outputs`), and Warmup-Stable-Decay LR schedule (`ag.wsd_lr`, `lr_schedule="wsd"` supporting `1-sqrt`, `linear`, and `cosine`).
+  - Added per-parameter `param_lr_scales` and `param_wd_scales` across `StaticArenaOptimizer`, `ag.AdamW`, `adamw_bf16_sr` (with Blackwell hardware `cvt.rs.bf16x2.f32` verified bit-identical to software SR on B200/B300), and `ag.Trainer`.
+  - Added autograd graph ops `ag.gated_ema_scan`, `ag.causal_conv1d`, `ag.gather_rows`, `ag.segment_broadcast`, `ag.pad_channels`, `ag.slice_channels`, `ag.l2_normalize`, `ag.causal_shift`, `ag.sum_last`, `ag.mean_last`, and `doc_mask=True` / `doc_id` dynamic `BlockMask` lowering in `ag.attention`.
+  - **Live 3-GPU Verification (`SLEEK_PTX_OFFLINE=1`, `SLEEK_DSL_BLOCK=torch`):** `21/21` hierarchical/looped primitive digests (`results/modal/r103_{b200,b300}_hierarchical_looped.json`) and `14/14` staged conditional decode digests verified 3-way bit-exact across RTX 5070 Ti (`sm_120a`), B200 (`sm_100f`), and B300 (`sm_100f` on `sm_103`).
+
+### Changed
+
+- **Bundled Agent Skills & Docs Refresh:** Updated bundled `.agents/skills/{sleek-kernels,sleek-autograd-runtime}/SKILL.md` (and `references/attention-and-targets.md`), `README.md`, `docs/ARCHITECTURE.md`, and `docs/api-v1.md` to cover 26-rule `sleek-ptx` + MCP, `sleek.ssm` (`mamba2_ssd` + `causal_conv1d`), `sleek.splitk`, `sleek.algorithms` (`gated_ema_scan` + ragged segment ops), GPU CSR `BlockMask`, flat `IF`/`IF+WHILE` graphs, `sleek synthesize`, `sleek serve`, and `ag.Trainer` `eval_step`/`aux`/`wsd_lr`/`param_lr_scales`.
+
+### Fixed
+
+- Fixed an `IndentationError` in `ex.colsum` code generation (`python/sleek/dsl/_core/emit/families/rows.py`) for non-32-aligned widths when `reds` is empty.
+- Fixed narrow-width 16-byte vectorisation alignment in `adamw_bf16_sr` (`_needs_narrow` checks multiples of `8` for BF16/FP16 and `4` for FP32, supporting narrow `[D, 4]` `conv1d` weights).
+- Fixed Mamba-2 SSD `SLEEK_PTX_OFFLINE=1` backward lowering (`python/sleek/autograd/_gpu_lower.py`) to precompile the `has_z=False` Stage-B0 `y_pre` recompute cubin when `z` is present and forward-intermediate cubins in `bwd_only` mode.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

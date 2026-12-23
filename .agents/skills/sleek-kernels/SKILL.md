@@ -64,14 +64,16 @@ print(sleek.explain(linear_silu))                  # polymorphic across Program,
 sleek explain my_attn.py --target sm_100f
 sleek inspect my_attn.py --target sm_100f   # checks REG, STACK == 0, sleek-ptx fence_lint, GLIBC <= 2.39, SASS mix
 ```
-You can also audit any third-party `.ptx`, `.cubin`, `.o`, `.so`, or `.py` kernel on CPU, enforce the 15-rule `sleek-ptx` CI gate, or verify cross-card kernel ports without PyTorch:
+You can also audit any third-party `.ptx`, `.cubin`, `.o`, `.so`, `.py`, or TorchInductor/Helion cache directory on CPU, enforce the 26-rule `sleek-ptx` CI gate (or expose it over stdio MCP), or verify cross-card kernel ports without PyTorch:
 ```bash
 sleek audit path/to/kernel.ptx --target sm_100f
-sleek-ptx rules                              # 15 stable SLK-* rules (14 error + SLK-FENCE-002 advice)
+sleek-ptx rules                              # 26 stable SLK-* rules (23 error + 3 advice: SLK-FENCE-002, SLK-TCGEN05-005, SLK-TCGEN05-007)
 sleek-ptx check kernel.cubin --max-stack 0 --strict --sarif   # SARIF 2.1.0 CI gate (--strict escalates advice)
+sleek-ptx check --inductor-cache /tmp/torchinductor_$USER     # scan TorchInductor / Helion cache dirs (add --anti-hack for agent integrity checks)
+sleek-ptx mcp                                # stdlib JSON-RPC 2.0 MCP server (5 tools: ptx_check, ptx_lint, ptx_rules, ptx_fingerprint, ptx_pdl_lint)
 sleek verify-port --ref ref.ptx --port port.ptx --live --shape 1024 --dtype bfloat16 --record-out port_record.json
 ```
-- `sleek verify-port` runs static PTX lint/fingerprint diffing plus deterministic adversarial probes (normal, signed zeros, subnormals, wide range, optional non-finite) with NaN-safe byte-exact SHA-256 digests and ULP bounds, writing Markdown reports and Schema-3 external port records (`same_bytes_as_ref` / `within_bound_of_ref`).
+- `sleek verify-port` runs static PTX lint/fingerprint diffing plus deterministic adversarial probes (normal, signed zeros, subnormals, wide range, optional non-finite) with NaN-safe byte-exact SHA-256 digests and ULP bounds, writing Markdown reports and Schema-3 external port records (`same_bytes_as_ref` / `within_bound_of_ref`); pass `--ref-backend` / `--port-backend` (`local`, `modal:B200`, `modal:B300`), `--modal-max-usd`, `--dry-run-plan`, or `--spec PATH` for cross-card manifests.
 
 ### 3. Verify & Benchmark Locally (`$0.00`)
 ```bash
@@ -94,23 +96,28 @@ sleek tune my_attn.py --backend modal:B200 --max-usd 0.50
 - `VerdictCache` skips redundant remote launches when `.so`, PTX, inputs, and oracle are unchanged (`--fresh` to override).
 - Check cumulative remote spend anytime with `sleek spend`.
 
-## Specialized Blackwell Modules, E-Graph Rewrites & Next-Gen Targets
+## Specialized Blackwell Modules, Schedule Synthesis & Next-Gen Targets
 
-- **MLA, Blockwise FP8 & Hardware TMA Reduce (pure PTX, `0 B` spills, `CUDAGraph`-safe):**
-  - `sleek.mla`: `MLACache` and `mla_paged_decode` for DeepSeek-style compressed Multi-Head Latent Attention decode.
-  - `sleek.blockwise_fp8`: `quantize_fp8_1x128`, `quantize_fp8_128x128`, `fp8_blockwise_gemm`, and `fp8_blockwise_grouped_gemm` for DeepSeek-V3 1×128 / 128×128 block-scaled FP8 GEMM & MoE.
+- **Pure-PTX Blackwell Kernels (zero CUTLASS, `0 B` spills, `fence_lint=PASS`, `CUDAGraph`-safe, `SLEEK_PTX_OFFLINE=1` ready):**
+  - `sleek.ssm`: Differentiable Mamba-2 SSD chunk-scan fwd+bwd & decode (`mamba2_ssd_chunk_scan`, `mamba2_ssd_chunk_scan_bwd`, `mamba2_ssd_step`, `SSDWorkspace`, `SSDBwdWorkspace`) and causal depthwise 1-D conv (`causal_conv1d`, `causal_conv1d_bwd`, `causal_conv1d_step`, `Conv1dBwdWorkspace`, `K in {2, 3, 4}`, fused SiLU, `doc_id` resets).
+  - `sleek.splitk`: Blackwell Split-K BF16 & DeepSeek FP8 decode GEMMs (`splitk_bf16_gemm`, `splitk_fp8_blockwise_gemm`, `SplitKWorkspace`, `choose_split_k`, `mode="deterministic"` & single-kernel 2-D TMA reduce-store `mode="tma_reduce"`, deterministic `batch_invariant=True`).
+  - `sleek.mla`: `MLACache` and `mla_paged_decode` for DeepSeek-style absorbed paged Multi-Head Latent Attention decode.
+  - `sleek.blockwise_fp8`: `quantize_fp8_1x128`, `quantize_fp8_128x128`, `fp8_blockwise_gemm`, and `fp8_blockwise_grouped_gemm` (auto-dispatched 2-CTA `tcgen05` on B200/B300, warp-MMA on `sm_120a`).
   - `sleek.tma_reduce`: `tma_reduce_add_rows` and `encode_tma_2d_f32` for hardware 1-D/2-D TMA `cp.reduce.async.bulk.*.add` reductions.
-- **Proof-Carrying E-Graph & Compile-Only Next-Gen Targets:**
-  - `sleek.dsl._core.egraph` provides the proof-carrying equality-saturation optimizer used to simplify symbolic `score_mod` expressions and emit rewrite proofs in `sleek.explain(...)`.
-  - Inspect empirical compile-only Vera Rubin (`sm_107a`/`sm_107f`) and Thor (`sm_110a`/`sm_110f`) capabilities via `sleek.dsl.arch.capability_matrix(include_nextgen=True)`.
+  - `sleek.attention` FP8 `E4M3` & GPU Dynamic CSR `BlockMask`: FP8 `E4M3` FA4 forward with causal scale-leak guard (`bf16_diagonal_band=True`), deterministic `D=64/128/256` attention backward across `sm_120a`/`sm_100f`/`sm_103f`, and zero-host-sync GPU CSR `BlockMask` construction (`sleek.dsl.block_mask.{allocate_document_block_mask_gpu, build_document_block_mask_gpu}` with `doc_id < 0` padding).
+- **Tier-1 Proof-Carrying E-Graph, Tier-2 Offline Schedule Synthesizer & Next-Gen Targets:**
+  - `sleek.dsl._core.egraph` simplifies symbolic `score_mod` expressions and `StepGraph`s with rewrite proofs in `sleek.explain(...)`.
+  - `sleek.dsl.synthesize` / `sleek synthesize <target-kernel> --target sm_100f --compile` prunes resource budgets, runs uncapped Peled-POR BFS, enforces CPU `0 B` spills + `fence_lint=PASS`, deduplicates PTX, and records `[synthesised]` provenance.
+  - Inspect empirical compile-only Vera Rubin (`sm_107a`/`sm_107f`, `576`-col `.exclusive` TMEM) and Thor (`sm_110a`/`sm_110f`) capabilities via `sleek.dsl.arch.capability_matrix(include_nextgen=True)`.
 
 ## Optional Zero-Copy PyTorch Interop (`sleek.torch`)
 
 When integrating a Sleek kernel inside an existing PyTorch model without copying tensors:
 - Pass CUDA `torch.Tensor`s directly into any `sleek.compile(...)` callable (stream-aware via `torch.cuda.current_stream()`), or convert explicitly with `sleek.from_dlpack(t)`.
 - `sleek.from_dlpack(t)` automatically marks PyTorch tensors with `requires_grad=True` read-only so in-place writes cannot silently bypass PyTorch's autograd version counter (pass `readonly=False` only when intentionally mutating a writable buffer; producer-read-only buffers still refuse).
-- Use `sleek.torch.attention(...)` (full `loss.backward()` across **both** local `sm_120a`/`sm_121a` and datacenter `sm_100f`/`sm_103f`, including fused FP32 L2 `dBias` when `score_bias.requires_grad=True`, plus unified Paged-KV decode via `page_table=`/`kv_lens=` & `PagedKVCache`), drop-in fused `sleek.torch.{rms_norm, add_rms_norm, swiglu, cross_entropy, linear_cross_entropy, AdamW}`, or differentiable `sleek.torch.wrap_kernel(..., outputs=..., backward=...)` for `torch.compile(fullgraph=True)` + `torch.autograd` + `CUDAGraph`-compatible drop-in use.
-- For pure-PTX Blackwell kernels and quantization experiments outside core Sleek, build on public `sleek.compile_ptx_to_cubin`, `sleek.NativeKernel`, and `sleek.quant` (`NF4_CODEBOOK`, `supports_hw_bf16_sr`, `lowbias32_np`, `sr_f32_to_bf16_u16_np`, `emit_ptx_*`).
+- **Zero-CUTLASS pure-PTX drop-ins (`pip install ologan-sleek` alone, `torch.compile(fullgraph=True)` + `CUDAGraph` safe):** differentiable `mamba2_ssd_chunk_scan`, `mamba2_ssd_step`, differentiable `causal_conv1d`, `causal_conv1d_step`, differentiable `gated_ema_scan`, `gated_ema_step`, `mla_paged_decode` / `MLACache`, `splitk_bf16_gemm`, `splitk_fp8_blockwise_gemm`, `quantize_fp8_{1x128,128x128}`, differentiable `fp8_blockwise_gemm` & `fp8_blockwise_grouped_gemm`, `pack_w4_groupwise` / `w4a16_linear`, `tma_reduce_add_rows`, `linear_cross_entropy`, and masterless BF16-SR `AdamW`.
+- **FlexAttention, fused ops, batch-invariance & graph/Inductor integration:** `sleek.torch.attention(...)` (BF16 fwd + deterministic `D=64/128/256` bwd across `sm_120a`/`sm_121a`/`sm_100f`/`sm_103f`, FP8 `E4M3` fwd, fused FP32 L2 `dBias`, unified `PagedKVCache`), fused `sleek.torch.{rms_norm, add_rms_norm, swiglu, cross_entropy}`, `sleek.torch.wrap_kernel(..., outputs=..., backward=...)`, `sleek.torch.enable_batch_invariance()`, `sleek.torch.ParameterizedGraphModule`, and `sleek.torch.SleekInductorPass`.
+- For pure-PTX Blackwell kernels and quantization experiments outside core Sleek, build on public `sleek.ptx` (`compile_ptx_to_cubin`, `NativeKernel`, `alloc_like`, `alloc_empty`, `dtype_name`, `encode_tma_*`) and `sleek.quant` (`NF4_CODEBOOK`, `supports_hw_bf16_sr`, `lowbias32_np`, `sr_f32_to_bf16_u16_np`, `emit_ptx_*`).
 
 ## Further Reading
 

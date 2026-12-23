@@ -3,6 +3,7 @@
 """``AutogradStep``: inspectable, CPU-verifiable, CUDA-Graph-capturable static forward+backward artifact."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -96,6 +97,7 @@ class AutogradStep:
         checkpoint_regions: tuple[CheckpointRegionSummary, ...] = (),
         optimizations: tuple[Any, ...] = (),
         warnings: tuple[str, ...] = (),
+        aux_names: Mapping[str, str] | None = None,
     ) -> None:
         self.name = name
         self.input_specs = input_specs
@@ -108,6 +110,7 @@ class AutogradStep:
         self.checkpoint_regions = tuple(checkpoint_regions)
         self.optimizations = tuple(optimizations)
         self.warnings = tuple(warnings)
+        self.aux_names: dict[str, str] = dict(aux_names or {})
 
     def liveness_report(self) -> LivenessReport:
         """Pure-CPU plan-time report explaining why each transient tensor is alive and what drives peak VRAM."""
@@ -126,12 +129,22 @@ class AutogradStep:
             f"AutogradStep({self.name!r})",
             f"  inputs      : {', '.join(f'{s.name}:{list(s.shape)}[{s.dtype}]' for s in self.input_specs)}",
             f"  wrt         : {', '.join(self.wrt_names)}",
-            f"  schedule    : {n_fwd} fwd + {n_bwd} bwd ops ({len(p.schedule)} scheduled entries)",
-            f"  persistent  : {p.persistent_bytes:,} B ({p.persistent_bytes / (1 << 20):.3f} MiB)",
-            f"  transients  : {p.planned_transient_bytes:,} B planned vs {p.naive_transient_bytes:,} B naive "
-            f"(saved {p.saved_bytes:,} B, {saved_pct:.1f}%)",
-            f"  total VRAM  : {p.total_bytes:,} B ({p.total_bytes / (1 << 20):.3f} MiB) — zero overlap verified",
         ]
+        if self.aux_names:
+            aux_parts = []
+            for k, tname in self.aux_names.items():
+                sp = self.step_graph.specs.get(tname)
+                aux_parts.append(f"{k}:{list(sp.shape)}[{sp.dtype}]" if sp is not None else f"{k}->{tname}")
+            lines.append(f"  aux         : {', '.join(aux_parts)}")
+        lines.extend(
+            [
+                f"  schedule    : {n_fwd} fwd + {n_bwd} bwd ops ({len(p.schedule)} scheduled entries)",
+                f"  persistent  : {p.persistent_bytes:,} B ({p.persistent_bytes / (1 << 20):.3f} MiB)",
+                f"  transients  : {p.planned_transient_bytes:,} B planned vs {p.naive_transient_bytes:,} B naive "
+                f"(saved {p.saved_bytes:,} B, {saved_pct:.1f}%)",
+                f"  total VRAM  : {p.total_bytes:,} B ({p.total_bytes / (1 << 20):.3f} MiB) — zero overlap verified",
+            ]
+        )
         if self.optimizations:
             tot_opt_b = sum(int(o.est_bytes_saved) for o in self.optimizations)
             lines.append(
@@ -177,13 +190,38 @@ class AutogradStep:
                 ctx[tname] = np.zeros(sp.shape, dtype=_NP_DTYPE.get(sp.dtype, np.float32))
         return ctx
 
-    def run_numpy(self, inputs: dict[str, np.ndarray], *, strict_ctx: bool = True) -> tuple[float, dict[str, np.ndarray]]:
+    def run_numpy(
+        self,
+        inputs: dict[str, np.ndarray],
+        *,
+        strict_ctx: bool = True,
+        return_aux: bool = False,
+    ) -> tuple[float, dict[str, np.ndarray]] | tuple[float, dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Execute the full static ``StepGraph`` (forward + backward) on CPU in NumPy."""
         ctx = self._allocate_numpy_ctx(inputs)
         self.step_graph.run(self.slab_plan, ctx, strict_ctx=strict_ctx)
         loss_val = float(ctx[self.loss_name].reshape(-1)[0])
         grads = {wn: ctx[f"d_{wn}"].copy() for wn in self.wrt_names}
+        if return_aux:
+            aux = {k: ctx[tname].copy() for k, tname in self.aux_names.items()}
+            return loss_val, grads, aux
         return loss_val, grads
+
+    def run_forward_numpy(
+        self,
+        inputs: dict[str, np.ndarray],
+        *,
+        strict_ctx: bool = True,
+        return_aux: bool = False,
+    ) -> float | tuple[float, dict[str, np.ndarray]]:
+        """Execute only the forward schedule of the static ``StepGraph`` on CPU in NumPy."""
+        ctx = self._allocate_numpy_ctx(inputs)
+        self.step_graph.run(self.slab_plan, ctx, strict_ctx=strict_ctx, forward_only=True)
+        loss_val = float(ctx[self.loss_name].reshape(-1)[0])
+        if return_aux:
+            aux = {k: ctx[tname].copy() for k, tname in self.aux_names.items()}
+            return loss_val, aux
+        return loss_val
 
     def check_grad(
         self,

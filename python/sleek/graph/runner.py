@@ -116,6 +116,23 @@ class StepGraphRunner:
             else:
                 self.post_backward_fn(self.ctx)
 
+    def run_forward_eager(self, *, region_hook=None, annotate_regions: bool = True) -> None:
+        """Execute forward-only blocks eagerly on the current CUDA stream (skips backward and ``post_backward_fn``)."""
+        hook = region_hook
+        if hook is None and annotate_regions:
+            import sleek
+
+            if sleek.cuda.is_capturing():
+                hook = sleek.cuda.graph_region
+        self.graph.run(
+            self.plan,
+            self.ctx,
+            strict_ctx=self.strict_ctx,
+            poison_fn=None,
+            region_hook=hook,
+            forward_only=True,
+        )
+
     def capture(self, *, warmup: int = 1, before_capture=None, after_capture=None) -> None:
         """Warm and capture the entire ``StepGraph`` into one ``sleek.cuda.CUDAGraph``."""
         import sleek

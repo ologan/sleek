@@ -6,8 +6,8 @@ Centralizes:
   - ``resolve_target``: unified CUDA SM target resolution (explicit -> ``SLEEK_TARGET`` -> live GPU -> fallback).
   - ``resolve_stream``: zero-``import torch`` stream normalization accepting ``sleek.cuda.Stream``, raw ``int``
     handles, objects with ``.cuda_stream``, and automatic foreign PyTorch current-stream inheritance.
-  - ``dtype_name`` & ``alloc_like``: zero-``import torch`` canonical dtype resolution and framework-preserving
-    CUDA allocation across ``sleek.Tensor`` and ``torch.Tensor``.
+  - ``dtype_name``, ``alloc_empty``, & ``alloc_like``: zero-``import torch`` canonical dtype resolution
+    and framework-preserving CUDA allocation across ``sleek.Tensor`` and ``torch.Tensor``.
   - ``NativeKernel``: direct PTX/cubin Tier-1 kernel handle integrating with ``ParameterizedGraph`` and eager launch.
   - ``find_ptxas``, ``parse_ptxas_version``, ``parse_ptxas_verbose``, ``resolve_acf_provenance``.
   - ``compile_ptx_to_cubin``: thread-safe ``ptxas -v`` compiler with ``0 B`` local-memory stack enforcement,
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NativeKernel",
+    "alloc_empty",
     "alloc_like",
     "compile_ptx_to_cubin",
     "dtype_name",
@@ -87,6 +88,13 @@ def dtype_name(obj: Any) -> str:
         return _dtype.by_name(s).name
     except ValueError as exc:
         raise TypeError(f"sleek.ptx.dtype_name: unsupported dtype {raw!r}") from exc
+
+
+def alloc_empty(shape: tuple[int, ...], dtype: Any, *, device: str = "cuda"):
+    """Allocate a fresh ``sleek.Tensor`` on ``device`` without importing ``torch``."""
+    from ._tensor import empty as _sleek_empty
+
+    return _sleek_empty(shape, dtype=_dtype.by_name(dtype_name(dtype)), device=device)
 
 
 def alloc_like(ref_tensor: Any, shape: tuple[int, ...], dtype: Any = None):

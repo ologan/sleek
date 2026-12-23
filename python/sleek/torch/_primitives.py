@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""PyTorch ``torch.library.custom_op`` drop-ins for Blackwell MLA, Mamba-2 SSD, Split-K GEMM, FP8 blockwise, W4A16, and TMA reduce primitives.
+"""PyTorch ``torch.library.custom_op`` drop-ins for Blackwell MLA, Mamba-2 SSD, Gated EMA, Causal Conv1d, Split-K GEMM, FP8 blockwise, W4A16, and TMA reduce primitives.
 
 All ops register ``register_fake`` implementations and normalize the active PyTorch CUDA stream via
 ``_resolve_torch_stream``, making all GPU-kernel primitives safe for both ``torch.compile(fullgraph=True)``
@@ -8,6 +8,10 @@ All ops register ``register_fake`` implementations and normalize the active PyTo
   - ``mla_paged_decode`` & ``MLACache`` (absorbed DeepSeek-V3/R1 paged MLA decode)
   - ``mamba2_ssd_chunk_scan``, ``mamba2_ssd_chunk_scan_bwd``, ``mamba2_ssd_step``, ``SSDWorkspace``,
     & ``SSDBwdWorkspace`` (differentiable Blackwell Mamba-2 SSD prefill/training & recurrent decode)
+  - ``gated_ema_scan``, ``gated_ema_scan_bwd``, ``gated_ema_step``, & ``EMABwdWorkspace``
+    (differentiable segmented causal 1st-order gated EMA scan, deterministic backward, & O(1) step)
+  - ``causal_conv1d``, ``causal_conv1d_bwd``, ``causal_conv1d_step``, & ``Conv1dBwdWorkspace``
+    (differentiable channel-last causal depthwise 1-D convolution, deterministic backward, & O(1) step)
   - ``splitk_bf16_gemm``, ``splitk_fp8_blockwise_gemm``, ``SplitKWorkspace``, & ``choose_split_k``
     (Blackwell Split-K BF16 & DeepSeek FP8 blockwise decode GEMMs: deterministic & 2-D TMA reduce-store)
   - ``quantize_fp8_1x128`` & ``quantize_fp8_128x128`` (row-wise & 2-D/3-D block-wise E4M3FN quantizers)
@@ -24,11 +28,13 @@ from typing import Any
 
 import numpy as np
 
+from ..algorithms._ema import EMABwdWorkspace
 from ..mla import MLACache
 from ..ptx import dtype_name as _sleek_dtype_name
 from ..quant import _normalize_w4_fmt
 from ..splitk import SplitKWorkspace, choose_split_k
 from ..ssm import SSDBwdWorkspace, SSDWorkspace
+from ..ssm._conv1d import Conv1dBwdWorkspace
 from ._batch_invariant import (
     batch_invariant_extra_kwargs,
     enable_batch_invariance,
@@ -60,6 +66,9 @@ _VALID_SSM_HEADDIMS = (32, 64, 128)
 _VALID_SSM_DSTATES = (16, 32, 64, 128)
 _VALID_SPLITK_MODES = ("deterministic", "tma_reduce")
 _MAX_SPLITK_GRID_Z = 65535
+_VALID_CONV1D_KERNEL_SIZES = (2, 3, 4)
+_MAX_CUDA_GRID_X = (1 << 31) - 1
+_MAX_CONV1D_CHANNELS = 65535 * 256
 _TMA_REDUCE_AUTOGRAD_ERR = (
     "sleek.torch.tma_reduce_add_rows is an in-place forward/epilogue primitive and does not "
     "support autograd; wrap in torch.no_grad() or a custom autograd.Function"
@@ -75,6 +84,34 @@ _MAMBA2_WS_AUTOGRAD_ERR = (
 _MAMBA2_BWD_WS_AUTOGRAD_ERR = (
     "sleek.torch.mamba2_ssd_chunk_scan_bwd: workspace/bwd_workspace buffers cannot require grad under autograd; "
     "wrap in torch.no_grad() or omit workspace/bwd_workspace"
+)
+_EMA_STEP_AUTOGRAD_ERR = (
+    "sleek.torch.gated_ema_step mutates state in-place and does not support autograd; "
+    "wrap in torch.no_grad() or a custom autograd.Function"
+)
+_EMA_BWD_WS_AUTOGRAD_ERR = (
+    "sleek.torch.gated_ema_scan_bwd: workspace/bwd_workspace buffers cannot require grad under autograd; "
+    "wrap in torch.no_grad() or omit workspace/bwd_workspace"
+)
+_EMA_OUT_AUTOGRAD_ERR = (
+    "sleek.torch.gated_ema_scan: explicit out/final_state_out buffers cannot be used under autograd; "
+    "wrap in torch.no_grad() or omit out/final_state_out"
+)
+_EMA_BWD_OUT_AUTOGRAD_ERR = (
+    "sleek.torch.gated_ema_scan_bwd: explicit dx/dp/d_initial_state output buffers cannot be used under autograd; "
+    "wrap in torch.no_grad() or omit dx/dp/d_initial_state"
+)
+_CONV1D_STEP_AUTOGRAD_ERR = (
+    "sleek.torch.causal_conv1d_step mutates conv_state in-place and does not support autograd; "
+    "wrap in torch.no_grad() or a custom autograd.Function"
+)
+_CONV1D_BWD_WS_AUTOGRAD_ERR = (
+    "sleek.torch.causal_conv1d_bwd: bwd_workspace buffers cannot require grad under autograd; "
+    "wrap in torch.no_grad() or omit bwd_workspace"
+)
+_CONV1D_OUT_AUTOGRAD_ERR = (
+    "sleek.torch.causal_conv1d: explicit out buffer cannot be used under autograd; "
+    "wrap in torch.no_grad() or omit out"
 )
 
 
@@ -1742,6 +1779,591 @@ def _validate_splitk_workspace(
     return ws_partials
 
 
+def _is_exact_same_torch_buffer(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        int(a.data_ptr()) == int(b.data_ptr())
+        and tuple(int(v) for v in a.shape) == tuple(int(v) for v in b.shape)
+        and a.dtype == b.dtype
+        and a.is_contiguous()
+        and b.is_contiguous()
+    )
+
+
+def _wrap_sleek_or_torch(v: Any) -> torch.Tensor | None:
+    if v is None or isinstance(v, torch.Tensor):
+        return v
+    if _is_sleek_tensor(v):
+        return torch.from_dlpack(_NoSyncDLPackProxy(v))
+    return _as_torch_tensor(v)
+
+
+def _validate_gated_ema_scan(
+    x: torch.Tensor,
+    p: torch.Tensor,
+    seg_starts: torch.Tensor | None,
+    doc_id: torch.Tensor | None,
+    count: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+    fn_name: str = "sleek.torch.gated_ema_scan",
+) -> None:
+    tensors = (
+        ("x", x),
+        ("p", p),
+        ("seg_starts", seg_starts),
+        ("doc_id", doc_id),
+        ("count", count),
+        ("initial_state", initial_state),
+    )
+    _check_cuda_same_device(tensors, fn_name, allow_meta=allow_meta)
+    if check_contiguous:
+        for name, t in tensors:
+            if t is not None and not t.is_contiguous():
+                raise ValueError(f"{fn_name}: {name} must be contiguous")
+
+    if len(x.shape) != 3:
+        raise ValueError(f"{fn_name}: x must be 3-D [B, T, D], got {tuple(x.shape)}")
+    B, T, D = x.shape
+    if B <= 0 or T <= 0 or D <= 0:
+        if torch.compiler.is_compiling() or any(isinstance(v, torch.SymInt) for v in (B, T, D)):
+            raise ValueError(f"{fn_name}: B, T, D must all be >= 1")
+        raise ValueError(f"{fn_name}: B, T, D must all be >= 1, got B={B}, T={T}, D={D}")
+    if not torch.compiler.is_compiling() and not any(isinstance(v, torch.SymInt) for v in (B, T, D)):
+        if B > _MAX_CUDA_GRID_X or T > _MAX_CUDA_GRID_X or D > _MAX_CUDA_GRID_X:
+            raise ValueError(
+                f"{fn_name}: dimensions must be <= {_MAX_CUDA_GRID_X}, got B={B}, T={T}, D={D}"
+            )
+        n_d_tiles = (int(D) + 127) // 128
+        if int(B) * n_d_tiles > _MAX_CUDA_GRID_X:
+            raise ValueError(
+                f"{fn_name}: launch gridDim.x={int(B) * n_d_tiles} exceeds CUDA limit {_MAX_CUDA_GRID_X}"
+            )
+
+    if x.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn_name}: x must have dtype float32 or bfloat16, got {x.dtype}")
+    if p.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn_name}: p must have dtype float32 or bfloat16, got {p.dtype}")
+
+    if len(p.shape) == 2:
+        if p.shape[0] != B or p.shape[1] != T:
+            raise ValueError(
+                f"{fn_name}: p must have shape {(B, T)}, {(B, T, 1)}, or {(B, T, D)}, got {tuple(p.shape)}"
+            )
+    elif len(p.shape) == 3:
+        if p.shape[0] != B or p.shape[1] != T or (p.shape[2] != D and p.shape[2] != 1):
+            raise ValueError(
+                f"{fn_name}: p must have shape {(B, T)}, {(B, T, 1)}, or {(B, T, D)}, got {tuple(p.shape)}"
+            )
+    else:
+        raise ValueError(
+            f"{fn_name}: p must have shape {(B, T)}, {(B, T, 1)}, or {(B, T, D)}, got {tuple(p.shape)}"
+        )
+
+    if seg_starts is not None:
+        if seg_starts.dtype != torch.int32:
+            raise TypeError(f"{fn_name}: seg_starts must have dtype int32, got {seg_starts.dtype}")
+        if len(seg_starts.shape) != 2 or seg_starts.shape[0] != B or seg_starts.shape[1] != T:
+            raise ValueError(f"{fn_name}: seg_starts must have shape {(B, T)}, got {tuple(seg_starts.shape)}")
+    if doc_id is not None:
+        if doc_id.dtype != torch.int32:
+            raise TypeError(f"{fn_name}: doc_id must have dtype int32, got {doc_id.dtype}")
+        if len(doc_id.shape) != 2 or doc_id.shape[0] != B or doc_id.shape[1] != T:
+            raise ValueError(f"{fn_name}: doc_id must have shape {(B, T)}, got {tuple(doc_id.shape)}")
+    if count is not None:
+        if count.dtype != torch.int32:
+            raise TypeError(f"{fn_name}: count must have dtype int32, got {count.dtype}")
+        if len(count.shape) != 1 or count.shape[0] != B:
+            raise ValueError(f"{fn_name}: count must have shape ({B},), got {tuple(count.shape)}")
+    if initial_state is not None:
+        if initial_state.dtype != torch.float32:
+            raise TypeError(
+                f"{fn_name}: initial_state must have dtype float32, got {initial_state.dtype}"
+            )
+        if len(initial_state.shape) != 2 or initial_state.shape[0] != B or initial_state.shape[1] != D:
+            raise ValueError(
+                f"{fn_name}: initial_state must have shape {(B, D)}, got {tuple(initial_state.shape)}"
+            )
+
+
+def _validate_gated_ema_scan_bwd(
+    dh: torch.Tensor,
+    x: torch.Tensor,
+    p: torch.Tensor,
+    h: torch.Tensor,
+    seg_starts: torch.Tensor | None,
+    doc_id: torch.Tensor | None,
+    count: torch.Tensor | None,
+    initial_state: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+) -> None:
+    fn = "sleek.torch.gated_ema_scan_bwd"
+    _validate_gated_ema_scan(
+        x,
+        p,
+        seg_starts,
+        doc_id,
+        count,
+        initial_state,
+        allow_meta=allow_meta,
+        check_contiguous=check_contiguous,
+        fn_name=fn,
+    )
+    _check_cuda_same_device((("x", x), ("dh", dh), ("h", h)), fn, allow_meta=allow_meta)
+    if check_contiguous:
+        if not dh.is_contiguous():
+            raise ValueError(f"{fn}: dh must be contiguous")
+        if not h.is_contiguous():
+            raise ValueError(f"{fn}: h must be contiguous")
+
+    B, T, D = x.shape
+    if len(dh.shape) != 3 or dh.shape[0] != B or dh.shape[1] != T or dh.shape[2] != D:
+        raise ValueError(f"{fn}: dh must have shape {(B, T, D)}, got {tuple(dh.shape)}")
+    if len(h.shape) != 3 or h.shape[0] != B or h.shape[1] != T or h.shape[2] != D:
+        raise ValueError(f"{fn}: h must have shape {(B, T, D)}, got {tuple(h.shape)}")
+    if dh.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: dh must have dtype float32 or bfloat16, got {dh.dtype}")
+    if h.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: h must have dtype float32 or bfloat16, got {h.dtype}")
+
+    if not torch.compiler.is_compiling() and not any(isinstance(v, torch.SymInt) for v in (B, T, D)):
+        is_scalar_p = (len(p.shape) == 2) or (int(p.shape[2]) == 1 and int(D) != 1)
+        if is_scalar_p and int(B) * int(T) > _MAX_CUDA_GRID_X:
+            raise ValueError(
+                f"{fn}: dp_reduce launch gridDim.x={int(B) * int(T)} exceeds CUDA limit {_MAX_CUDA_GRID_X}"
+            )
+
+
+def _validate_ema_bwd_workspace(
+    workspace: Any,
+    x: torch.Tensor,
+    *,
+    allow_meta: bool,
+    fn_name: str = "sleek.torch.gated_ema_scan_bwd",
+) -> Any:
+    if not isinstance(workspace, EMABwdWorkspace):
+        raise TypeError(f"{fn_name}: workspace must be an EMABwdWorkspace, got {type(workspace).__name__}")
+
+    buf = workspace.dp_scratch
+    if buf is None or not hasattr(buf, "shape"):
+        raise ValueError(f"{fn_name}: workspace.dp_scratch must be a valid tensor buffer")
+    if torch.is_grad_enabled() and isinstance(buf, torch.Tensor) and buf.requires_grad:
+        raise RuntimeError(_EMA_BWD_WS_AUTOGRAD_ERR)
+    if getattr(buf, "_ro", False):
+        raise RuntimeError(f"{fn_name}: workspace.dp_scratch is read-only and cannot be mutated")
+
+    B, T, D = x.shape
+    want_tiles = (D + 127) // 128
+    want_shape = (B, T, want_tiles)
+
+    if torch.compiler.is_compiling() or allow_meta:
+        got_dt = _ws_buf_dtype_name(buf)
+        if got_dt != "float32":
+            raise TypeError(
+                f"{fn_name}: workspace.dp_scratch must have dtype float32, got {getattr(buf, 'dtype', got_dt)}"
+            )
+        got_shape = buf.shape
+        if len(got_shape) != 3 or any(g != w for g, w in zip(got_shape, want_shape, strict=True)):
+            if torch.compiler.is_compiling():
+                raise ValueError(
+                    f"{fn_name}: workspace dimensions do not match inputs (workspace.dp_scratch shape mismatch)"
+                )
+            raise ValueError(
+                f"{fn_name}: workspace dimensions do not match inputs: "
+                f"workspace.dp_scratch shape {tuple(got_shape)} != expected {tuple(want_shape)}"
+            )
+        return None
+
+    ref_dev = x.device
+    if _is_sleek_tensor(buf):
+        ws_dev = getattr(buf, "device", None)
+        if not getattr(buf, "is_cuda", False):
+            raise ValueError(
+                f"{fn_name}: workspace.dp_scratch must live on a CUDA device, got device={ws_dev!r}"
+            )
+        ref_idx = ref_dev.index if ref_dev.index is not None else int(torch.cuda.current_device())
+        ws_idx = getattr(ws_dev, "index", None)
+        if ws_idx is None:
+            from .. import cuda as _sleek_cuda
+
+            ws_idx = int(_sleek_cuda.current_device())
+        if int(ws_idx) != int(ref_idx):
+            raise ValueError(
+                f"{fn_name}: all tensor arguments must be on the same device, "
+                f"got x.device={ref_dev!r} vs workspace.dp_scratch.device=cuda:{int(ws_idx)}"
+            )
+        ws_dt = _sleek_dtype_name(buf)
+        if ws_dt != "float32":
+            raise TypeError(f"{fn_name}: workspace.dp_scratch must have dtype float32, got {buf.dtype}")
+        if not buf.is_contiguous():
+            raise ValueError(f"{fn_name}: workspace.dp_scratch must be contiguous")
+        ws_buf = buf
+    else:
+        ws_buf = _as_torch_tensor(buf)
+        if torch.is_grad_enabled() and ws_buf.requires_grad:
+            raise RuntimeError(_EMA_BWD_WS_AUTOGRAD_ERR)
+        _check_cuda_same_device((("x", x), ("workspace.dp_scratch", ws_buf)), fn_name, allow_meta=False)
+        if ws_buf.dtype != torch.float32:
+            raise TypeError(f"{fn_name}: workspace.dp_scratch must have dtype float32, got {ws_buf.dtype}")
+        if not ws_buf.is_contiguous():
+            raise ValueError(f"{fn_name}: workspace.dp_scratch must be contiguous")
+
+    want_ints = (int(B), int(T), int(want_tiles))
+    if tuple(int(v) for v in ws_buf.shape) != want_ints:
+        raise ValueError(
+            f"{fn_name}: workspace.dp_scratch shape {tuple(ws_buf.shape)} != expected {want_ints}"
+        )
+    if (int(ws_buf.data_ptr()) % 4) != 0:
+        raise ValueError(f"{fn_name}: workspace.dp_scratch pointer must be 4-byte aligned")
+    return ws_buf
+
+
+def _validate_gated_ema_step(
+    state: torch.Tensor,
+    x_t: torch.Tensor,
+    p_t: torch.Tensor,
+    reset_flag: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+) -> None:
+    fn = "sleek.torch.gated_ema_step"
+    if torch.is_grad_enabled() and _any_requires_grad(state, x_t, p_t, reset_flag):
+        raise RuntimeError(_EMA_STEP_AUTOGRAD_ERR)
+    tensors = (("state", state), ("x_t", x_t), ("p_t", p_t), ("reset_flag", reset_flag))
+    _check_cuda_same_device(tensors, fn, allow_meta=allow_meta)
+    if getattr(state, "_ro", False):
+        raise RuntimeError(f"{fn}: state is read-only and cannot be mutated")
+    if not state.is_contiguous():
+        raise ValueError(f"{fn}: state must be contiguous (mutated in-place)")
+    if check_contiguous:
+        for name, t in tensors[1:]:
+            if t is not None and not t.is_contiguous():
+                raise ValueError(f"{fn}: {name} must be contiguous")
+
+    if len(state.shape) != 2:
+        raise ValueError(f"{fn}: state must be 2-D [B, D], got {tuple(state.shape)}")
+    B, D = state.shape
+    if B <= 0 or D <= 0:
+        if torch.compiler.is_compiling() or any(isinstance(v, torch.SymInt) for v in (B, D)):
+            raise ValueError(f"{fn}: B and D must be >= 1")
+        raise ValueError(f"{fn}: B and D must be >= 1, got B={B}, D={D}")
+    if not torch.compiler.is_compiling() and not any(isinstance(v, torch.SymInt) for v in (B, D)):
+        n_d_tiles = (int(D) + 127) // 128
+        if int(B) * n_d_tiles > _MAX_CUDA_GRID_X:
+            raise ValueError(
+                f"{fn}: step launch gridDim.x={int(B) * n_d_tiles} exceeds CUDA limit {_MAX_CUDA_GRID_X}"
+            )
+
+    if state.dtype != torch.float32:
+        raise TypeError(f"{fn}: state must have dtype float32, got {state.dtype}")
+    if x_t.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: x_t must have dtype float32 or bfloat16, got {x_t.dtype}")
+    if p_t.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: p_t must have dtype float32 or bfloat16, got {p_t.dtype}")
+    if len(x_t.shape) != 2 or x_t.shape[0] != B or x_t.shape[1] != D:
+        raise ValueError(f"{fn}: x_t must have shape {(B, D)}, got {tuple(x_t.shape)}")
+
+    if len(p_t.shape) == 1:
+        if p_t.shape[0] != B:
+            raise ValueError(
+                f"{fn}: p_t must have shape ({B},), {(B, 1)}, or {(B, D)}, got {tuple(p_t.shape)}"
+            )
+    elif len(p_t.shape) == 2:
+        if p_t.shape[0] != B or (p_t.shape[1] != D and p_t.shape[1] != 1):
+            raise ValueError(
+                f"{fn}: p_t must have shape ({B},), {(B, 1)}, or {(B, D)}, got {tuple(p_t.shape)}"
+            )
+    else:
+        raise ValueError(
+            f"{fn}: p_t must have shape ({B},), {(B, 1)}, or {(B, D)}, got {tuple(p_t.shape)}"
+        )
+
+    if reset_flag is not None:
+        if reset_flag.dtype != torch.int32:
+            raise TypeError(f"{fn}: reset_flag must have dtype int32, got {reset_flag.dtype}")
+        if len(reset_flag.shape) != 1 or reset_flag.shape[0] != B:
+            raise ValueError(f"{fn}: reset_flag must have shape ({B},), got {tuple(reset_flag.shape)}")
+
+    if not allow_meta and check_contiguous:
+        _check_no_byte_overlap(
+            (("state", state),),
+            (("x_t", x_t), ("p_t", p_t), ("reset_flag", reset_flag)),
+            fn,
+        )
+
+
+def _validate_causal_conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    doc_id: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+    fn_name: str = "sleek.torch.causal_conv1d",
+) -> None:
+    tensors = (("x", x), ("weight", weight), ("bias", bias), ("doc_id", doc_id))
+    _check_cuda_same_device(tensors, fn_name, allow_meta=allow_meta)
+    if check_contiguous:
+        for name, t in tensors:
+            if t is not None and not t.is_contiguous():
+                raise ValueError(f"{fn_name}: {name} must be contiguous")
+
+    if len(x.shape) != 3:
+        raise ValueError(f"{fn_name}: x must be 3-D [B, T, D], got {tuple(x.shape)}")
+    if len(weight.shape) != 2:
+        raise ValueError(f"{fn_name}: weight must be 2-D [D, K], got {tuple(weight.shape)}")
+    B, T, D = x.shape
+    Dw, K = weight.shape
+    if B <= 0 or T <= 0 or D <= 0:
+        if torch.compiler.is_compiling() or any(isinstance(v, torch.SymInt) for v in (B, T, D)):
+            raise ValueError(f"{fn_name}: B, T, D must all be >= 1")
+        raise ValueError(f"{fn_name}: B, T, D must all be >= 1, got B={B}, T={T}, D={D}")
+    if Dw != D:
+        raise ValueError(f"{fn_name}: weight channels ({Dw}) must match x channels ({D})")
+    if K != 2 and K != 3 and K != 4:
+        raise ValueError(
+            f"{fn_name}: kernel_size K must be in {_VALID_CONV1D_KERNEL_SIZES}, got {K}"
+        )
+    if not torch.compiler.is_compiling() and not any(isinstance(v, torch.SymInt) for v in (B, T, D)):
+        if int(B) * int(T) > _MAX_CUDA_GRID_X:
+            raise ValueError(
+                f"{fn_name}: B * T ({int(B) * int(T)}) exceeds CUDA launch limit {_MAX_CUDA_GRID_X}"
+            )
+        if int(D) > _MAX_CONV1D_CHANNELS:
+            raise ValueError(
+                f"{fn_name}: channels ({int(D)}) exceeds 2-D grid limit {_MAX_CONV1D_CHANNELS}"
+            )
+
+    if x.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn_name}: x must have dtype float32 or bfloat16, got {x.dtype}")
+    if weight.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn_name}: weight must have dtype float32 or bfloat16, got {weight.dtype}")
+    if bias is not None:
+        if len(bias.shape) != 1 or bias.shape[0] != D:
+            raise ValueError(f"{fn_name}: bias must have shape ({D},), got {tuple(bias.shape)}")
+        if bias.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError(f"{fn_name}: bias must have dtype float32 or bfloat16, got {bias.dtype}")
+    if doc_id is not None:
+        if len(doc_id.shape) != 2 or doc_id.shape[0] != B or doc_id.shape[1] != T:
+            raise ValueError(f"{fn_name}: doc_id must have shape {(B, T)}, got {tuple(doc_id.shape)}")
+        if doc_id.dtype != torch.int32:
+            raise TypeError(f"{fn_name}: doc_id must have dtype int32, got {doc_id.dtype}")
+
+
+def _validate_causal_conv1d_bwd(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    doc_id: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+) -> None:
+    fn = "sleek.torch.causal_conv1d_bwd"
+    _validate_causal_conv1d(
+        x,
+        weight,
+        bias,
+        doc_id,
+        allow_meta=allow_meta,
+        check_contiguous=check_contiguous,
+        fn_name=fn,
+    )
+    _check_cuda_same_device((("x", x), ("dy", dy)), fn, allow_meta=allow_meta)
+    if check_contiguous and not dy.is_contiguous():
+        raise ValueError(f"{fn}: dy must be contiguous")
+    B, T, D = x.shape
+    if len(dy.shape) != 3 or dy.shape[0] != B or dy.shape[1] != T or dy.shape[2] != D:
+        raise ValueError(f"{fn}: dy must have shape {(B, T, D)}, got {tuple(dy.shape)}")
+    if dy.dtype != x.dtype:
+        raise TypeError(f"{fn}: dy must have dtype matching x ({x.dtype}), got {dy.dtype}")
+
+
+def _validate_conv1d_bwd_workspace(
+    bwd_workspace: Any,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    has_bias: bool,
+    allow_meta: bool,
+) -> list[tuple[str, Any]] | None:
+    fn = "sleek.torch.causal_conv1d_bwd"
+    if not isinstance(bwd_workspace, Conv1dBwdWorkspace):
+        raise TypeError(
+            f"{fn}: bwd_workspace must be a Conv1dBwdWorkspace, got {type(bwd_workspace).__name__}"
+        )
+
+    B, T, D = x.shape
+    K = weight.shape[1]
+    want_x_dt = "float32" if x.dtype == torch.float32 else "bfloat16"
+
+    named_bufs = bwd_workspace._named_buffers()
+    if torch.is_grad_enabled() and any(
+        isinstance(buf, torch.Tensor) and buf.requires_grad for _, buf in named_bufs
+    ):
+        raise RuntimeError(_CONV1D_BWD_WS_AUTOGRAD_ERR)
+    if any(getattr(buf, "_ro", False) for _, buf in named_bufs):
+        raise RuntimeError(f"{fn}: bwd_workspace contains a read-only buffer and cannot be mutated")
+
+    if torch.compiler.is_compiling() or allow_meta:
+        if bwd_workspace.dx is None or bwd_workspace.dw is None:
+            raise ValueError(f"{fn}: bwd_workspace.dx and bwd_workspace.dw must be non-None")
+        if has_bias and bwd_workspace.dbias is None:
+            raise ValueError(f"{fn}: bwd_workspace.dbias is required when bias is provided")
+        required: list[tuple[str, Any, tuple[Any, ...], tuple[str, ...]]] = [
+            ("bwd_workspace.dx", bwd_workspace.dx, (B, T, D), (want_x_dt,)),
+            ("bwd_workspace.dw", bwd_workspace.dw, (D, K), ("float32", "bfloat16")),
+        ]
+        if has_bias:
+            required.append(("bwd_workspace.dbias", bwd_workspace.dbias, (D,), ("float32", "bfloat16")))
+        for name, buf, want_shape, want_dts in required:
+            if buf is None or not hasattr(buf, "shape"):
+                raise ValueError(f"{fn}: {name} must be a valid tensor buffer")
+            if getattr(buf, "_ro", False):
+                raise RuntimeError(f"{fn}: {name} is read-only and cannot be mutated")
+            got_dt = _ws_buf_dtype_name(buf)
+            if got_dt not in want_dts:
+                raise TypeError(
+                    f"{fn}: {name} must have dtype in {want_dts}, got {getattr(buf, 'dtype', got_dt)}"
+                )
+            got_shape = buf.shape
+            if len(got_shape) != len(want_shape) or any(
+                g != w for g, w in zip(got_shape, want_shape, strict=True)
+            ):
+                if torch.compiler.is_compiling():
+                    raise ValueError(
+                        f"{fn}: bwd_workspace dimensions do not match inputs ({name} shape mismatch)"
+                    )
+                raise ValueError(
+                    f"{fn}: bwd_workspace dimensions do not match inputs: "
+                    f"{name} shape {tuple(got_shape)} != expected {tuple(want_shape)}"
+                )
+        return None
+
+    bwd_workspace.validate(
+        int(B),
+        int(T),
+        int(D),
+        int(K),
+        x_dtype=want_x_dt,
+        has_bias=has_bias,
+    )
+    active_bufs = bwd_workspace._active_written_buffers(has_bias=has_bias)
+    ref_idx = x.device.index if x.device.index is not None else int(torch.cuda.current_device())
+    for name, buf in active_bufs:
+        if isinstance(buf, torch.Tensor):
+            _check_cuda_same_device((("x", x), (name, buf)), fn, allow_meta=False)
+        else:
+            b_dev = getattr(buf, "device", None)
+            b_idx = getattr(b_dev, "index", None)
+            if b_idx is None:
+                from .. import cuda as _sleek_cuda
+
+                b_idx = int(_sleek_cuda.current_device())
+            if int(b_idx) != int(ref_idx):
+                raise ValueError(
+                    f"{fn}: all tensor arguments must be on the same device, "
+                    f"got x.device={x.device!r} vs {name}.device=cuda:{int(b_idx)}"
+                )
+    return active_bufs
+
+
+def _validate_causal_conv1d_step(
+    x_t: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    bias: torch.Tensor | None,
+    reset_flag: torch.Tensor | None,
+    *,
+    allow_meta: bool,
+    check_contiguous: bool,
+) -> None:
+    fn = "sleek.torch.causal_conv1d_step"
+    if torch.is_grad_enabled() and _any_requires_grad(x_t, weight, conv_state, bias, reset_flag):
+        raise RuntimeError(_CONV1D_STEP_AUTOGRAD_ERR)
+    tensors = (
+        ("x_t", x_t),
+        ("weight", weight),
+        ("conv_state", conv_state),
+        ("bias", bias),
+        ("reset_flag", reset_flag),
+    )
+    _check_cuda_same_device(tensors, fn, allow_meta=allow_meta)
+    if getattr(conv_state, "_ro", False):
+        raise RuntimeError(f"{fn}: conv_state is read-only and cannot be mutated")
+    if not conv_state.is_contiguous():
+        raise ValueError(f"{fn}: conv_state must be contiguous (mutated in-place)")
+    if check_contiguous:
+        for name, t in tensors:
+            if t is not None and not t.is_contiguous():
+                raise ValueError(f"{fn}: {name} must be contiguous")
+
+    if len(x_t.shape) != 2:
+        raise ValueError(f"{fn}: x_t must be 2-D [B, D], got {tuple(x_t.shape)}")
+    if len(weight.shape) != 2:
+        raise ValueError(f"{fn}: weight must be 2-D [D, K], got {tuple(weight.shape)}")
+    B, D = x_t.shape
+    Dw, K = weight.shape
+    if B <= 0 or D <= 0:
+        if torch.compiler.is_compiling() or any(isinstance(v, torch.SymInt) for v in (B, D)):
+            raise ValueError(f"{fn}: B and D must be >= 1")
+        raise ValueError(f"{fn}: B and D must be >= 1, got B={B}, D={D}")
+    if Dw != D:
+        raise ValueError(f"{fn}: weight channels ({Dw}) must match x_t channels ({D})")
+    if K != 2 and K != 3 and K != 4:
+        raise ValueError(
+            f"{fn}: kernel_size K must be in {_VALID_CONV1D_KERNEL_SIZES}, got {K}"
+        )
+    if (
+        len(conv_state.shape) != 3
+        or conv_state.shape[0] != B
+        or conv_state.shape[1] != K - 1
+        or conv_state.shape[2] != D
+    ):
+        raise ValueError(
+            f"{fn}: conv_state must have shape {(B, K - 1, D)}, got {tuple(conv_state.shape)}"
+        )
+    if not torch.compiler.is_compiling() and not any(isinstance(v, torch.SymInt) for v in (B, D)):
+        if int(B) > _MAX_CUDA_GRID_X:
+            raise ValueError(f"{fn}: B ({int(B)}) exceeds CUDA launch limit {_MAX_CUDA_GRID_X}")
+        if int(D) > _MAX_CONV1D_CHANNELS:
+            raise ValueError(
+                f"{fn}: channels ({int(D)}) exceeds 2-D grid limit {_MAX_CONV1D_CHANNELS}"
+            )
+
+    if x_t.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: x_t must have dtype float32 or bfloat16, got {x_t.dtype}")
+    if weight.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(f"{fn}: weight must have dtype float32 or bfloat16, got {weight.dtype}")
+    if conv_state.dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(
+            f"{fn}: conv_state must have dtype float32 or bfloat16, got {conv_state.dtype}"
+        )
+    if bias is not None:
+        if len(bias.shape) != 1 or bias.shape[0] != D:
+            raise ValueError(f"{fn}: bias must have shape ({D},), got {tuple(bias.shape)}")
+        if bias.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError(f"{fn}: bias must have dtype float32 or bfloat16, got {bias.dtype}")
+    if reset_flag is not None:
+        if len(reset_flag.shape) != 1 or reset_flag.shape[0] != B:
+            raise ValueError(f"{fn}: reset_flag must have shape ({B},), got {tuple(reset_flag.shape)}")
+        if reset_flag.dtype != torch.int32:
+            raise TypeError(f"{fn}: reset_flag must have dtype int32, got {reset_flag.dtype}")
+
+    if not allow_meta and check_contiguous:
+        _check_no_byte_overlap(
+            (("conv_state", conv_state),),
+            (("x_t", x_t), ("weight", weight), ("bias", bias), ("reset_flag", reset_flag)),
+            fn,
+        )
+
+
 @_assume_const
 def _ensure_primitive_custom_ops() -> None:
     global _PRIMITIVE_OPS_READY
@@ -1751,6 +2373,11 @@ def _ensure_primitive_custom_ops() -> None:
         if _PRIMITIVE_OPS_READY:
             return
 
+        from ..algorithms._ema import (
+            gated_ema_scan as _core_gated_ema_scan,
+            gated_ema_scan_bwd as _core_gated_ema_scan_bwd,
+            gated_ema_step as _core_gated_ema_step,
+        )
         from ..blockwise_fp8 import (
             fp8_blockwise_gemm as _core_fp8_blockwise_gemm,
             fp8_blockwise_grouped_gemm as _core_fp8_blockwise_grouped_gemm,
@@ -1770,6 +2397,11 @@ def _ensure_primitive_custom_ops() -> None:
             mamba2_ssd_chunk_scan as _core_mamba2_ssd_chunk_scan,
             mamba2_ssd_chunk_scan_bwd as _core_mamba2_ssd_chunk_scan_bwd,
             mamba2_ssd_step as _core_mamba2_ssd_step,
+        )
+        from ..ssm._conv1d import (
+            causal_conv1d as _core_causal_conv1d,
+            causal_conv1d_bwd as _core_causal_conv1d_bwd,
+            causal_conv1d_step as _core_causal_conv1d_step,
         )
         from ..tma_reduce import tma_reduce_add_rows as _core_tma_reduce_add_rows
 
@@ -3385,6 +4017,628 @@ def _ensure_primitive_custom_ops() -> None:
             "sleek.torch.splitk_fp8_blockwise_gemm supports forward/inference only and does not support autograd backward",
         )
 
+        # ---- 10. Segmented Causal 1st-Order Gated EMA Scan, Backward & Decode Step ----
+        @torch.library.custom_op("sleek::gated_ema_scan", mutates_args=())
+        def _gated_ema_scan_op(
+            x: torch.Tensor,
+            p: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            _validate_gated_ema_scan(
+                x,
+                p,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            xc = x.contiguous()
+            pc = p.contiguous()
+            segc = seg_starts.contiguous() if seg_starts is not None else None
+            docc = doc_id.contiguous() if doc_id is not None else None
+            cntc = count.contiguous() if count is not None else None
+            initc = initial_state.contiguous() if initial_state is not None else None
+            out = torch.empty(xc.shape, dtype=xc.dtype, device=xc.device)
+            _core_gated_ema_scan(
+                xc,
+                pc,
+                seg_starts=segc,
+                doc_id=docc,
+                count=cntc,
+                initial_state=initc,
+                return_final_state=False,
+                out=out,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out
+
+        @_gated_ema_scan_op.register_fake
+        def _gated_ema_scan_fake(
+            x: torch.Tensor,
+            p: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            _validate_gated_ema_scan(
+                x,
+                p,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            return x.new_empty(x.shape, dtype=x.dtype)
+
+        @torch.library.custom_op("sleek::gated_ema_scan_states", mutates_args=())
+        def _gated_ema_scan_states_op(
+            x: torch.Tensor,
+            p: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            _validate_gated_ema_scan(
+                x,
+                p,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            xc = x.contiguous()
+            pc = p.contiguous()
+            segc = seg_starts.contiguous() if seg_starts is not None else None
+            docc = doc_id.contiguous() if doc_id is not None else None
+            cntc = count.contiguous() if count is not None else None
+            initc = initial_state.contiguous() if initial_state is not None else None
+            B_dim, _T_dim, D_dim = (int(v) for v in xc.shape)
+            out = torch.empty(xc.shape, dtype=xc.dtype, device=xc.device)
+            fin = torch.empty((B_dim, D_dim), dtype=torch.float32, device=xc.device)
+            _core_gated_ema_scan(
+                xc,
+                pc,
+                seg_starts=segc,
+                doc_id=docc,
+                count=cntc,
+                initial_state=initc,
+                return_final_state=True,
+                out=out,
+                final_state_out=fin,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out, fin
+
+        @_gated_ema_scan_states_op.register_fake
+        def _gated_ema_scan_states_fake(
+            x: torch.Tensor,
+            p: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            _validate_gated_ema_scan(
+                x,
+                p,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            return (
+                x.new_empty(x.shape, dtype=x.dtype),
+                x.new_empty((x.shape[0], x.shape[2]), dtype=torch.float32),
+            )
+
+        @torch.library.custom_op("sleek::gated_ema_scan_bwd", mutates_args=())
+        def _gated_ema_scan_bwd_op(
+            dh: torch.Tensor,
+            x: torch.Tensor,
+            p: torch.Tensor,
+            h: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            _validate_gated_ema_scan_bwd(
+                dh,
+                x,
+                p,
+                h,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            dhc = dh.contiguous()
+            xc = x.contiguous()
+            pc = p.contiguous()
+            hc = h.contiguous()
+            segc = seg_starts.contiguous() if seg_starts is not None else None
+            docc = doc_id.contiguous() if doc_id is not None else None
+            cntc = count.contiguous() if count is not None else None
+            initc = initial_state.contiguous() if initial_state is not None else None
+            dx = torch.empty(xc.shape, dtype=xc.dtype, device=xc.device)
+            dp = torch.empty(pc.shape, dtype=pc.dtype, device=pc.device)
+            d_init_buf = (
+                torch.empty((int(xc.shape[0]), int(xc.shape[2])), dtype=torch.float32, device=xc.device)
+                if initc is not None
+                else None
+            )
+            _core_gated_ema_scan_bwd(
+                dhc,
+                xc,
+                pc,
+                hc,
+                seg_starts=segc,
+                doc_id=docc,
+                count=cntc,
+                initial_state=initc,
+                dx=dx,
+                dp=dp,
+                d_initial_state=d_init_buf,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            d_init_out = (
+                d_init_buf
+                if d_init_buf is not None
+                else torch.empty((0,), dtype=torch.float32, device=xc.device)
+            )
+            return dx, dp, d_init_out
+
+        @_gated_ema_scan_bwd_op.register_fake
+        def _gated_ema_scan_bwd_fake(
+            dh: torch.Tensor,
+            x: torch.Tensor,
+            p: torch.Tensor,
+            h: torch.Tensor,
+            seg_starts: torch.Tensor | None = None,
+            doc_id: torch.Tensor | None = None,
+            count: torch.Tensor | None = None,
+            initial_state: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            _validate_gated_ema_scan_bwd(
+                dh,
+                x,
+                p,
+                h,
+                seg_starts,
+                doc_id,
+                count,
+                initial_state,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            dx = x.new_empty(x.shape, dtype=x.dtype)
+            dp = p.new_empty(p.shape, dtype=p.dtype)
+            d_init = (
+                x.new_empty((x.shape[0], x.shape[2]), dtype=torch.float32)
+                if initial_state is not None
+                else x.new_empty((0,), dtype=torch.float32)
+            )
+            return dx, dp, d_init
+
+        _register_forward_only_autograd(
+            _gated_ema_scan_bwd_op,
+            "sleek.torch.gated_ema_scan_bwd does not support higher-order (double) backward",
+        )
+
+        def _gated_ema_scan_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+            x, p, seg_starts, doc_id, count, initial_state, target = inputs
+            h = output[0] if isinstance(output, tuple) else output
+            ctx.save_for_backward(x, p, h, seg_starts, doc_id, count, initial_state)
+            ctx.target = str(target)
+
+        def _gated_ema_scan_states_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+            ctx.set_materialize_grads(False)
+            _gated_ema_scan_setup_context(ctx, inputs, output)
+
+        def _gated_ema_scan_backward(ctx: Any, grad_out: torch.Tensor | None):
+            x, p, h, seg_starts, doc_id, count, initial_state = ctx.saved_tensors
+            needs = ctx.needs_input_grad
+            if not (needs[0] or needs[1] or needs[5]):
+                return (None,) * 7
+            if grad_out is None:
+                return (None,) * 7
+            dh_c = grad_out.contiguous()
+            dx, dp, d_init = torch.ops.sleek.gated_ema_scan_bwd(
+                dh_c,
+                x.contiguous(),
+                p.contiguous(),
+                h.contiguous(),
+                seg_starts.contiguous() if seg_starts is not None else None,
+                doc_id.contiguous() if doc_id is not None else None,
+                count.contiguous() if count is not None else None,
+                initial_state.contiguous() if initial_state is not None else None,
+                ctx.target,
+            )
+            return (
+                dx if needs[0] else None,
+                dp if needs[1] else None,
+                None,  # seg_starts
+                None,  # doc_id
+                None,  # count
+                d_init if (initial_state is not None and needs[5]) else None,
+                None,  # target
+            )
+
+        def _gated_ema_scan_states_backward(
+            ctx: Any,
+            grad_out: torch.Tensor | None,
+            grad_final_state: torch.Tensor | None,
+        ):
+            if grad_final_state is not None:
+                raise NotImplementedError(
+                    "sleek.torch.gated_ema_scan: autograd backward through final_state is not supported; "
+                    "backpropagate through output h only"
+                )
+            return _gated_ema_scan_backward(ctx, grad_out)
+
+        _gated_ema_scan_op.register_autograd(
+            _gated_ema_scan_backward,
+            setup_context=_gated_ema_scan_setup_context,
+        )
+        _gated_ema_scan_states_op.register_autograd(
+            _gated_ema_scan_states_backward,
+            setup_context=_gated_ema_scan_states_setup_context,
+        )
+
+        @torch.library.custom_op("sleek::gated_ema_step", mutates_args=("state",))
+        def _gated_ema_step_op(
+            state: torch.Tensor,
+            x_t: torch.Tensor,
+            p_t: torch.Tensor,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> None:
+            _validate_gated_ema_step(
+                state,
+                x_t,
+                p_t,
+                reset_flag,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            xc = x_t.contiguous()
+            pc = p_t.contiguous()
+            rstc = reset_flag.contiguous() if reset_flag is not None else None
+            _check_no_byte_overlap(
+                (("state", state),),
+                (("x_t", xc), ("p_t", pc), ("reset_flag", rstc)),
+                "sleek.torch.gated_ema_step",
+            )
+            _core_gated_ema_step(
+                state,
+                xc,
+                pc,
+                reset_flag=rstc,
+                out=None,
+                target=target or None,
+                stream=_resolve_torch_stream(state),
+            )
+
+        @_gated_ema_step_op.register_fake
+        def _gated_ema_step_fake(
+            state: torch.Tensor,
+            x_t: torch.Tensor,
+            p_t: torch.Tensor,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> None:
+            _validate_gated_ema_step(
+                state,
+                x_t,
+                p_t,
+                reset_flag,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            return None
+
+        @torch.library.impl("sleek::gated_ema_step", "Autograd")
+        def _gated_ema_step_autograd(
+            state: torch.Tensor,
+            x_t: torch.Tensor,
+            p_t: torch.Tensor,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> None:
+            if torch.is_grad_enabled() and _any_requires_grad(state, x_t, p_t, reset_flag):
+                raise RuntimeError(_EMA_STEP_AUTOGRAD_ERR)
+            with torch._C._AutoDispatchBelowAutograd():
+                torch.ops.sleek.gated_ema_step(state, x_t, p_t, reset_flag, target)
+
+        # ---- 11. Causal Depthwise 1-D Convolution, Backward & Decode Step ----
+        @torch.library.custom_op("sleek::causal_conv1d", mutates_args=())
+        def _causal_conv1d_op(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            doc_id: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            _validate_causal_conv1d(
+                x,
+                weight,
+                bias,
+                doc_id,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            xc = x.contiguous()
+            wc = weight.contiguous()
+            bc = bias.contiguous() if bias is not None else None
+            docc = doc_id.contiguous() if doc_id is not None else None
+            out = torch.empty(xc.shape, dtype=xc.dtype, device=xc.device)
+            _core_causal_conv1d(
+                xc,
+                wc,
+                bc,
+                silu=bool(silu),
+                doc_id=docc,
+                out=out,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out
+
+        @_causal_conv1d_op.register_fake
+        def _causal_conv1d_fake(
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            doc_id: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            del silu, target
+            _validate_causal_conv1d(
+                x,
+                weight,
+                bias,
+                doc_id,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            return x.new_empty(x.shape, dtype=x.dtype)
+
+        @torch.library.custom_op("sleek::causal_conv1d_bwd", mutates_args=())
+        def _causal_conv1d_bwd_op(
+            dy: torch.Tensor,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            doc_id: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            _validate_causal_conv1d_bwd(
+                dy,
+                x,
+                weight,
+                bias,
+                doc_id,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            dyc = dy.contiguous()
+            xc = x.contiguous()
+            wc = weight.contiguous()
+            bc = bias.contiguous() if bias is not None else None
+            docc = doc_id.contiguous() if doc_id is not None else None
+            res = _core_causal_conv1d_bwd(
+                dyc,
+                xc,
+                wc,
+                bc,
+                silu=bool(silu),
+                doc_id=docc,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            dbias_out = (
+                res["dbias"]
+                if res["dbias"] is not None
+                else torch.empty((0,), dtype=torch.float32, device=xc.device)
+            )
+            return res["dx"], res["dw"], dbias_out
+
+        @_causal_conv1d_bwd_op.register_fake
+        def _causal_conv1d_bwd_fake(
+            dy: torch.Tensor,
+            x: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            doc_id: torch.Tensor | None = None,
+            target: str = "",
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            del silu, target
+            _validate_causal_conv1d_bwd(
+                dy,
+                x,
+                weight,
+                bias,
+                doc_id,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            D = x.shape[2]
+            K = weight.shape[1]
+            dx = x.new_empty(x.shape, dtype=x.dtype)
+            dw = x.new_empty((D, K), dtype=torch.float32)
+            dbias = (
+                x.new_empty((D,), dtype=torch.float32)
+                if bias is not None
+                else x.new_empty((0,), dtype=torch.float32)
+            )
+            return dx, dw, dbias
+
+        _register_forward_only_autograd(
+            _causal_conv1d_bwd_op,
+            "sleek.torch.causal_conv1d_bwd does not support higher-order (double) backward",
+        )
+
+        def _causal_conv1d_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Any) -> None:
+            del output
+            x, weight, bias, silu, doc_id, target = inputs
+            ctx.save_for_backward(x, weight, bias, doc_id)
+            ctx.silu = bool(silu)
+            ctx.target = str(target)
+
+        def _causal_conv1d_backward(ctx: Any, grad_out: torch.Tensor | None):
+            x, weight, bias, doc_id = ctx.saved_tensors
+            needs = ctx.needs_input_grad
+            if not (needs[0] or needs[1] or needs[2]):
+                return (None,) * 6
+            if grad_out is None:
+                return (None,) * 6
+            dy_c = grad_out.contiguous()
+            if dy_c.dtype != x.dtype:
+                dy_c = dy_c.to(x.dtype)
+            dx, dw, dbias_out = torch.ops.sleek.causal_conv1d_bwd(
+                dy_c,
+                x.contiguous(),
+                weight.contiguous(),
+                bias.contiguous() if bias is not None else None,
+                ctx.silu,
+                doc_id.contiguous() if doc_id is not None else None,
+                ctx.target,
+            )
+            grad_w: torch.Tensor | None = None
+            if needs[1]:
+                grad_w = dw if dw.dtype == weight.dtype else dw.to(weight.dtype)
+            grad_bias: torch.Tensor | None = None
+            if bias is not None and needs[2]:
+                grad_bias = dbias_out if dbias_out.dtype == bias.dtype else dbias_out.to(bias.dtype)
+            return (
+                dx if needs[0] else None,
+                grad_w,
+                grad_bias,
+                None,  # silu
+                None,  # doc_id
+                None,  # target
+            )
+
+        _causal_conv1d_op.register_autograd(
+            _causal_conv1d_backward,
+            setup_context=_causal_conv1d_setup_context,
+        )
+
+        @torch.library.custom_op("sleek::causal_conv1d_step", mutates_args=("conv_state",))
+        def _causal_conv1d_step_op(
+            x_t: torch.Tensor,
+            weight: torch.Tensor,
+            conv_state: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            _validate_causal_conv1d_step(
+                x_t,
+                weight,
+                conv_state,
+                bias,
+                reset_flag,
+                allow_meta=False,
+                check_contiguous=False,
+            )
+            xc = x_t.contiguous()
+            wc = weight.contiguous()
+            bc = bias.contiguous() if bias is not None else None
+            rstc = reset_flag.contiguous() if reset_flag is not None else None
+            _check_no_byte_overlap(
+                (("conv_state", conv_state),),
+                (("x_t", xc), ("weight", wc), ("bias", bc), ("reset_flag", rstc)),
+                "sleek.torch.causal_conv1d_step",
+            )
+            out = torch.empty(xc.shape, dtype=xc.dtype, device=xc.device)
+            _core_causal_conv1d_step(
+                xc,
+                wc,
+                conv_state,
+                bias=bc,
+                silu=bool(silu),
+                reset_flag=rstc,
+                out=out,
+                target=target or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out
+
+        @_causal_conv1d_step_op.register_fake
+        def _causal_conv1d_step_fake(
+            x_t: torch.Tensor,
+            weight: torch.Tensor,
+            conv_state: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            del silu, target
+            _validate_causal_conv1d_step(
+                x_t,
+                weight,
+                conv_state,
+                bias,
+                reset_flag,
+                allow_meta=True,
+                check_contiguous=False,
+            )
+            return x_t.new_empty(x_t.shape, dtype=x_t.dtype)
+
+        @torch.library.impl("sleek::causal_conv1d_step", "Autograd")
+        def _causal_conv1d_step_autograd(
+            x_t: torch.Tensor,
+            weight: torch.Tensor,
+            conv_state: torch.Tensor,
+            bias: torch.Tensor | None = None,
+            silu: bool = True,
+            reset_flag: torch.Tensor | None = None,
+            target: str = "",
+        ) -> torch.Tensor:
+            if torch.is_grad_enabled() and _any_requires_grad(x_t, weight, conv_state, bias, reset_flag):
+                raise RuntimeError(_CONV1D_STEP_AUTOGRAD_ERR)
+            with torch._C._AutoDispatchBelowAutograd():
+                return torch.ops.sleek.causal_conv1d_step(
+                    x_t,
+                    weight,
+                    conv_state,
+                    bias,
+                    silu,
+                    reset_flag,
+                    target,
+                )
+
         _PRIMITIVE_OPS_READY = True
 
 
@@ -4491,6 +5745,778 @@ def splitk_fp8_blockwise_gemm(
     return torch.ops.sleek.splitk_fp8_blockwise_gemm(ac, sac, bc, sbc, enc_sk, eff_mode, eff_out, tgt)
 
 
+def gated_ema_scan(
+    x: torch.Tensor,
+    p: torch.Tensor,
+    *,
+    seg_starts: torch.Tensor | None = None,
+    doc_id: torch.Tensor | None = None,
+    count: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    return_final_state: bool = False,
+    out: torch.Tensor | None = None,
+    final_state_out: torch.Tensor | None = None,
+    target: str | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Differentiable Blackwell pure-PTX segmented causal 1st-order gated EMA scan.
+
+    Computes exact FP32 recurrence ``h[b, t, d] = (1 - p) * h_prev + p * x[b, t, d]`` without
+    ``log(1 - p)`` or ``exp`` (exact at ``p = 0.0`` and ``p = 1.0``). Safe for ``loss.backward()``,
+    ``torch.compile(fullgraph=True)``, and ``torch.cuda.CUDAGraph``.
+
+    Arguments:
+      - ``x``: ``[B, T, D]`` (``float32`` or ``bfloat16``) CUDA input sequence.
+      - ``p``: ``[B, T]``, ``[B, T, 1]``, or ``[B, T, D]`` (``float32`` or ``bfloat16``) gate.
+      - ``seg_starts``: optional ``int32[B, T]`` nonzero segment-reset mask.
+      - ``doc_id``: optional ``int32[B, T]`` packed document IDs (``< 0`` masked to 0 + reset).
+      - ``count``: optional ``int32[B]`` active prefix length per batch row.
+      - ``initial_state``: optional ``float32[B, D]`` initial recurrence state.
+      - ``return_final_state``: when ``True``, returns ``(h, final_state)`` with ``float32[B, D]``.
+      - ``out`` / ``final_state_out``: optional pre-allocated CUDA buffers for 0-alloc inference /
+        ``CUDAGraph`` capture (refused loudly under active autograd).
+    """
+    fn = "sleek.torch.gated_ema_scan"
+    allow_meta = _allow_meta_device()
+    _validate_gated_ema_scan(
+        x,
+        p,
+        seg_starts,
+        doc_id,
+        count,
+        initial_state,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+        fn_name=fn,
+    )
+    want_final = bool(return_final_state) or (final_state_out is not None)
+    B, T, D = x.shape
+
+    if out is not None or final_state_out is not None:
+        if torch.is_grad_enabled() and _any_requires_grad(
+            x, p, seg_starts, doc_id, count, initial_state, out, final_state_out
+        ):
+            raise RuntimeError(_EMA_OUT_AUTOGRAD_ERR)
+        if out is not None:
+            _check_cuda_same_device((("x", x), ("out", out)), fn, allow_meta=allow_meta)
+            if getattr(out, "_ro", False):
+                raise RuntimeError(f"{fn}: out is read-only and cannot be mutated")
+            if not out.is_contiguous():
+                raise ValueError(f"{fn}: out must be contiguous")
+            if out.dtype not in (torch.float32, torch.bfloat16):
+                raise TypeError(f"{fn}: out must have dtype float32 or bfloat16, got {out.dtype}")
+            if len(out.shape) != 3 or out.shape[0] != B or out.shape[1] != T or out.shape[2] != D:
+                raise ValueError(f"{fn}: out must have shape {(B, T, D)}, got {tuple(out.shape)}")
+        if final_state_out is not None:
+            _check_cuda_same_device(
+                (("x", x), ("final_state_out", final_state_out)), fn, allow_meta=allow_meta
+            )
+            if getattr(final_state_out, "_ro", False):
+                raise RuntimeError(f"{fn}: final_state_out is read-only and cannot be mutated")
+            if not final_state_out.is_contiguous():
+                raise ValueError(f"{fn}: final_state_out must be contiguous")
+            if final_state_out.dtype != torch.float32:
+                raise TypeError(
+                    f"{fn}: final_state_out must have dtype float32, got {final_state_out.dtype}"
+                )
+            if (
+                len(final_state_out.shape) != 2
+                or final_state_out.shape[0] != B
+                or final_state_out.shape[1] != D
+            ):
+                raise ValueError(
+                    f"{fn}: final_state_out must have shape {(B, D)}, got {tuple(final_state_out.shape)}"
+                )
+
+    written_outs: list[tuple[str, torch.Tensor]] = []
+    if out is not None:
+        written_outs.append(("out", out))
+    if final_state_out is not None:
+        written_outs.append(("final_state_out", final_state_out))
+
+    if written_outs and not allow_meta:
+        if len(written_outs) == 2:
+            _check_no_byte_overlap((written_outs[0],), (written_outs[1],), fn)
+        _check_no_byte_overlap(
+            tuple(written_outs),
+            (
+                ("x", x),
+                ("p", p),
+                ("seg_starts", seg_starts),
+                ("doc_id", doc_id),
+                ("count", count),
+                ("initial_state", initial_state),
+            ),
+            fn,
+        )
+
+    xc = x.contiguous()
+    pc = p.contiguous()
+    segc = seg_starts.contiguous() if seg_starts is not None else None
+    docc = doc_id.contiguous() if doc_id is not None else None
+    cntc = count.contiguous() if count is not None else None
+    initc = initial_state.contiguous() if initial_state is not None else None
+    tgt = str(target or "")
+
+    if written_outs and not allow_meta:
+        _check_no_byte_overlap(
+            tuple(written_outs),
+            (
+                ("x", xc),
+                ("p", pc),
+                ("seg_starts", segc),
+                ("doc_id", docc),
+                ("count", cntc),
+                ("initial_state", initc),
+            ),
+            fn,
+        )
+        from ..algorithms._ema import gated_ema_scan as _core_gated_ema_scan
+
+        res = _core_gated_ema_scan(
+            xc,
+            pc,
+            seg_starts=segc,
+            doc_id=docc,
+            count=cntc,
+            initial_state=initc,
+            return_final_state=want_final,
+            out=out,
+            final_state_out=final_state_out,
+            target=tgt or None,
+            stream=_resolve_torch_stream(xc),
+        )
+        return res
+
+    _ensure_primitive_custom_ops()
+    if want_final:
+        h_res, fin_res = torch.ops.sleek.gated_ema_scan_states(xc, pc, segc, docc, cntc, initc, tgt)
+        if out is not None:
+            out.copy_(h_res if out.dtype == h_res.dtype else h_res.to(out.dtype))
+            h_res = out
+        if final_state_out is not None:
+            final_state_out.copy_(fin_res)
+            fin_res = final_state_out
+        return h_res, fin_res
+    h_res = torch.ops.sleek.gated_ema_scan(xc, pc, segc, docc, cntc, initc, tgt)
+    if out is not None:
+        out.copy_(h_res if out.dtype == h_res.dtype else h_res.to(out.dtype))
+        return out
+    return h_res
+
+
+def gated_ema_scan_bwd(
+    dh: torch.Tensor,
+    x: torch.Tensor,
+    p: torch.Tensor,
+    h: torch.Tensor,
+    *,
+    seg_starts: torch.Tensor | None = None,
+    doc_id: torch.Tensor | None = None,
+    count: torch.Tensor | None = None,
+    initial_state: torch.Tensor | None = None,
+    dx: torch.Tensor | None = None,
+    dp: torch.Tensor | None = None,
+    d_initial_state: torch.Tensor | None = None,
+    workspace: EMABwdWorkspace | None = None,
+    bwd_workspace: EMABwdWorkspace | None = None,
+    target: str | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Deterministic pure-PTX reverse-scan backward for ``gated_ema_scan``.
+
+    Matches core ``sleek.algorithms._ema.gated_ema_scan_bwd(dh, x, p, h, ...)`` and returns
+    ``(dx, dp, d_initial_state)`` where ``d_initial_state`` is ``float32[B, D]`` when
+    ``initial_state`` or ``d_initial_state`` is provided, else ``None``. Accepts either
+    ``workspace=`` or ``bwd_workspace=`` for an optional pre-allocated ``EMABwdWorkspace``
+    (zero-alloc ``CUDAGraph`` scalar-gate reduction; ignored under ``torch.compile`` or active
+    autograd on inputs).
+    """
+    fn = "sleek.torch.gated_ema_scan_bwd"
+    if workspace is not None and bwd_workspace is not None and workspace is not bwd_workspace:
+        raise ValueError(
+            f"{fn}: specify at most one of workspace or bwd_workspace (got two distinct instances)"
+        )
+    eff_ws_obj = bwd_workspace if bwd_workspace is not None else workspace
+
+    allow_meta = _allow_meta_device()
+    _validate_gated_ema_scan_bwd(
+        dh,
+        x,
+        p,
+        h,
+        seg_starts,
+        doc_id,
+        count,
+        initial_state,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+    )
+    B, T, D = x.shape
+
+    ws_buf: Any = None
+    if eff_ws_obj is not None:
+        ws_buf = _validate_ema_bwd_workspace(eff_ws_obj, x, allow_meta=allow_meta, fn_name=fn)
+
+    has_explicit_out = (dx is not None) or (dp is not None) or (d_initial_state is not None)
+    if has_explicit_out:
+        if torch.is_grad_enabled() and _any_requires_grad(
+            dh, x, p, h, seg_starts, doc_id, count, initial_state, dx, dp, d_initial_state
+        ):
+            raise RuntimeError(_EMA_BWD_OUT_AUTOGRAD_ERR)
+        if dx is not None:
+            _check_cuda_same_device((("x", x), ("dx", dx)), fn, allow_meta=allow_meta)
+            if getattr(dx, "_ro", False):
+                raise RuntimeError(f"{fn}: dx is read-only and cannot be mutated")
+            if not dx.is_contiguous():
+                raise ValueError(f"{fn}: dx must be contiguous")
+            if dx.dtype not in (torch.float32, torch.bfloat16):
+                raise TypeError(f"{fn}: dx must have dtype float32 or bfloat16, got {dx.dtype}")
+            if len(dx.shape) != 3 or dx.shape[0] != B or dx.shape[1] != T or dx.shape[2] != D:
+                raise ValueError(f"{fn}: dx must have shape {(B, T, D)}, got {tuple(dx.shape)}")
+        if dp is not None:
+            _check_cuda_same_device((("x", x), ("dp", dp)), fn, allow_meta=allow_meta)
+            if getattr(dp, "_ro", False):
+                raise RuntimeError(f"{fn}: dp is read-only and cannot be mutated")
+            if not dp.is_contiguous():
+                raise ValueError(f"{fn}: dp must be contiguous")
+            if dp.dtype not in (torch.float32, torch.bfloat16):
+                raise TypeError(f"{fn}: dp must have dtype float32 or bfloat16, got {dp.dtype}")
+            if len(dp.shape) != len(p.shape) or any(
+                a != b for a, b in zip(dp.shape, p.shape, strict=True)
+            ):
+                raise ValueError(f"{fn}: dp must have shape {tuple(p.shape)}, got {tuple(dp.shape)}")
+        if d_initial_state is not None:
+            _check_cuda_same_device(
+                (("x", x), ("d_initial_state", d_initial_state)), fn, allow_meta=allow_meta
+            )
+            if getattr(d_initial_state, "_ro", False):
+                raise RuntimeError(f"{fn}: d_initial_state is read-only and cannot be mutated")
+            if not d_initial_state.is_contiguous():
+                raise ValueError(f"{fn}: d_initial_state must be contiguous")
+            if d_initial_state.dtype != torch.float32:
+                raise TypeError(
+                    f"{fn}: d_initial_state must have dtype float32, got {d_initial_state.dtype}"
+                )
+            if (
+                len(d_initial_state.shape) != 2
+                or d_initial_state.shape[0] != B
+                or d_initial_state.shape[1] != D
+            ):
+                raise ValueError(
+                    f"{fn}: d_initial_state must have shape {(B, D)}, got {tuple(d_initial_state.shape)}"
+                )
+
+    written: list[tuple[str, Any]] = []
+    if dx is not None:
+        written.append(("dx", dx))
+    if dp is not None:
+        written.append(("dp", dp))
+    if d_initial_state is not None:
+        written.append(("d_initial_state", d_initial_state))
+    if ws_buf is not None:
+        written.append(("workspace.dp_scratch", ws_buf))
+
+    if written and not allow_meta:
+        for i in range(len(written)):
+            wn1, wb1 = written[i]
+            s1, e1 = _tensor_storage_byte_range(wb1)
+            if s1 == e1:
+                continue
+            for j in range(i + 1, len(written)):
+                wn2, wb2 = written[j]
+                s2, e2 = _tensor_storage_byte_range(wb2)
+                if s2 == e2:
+                    continue
+                if s1 < e2 and s2 < e1:
+                    raise ValueError(f"{fn}: {wn1} and {wn2} must not alias or overlap in memory")
+        _check_no_byte_overlap(
+            tuple(written),
+            (
+                ("dh", dh),
+                ("x", x),
+                ("p", p),
+                ("h", h),
+                ("seg_starts", seg_starts),
+                ("doc_id", doc_id),
+                ("count", count),
+                ("initial_state", initial_state),
+            ),
+            fn,
+        )
+
+    dhc = dh.contiguous()
+    xc = x.contiguous()
+    pc = p.contiguous()
+    hc = h.contiguous()
+    segc = seg_starts.contiguous() if seg_starts is not None else None
+    docc = doc_id.contiguous() if doc_id is not None else None
+    cntc = count.contiguous() if count is not None else None
+    initc = initial_state.contiguous() if initial_state is not None else None
+    tgt = str(target or "")
+
+    if written and not allow_meta:
+        _check_no_byte_overlap(
+            tuple(written),
+            (
+                ("dh", dhc),
+                ("x", xc),
+                ("p", pc),
+                ("h", hc),
+                ("seg_starts", segc),
+                ("doc_id", docc),
+                ("count", cntc),
+                ("initial_state", initc),
+            ),
+            fn,
+        )
+
+    if (
+        (ws_buf is not None or has_explicit_out)
+        and not allow_meta
+        and not (
+            torch.is_grad_enabled()
+            and _any_requires_grad(dhc, xc, pc, hc, segc, docc, cntc, initc)
+        )
+    ):
+        from ..algorithms._ema import gated_ema_scan_bwd as _core_gated_ema_scan_bwd
+
+        ws_eff = (
+            eff_ws_obj
+            if (eff_ws_obj is not None and ws_buf is eff_ws_obj.dp_scratch)
+            else (
+                EMABwdWorkspace(
+                    batch_size=int(xc.shape[0]),
+                    seq_len=int(xc.shape[1]),
+                    hidden_dim=int(xc.shape[2]),
+                    dp_scratch=ws_buf,
+                )
+                if ws_buf is not None
+                else None
+            )
+        )
+        dx_r, dp_r, dinit_r = _core_gated_ema_scan_bwd(
+            dhc,
+            xc,
+            pc,
+            hc,
+            seg_starts=segc,
+            doc_id=docc,
+            count=cntc,
+            initial_state=initc,
+            dx=dx,
+            dp=dp,
+            d_initial_state=d_initial_state,
+            workspace=ws_eff,
+            target=tgt or None,
+            stream=_resolve_torch_stream(xc),
+        )
+        return (
+            _wrap_sleek_or_torch(dx_r),
+            _wrap_sleek_or_torch(dp_r),
+            _wrap_sleek_or_torch(dinit_r),
+        )
+
+    _ensure_primitive_custom_ops()
+    eff_init = (
+        initc
+        if initc is not None
+        else (
+            torch.zeros((B, D), dtype=torch.float32, device=xc.device)
+            if d_initial_state is not None
+            else None
+        )
+    )
+    dx_out, dp_out, dinit_out = torch.ops.sleek.gated_ema_scan_bwd(
+        dhc, xc, pc, hc, segc, docc, cntc, eff_init, tgt
+    )
+    if dx is not None:
+        dx.copy_(dx_out if dx.dtype == dx_out.dtype else dx_out.to(dx.dtype))
+        dx_out = dx
+    if dp is not None:
+        dp.copy_(dp_out if dp.dtype == dp_out.dtype else dp_out.to(dp.dtype))
+        dp_out = dp
+    if d_initial_state is not None:
+        d_initial_state.copy_(dinit_out)
+        return dx_out, dp_out, d_initial_state
+    return dx_out, dp_out, (dinit_out if initc is not None else None)
+
+
+def gated_ema_step(
+    state: torch.Tensor,
+    x_t: torch.Tensor,
+    p_t: torch.Tensor,
+    *,
+    reset_flag: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    target: str | None = None,
+) -> torch.Tensor:
+    """Single-token O(1) gated EMA decode step mutating FP32 ``state[B, D]`` IN-PLACE.
+
+    Forward/inference-only in-place primitive (refuses autograd loudly; wrap in ``torch.no_grad()``
+    or a custom ``torch.autograd.Function``). Safe for ``torch.compile(fullgraph=True)`` and
+    ``torch.cuda.CUDAGraph`` capture/replay with zero dynamic allocations.
+    """
+    fn = "sleek.torch.gated_ema_step"
+    if torch.is_grad_enabled() and _any_requires_grad(state, x_t, p_t, reset_flag, out):
+        raise RuntimeError(_EMA_STEP_AUTOGRAD_ERR)
+    allow_meta = _allow_meta_device()
+    _validate_gated_ema_step(
+        state,
+        x_t,
+        p_t,
+        reset_flag,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+    )
+    B, D = state.shape
+    if out is not None:
+        _check_cuda_same_device((("state", state), ("out", out)), fn, allow_meta=allow_meta)
+        if getattr(out, "_ro", False):
+            raise RuntimeError(f"{fn}: out is read-only and cannot be mutated")
+        if not out.is_contiguous():
+            raise ValueError(f"{fn}: out must be contiguous")
+        if out.dtype not in (torch.float32, torch.bfloat16):
+            raise TypeError(f"{fn}: out must have dtype float32 or bfloat16, got {out.dtype}")
+        if len(out.shape) != 2 or out.shape[0] != B or out.shape[1] != D:
+            raise ValueError(f"{fn}: out must have shape {(B, D)}, got {tuple(out.shape)}")
+
+    if not allow_meta:
+        _check_no_byte_overlap(
+            (("state", state),),
+            (("x_t", x_t), ("p_t", p_t), ("reset_flag", reset_flag)),
+            fn,
+        )
+        if out is not None:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("x_t", x_t), ("p_t", p_t), ("reset_flag", reset_flag)),
+                fn,
+            )
+            if not _is_exact_same_torch_buffer(out, state):
+                _check_no_byte_overlap((("out", out),), (("state", state),), fn)
+
+    xc = x_t.contiguous()
+    pc = p_t.contiguous()
+    rstc = reset_flag.contiguous() if reset_flag is not None else None
+    tgt = str(target or "")
+
+    if not allow_meta:
+        _check_no_byte_overlap(
+            (("state", state),),
+            (("x_t", xc), ("p_t", pc), ("reset_flag", rstc)),
+            fn,
+        )
+        if out is not None:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("x_t", xc), ("p_t", pc), ("reset_flag", rstc)),
+                fn,
+            )
+
+    if out is None or (allow_meta and out is state) or (
+        not allow_meta and _is_exact_same_torch_buffer(out, state)
+    ):
+        _ensure_primitive_custom_ops()
+        torch.ops.sleek.gated_ema_step(state, xc, pc, rstc, tgt)
+        return state if out is None else out
+
+    if not allow_meta:
+        from ..algorithms._ema import gated_ema_step as _core_gated_ema_step
+
+        _core_gated_ema_step(
+            state,
+            xc,
+            pc,
+            reset_flag=rstc,
+            out=out,
+            target=tgt or None,
+            stream=_resolve_torch_stream(state),
+        )
+        return out
+
+    _ensure_primitive_custom_ops()
+    torch.ops.sleek.gated_ema_step(state, xc, pc, rstc, tgt)
+    out.copy_(state if out.dtype == torch.float32 else state.to(out.dtype))
+    return out
+
+
+def causal_conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    silu: bool = True,
+    doc_id: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    target: str | None = None,
+) -> torch.Tensor:
+    """Differentiable Blackwell pure-PTX channel-last ``[B, T, D]`` causal depthwise 1-D convolution.
+
+    Supports ``K in {2, 3, 4}``, ``float32`` / ``bfloat16`` inputs, optional fused SiLU, and
+    optional ``doc_id: int32[B, T]`` document isolation (``< 0`` masked to 0). Safe for
+    ``loss.backward()``, ``torch.compile(fullgraph=True)``, and ``torch.cuda.CUDAGraph``.
+    """
+    fn = "sleek.torch.causal_conv1d"
+    allow_meta = _allow_meta_device()
+    _validate_causal_conv1d(
+        x,
+        weight,
+        bias,
+        doc_id,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+        fn_name=fn,
+    )
+    B, T, D = x.shape
+
+    if out is not None:
+        if torch.is_grad_enabled() and _any_requires_grad(x, weight, bias, doc_id, out):
+            raise RuntimeError(_CONV1D_OUT_AUTOGRAD_ERR)
+        _check_cuda_same_device((("x", x), ("out", out)), fn, allow_meta=allow_meta)
+        if getattr(out, "_ro", False):
+            raise RuntimeError(f"{fn}: out is read-only and cannot be mutated")
+        if not out.is_contiguous():
+            raise ValueError(f"{fn}: out must be contiguous")
+        if out.dtype != x.dtype:
+            raise TypeError(f"{fn}: out must have dtype matching x ({x.dtype}), got {out.dtype}")
+        if len(out.shape) != 3 or out.shape[0] != B or out.shape[1] != T or out.shape[2] != D:
+            raise ValueError(f"{fn}: out must have shape {(B, T, D)}, got {tuple(out.shape)}")
+        if not allow_meta:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("x", x), ("weight", weight), ("bias", bias), ("doc_id", doc_id)),
+                fn,
+            )
+
+    xc = x.contiguous()
+    wc = weight.contiguous()
+    bc = bias.contiguous() if bias is not None else None
+    docc = doc_id.contiguous() if doc_id is not None else None
+    tgt = str(target or "")
+
+    if out is not None:
+        if not allow_meta:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("x", xc), ("weight", wc), ("bias", bc), ("doc_id", docc)),
+                fn,
+            )
+            from ..ssm._conv1d import causal_conv1d as _core_causal_conv1d
+
+            _core_causal_conv1d(
+                xc,
+                wc,
+                bc,
+                silu=bool(silu),
+                doc_id=docc,
+                out=out,
+                target=tgt or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out
+        _ensure_primitive_custom_ops()
+        res = torch.ops.sleek.causal_conv1d(xc, wc, bc, bool(silu), docc, tgt)
+        out.copy_(res)
+        return out
+
+    _ensure_primitive_custom_ops()
+    return torch.ops.sleek.causal_conv1d(xc, wc, bc, bool(silu), docc, tgt)
+
+
+def causal_conv1d_bwd(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    silu: bool = True,
+    doc_id: torch.Tensor | None = None,
+    bwd_workspace: Conv1dBwdWorkspace | None = None,
+    target: str | None = None,
+) -> dict[str, torch.Tensor | None]:
+    """Deterministic pure-PTX analytic backward for ``causal_conv1d``.
+
+    Returns ``{"dx": dx, "dw": dw, "dbias": dbias}`` matching core ``sleek.ssm._conv1d.causal_conv1d_bwd``
+    (``dbias`` is ``None`` when ``bias is None``). Supports optional pre-allocated
+    ``Conv1dBwdWorkspace`` for 0-alloc eager & ``CUDAGraph`` execution (ignored under
+    ``torch.compile`` / ``FakeTensorMode`` or active autograd on inputs, where the functional
+    ``custom_op`` allocates FP32 ``dw``/``dbias``).
+    """
+    fn = "sleek.torch.causal_conv1d_bwd"
+    allow_meta = _allow_meta_device()
+    _validate_causal_conv1d_bwd(
+        dy,
+        x,
+        weight,
+        bias,
+        doc_id,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+    )
+    bws_bufs: list[tuple[str, Any]] | None = None
+    if bwd_workspace is not None:
+        bws_bufs = _validate_conv1d_bwd_workspace(
+            bwd_workspace,
+            x,
+            weight,
+            has_bias=(bias is not None),
+            allow_meta=allow_meta,
+        )
+
+    if bws_bufs is not None and not allow_meta:
+        _check_no_byte_overlap(
+            tuple(bws_bufs),
+            (("dy", dy), ("x", x), ("weight", weight), ("bias", bias), ("doc_id", doc_id)),
+            fn,
+        )
+
+    dyc = dy.contiguous()
+    xc = x.contiguous()
+    wc = weight.contiguous()
+    bc = bias.contiguous() if bias is not None else None
+    docc = doc_id.contiguous() if doc_id is not None else None
+    tgt = str(target or "")
+
+    if bws_bufs is not None and not allow_meta:
+        _check_no_byte_overlap(
+            tuple(bws_bufs),
+            (("dy", dyc), ("x", xc), ("weight", wc), ("bias", bc), ("doc_id", docc)),
+            fn,
+        )
+
+    if (
+        bws_bufs is not None
+        and not allow_meta
+        and not (torch.is_grad_enabled() and _any_requires_grad(dyc, xc, wc, bc, docc))
+    ):
+        from ..ssm._conv1d import causal_conv1d_bwd as _core_causal_conv1d_bwd
+
+        raw_res = _core_causal_conv1d_bwd(
+            dyc,
+            xc,
+            wc,
+            bc,
+            silu=bool(silu),
+            doc_id=docc,
+            bwd_workspace=bwd_workspace,
+            target=tgt or None,
+            stream=_resolve_torch_stream(xc),
+        )
+        return {k: _wrap_sleek_or_torch(v) for k, v in raw_res.items()}
+
+    _ensure_primitive_custom_ops()
+    dx, dw, dbias_out = torch.ops.sleek.causal_conv1d_bwd(
+        dyc, xc, wc, bc, bool(silu), docc, tgt
+    )
+    return {
+        "dx": dx,
+        "dw": dw,
+        "dbias": dbias_out if bc is not None else None,
+    }
+
+
+def causal_conv1d_step(
+    x_t: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    *,
+    silu: bool = True,
+    reset_flag: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    target: str | None = None,
+) -> torch.Tensor:
+    """Single-token O(1) causal depthwise 1-D conv decode mutating ``conv_state[B, K-1, D]`` IN-PLACE.
+
+    Forward/inference-only in-place primitive (refuses autograd loudly; wrap in ``torch.no_grad()``
+    or a custom ``torch.autograd.Function``). Safe for ``torch.compile(fullgraph=True)`` and
+    ``torch.cuda.CUDAGraph`` capture/replay.
+    """
+    fn = "sleek.torch.causal_conv1d_step"
+    if torch.is_grad_enabled() and _any_requires_grad(x_t, weight, conv_state, bias, reset_flag, out):
+        raise RuntimeError(_CONV1D_STEP_AUTOGRAD_ERR)
+    allow_meta = _allow_meta_device()
+    _validate_causal_conv1d_step(
+        x_t,
+        weight,
+        conv_state,
+        bias,
+        reset_flag,
+        allow_meta=allow_meta,
+        check_contiguous=False,
+    )
+    B, D = x_t.shape
+    if out is not None:
+        _check_cuda_same_device((("x_t", x_t), ("out", out)), fn, allow_meta=allow_meta)
+        if getattr(out, "_ro", False):
+            raise RuntimeError(f"{fn}: out is read-only and cannot be mutated")
+        if not out.is_contiguous():
+            raise ValueError(f"{fn}: out must be contiguous")
+        if out.dtype != x_t.dtype:
+            raise TypeError(f"{fn}: out must have dtype matching x_t ({x_t.dtype}), got {out.dtype}")
+        if len(out.shape) != 2 or out.shape[0] != B or out.shape[1] != D:
+            raise ValueError(f"{fn}: out must have shape {(B, D)}, got {tuple(out.shape)}")
+
+    if not allow_meta:
+        _check_no_byte_overlap(
+            (("conv_state", conv_state),),
+            (("x_t", x_t), ("weight", weight), ("bias", bias), ("reset_flag", reset_flag)),
+            fn,
+        )
+        if out is not None:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("conv_state", conv_state), ("weight", weight), ("bias", bias), ("reset_flag", reset_flag)),
+                fn,
+            )
+            if not _is_exact_same_torch_buffer(out, x_t):
+                _check_no_byte_overlap((("out", out),), (("x_t", x_t),), fn)
+
+    xc = x_t.contiguous()
+    wc = weight.contiguous()
+    bc = bias.contiguous() if bias is not None else None
+    rstc = reset_flag.contiguous() if reset_flag is not None else None
+    tgt = str(target or "")
+
+    if not allow_meta:
+        _check_no_byte_overlap(
+            (("conv_state", conv_state),),
+            (("x_t", xc), ("weight", wc), ("bias", bc), ("reset_flag", rstc)),
+            fn,
+        )
+        if out is not None:
+            _check_no_byte_overlap(
+                (("out", out),),
+                (("conv_state", conv_state), ("weight", wc), ("bias", bc), ("reset_flag", rstc)),
+                fn,
+            )
+            if not _is_exact_same_torch_buffer(out, xc):
+                _check_no_byte_overlap((("out", out),), (("x_t", xc),), fn)
+
+    if out is not None:
+        if not allow_meta:
+            from ..ssm._conv1d import causal_conv1d_step as _core_causal_conv1d_step
+
+            _core_causal_conv1d_step(
+                xc,
+                wc,
+                conv_state,
+                bias=bc,
+                silu=bool(silu),
+                reset_flag=rstc,
+                out=out,
+                target=tgt or None,
+                stream=_resolve_torch_stream(xc),
+            )
+            return out
+        _ensure_primitive_custom_ops()
+        res = torch.ops.sleek.causal_conv1d_step(xc, wc, conv_state, bc, bool(silu), rstc, tgt)
+        out.copy_(res)
+        return out
+
+    _ensure_primitive_custom_ops()
+    return torch.ops.sleek.causal_conv1d_step(xc, wc, conv_state, bc, bool(silu), rstc, tgt)
+
+
 __all__ = [
     "MLACache",
     "mla_paged_decode",
@@ -4499,6 +6525,14 @@ __all__ = [
     "mamba2_ssd_chunk_scan",
     "mamba2_ssd_chunk_scan_bwd",
     "mamba2_ssd_step",
+    "EMABwdWorkspace",
+    "gated_ema_scan",
+    "gated_ema_scan_bwd",
+    "gated_ema_step",
+    "Conv1dBwdWorkspace",
+    "causal_conv1d",
+    "causal_conv1d_bwd",
+    "causal_conv1d_step",
     "SplitKWorkspace",
     "choose_split_k",
     "splitk_bf16_gemm",

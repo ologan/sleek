@@ -46,6 +46,109 @@ def _alloc_like(ref_tensor: Any, shape: tuple[int, ...], dtype_name: str):
     return alloc_like(ref_tensor, shape, dtype_name)
 
 
+def _adapt_block_mask(
+    bm: Any,
+    q_block_size: int,
+    kv_block_size: int,
+    *,
+    h_kv: int | None = None,
+    stream: Any = None,
+):
+    """Adapt a host or CUDA ``BlockMask`` to kernel tile sizes without upward DSL-layer imports.
+
+    For CUDA ``BlockMask`` views carrying a CUDA ``doc_id`` (from ``build_document_block_mask_gpu``),
+    lazily allocates a per-tile ``GpuDocumentBlockMask`` workspace and rebuilds CSR buffers on GPU
+    with zero host sync (and zero allocations on subsequent calls / inside ``CUDAGraph`` capture).
+    """
+    qb_t = int(q_block_size)
+    kb_t = int(kv_block_size)
+    h_kv_t = int(h_kv) if h_kv is not None else None
+    if (
+        qb_t == bm.q_block_size
+        and kb_t == bm.kv_block_size
+        and (h_kv_t is None or int(bm.block_state.shape[1]) in (1, h_kv_t))
+    ):
+        return bm
+
+    if hasattr(bm.block_state, "is_cuda") and bm.block_state.is_cuda:
+        from . import _capture
+        from ._errors import CaptureError
+
+        if (
+            bm.doc_id is not None
+            and hasattr(bm.doc_id, "is_cuda")
+            and bm.doc_id.is_cuda
+            and bm.q_len == bm.kv_len
+        ):
+            from .dsl.block_mask import allocate_document_block_mask_gpu, build_document_block_mask_gpu
+
+            key = (qb_t, kb_t, h_kv_t)
+            gpu_cache = getattr(bm, "_gpu_adapt_cache", None)
+            if gpu_cache is None:
+                gpu_cache = {}
+                bm._gpu_adapt_cache = gpu_cache
+            pair = gpu_cache.get(key)
+            if pair is None:
+                if _capture.depth > 0:
+                    raise CaptureError(
+                        "Cannot allocate an adapted GPU BlockMask workspace during CUDAGraph capture; "
+                        f"warm up once before capture or pre-build with tile ({qb_t}, {kb_t})"
+                    )
+                ws = allocate_document_block_mask_gpu(
+                    bm.batch_size,
+                    bm.q_len,
+                    q_block_size=qb_t,
+                    kv_block_size=kb_t,
+                    causal=bm.doc_causal,
+                    window=bm.doc_window,
+                    ref=bm.doc_id,
+                )
+                bm_gpu = ws.to_block_mask(host=False)
+                pair = (ws, bm_gpu)
+                gpu_cache[key] = pair
+            ws, bm_gpu = pair
+            build_document_block_mask_gpu(
+                bm.doc_id,
+                workspace=ws,
+                q_block_size=qb_t,
+                kv_block_size=kb_t,
+                causal=bm.doc_causal,
+                window=bm.doc_window,
+                stream=stream,
+            )
+            return bm_gpu
+
+        if _capture.depth > 0:
+            raise CaptureError(
+                "Cannot host-adapt a CUDA BlockMask without CUDA doc_id during CUDAGraph capture; "
+                f"pre-build with matching tile ({qb_t}, {kb_t}) or attach CUDA doc_id"
+            )
+        from .dsl._oracle.block_mask_gpu import _to_host_numpy
+        from .dsl.block_mask import BlockMask
+
+        bm_host = BlockMask(
+            batch_size=bm.batch_size,
+            num_heads=bm.num_heads,
+            q_len=bm.q_len,
+            kv_len=bm.kv_len,
+            q_block_size=bm.q_block_size,
+            kv_block_size=bm.kv_block_size,
+            kv_num_blocks=_to_host_numpy(bm.kv_num_blocks),
+            kv_indices=_to_host_numpy(bm.kv_indices),
+            q_num_blocks=_to_host_numpy(bm.q_num_blocks),
+            q_indices=_to_host_numpy(bm.q_indices),
+            q_sem_ranks=_to_host_numpy(bm.q_sem_ranks),
+            block_state=_to_host_numpy(bm.block_state),
+            mask_mod=bm.mask_mod,
+            doc_id=_to_host_numpy(bm.doc_id) if bm.doc_id is not None else None,
+            doc_causal=bm.doc_causal,
+            doc_window=bm.doc_window,
+        )
+        return bm_host.adapt(qb_t, kb_t, h_kv=h_kv_t)
+
+    return bm.adapt(qb_t, kb_t, h_kv=h_kv_t)
+
+
 def _to_device_like(ref_tensor: Any, np_arr: Any):
     """Move a NumPy array to CUDA matching ``ref_tensor``'s framework (zero ``import torch`` when unused)."""
     if hasattr(np_arr, "is_cuda") and np_arr.is_cuda:
@@ -257,7 +360,18 @@ class CompiledAttention:
             + tuned_s
         )
 
-    def _prepare_block_mask_fwd(self, block_mask: Any, *, B: int, Hq: int, T: int, TKV: int, doc_id: Any, ref: Any):
+    def _prepare_block_mask_fwd(
+        self,
+        block_mask: Any,
+        *,
+        B: int,
+        Hq: int,
+        T: int,
+        TKV: int,
+        doc_id: Any,
+        ref: Any,
+        stream: Any = None,
+    ):
         from .dsl.block_mask import BlockMask, create_block_mask, document_block_mask
 
         bm = block_mask
@@ -287,7 +401,7 @@ class CompiledAttention:
                 )
         if not isinstance(bm, BlockMask):
             raise TypeError(f"Expected BlockMask, got {type(bm).__name__}")
-        bm_adapted = bm.adapt(self.q_block_size, self.kv_block_size)
+        bm_adapted = _adapt_block_mask(bm, self.q_block_size, self.kv_block_size, stream=stream)
         bm_b, bm_h, n_qb = bm_adapted.kv_num_blocks.shape
         mkv = bm_adapted.kv_indices.shape[-1]
         bm_b_stride = bm_h if bm_b > 1 else 0
@@ -563,7 +677,7 @@ class CompiledAttention:
             kwargs["batch_size"] = int(B)
         if self.variant.block_mask:
             nb_d, idx_d, bm_bs, bm_hs, n_qb = self._prepare_block_mask_fwd(
-                block_mask, B=B, Hq=Hq, T=T, TKV=TKV, doc_id=doc_id, ref=q
+                block_mask, B=B, Hq=Hq, T=T, TKV=TKV, doc_id=doc_id, ref=q, stream=stream
             )
             kwargs["kv_num_blocks"] = nb_d
             kwargs["kv_indices"] = idx_d
@@ -571,9 +685,10 @@ class CompiledAttention:
             kwargs["bm_h_stride"] = bm_hs
             kwargs["n_q_blocks"] = n_qb
         if self.variant.doc_mask:
-            if doc_id is None:
+            eff_doc = doc_id if doc_id is not None else getattr(block_mask, "doc_id", None)
+            if eff_doc is None:
                 raise ValueError(f"{self.name}: doc_mask=True requires doc_id tensor (shape {(B, T)})")
-            did = _to_device_like(q, doc_id)
+            did = _to_device_like(q, eff_doc)
             kwargs["doc_id"] = did.reshape((B, T)) if did.dim() == 1 else did
         if self.variant.key_mask:
             kwargs["key_mask"] = self._prepare_key_mask(key_mask, B=B, TKV=TKV, ref=q)
@@ -749,7 +864,7 @@ class CompiledAttention:
                     raise ValueError(f"{self.name} backward: block_mask=True requires block_mask=...")
             if not isinstance(bm, BlockMask):
                 raise TypeError(f"Expected BlockMask, got {type(bm).__name__}")
-            bm_bwd = bm.adapt(bwd_q_blk, bwd_kv_blk, h_kv=Hkv)
+            bm_bwd = _adapt_block_mask(bm, bwd_q_blk, bwd_kv_blk, h_kv=Hkv, stream=stream)
             bm_b, bm_h, n_kvb = bm_bwd.q_num_blocks.shape
             mqb = bm_bwd.q_indices.shape[-1]
             dev_key = ("torch", str(q.device), bool(nondet_dq)) if is_foreign else ("sleek", 0, bool(nondet_dq))
@@ -769,9 +884,10 @@ class CompiledAttention:
             if not nondet_dq:
                 main_args.append(q_sem_d)
         if self.variant.doc_mask:
-            if doc_id is None:
+            eff_doc = doc_id if doc_id is not None else getattr(block_mask, "doc_id", None)
+            if eff_doc is None:
                 raise ValueError(f"{self.name} backward: doc_mask=True requires doc_id")
-            did = _to_device_like(q, doc_id)
+            did = _to_device_like(q, eff_doc)
             main_args.append(did.reshape((B, T)) if did.dim() == 1 else did)
         if self.variant.key_mask:
             main_args.append(self._prepare_key_mask(key_mask, B=B, TKV=T, ref=q))

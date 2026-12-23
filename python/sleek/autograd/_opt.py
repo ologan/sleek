@@ -307,6 +307,7 @@ def egraph_optimize_step_ops(
     loss_name: str,
     wrt_set: set[str],
     max_iters: int = 6,
+    protected_outputs: set[str] | frozenset[str] | None = None,
 ) -> tuple[OptimizationRecord, ...]:
     """Exact-contract Tier-1 e-graph fusion & cleanup pass over ``builder.ops``.
 
@@ -330,6 +331,7 @@ def egraph_optimize_step_ops(
     if not ops:
         return ()
     op_cls = type(ops[0])
+    protected: frozenset[str] = frozenset({loss_name, *(protected_outputs or ())})
 
     # Tag each op with its enclosing checkpoint/saved-region id so spans remain exact after edits.
     ckpt_tag: list[int | None] = [None] * len(ops)
@@ -446,6 +448,8 @@ def egraph_optimize_step_ops(
         if op_j.kind == "rms_norm" and best_node.op == "add_rms_norm":
             hn, wn = op_j.inputs[0], op_j.inputs[1]
             yn = op_j.outputs[0]
+            if hn in protected:
+                continue
             i = producer.get(hn)
             if i is None or i >= j or i in consumed or ops[i] is None:
                 continue
@@ -511,7 +515,7 @@ def egraph_optimize_step_ops(
                 op_i = ops[i]
                 if op_i.kind != "silu" or not _same_scope(i, j):
                     continue
-                if cand_s == loss_name or uses.get(cand_s) != [j]:
+                if cand_s in protected or uses.get(cand_s) != [j]:
                     continue
                 gn = op_i.inputs[0]
                 sh_g, dt_g = builder.specs[gn]
@@ -569,7 +573,7 @@ def egraph_optimize_step_ops(
                 continue
             # Defer interior scale ops to the tail ONLY when combining with the next scale is dtype-safe
             # so an overflowing tail never blocks folding an earlier valid 2+ scale prefix.
-            if yn != loss_name and len(uses.get(yn, ())) == 1:
+            if yn not in protected and len(uses.get(yn, ())) == 1:
                 nxt_idx = uses[yn][0]
                 nxt_op = ops[nxt_idx]
                 if (
@@ -593,7 +597,7 @@ def egraph_optimize_step_ops(
                 p_op = ops[p_idx]
                 if p_op.kind != "scale" or not _same_scope(p_idx, j):
                     break
-                if cur_in == loss_name or uses.get(cur_in) != [cur_idx]:
+                if cur_in in protected or uses.get(cur_in) != [cur_idx]:
                     break
                 p_in = p_op.inputs[0]
                 if builder.specs[p_in][1] != builder.specs[cur_in][1] or builder.specs[cur_in][1] != dt_y:
@@ -659,7 +663,7 @@ def egraph_optimize_step_ops(
             op_i = ops[i]
             if op_i.kind != "linear" or op_i.attrs.get("has_bias") or not _same_scope(i, j):
                 continue
-            if len(uses.get(ln, ())) != 1:
+            if ln in protected or len(uses.get(ln, ())) != 1:
                 continue
             hn, wn = op_i.inputs[0], op_i.inputs[1]
             sh_h, dt_h = builder.specs[hn]
@@ -706,8 +710,8 @@ def egraph_optimize_step_ops(
                 )
             )
 
-    # Pass 5: Dead-code elimination for pure ops whose outputs never reach `loss_name`
-    live_tensors: set[str] = {loss_name}
+    # Pass 5: Dead-code elimination for pure ops whose outputs never reach `loss_name` or `protected_outputs`
+    live_tensors: set[str] = set(protected)
     for idx in range(len(ops) - 1, -1, -1):
         op = ops[idx]
         if op is None:
@@ -772,7 +776,7 @@ def egraph_optimize_step_ops(
         if sid in saved_bounds
     ]
     for dead_t in eliminated_specs:
-        if dead_t not in builder.persistent_inputs and dead_t != loss_name:
+        if dead_t not in builder.persistent_inputs and dead_t not in protected:
             builder.specs.pop(dead_t, None)
 
     return tuple(records)
@@ -783,13 +787,19 @@ def optimize_traced_ops(
     *,
     loss_name: str,
     wrt_set: set[str],
+    protected_outputs: set[str] | frozenset[str] | None = None,
 ) -> tuple[OptimizationRecord, ...]:
     """Apply exact static fusion & cleanup passes in-place on ``builder.ops`` and region spans.
 
     Delegates to the Tier-1 exact-contract e-graph optimizer ``egraph_optimize_step_ops``.
     Returns an ordered tuple of ``OptimizationRecord`` proof entries for ``sleek.explain()``.
     """
-    return egraph_optimize_step_ops(builder, loss_name=loss_name, wrt_set=wrt_set)
+    return egraph_optimize_step_ops(
+        builder,
+        loss_name=loss_name,
+        wrt_set=wrt_set,
+        protected_outputs=protected_outputs,
+    )
 
 
 __all__ = ["OptimizationRecord", "egraph_optimize_step_ops", "optimize_traced_ops"]
