@@ -132,7 +132,7 @@ jobs:
           docker run --rm --network host -v "$PWD:/io:ro" quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
             for py in cp311-cp311 cp314-cp314; do
               /opt/python/$py/bin/python -m venv /tmp/$py
-              /tmp/$py/bin/python -m pip install -q pytest numpy
+              /tmp/$py/bin/python -m pip install -q pytest numpy "nvidia-cutlass-dsl[cu13]==4.9.0" "apache-tvm-ffi==0.1.14.post1"
               /tmp/$py/bin/python -m pip install -q --pre \
                 --index-url http://127.0.0.1:8765/simple/ --no-deps ologan-sleek sleek-ptx
               export SLEEK_DSL_BLOCK=torch
