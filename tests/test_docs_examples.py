@@ -84,4 +84,4 @@ def test_the_gpu_examples_of_a_page_run(page, tmp_path):
 
 def test_every_page_with_examples_is_found():
     assert {"ptx/index.md", "runtime/index.md", "guides/autograd.md"} <= set(pages())
-    assert pages(gpu=True) == ["guides/autograd.md", "guides/parameterized-graphs.md", "runtime/index.md"]
+    assert pages(gpu=True) == ["guides/autograd.md", "guides/numa.md", "guides/parameterized-graphs.md", "runtime/index.md"]

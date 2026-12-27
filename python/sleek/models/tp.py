@@ -6,18 +6,20 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import contextlib
 import threading
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 
 import sleek
 from sleek import _capture, _dtype, cuda as sleek_cuda
-from sleek.dist import MulticastRank, ProcessGroup
 import sleek.hosted as hosted
 
 from . import layers as layers_mod
 from .config import TransformerConfig
 from .weights import Weights
+
+if TYPE_CHECKING:
+    from sleek.dist import MulticastRank, ProcessGroup
 
 _T = TypeVar("_T")
 _VALID_BACKENDS = frozenset({"multimem", "nccl", "simulated"})

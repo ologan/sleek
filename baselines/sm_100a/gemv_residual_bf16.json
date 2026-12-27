@@ -10,7 +10,7 @@
   "releases": 0
  },
  "norm": "927faf904bfc9dd5",
- "plan": "af73a6aad8a976ef",
+ "plan": "658a091e81ac5c1c",
  "program": "gemv_residual_bf16",
  "schema": 2,
  "target": "sm_100a",

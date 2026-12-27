@@ -47,18 +47,19 @@ def _parallel(cmds, jobs):
 
 def default_jobs():
     """Respect the environment CPU allocation when set, else cap at 7."""
-    n = os.environ.get("SLEEK_CPU_LIMIT", "").strip()
-    if n.isdigit() and int(n) >= 1:
-        return int(n)
-    return min(7, os.cpu_count() or 4)
+    from ...ptx import _cpu_budget
+
+    return _cpu_budget.max_workers(None, default=7, cap_by_cpu_count=True)
 
 
 def cap_jobs_to_env(jobs: int) -> int:
     """Cap requested worker budget to the active environment CPU allocation when set."""
+    from ...ptx import _cpu_budget
+
     budget = max(1, int(jobs))
-    n = os.environ.get("SLEEK_CPU_LIMIT", "").strip()
-    if n.isdigit() and int(n) >= 1:
-        return min(budget, int(n))
+    lim = _cpu_budget.env_cpu_limit()
+    if lim is not None:
+        return min(budget, lim)
     return budget
 
 
@@ -76,8 +77,9 @@ def split_target_jobs(n_targets: int, jobs: int) -> tuple[int, list[int]]:
 def sub_env_for_target_jobs(target_jobs: int) -> dict[str, str]:
     """Build child environment for a target-sliced check subprocess."""
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONDONTWRITEBYTECODE": "1"}
+    sliced = str(max(1, int(target_jobs)))
     if env.get("SLEEK_CPU_LIMIT", "").strip().isdigit():
-        env["SLEEK_CPU_LIMIT"] = str(max(1, int(target_jobs)))
+        env["SLEEK_CPU_LIMIT"] = sliced
     return env
 
 

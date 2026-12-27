@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 
-from ._tracer import Var, _active_trace, _broadcast_shape
+from ._tracer import Var, _active_trace, _broadcast_shape, _normalize_dtype, _promote_dtype
 
 
 def _unbroadcast(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
@@ -19,14 +20,6 @@ def _unbroadcast(grad: np.ndarray, target_shape: tuple[int, ...]) -> np.ndarray:
         if ts == 1 and gs != 1:
             g = g.sum(axis=ax, keepdims=True)
     return g
-
-
-def _promote_dtype(d1: str, d2: str) -> str:
-    if d1 == d2:
-        return d1
-    if "float32" in (d1, d2):
-        return "float32"
-    return d1
 
 
 def add(a: Var, b: Var) -> Var:
@@ -251,6 +244,75 @@ def transpose(x: Var, dim0: int, dim1: int) -> Var:
     return out
 
 
+def qkv_split_transpose(qkv: Var, n_heads: int, n_kv_heads: int | None = None) -> tuple[Var, Var, Var]:
+    """Fused QKV channel split + ``(B, T, H, D) -> (B, H, T, D)`` transpose for MHA and GQA.
+
+    Args:
+        qkv: 3-D tensor of shape ``(B, T, (H_q + 2 * H_kv) * D)``.
+        n_heads: Number of query heads ``H_q``.
+        n_kv_heads: Optional number of key/value heads ``H_kv`` (defaults to ``n_heads`` for MHA).
+
+    Returns:
+        ``(q, k, v)`` with shapes ``(B, H_q, T, D)``, ``(B, H_kv, T, D)``, ``(B, H_kv, T, D)``.
+    """
+    if qkv.ndim != 3:
+        raise ValueError(f"qkv_split_transpose expects 3-D qkv [B, T, (H_q+2*H_kv)*D], got {qkv.shape}")
+    hq = int(n_heads)
+    hkv = hq if n_kv_heads is None else int(n_kv_heads)
+    if hq <= 0 or hkv <= 0:
+        raise ValueError(f"qkv_split_transpose requires n_heads > 0 and n_kv_heads > 0, got {(hq, hkv)}")
+    total_h = hq + 2 * hkv
+    b, t, c = (int(x) for x in qkv.shape)
+    if c <= 0 or (c % total_h) != 0:
+        raise ValueError(
+            f"qkv_split_transpose: last dim {c} is not divisible by n_heads + 2*n_kv_heads = {total_h}"
+        )
+    d = c // total_h
+
+    builder = _active_trace()
+    qkv_n = qkv.name
+    out_refs: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        qn, kn, vn = out_refs[0], out_refs[1], out_refs[2]
+        arr = ctx[qkv_n].reshape(b, t, total_h, d)
+        ctx[qn][...] = np.swapaxes(arr[:, :, :hq, :], 1, 2).astype(ctx[qn].dtype, copy=False)
+        ctx[kn][...] = np.swapaxes(arr[:, :, hq : hq + hkv, :], 1, 2).astype(ctx[kn].dtype, copy=False)
+        ctx[vn][...] = np.swapaxes(arr[:, :, hq + hkv :, :], 1, 2).astype(ctx[vn].dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        qn, kn, vn = out_refs[0], out_refs[1], out_refs[2]
+        dq_key = f"d_{qn}" if f"d_{qn}" in douts else None
+        dk_key = f"d_{kn}" if f"d_{kn}" in douts else None
+        dv_key = f"d_{vn}" if f"d_{vn}" in douts else None
+        out_arr = np.zeros((b, t, total_h, d), dtype=np.float64)
+        if dq_key is not None:
+            out_arr[:, :, :hq, :] = np.swapaxes(ctx[dq_key].astype(np.float64), 1, 2)
+        if dk_key is not None:
+            out_arr[:, :, hq : hq + hkv, :] = np.swapaxes(ctx[dk_key].astype(np.float64), 1, 2)
+        if dv_key is not None:
+            out_arr[:, :, hq + hkv :, :] = np.swapaxes(ctx[dv_key].astype(np.float64), 1, 2)
+        ctx[dins[0]][...] = out_arr.reshape(b, t, c).astype(ctx[dins[0]].dtype, copy=False)
+
+    out_q, out_k, out_v = builder.emit(
+        "qkv_split_transpose",
+        inputs=(qkv,),
+        out_specs=(
+            ("qkv_q", (b, hq, t, d), qkv.dtype),
+            ("qkv_k", (b, hkv, t, d), qkv.dtype),
+            ("qkv_v", (b, hkv, t, d), qkv.dtype),
+        ),
+        saved=(),
+        attrs={"n_heads": hq, "n_kv_heads": hkv},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_refs.extend((out_q.name, out_k.name, out_v.name))
+    return out_q, out_k, out_v
+
+
 def neg(x: Var) -> Var:
     return scale(x, -1.0)
 
@@ -283,7 +345,66 @@ def scale(x: Var, factor: float) -> Var:
     return out
 
 
-def _unary(kind: str, x: Var, fwd_fn, bwd_fn) -> Var:
+_CAST_DTYPE_ALIASES: dict[str, str] = {
+    "f16": "float16",
+    "fp16": "float16",
+    "bf16": "bfloat16",
+    "f32": "float32",
+    "fp32": "float32",
+    "f64": "float64",
+    "fp64": "float64",
+}
+_CAST_DTYPES = ("float16", "bfloat16", "float32", "float64")
+
+
+def cast(x: Var, dtype: str | Any) -> Var:
+    """Differentiable elementwise floating-point dtype cast (identity fast path when already ``dtype``)."""
+    raw_dt = _normalize_dtype(dtype).strip().lower()
+    target_dt = _CAST_DTYPE_ALIASES.get(raw_dt, raw_dt)
+    if target_dt not in _CAST_DTYPES:
+        raise ValueError(f"sleek.autograd.cast: unsupported target dtype {dtype!r} (expected one of {_CAST_DTYPES})")
+    if x.dtype == target_dt:
+        return x
+
+    builder = _active_trace()
+    xn = x.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        dst = ctx[on]
+        if dst.dtype == np.float64:
+            # Float64 mode (check_grad or explicit float64 target): smooth pass-through for finite differences.
+            dst[...] = ctx[xn].astype(np.float64, copy=False)
+        elif target_dt == "float16":
+            dst[...] = ctx[xn].astype(np.float16)
+        elif target_dt == "bfloat16":
+            from .._dtype import bf16_u16_to_f32, f32_to_bf16_u16
+
+            dst[...] = bf16_u16_to_f32(f32_to_bf16_u16(ctx[xn].astype(np.float32, copy=False))).astype(
+                dst.dtype, copy=False
+            )
+        else:
+            dst[...] = ctx[xn].astype(np.float32).astype(dst.dtype, copy=False)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is not None:
+            ctx[dins[0]][...] = ctx[douts[0]].astype(ctx[dins[0]].dtype, copy=False)
+
+    (out,) = builder.emit(
+        "cast",
+        inputs=(x,),
+        out_specs=(("cast", x.shape, target_dt),),
+        saved=(),
+        attrs={"dtype": target_dt},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def _unary(kind: str, x: Var, fwd_fn, bwd_fn, *, attrs: dict[str, object] | None = None) -> Var:
     builder = _active_trace()
     xn = x.name
     out_ref: list[str] = []
@@ -303,6 +424,7 @@ def _unary(kind: str, x: Var, fwd_fn, bwd_fn) -> Var:
         inputs=(x,),
         out_specs=((kind, x.shape, x.dtype),),
         saved=(xn,),
+        attrs=attrs,
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
     )
@@ -350,8 +472,34 @@ def log(x: Var) -> Var:
     return _unary("log", x, np.log, lambda v, g: g / v)
 
 
-def gelu(x: Var) -> Var:
-    """Exact tanh-approx GeLU matching ``sleek.dsl.stdlib.gelu``."""
+_ERF_UFUNC = np.frompyfunc(math.erf, 1, 1)
+
+
+def _erf_np(x: np.ndarray) -> np.ndarray:
+    arr = np.asarray(x, dtype=np.float64)
+    return np.asarray(_ERF_UFUNC(arr), dtype=np.float64)
+
+
+def gelu(x: Var, *, approximate: str = "tanh") -> Var:
+    """GeLU activation supporting ``approximate='tanh'`` (default, GPT-2 standard) and ``approximate='none'`` (exact erf)."""
+    approx = str(approximate)
+    if approx not in ("tanh", "none"):
+        raise ValueError(f"gelu: approximate must be 'tanh' or 'none', got {approximate!r}")
+
+    if approx == "none":
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
+        inv_sqrt_2pi = 1.0 / math.sqrt(2.0 * math.pi)
+
+        def _fwd_erf(v):
+            return 0.5 * v * (1.0 + _erf_np(v * inv_sqrt2))
+
+        def _bwd_erf(v, g):
+            cdf = 0.5 * (1.0 + _erf_np(v * inv_sqrt2))
+            pdf = np.exp(-0.5 * v * v) * inv_sqrt_2pi
+            return g * (cdf + v * pdf)
+
+        return _unary("gelu", x, _fwd_erf, _bwd_erf, attrs={"approximate": "none"})
+
     c = math.sqrt(2.0 / math.pi)
     k = 0.044715
 
@@ -366,7 +514,7 @@ def gelu(x: Var) -> Var:
         d_inner = c * (1.0 + 3.0 * k * (v ** 2))
         return g * (0.5 * (1.0 + t) + 0.5 * v * sech2 * d_inner)
 
-    return _unary("gelu", x, _fwd, _bwd)
+    return _unary("gelu", x, _fwd, _bwd, attrs={"approximate": "tanh"})
 
 
 def swiglu(gate: Var, up: Var) -> Var:
@@ -400,6 +548,56 @@ def swiglu(gate: Var, up: Var) -> Var:
         inputs=(gate, up),
         out_specs=(("swiglu", gate.shape, out_dt),),
         saved=(gn, un),
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def swiglu_packed(gate_up: Var) -> Var:
+    """Fused SwiGLU on a packed ``(..., 2 * D)`` gate-up tensor: ``silu(gate_up[..., :D]) * gate_up[..., D:]``.
+
+    Splits ``gate = gate_up[..., :D]`` and ``up = gate_up[..., D:]`` without materializing separate
+    intermediate tensors, returning ``(..., D)`` in the same dtype with exact analytical backward and
+    automatic BF16 + Row-MX8 fusion when feeding ``mxfp8_linear``.
+    """
+    if gate_up.ndim < 2:
+        raise ValueError(f"swiglu_packed expects ndim >= 2 with even last dim, got shape {gate_up.shape}")
+    last_dim = int(gate_up.shape[-1])
+    if last_dim <= 0 or (last_dim % 2) != 0:
+        raise ValueError(f"swiglu_packed expects positive even last dim, got shape {gate_up.shape}")
+    d = last_dim // 2
+    out_shape = (*gate_up.shape[:-1], d)
+    builder = _active_trace()
+    gun = gate_up.name
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        gu = ctx[gun].astype(np.float64)
+        gv = gu[..., :d]
+        uv = gu[..., d:]
+        ctx[on][...] = (gv * _sig_np(gv) * uv).astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        if dins[0] is None:
+            return
+        dy = ctx[douts[0]].astype(np.float64)
+        gu = ctx[gun].astype(np.float64)
+        gv = gu[..., :d]
+        uv = gu[..., d:]
+        s = _sig_np(gv)
+        d_gu = np.empty_like(gu)
+        d_gu[..., :d] = dy * uv * s * (1.0 + gv * (1.0 - s))
+        d_gu[..., d:] = dy * gv * s
+        ctx[dins[0]][...] = d_gu.astype(ctx[dins[0]].dtype)
+
+    (out,) = builder.emit(
+        "swiglu_packed",
+        inputs=(gate_up,),
+        out_specs=(("swiglu_packed", out_shape, gate_up.dtype),),
+        saved=(gun,),
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
     )
@@ -487,19 +685,99 @@ def linear(x: Var, weight: Var, bias: Var | None = None) -> Var:
     return out
 
 
-def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
-    """Row-wise RMSNorm ``x * rsqrt(mean(x^2, -1) + eps) * weight`` with exact ``(dx, dweight)`` backward."""
+def _mx8_qdq_np(arr: np.ndarray, axis: int) -> np.ndarray:
+    """Exact OCP MXFP8 (E4M3 + UE8M0 block-32) quantize-dequantize in NumPy (FP64 output)."""
+    from ..dsl._oracle.formats import mx_dequantise, mx_quantise
+
+    codes, scales = mx_quantise(np.asarray(arr, dtype=np.float32), axis=axis)
+    return mx_dequantise(codes, scales, axis=axis).astype(np.float64)
+
+
+def mxfp8_linear(x: Var, weight: Var, bias: Var | None = None) -> Var:
+    """MXFP8 block-scaled linear projection ``x @ weight.T (+ bias)`` (``x: [M, K]``, ``weight: [N, K]``).
+
+    Executes OCP MXFP8 (E4M3 codes + UE8M0 block-32 scales) forward, ``dX``, and ``dW`` on Blackwell
+    when ``x`` and ``weight`` are matching 2-D ``bfloat16`` or ``float16`` tensors with ``M, N, K``
+    all positive multiples of 32 (and ``bias`` is ``None`` or 1-D ``[N]`` in ``bfloat16`` / ``float16`` /
+    ``float32``). Otherwise transparently delegates to ``linear(x, weight, bias=bias)``.
+    """
+    if x.ndim != 2 or weight.ndim != 2:
+        raise ValueError(f"mxfp8_linear requires 2-D x and weight, got {x.shape} and {weight.shape}")
+    if x.shape[1] != weight.shape[1]:
+        raise ValueError(f"mxfp8_linear K mismatch: x={x.shape}, weight={weight.shape}")
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise ValueError(f"mxfp8_linear bias shape {bias.shape} != ({weight.shape[0]},)")
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(weight.shape[0])
+    if not (
+        x.dtype in ("bfloat16", "float16")
+        and weight.dtype == x.dtype
+        and m > 0
+        and n > 0
+        and k > 0
+        and (m % 32) == 0
+        and (n % 32) == 0
+        and (k % 32) == 0
+        and (bias is None or bias.dtype in ("bfloat16", "float16", "float32"))
+    ):
+        return linear(x, weight, bias=bias)
+
+    builder = _active_trace()
+    out_dt = _promote_dtype(x.dtype, weight.dtype)
+    xn, wn = x.name, weight.name
+    bn = bias.name if bias is not None else None
+    inputs = (x, weight) if bias is None else (x, weight, bias)
+    out_ref: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        on = out_ref[0]
+        xq = _mx8_qdq_np(ctx[xn], axis=1)
+        wq = _mx8_qdq_np(ctx[wn], axis=1)
+        y = xq @ wq.T
+        if bn is not None:
+            y = y + ctx[bn].astype(np.float64)[None, :]
+        ctx[on][...] = y.astype(ctx[on].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        dy_raw = ctx[douts[0]]
+        if dins[0] is not None:
+            dy_r = _mx8_qdq_np(dy_raw, axis=1)
+            w_c = _mx8_qdq_np(ctx[wn], axis=0)
+            ctx[dins[0]][...] = (dy_r @ w_c).astype(ctx[dins[0]].dtype)
+        if dins[1] is not None:
+            dy_c = _mx8_qdq_np(dy_raw, axis=0)
+            x_c = _mx8_qdq_np(ctx[xn], axis=0)
+            ctx[dins[1]][...] = (dy_c.T @ x_c).astype(ctx[dins[1]].dtype)
+        if bn is not None and len(dins) > 2 and dins[2] is not None:
+            ctx[dins[2]][...] = dy_raw.astype(np.float64).sum(axis=0).astype(ctx[dins[2]].dtype)
+
+    (out,) = builder.emit(
+        "mxfp8_linear",
+        inputs=inputs,
+        out_specs=(("mxlin", (m, n), out_dt),),
+        saved=(xn, wn),
+        attrs={"has_bias": bias is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_ref.append(out.name)
+    return out
+
+
+def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5, unit_offset: bool = False) -> Var:
+    """Row-wise RMSNorm ``x * rsqrt(mean(x^2, -1) + eps) * w_eff`` (``w_eff = 1 + weight`` when ``unit_offset=True``)."""
     if x.ndim != 2 or weight.ndim != 1 or x.shape[1] != weight.shape[0]:
         raise ValueError(f"rms_norm expects x:[M, D] and weight:[D], got {x.shape} and {weight.shape}")
     builder = _active_trace()
     xn, wn = x.name, weight.name
     eps_f = float(eps)
+    u_off = bool(unit_offset)
     out_ref: list[str] = []
 
     def _fwd(ctx: dict[str, np.ndarray]) -> None:
         on = out_ref[0]
         xv = ctx[xn].astype(np.float64)
-        wv = ctx[wn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64) + (1.0 if u_off else 0.0)
         rstd = 1.0 / np.sqrt(np.mean(xv * xv, axis=-1, keepdims=True) + eps_f)
         ctx[on][...] = (xv * rstd * wv[None, :]).astype(ctx[on].dtype)
 
@@ -512,7 +790,7 @@ def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
         if dins[1] is not None:
             ctx[dins[1]][...] = np.sum(dy * x_hat, axis=0).astype(ctx[dins[1]].dtype)
         if dins[0] is not None:
-            wv = ctx[wn].astype(np.float64)
+            wv = ctx[wn].astype(np.float64) + (1.0 if u_off else 0.0)
             dy_w = dy * wv[None, :]
             dot = np.sum(dy_w * x_hat, axis=-1, keepdims=True) / d
             ctx[dins[0]][...] = (rstd * (dy_w - x_hat * dot)).astype(ctx[dins[0]].dtype)
@@ -522,7 +800,7 @@ def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
         inputs=(x, weight),
         out_specs=(("rmsnorm", x.shape, x.dtype),),
         saved=(xn, wn),
-        attrs={"eps": eps_f},
+        attrs={"eps": eps_f, "unit_offset": u_off},
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
     )
@@ -530,7 +808,14 @@ def rms_norm(x: Var, weight: Var, *, eps: float = 1e-5) -> Var:
     return out
 
 
-def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tuple[Var, Var]:
+def add_rms_norm(
+    x: Var,
+    residual: Var,
+    weight: Var,
+    *,
+    eps: float = 1e-5,
+    unit_offset: bool = False,
+) -> tuple[Var, Var]:
     """Fused residual add + RMSNorm returning ``(y, h)`` where ``h = x + residual`` and ``y = rms_norm(h, weight)``.
 
     Saves ``h`` (plus cached ``rstd[M]`` on GPU) rather than both ``x`` and ``residual``, avoiding
@@ -545,6 +830,7 @@ def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tu
     h_dt = _promote_dtype(x.dtype, residual.dtype)
     xn, rn, wn = x.name, residual.name, weight.name
     eps_f = float(eps)
+    u_off = bool(unit_offset)
     out_refs: list[str] = []
 
     def _fwd(ctx: dict[str, np.ndarray]) -> None:
@@ -553,7 +839,7 @@ def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tu
         ctx[hn][...] = hv.astype(ctx[hn].dtype)
         # Match GPU semantics: norm runs on the stored h tensor's precision/values
         h_f64 = ctx[hn].astype(np.float64)
-        wv = ctx[wn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64) + (1.0 if u_off else 0.0)
         rstd = 1.0 / np.sqrt(np.mean(h_f64 * h_f64, axis=-1, keepdims=True) + eps_f)
         ctx[yn][...] = (h_f64 * rstd * wv[None, :]).astype(ctx[yn].dtype)
 
@@ -577,7 +863,7 @@ def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tu
             dh_total = np.zeros_like(hv, dtype=np.float64)
             if dy_key is not None:
                 dy = ctx[dy_key].astype(np.float64)
-                wv = ctx[wn].astype(np.float64)
+                wv = ctx[wn].astype(np.float64) + (1.0 if u_off else 0.0)
                 dy_w = dy * wv[None, :]
                 dot = np.sum(dy_w * x_hat, axis=-1, keepdims=True) / d
                 dh_total += rstd * (dy_w - x_hat * dot)
@@ -594,7 +880,7 @@ def add_rms_norm(x: Var, residual: Var, weight: Var, *, eps: float = 1e-5) -> tu
         out_specs=(("add_rmsnorm_y", x.shape, h_dt), ("add_rmsnorm_h", x.shape, h_dt)),
         saved=(wn,),
         saved_output_indices=(1,),
-        attrs={"eps": eps_f},
+        attrs={"eps": eps_f, "unit_offset": u_off},
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
     )
@@ -657,6 +943,98 @@ def layer_norm(x: Var, weight: Var, bias: Var | None = None, *, eps: float = 1e-
     )
     out_ref.append(out.name)
     return out
+
+
+def add_layer_norm(
+    x: Var,
+    residual: Var,
+    weight: Var,
+    bias: Var | None = None,
+    *,
+    eps: float = 1e-5,
+) -> tuple[Var, Var]:
+    """Fused residual add + LayerNorm returning ``(y, h)`` where ``h = x + residual`` and ``y = layer_norm(h, weight, bias)``."""
+    if x.ndim != 2 or residual.shape != x.shape or weight.ndim != 1 or x.shape[1] != weight.shape[0]:
+        raise ValueError(
+            f"add_layer_norm expects x:[M, D], residual:[M, D], weight:[D], "
+            f"got {x.shape}, {residual.shape}, {weight.shape}"
+        )
+    if bias is not None and (bias.ndim != 1 or bias.shape[0] != x.shape[1]):
+        raise ValueError(f"add_layer_norm: bias shape {bias.shape} incompatible with D={x.shape[1]}")
+    builder = _active_trace()
+    h_dt = _promote_dtype(x.dtype, residual.dtype)
+    xn, rn, wn = x.name, residual.name, weight.name
+    bn = bias.name if bias is not None else None
+    eps_f = float(eps)
+    inputs = (x, residual, weight) if bias is None else (x, residual, weight, bias)
+    out_refs: list[str] = []
+
+    def _fwd(ctx: dict[str, np.ndarray]) -> None:
+        yn, hn = out_refs[0], out_refs[1]
+        hv = ctx[xn].astype(np.float64) + ctx[rn].astype(np.float64)
+        ctx[hn][...] = hv.astype(ctx[hn].dtype)
+        h_f64 = ctx[hn].astype(np.float64)
+        wv = ctx[wn].astype(np.float64)
+        mu = np.mean(h_f64, axis=-1, keepdims=True)
+        xc = h_f64 - mu
+        rstd = 1.0 / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + eps_f)
+        y = xc * rstd * wv[None, :]
+        if bn is not None:
+            y = y + ctx[bn].astype(np.float64)[None, :]
+        ctx[yn][...] = y.astype(ctx[yn].dtype)
+
+    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
+        yn, hn = out_refs[0], out_refs[1]
+        dy_key = f"d_{yn}" if f"d_{yn}" in douts else None
+        dh_key = f"d_{hn}" if f"d_{hn}" in douts else None
+        hv = ctx[hn].astype(np.float64)
+        mu = np.mean(hv, axis=-1, keepdims=True)
+        xc = hv - mu
+        rstd = 1.0 / np.sqrt(np.mean(xc * xc, axis=-1, keepdims=True) + eps_f)
+        xhat = xc * rstd
+
+        if dins[2] is not None:
+            if dy_key is not None:
+                dy = ctx[dy_key].astype(np.float64)
+                ctx[dins[2]][...] = np.sum(dy * xhat, axis=0).astype(ctx[dins[2]].dtype)
+            else:
+                ctx[dins[2]].fill(0.0)
+
+        if bn is not None and len(dins) > 3 and dins[3] is not None:
+            if dy_key is not None:
+                dy = ctx[dy_key].astype(np.float64)
+                ctx[dins[3]][...] = np.sum(dy, axis=0).astype(ctx[dins[3]].dtype)
+            else:
+                ctx[dins[3]].fill(0.0)
+
+        if dins[0] is not None or dins[1] is not None:
+            dh_total = np.zeros_like(hv, dtype=np.float64)
+            if dy_key is not None:
+                dy = ctx[dy_key].astype(np.float64)
+                wv = ctx[wn].astype(np.float64)
+                g = dy * wv[None, :]
+                c1 = np.mean(g, axis=-1, keepdims=True)
+                c2 = np.mean(g * xhat, axis=-1, keepdims=True)
+                dh_total += rstd * (g - c1 - xhat * c2)
+            if dh_key is not None:
+                dh_total += ctx[dh_key].astype(np.float64)
+            if dins[0] is not None:
+                ctx[dins[0]][...] = dh_total.astype(ctx[dins[0]].dtype)
+            if dins[1] is not None:
+                ctx[dins[1]][...] = dh_total.astype(ctx[dins[1]].dtype)
+
+    out_y, out_h = builder.emit(
+        "add_layer_norm",
+        inputs=inputs,
+        out_specs=(("add_layernorm_y", x.shape, h_dt), ("add_layernorm_h", x.shape, h_dt)),
+        saved=(wn,),
+        saved_output_indices=(1,),
+        attrs={"eps": eps_f, "has_bias": bias is not None},
+        fwd_numpy=_fwd,
+        bwd_numpy=_bwd,
+    )
+    out_refs.extend((out_y.name, out_h.name))
+    return out_y, out_h
 
 
 def prepare_embedding_segments(indices: np.ndarray, vocab_size: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1093,6 +1471,8 @@ def linear_cross_entropy(
     label_smoothing: float = 0.0,
     z_loss: float = 0.0,
     softcap: float = 0.0,
+    valid_vocab: int | None = None,
+    recompute_logits: bool = True,
 ) -> Var:
     """Fused chunked Linear + Cross-Entropy without materializing ``[M, V]`` logits or ``d_logits``.
 
@@ -1100,11 +1480,18 @@ def linear_cross_entropy(
         hidden: ``[M, D]`` hidden states.
         weight: ``[V, D]`` LM-head projection matrix.
         targets: ``[M]`` ``int32``/``int64`` target class indices (``ignore_index`` rows are masked out).
-        chunk_size: Token chunk size ``B_c`` or ``"auto"`` (keeps ``[B_c, V]`` BF16 scratch ``<= 16 MiB``).
+        chunk_size: Token chunk size ``B_c`` or ``"auto"`` (keeps ``[B_c, V]`` BF16 scratch bounded).
         ignore_index: Target value excluded from loss and gradients (default ``-100``).
         label_smoothing: Label smoothing factor in ``[0, 1)`` (default ``0.0``).
         z_loss: PaLM/Chameleon auxiliary ``z_loss * lse^2`` coefficient (default ``0.0``).
         softcap: Gemma/Grok logit softcapping ``cap * tanh(z / cap)`` when ``> 0`` (default ``0.0``).
+        valid_vocab: Optional active vocabulary size ``<= V`` for padded vocabularies (e.g. ``50257`` inside
+            ``V_pad=50304``); softmax/LSE/label-smoothing exclude ``[valid_vocab, V)`` and ``d_weight[valid_vocab:]``
+            is identically zero. Defaults to ``None`` (full ``V``).
+        recompute_logits: When ``True`` (default), recomputes ``[B_c, V]`` logit chunks in backward to
+            keep peak scratch bounded to ``[B_c, V]`` BF16. When ``False`` and backward is active,
+            retains the ``[M, V]`` BF16 logit slab from forward and overwrites it in-place with
+            ``d_logits`` during backward, skipping the backward logit GEMM entirely.
     """
     if hidden.ndim != 2 or weight.ndim != 2 or targets.ndim != 1:
         raise ValueError(
@@ -1130,6 +1517,14 @@ def linear_cross_entropy(
     )
 
     m, v = int(hidden.shape[0]), int(weight.shape[0])
+    if valid_vocab is not None:
+        if isinstance(valid_vocab, bool) or not isinstance(valid_vocab, (int, np.integer)):
+            raise TypeError(f"linear_cross_entropy: valid_vocab must be an int or None, got {type(valid_vocab).__name__}")
+        vv = int(valid_vocab)
+        if vv <= 0 or vv > v:
+            raise ValueError(f"linear_cross_entropy: valid_vocab ({vv}) must be in [1, {v}]")
+    else:
+        vv = v
     bc = choose_chunk_size(m, v, chunk_size)
     ign = int(ignore_index)
     builder = _active_trace()
@@ -1146,6 +1541,7 @@ def linear_cross_entropy(
             label_smoothing=ls,
             z_loss=zl,
             softcap=sc,
+            valid_vocab=vv,
         )
         ctx[on][0] = mean_l
 
@@ -1164,6 +1560,7 @@ def linear_cross_entropy(
             label_smoothing=ls,
             z_loss=zl,
             softcap=sc,
+            valid_vocab=vv,
             need_dh=need_dh,
             need_dw=need_dw,
         )
@@ -1183,6 +1580,8 @@ def linear_cross_entropy(
             "label_smoothing": ls,
             "z_loss": zl,
             "softcap": sc,
+            "valid_vocab": (vv if valid_vocab is not None else None),
+            "recompute_logits": bool(recompute_logits),
         },
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
@@ -1204,72 +1603,18 @@ def rope_cos_sin(seq_len: int, head_dim: int, *, theta: float = 10000.0) -> tupl
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
-def rope(x: Var, cos: Var, sin: Var) -> Var:
-    """Rotary positional embedding on interleaved pairs ``(2p, 2p + 1)``.
-
-    Accepts ``x`` of shape ``[M, C]``, ``[B, T, C]``, or ``[B, H_heads, T, D]`` with FP32
-    ``cos, sin`` tables of shape ``[T, H]`` (``D = 2 * H``, ``C % D == 0``, ``prod(x.shape[:-1]) % T == 0``).
-    Forward: ``ye = c * xe - s * xo``, ``yo = s * xe + c * xo``.
-    """
-    if x.ndim < 2 or cos.ndim != 2 or sin.ndim != 2 or cos.shape != sin.shape:
-        raise ValueError(f"rope expects x.ndim>=2 and matching 2D cos/sin [T, H], got {x.shape}, {cos.shape}, {sin.shape}")
-    t_len, h_len = int(cos.shape[0]), int(cos.shape[1])
-    d_head = 2 * h_len
-    m_rows = int(math.prod(x.shape[:-1]))
-    c_cols = int(x.shape[-1])
-    if (m_rows % t_len) != 0 or (c_cols % d_head) != 0:
-        raise ValueError(
-            f"rope shape mismatch: prod(x.shape[:-1])={m_rows} must be a multiple of T={t_len} "
-            f"and x.shape[-1]={c_cols} must be a multiple of 2*H={d_head}"
-        )
-    builder = _active_trace()
-    xn, cn, sn = x.name, cos.name, sin.name
-    x_shape = x.shape
-    n_heads_in_c = c_cols // d_head
-    n_rep = m_rows // t_len
-    out_ref: list[str] = []
-
-    def _fwd(ctx: dict[str, np.ndarray]) -> None:
-        on = out_ref[0]
-        xv = ctx[xn].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
-        cv = ctx[cn].astype(np.float64).reshape(1, t_len, 1, h_len)
-        sv = ctx[sn].astype(np.float64).reshape(1, t_len, 1, h_len)
-        xe, xo = xv[..., 0], xv[..., 1]
-        y = np.empty_like(xv)
-        y[..., 0] = cv * xe - sv * xo
-        y[..., 1] = sv * xe + cv * xo
-        ctx[on][...] = y.reshape(x_shape).astype(ctx[on].dtype)
-
-    def _bwd(ctx: dict[str, np.ndarray], douts: tuple[str, ...], dins: tuple[str | None, ...]) -> None:
-        dy = ctx[douts[0]].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
-        dye, dyo = dy[..., 0], dy[..., 1]
-        if dins[0] is not None:
-            cv = ctx[cn].astype(np.float64).reshape(1, t_len, 1, h_len)
-            sv = ctx[sn].astype(np.float64).reshape(1, t_len, 1, h_len)
-            dx = np.empty_like(dy)
-            dx[..., 0] = cv * dye + sv * dyo
-            dx[..., 1] = -sv * dye + cv * dyo
-            ctx[dins[0]][...] = dx.reshape(x_shape).astype(ctx[dins[0]].dtype)
-        if dins[1] is not None or dins[2] is not None:
-            xv = ctx[xn].astype(np.float64).reshape(n_rep, t_len, n_heads_in_c, h_len, 2)
-            xe, xo = xv[..., 0], xv[..., 1]
-            if dins[1] is not None:
-                dc = np.sum(dye * xe + dyo * xo, axis=(0, 2))
-                ctx[dins[1]][...] = dc.astype(ctx[dins[1]].dtype)
-            if dins[2] is not None:
-                ds = np.sum(-dye * xo + dyo * xe, axis=(0, 2))
-                ctx[dins[2]][...] = ds.astype(ctx[dins[2]].dtype)
-
-    (out,) = builder.emit(
-        "rope",
-        inputs=(x, cos, sin),
-        out_specs=(("rope", x.shape, x.dtype),),
-        saved=(xn, cn, sn),
-        fwd_numpy=_fwd,
-        bwd_numpy=_bwd,
-    )
-    out_ref.append(out.name)
-    return out
+from ._gdn_ops import gated_deltanet_chunk_scan  # noqa: E402, F401
+from ._hf2026_ops import geglu, geglu_packed, rms_norm_gated  # noqa: E402, F401
+from ._moe_ops import (  # noqa: E402, F401
+    grouped_linear,
+    moe_load_balance_loss,
+    moe_permute,
+    moe_router_topk,
+    moe_unpermute,
+    moe_update_bias_,
+)
+from ._nvfp4_ops import nvfp4_linear  # noqa: E402, F401
+from ._rope_ops import qk_norm_rope, rope  # noqa: E402, F401
 
 
 def stop_gradient(x: Var) -> Var:
@@ -1312,12 +1657,20 @@ def mamba2_ssd_chunk_scan(
     dt_softplus: bool = False,
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     initial_states: Var | None = None,
+    doc_id: Var | None = None,
+    save_intermediates: bool = False,
 ) -> Var:
     """Differentiable Mamba-2 Structured State Space Duality (SSD) chunked scan inside ``sleek.autograd``.
 
     Backed by pure-PTX 8.8/9.5 Blackwell ``sleek.ssm.{mamba2_ssd_chunk_scan, mamba2_ssd_chunk_scan_bwd}``
     on GPU (0 B spills, 0-bit deterministic, static-slab workspaces) and exact ``float64`` unchunked
     sequential recurrence oracle on CPU for tracing & ``check_grad``.
+
+    Optional ``doc_id: int32[B, T]`` isolates packed documents with exact ``0.0`` cross-document
+    carry/gradient flow and masks ``doc_id < 0`` padding tokens to ``0.0``. Setting
+    ``save_intermediates=True`` retains this op's forward ``SSDWorkspace`` across forward -> backward
+    in the static slab plan so backward executes with ``recompute_fwd=False`` (zero forward
+    recomputation launches).
     """
     from ..ssm import mamba2_ssd_bwd_reference_f64, mamba2_ssd_reference_f64
 
@@ -1346,6 +1699,7 @@ def mamba2_ssd_chunk_scan(
     idx_z: int | None = None
     idx_dt_bias: int | None = None
     idx_init: int | None = None
+    idx_doc_id: int | None = None
     if D is not None:
         if D.shape != (h_dim,):
             raise ValueError(f"mamba2_ssd_chunk_scan expects D:{(h_dim,)}, got {D.shape}")
@@ -1369,6 +1723,13 @@ def mamba2_ssd_chunk_scan(
             )
         idx_init = len(inputs_list)
         inputs_list.append(initial_states)
+    if doc_id is not None:
+        if doc_id.shape != (b_dim, t_dim):
+            raise ValueError(f"mamba2_ssd_chunk_scan expects doc_id:{(b_dim, t_dim)}, got {doc_id.shape}")
+        if str(doc_id.dtype) != "int32":
+            raise TypeError(f"mamba2_ssd_chunk_scan expects int32 doc_id, got {doc_id.dtype}")
+        idx_doc_id = len(inputs_list)
+        inputs_list.append(doc_id)
 
     builder = _active_trace()
     xn, dtn, an, bn, cn = x.name, dt.name, A.name, B.name, C.name
@@ -1376,8 +1737,10 @@ def mamba2_ssd_chunk_scan(
     zn = z.name if z is not None else None
     dbn = dt_bias.name if dt_bias is not None else None
     initn = initial_states.name if initial_states is not None else None
+    docn = doc_id.name if doc_id is not None else None
     sp_flag = bool(dt_softplus)
     lim_t = (dt_lo, dt_hi)
+    save_inter = bool(save_intermediates)
     out_ref: list[str] = []
 
     def _fwd(ctx: dict[str, np.ndarray]) -> None:
@@ -1394,6 +1757,7 @@ def mamba2_ssd_chunk_scan(
             dt_softplus=sp_flag,
             dt_limit=lim_t,
             initial_states=(ctx[initn] if initn is not None else None),
+            doc_id=(ctx[docn] if docn is not None else None),
         )
         ctx[on][...] = y.astype(ctx[on].dtype)
 
@@ -1411,6 +1775,7 @@ def mamba2_ssd_chunk_scan(
             dt_softplus=sp_flag,
             dt_limit=lim_t,
             initial_states=(ctx[initn] if initn is not None else None),
+            doc_id=(ctx[docn] if docn is not None else None),
         )
         slot_keys: list[tuple[int | None, str]] = [
             (0, "dx"),
@@ -1428,6 +1793,8 @@ def mamba2_ssd_chunk_scan(
                 gv = grads[gkey]
                 assert gv is not None
                 ctx[dins[slot]][...] = gv.astype(ctx[dins[slot]].dtype)
+        if idx_doc_id is not None and idx_doc_id < len(dins) and dins[idx_doc_id] is not None:
+            ctx[dins[idx_doc_id]][...] = 0
 
     in_tuple = tuple(inputs_list)
     saved_tuple = tuple(v.name for v in in_tuple)
@@ -1444,6 +1811,8 @@ def mamba2_ssd_chunk_scan(
             "idx_z": idx_z,
             "idx_dt_bias": idx_dt_bias,
             "idx_init": idx_init,
+            "idx_doc_id": idx_doc_id,
+            "save_intermediates": save_inter,
         },
         fwd_numpy=_fwd,
         bwd_numpy=_bwd,
@@ -2136,3 +2505,62 @@ def sum_last(x: Var, *, keepdim: bool = False) -> Var:
 def mean_last(x: Var, *, keepdim: bool = False) -> Var:
     """Mean over the last axis ``[..., D] -> [...]`` (or ``[..., 1]`` when ``keepdim=True``)."""
     return _reduce_last_op("mean_last", x, keepdim=keepdim, scale_fac=1.0 / float(int(x.shape[-1])))
+
+
+__all__ = [
+    "add",
+    "add_layer_norm",
+    "add_rms_norm",
+    "attention",
+    "cast",
+    "causal_conv1d",
+    "causal_shift",
+    "cosine_lr",
+    "cross_entropy",
+    "div",
+    "embedding",
+    "exp",
+    "gated_deltanet_chunk_scan",
+    "gated_ema_scan",
+    "gather_rows",
+    "gelu",
+    "l2_normalize",
+    "layer_norm",
+    "linear",
+    "linear_cross_entropy",
+    "linear_logprobs",
+    "log",
+    "mamba2_ssd_chunk_scan",
+    "matmul",
+    "mean_all",
+    "mean_last",
+    "mse_loss",
+    "mul",
+    "mxfp8_linear",
+    "neg",
+    "nvfp4_linear",
+    "pad_channels",
+    "prepare_embedding_segments",
+    "qkv_split_transpose",
+    "relu",
+    "relu2",
+    "reshape",
+    "rms_norm",
+    "rope",
+    "rope_cos_sin",
+    "scale",
+    "segment_broadcast",
+    "sigmoid",
+    "silu",
+    "slice_channels",
+    "softmax",
+    "stop_gradient",
+    "sub",
+    "sum_all",
+    "sum_last",
+    "swiglu",
+    "swiglu_packed",
+    "tanh",
+    "transpose",
+    "wsd_lr",
+]

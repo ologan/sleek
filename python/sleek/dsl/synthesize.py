@@ -422,7 +422,7 @@ def _evaluate_compiled_candidate(
         st_map = raw[1]
         if st_map.get("regs") is not None:
             regs = int(st_map["regs"])
-        if any(k in st_map for k in ("stack_bytes", "spill_stores", "spill_loads")):
+        if any(k in st_map and st_map[k] is not None for k in ("stack_bytes", "spill_stores", "spill_loads")):
             stack_bytes = max(
                 int(st_map.get("stack_bytes") or 0),
                 int(st_map.get("spill_stores") or 0),
@@ -635,6 +635,7 @@ def synthesize_schedules(
     space: ScheduleSpace,
     *,
     compile_fn: Callable[[ScheduleCandidate], Any] | None = None,
+    prewarm_fn: Callable[[Sequence[ScheduleCandidate]], None] | None = None,
     compile_top_k: int | None = 8,
     allow_spill: bool = False,
     lint: bool = True,
@@ -676,6 +677,8 @@ def synthesize_schedules(
             )
     else:
         eval_cands = por_survivors if compile_top_k is None else por_survivors[:compile_top_k]
+        if prewarm_fn is not None and eval_cands:
+            prewarm_fn(eval_cands)
         seen_ptx: dict[str, str] = {}
         for cand in eval_cands:
             res, p_stage, p_reason = _evaluate_compiled_candidate(
@@ -776,25 +779,43 @@ def synthesize_blockwise_fp8_schedules(
     )
 
     compile_fn: Callable[[ScheduleCandidate], Any] | None = None
+    prewarm_fn: Callable[[Sequence[ScheduleCandidate]], None] | None = None
     if compile:
-        from ._core.emit.sm10x.blockwise_fp8 import tcgen05_blockwise_fp8_ptx
+        from ._device._blockwise_fp8_sm10x_cute import compile_blockwise_fp8_candidates_parallel
 
-        def _compile_bw(cand: ScheduleCandidate) -> str:
-            p = cand.params_dict()
-            return tcgen05_blockwise_fp8_ptx(
-                target=cand.target,
-                out_dtype=out_dtype,
-                grouped=bool(p["grouped"]),
-                stages=int(p["ab_stages"]),
-                acc_stages=int(p["acc_stages"]),
-                rubin_aux_tmem_cols=int(p.get("rubin_aux_tmem_cols", 0)),
+        batch_results: dict[str, dict[str, Any]] = {}
+
+        def _prewarm_bw(cands: Sequence[ScheduleCandidate]) -> None:
+            items = []
+            for cand in cands:
+                p = cand.params_dict()
+                items.append(
+                    {
+                        "candidate_id": cand.candidate_id,
+                        "target": cand.target,
+                        "out_dtype": out_dtype,
+                        "grouped": bool(p["grouped"]),
+                        "ab_stages": int(p["ab_stages"]),
+                        "acc_stages": int(p["acc_stages"]),
+                        "rubin_aux_tmem_cols": int(p.get("rubin_aux_tmem_cols", 0)),
+                    }
+                )
+            batch_results.update(
+                compile_blockwise_fp8_candidates_parallel(items, allow_spill=allow_spill)
             )
 
+        def _compile_bw(cand: ScheduleCandidate) -> dict[str, Any]:
+            if cand.candidate_id not in batch_results:
+                _prewarm_bw((cand,))
+            return batch_results[cand.candidate_id]
+
+        prewarm_fn = _prewarm_bw
         compile_fn = _compile_bw
 
     return synthesize_schedules(
         space,
         compile_fn=compile_fn,
+        prewarm_fn=prewarm_fn,
         compile_top_k=compile_top_k,
         allow_spill=allow_spill,
         lint=True,
@@ -829,23 +850,41 @@ def synthesize_fp8_attn_schedules(
     )
 
     compile_fn: Callable[[ScheduleCandidate], Any] | None = None
+    prewarm_fn: Callable[[Sequence[ScheduleCandidate]], None] | None = None
     if compile:
-        from ._core.emit.sm10x.attn.fp8 import fp8_attn_tcgen05_ptx
+        from ._device._fp8_attn_sm10x_cute import compile_fp8_attn_candidates_parallel
 
-        def _compile_fp8_attn(cand: ScheduleCandidate) -> str:
-            p = cand.params_dict()
-            return fp8_attn_tcgen05_ptx(
-                target=cand.target,
-                head_dim=int(p["head_dim"]),
-                causal=bool(p["causal"]),
-                kv_stages=int(p["kv_stages"]),
+        batch_results: dict[str, dict[str, Any]] = {}
+
+        def _prewarm_fp8_attn(cands: Sequence[ScheduleCandidate]) -> None:
+            items = []
+            for cand in cands:
+                p = cand.params_dict()
+                items.append(
+                    {
+                        "candidate_id": cand.candidate_id,
+                        "target": cand.target,
+                        "head_dim": int(p["head_dim"]),
+                        "causal": bool(p["causal"]),
+                        "kv_stages": int(p["kv_stages"]),
+                    }
+                )
+            batch_results.update(
+                compile_fp8_attn_candidates_parallel(items, allow_spill=allow_spill)
             )
 
+        def _compile_fp8_attn(cand: ScheduleCandidate) -> dict[str, Any]:
+            if cand.candidate_id not in batch_results:
+                _prewarm_fp8_attn((cand,))
+            return batch_results[cand.candidate_id]
+
+        prewarm_fn = _prewarm_fp8_attn
         compile_fn = _compile_fp8_attn
 
     return synthesize_schedules(
         space,
         compile_fn=compile_fn,
+        prewarm_fn=prewarm_fn,
         compile_top_k=compile_top_k,
         allow_spill=allow_spill,
         lint=True,

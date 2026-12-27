@@ -31,7 +31,7 @@ from ..reference import ref
 # --------------------------------------------------------------------------- 4. SM120 GEMM Schema
 def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
     """Evaluate an SM120 warp-MMA GEMM plan via ``PlanSchema`` (B1a; zero imperative ``put`` calls)."""
-    from ..base import MMA_OPS
+    from ..base import MMA_OPS, mma_legal_acc_dtypes
     from ..graph.nodes import ProductOp, QuantiseOp, ReduceOp, StoreOp, TapOp
     from .core import (
         ATOM_REJECTED,
@@ -89,6 +89,19 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
             pin_where.get("tile_domain", g.where),
             "declare @kernel(..., symmetric=True)",
         )
+    if "fp16_accum" in pins:
+        fa_val, fa_why = pins["fp16_accum"]
+        if not isinstance(fa_val, bool):
+            raise EmitError(
+                "E-PIN",
+                f"fp16_accum = {fa_val!r}: expected bool",
+                pin_where.get("fp16_accum", g.where),
+                "True or False",
+            )
+        pins = dict(pins)
+        pins.pop("fp16_accum")
+        if "mma.acc_dtype" not in pins:
+            pins["mma.acc_dtype"] = ("f16" if fa_val else "f32", fa_why)
 
     core_hash = hashlib.sha256(core.core_text(canonical=True).encode()).hexdigest()[:16] if core is not None else None
     ch_name = pop.channel_name
@@ -100,8 +113,12 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
     card_l2 = CARDS[card_key].l2_bytes
     hints = dict(g.size_hints)
     is_blockscaled = bool(pop.scales)
+    is_split_k = bool(pop.split_k)
     sf_vec = g.values[pop.tile_blocks[2][0]].vtype.vec if is_blockscaled else 0
-    a_bits = 8 if mma_op == "MmaMXF8F6F4Op" else g.values[pop.a].vtype.dtype.width
+    a_dt = g.values[pop.a].vtype.dtype
+    b_dt = g.values[pop.b].vtype.dtype
+    legal_acc = mma_legal_acc_dtypes(mma_op, a_dt, b_dt)
+    a_bits = 8 if mma_op == "MmaMXF8F6F4Op" else a_dt.width
     sf_bits = g.values[pop.tile_blocks[2][0]].vtype.dtype.width if is_blockscaled else 0
 
     # Pre-compute epilogue sharing & value inputs metadata (pure facts from ProgramGraph)
@@ -209,9 +226,63 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
             ),
         )))
     fields.extend([
+        PlanField(
+            "mma.acc_dtype",
+            legal=ChoiceSet(legal_acc),
+            omit_when_unpinned=True,
+            error_code="E-PIN",
+            legal_hint=(
+                "'f32' (default) or 'f16' (opt-in FP16 MMA accumulation; float16 x float16 MmaF16BF16Op only)"
+                if len(legal_acc) > 1
+                else "'f32' (FP16 accumulation is legal only for float16 x float16 MmaF16BF16Op)"
+            ),
+            extra_check=lambda v, f, _r: (
+                "mma.acc_dtype='f16' is forbidden on Split-K partial-sum GEMMs (must accumulate in FP32)"
+                if v == "f16" and f.mma.split_k else None
+            ),
+            rules=(
+                DefaultRule(
+                    "sm120_mma_acc_dtype_default",
+                    lambda _f: True,
+                    "f32",
+                    "derived",
+                    "FP32 MMA accumulation (default; pin mma.acc_dtype='f16' on float16 x float16 MmaF16BF16Op)",
+                ),
+            ),
+        ),
+        PlanField(
+            "split_k",
+            legal=AnyOf((ChoiceSet(("dynamic",)), IntRange(1, 64))) if is_split_k else ChoiceSet((1,)),
+            omit_when_unpinned=not is_split_k,
+            error_code="E-PIN",
+            legal_hint=(
+                "'dynamic' or positive integer in [1, 64]"
+                if is_split_k
+                else "1 (split_k > 1 requires a 3-D partial output F32[S, M, N](a @ b.T))"
+            ),
+            rules=(
+                DefaultRule(
+                    "sm120_split_k_dynamic", lambda f: bool(f.mma.split_k), "dynamic", "derived",
+                    "runtime split-K slice count S = c.shape[0] (pin an integer >= 1 to specialize and lock S)",
+                ),
+                DefaultRule(
+                    "sm120_split_k_default", lambda f: not f.mma.split_k, 1, "derived",
+                    "no K-splitting (2-D output)",
+                ),
+            ),
+        ),
         PlanField("shape", legal=ChoiceSet(("pingpong", "cooperative")), error_code="E-SHAPE",
-                  legal_hint="'pingpong' or 'cooperative'", rules=(
-            DefaultRule("sm120_shape_measured", lambda _f: True, shape_val_def, "measured", shape_why_def,
+                  legal_hint="'pingpong' or 'cooperative'",
+                  extra_check=lambda v, f, _r: (
+                      "split-K requires shape='cooperative' (ping-pong skip_tile corrupts ab_pipe phase when k_tiles % split_k != 0)"
+                      if f.mma.split_k and v != "cooperative" else None
+                  ),
+                  rules=(
+            DefaultRule(
+                "sm120_shape_split_k_coop", lambda f: bool(f.mma.split_k), "cooperative", "derived",
+                "split-K requires cooperative (1 math group, no skip_tile pipeline phase corruption when k_tiles % split_k != 0)",
+            ),
+            DefaultRule("sm120_shape_measured", lambda f: not f.mma.split_k, shape_val_def, "measured", shape_why_def,
                         evidence_card=DEFAULT_CARD),
         )),
         PlanField(
@@ -229,22 +300,29 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
             legal=Unbounded("str"),
             error_code="E-SCHEDULE",
             legal_hint=f"one of {SCHEDULES}",
-            extra_check=lambda v, _f, r: (
+            extra_check=lambda v, f, r: (
                 f"unknown tile schedule {v!r}" if v not in SCHEDULES else (
-                    "the clc schedule takes a compiled tile order, not one chosen at launch"
-                    if v == "clc" and r["tile_order"] == ("raster", "launch") else None
+                    "split-K requires tile_schedule='direct' (1 CTA per (tm, tn, ks) tile; prevents persistent-loop phase skew)"
+                    if f.mma.split_k and v != "direct" else (
+                        "the clc schedule takes a compiled tile order, not one chosen at launch"
+                        if v == "clc" and r["tile_order"] == ("raster", "launch") else None
+                    )
                 )
             ),
             rules=(
                 DefaultRule(
-                    "sm120_sched_in_context", lambda _f: in_ctx,
+                    "sm120_sched_split_k_direct", lambda f: bool(f.mma.split_k), "direct", "derived",
+                    "1 CTA per (tm, tn, split_k_slice) tile; exposes full M*N*split_k parallelism without persistent-loop phase skew",
+                ),
+                DefaultRule(
+                    "sm120_sched_in_context", lambda f: (not f.mma.split_k) and in_ctx,
                     SCHEDULE_IN_CONTEXT[core_hash][0] if in_ctx else "static",
                     "measured",
                     SCHEDULE_IN_CONTEXT[core_hash][1] if in_ctx else "",
                     evidence_card=DEFAULT_CARD,
                 ),
                 DefaultRule(
-                    "sm120_sched_static_default", lambda _f: not in_ctx, "static", "arbitrary",
+                    "sm120_sched_static_default", lambda f: (not f.mma.split_k) and (not in_ctx), "static", "arbitrary",
                     "statically persistent, as the reference examples: each CTA of min(tiles, max_active_clusters) "
                     "takes every grid-th tile; not measured in context (the dynamic schedule, clc, is chosen only "
                     "for a program measured beside the kernels it runs with: SCHEDULE_IN_CONTEXT)",
@@ -479,12 +557,14 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
     phase_a_names = {pf.name for pf in fields}
     pins_a = {k: v for k, v in pins.items() if k in phase_a_names}
     pins_b = {k: v for k, v in pins.items() if k not in phase_a_names}
+    if pop.acc_dtype != "f32" and "mma.acc_dtype" not in pins_a:
+        pins_a["mma.acc_dtype"] = (pop.acc_dtype, "the program's accumulator dtype")
 
     # Fix provenance for atom_layout (unique derived vs ref arbitrary) and recipe.mainloop (measured vs arbitrary)
     # after shape/tile are resolved: evaluate Phase-A via PlanSchema!
     # Handle mma.atom pinned vs unique derived cleanly by checking after shape is known.
     # For 100% provenance parity with, evaluate shape first if needed.
-    shape_resolved = pins_a["shape"][0] if "shape" in pins_a else shape_val_def
+    shape_resolved = pins_a["shape"][0] if "shape" in pins_a else ("cooperative" if is_split_k else shape_val_def)
     if ("mainloop", kop, shape_resolved, backend) not in MEASURED:
         for idx, pf in enumerate(fields):
             if pf.name == "recipe.mainloop":
@@ -597,12 +677,16 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
             raise EmitError("E-SHAPE", f"the shuffle quantiser's block -> (warp, lane) map is written for "
                             f"(4, 2, 1) and 8-bit (2, 2, 1); this {shape} group uses {tuple(atom)}", w_,
                             f'p.pin({{"sink.{snk.out_codes}.via": "smem"}}, why), or p.pin({{"shape": "cooperative"}}, why)')
-        if codes_gv.vtype.dtype.width == 4 and (v != "smem" or scales_gv.along != codes_gv.vtype.major):
-            raise EmitError("E-QUANT-VIA", f"4-bit codes via {v!r} along {scales_gv.along}: only the smem "
-                            f"quantiser with blocks along the contiguous dim is built for FP4 (one thread stores a "
+        if codes_gv.vtype.dtype.width == 4 and (
+            v != "smem"
+            or scales_gv.along != codes_gv.vtype.shape[1]
+            or codes_gv.vtype.major != codes_gv.vtype.shape[1]
+        ):
+            raise EmitError("E-QUANT-VIA", f"4-bit codes via {v!r} along {scales_gv.along} (major={codes_gv.vtype.major}): only the smem "
+                            f"quantiser with row-major codes and blocks along {codes_gv.vtype.shape[1]} is built for FP4 (one thread stores a "
                             f"whole {scales_gv.vtype.vec}-code block, {scales_gv.vtype.vec // 2} bytes; per-element stores would "
                             "race on shared bytes, and the shuffle quantiser's 4-bit staging is not built)", w_,
-                            f'p.pin({{"sink.{snk.out_codes}.via": "smem"}}, why) and blocks along the contiguous dim')
+                            f'p.pin({{"sink.{snk.out_codes}.via": "smem"}}, why) and blocks along {codes_gv.vtype.shape[1]}')
         vias[snk.op_id] = v
 
     tbytes = [tile_bytes(g, tname, blk, tile, mma_op=mma_op) for tname, blk in pop.tile_blocks]

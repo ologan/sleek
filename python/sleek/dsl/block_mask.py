@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Public facade for FlexAttention-style CSR ``BlockMask`` (``sleek.dsl.block_mask``).
 
-Standard-library only at import time (NumPy and CUDA/PTX helpers are loaded lazily inside
+Standard-library only at import time (NumPy and CUDA/CuTe helpers are loaded lazily inside
 constructors and GPU launchers).
 
 Note on negative ``doc_id < 0`` padded slots:
@@ -16,9 +16,11 @@ Note on negative ``doc_id < 0`` padded slots:
 from __future__ import annotations
 
 from ._device.block_mask_gpu import (
+    DOC_BLOCK_MASK_KERNELS,
     GpuDocumentBlockMask,
     allocate_document_block_mask_gpu,
     build_document_block_mask_gpu,
+    precompile_document_block_mask_gpu,
 )
 from ._oracle.block_mask import (
     FULL_BLOCK_BIT_U32,
@@ -32,17 +34,12 @@ from ._oracle.block_mask import (
     strided_block_mask,
 )
 from ._oracle.block_mask_gpu import (
-    DOC_BLOCK_MASK_PTX_ENTRIES,
     document_block_mask_csr_numpy,
     document_block_mask_state_numpy,
-    emit_doc_block_csr_bwd_pack_ptx,
-    emit_doc_block_csr_bwd_rank_ptx,
-    emit_doc_block_csr_fwd_ptx,
-    emit_doc_block_state_ptx,
 )
 
 __all__ = [
-    "DOC_BLOCK_MASK_PTX_ENTRIES",
+    "DOC_BLOCK_MASK_KERNELS",
     "FULL_BLOCK_BIT_U32",
     "GpuDocumentBlockMask",
     "INDEX_MASK_I32",
@@ -54,10 +51,7 @@ __all__ = [
     "document_block_mask",
     "document_block_mask_csr_numpy",
     "document_block_mask_state_numpy",
-    "emit_doc_block_csr_bwd_pack_ptx",
-    "emit_doc_block_csr_bwd_rank_ptx",
-    "emit_doc_block_csr_fwd_ptx",
-    "emit_doc_block_state_ptx",
+    "precompile_document_block_mask_gpu",
     "prefix_lm_block_mask",
     "sliding_window_block_mask",
     "strided_block_mask",

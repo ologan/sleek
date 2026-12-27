@@ -23,7 +23,7 @@ from ._core.softmax_order import (
     SoftmaxOrder,
 )
 
-VALID_ATTN_PRECISIONS = ("bf16", "fp8_e4m3")
+VALID_ATTN_PRECISIONS = ("bf16", "f16", "fp8_e4m3")
 VALID_V_SCALE_GRANULARITIES = ("per_channel", "per_head", "per_tensor", "per_block")
 ATTN_FP8_SHARED_V_SCALE_CONTRACT = "attn_fp8_shared_v_scale"
 _CAUSAL_SHARED_V_GRANULARITIES = frozenset({"per_head", "per_tensor", "per_block"})
@@ -151,7 +151,7 @@ _BASE_PROGRAM_FOR_TILE: dict[tuple[int, int], str] = {
 def _default_block_kv(head_dim: int, target: str) -> int:
     if head_dim == 256:
         return 64
-    if target.startswith(("sm_100", "sm_103")):
+    if target.startswith(("sm_100", "sm_103", "sm_107")):
         return 128
     # sm_120a supports Bc=128 for D=64 and Bc=64 for D=128
     return 64 if head_dim == 128 else 128
@@ -169,14 +169,19 @@ def _build_prefill_tc_program(
     key_mask: bool = False,
     head_bias: bool = False,
     score_bias: bool = False,
+    precision: str = "bf16",
 ):
-    """Build a standalone data-flow prefill attention Program (used for D=256 or FlexAttention variants)."""
+    """Build a standalone data-flow prefill attention Program (used for D=256, F16, or FlexAttention variants)."""
     import inspect as _inspect
     import math
     from ._core.base import dt
-    from ._core.lang import BF16, F32, I32, U8, ex, round_to
+    from ._core.lang import BF16, F16, F32, I32, U8, ex, round_to
     from ._core.mathform import dims, kernel
     from ._core.softmax_order import SoftmaxOrder
+
+    is_f16 = precision == "f16"
+    QKV_T = F16 if is_f16 else BF16
+    p_dt = dt.f16 if is_f16 else dt.bf16
 
     T, TKV, HQ, HKV, D = dims(T=None, TKV=None, HQ=None, HKV=None, D=head_dim)
     BMQ, MKV, BDOC, TDOC, BKM, TKM, SB_LEN = dims(
@@ -188,13 +193,13 @@ def _build_prefill_tc_program(
         s = q @ k.T
         sm = ex.where(ex.causal_mask(s, q_offset, window), s * scale, -math.inf)
         p, lse = ex.row_softmax(sm, order=order, return_lse=True)
-        o = round_to(p, dt.bf16) @ v
-        return {"o": BF16(o), "lse": F32(lse)}
+        o = round_to(p, p_dt) @ v
+        return {"o": QKV_T(o), "lse": F32(lse)}
 
     ann: dict[str, Any] = {
-        "q": BF16[T, HQ, D],
-        "k": BF16[TKV, HKV, D],
-        "v": BF16[TKV, HKV, D],
+        "q": QKV_T[T, HQ, D],
+        "k": QKV_T[TKV, HKV, D],
+        "v": QKV_T[TKV, HKV, D],
         "q_offset": I32.scalar,
         "window": I32.scalar,
         "scale": F32.scalar,
@@ -408,15 +413,17 @@ class AttentionVariant:
             out["attn.head_bias"] = True
         if self.score_bias:
             out["attn.score_bias"] = True
-        if self.fast_softmax and target.startswith(("sm_100", "sm_103")):
+        if self.fast_softmax and target.startswith(("sm_100", "sm_103", "sm_107")):
             out["attn.fast_softmax"] = True
-        if self.precision != "bf16":
+        if self.precision == "fp8_e4m3":
             out["attn.precision"] = self.precision
             out["attn.v_scale_granularity"] = self.v_scale_granularity
             if self.bf16_diagonal_band:
                 out["attn.bf16_diagonal_band"] = True
             if self.allow_causal_scale_leak:
                 out["attn.allow_causal_scale_leak"] = True
+        elif self.precision == "f16" and target.startswith(("sm_100", "sm_103", "sm_107")) and self.head_dim <= 128:
+            out["tcgen05.attn_ring_pipeline"] = True
         if self.extra_pins:
             out.update(self.extra_pins)
         return out
@@ -427,6 +434,8 @@ class AttentionVariant:
         parts = [f"attn_d{self.head_dim}"]
         if self.precision == "fp8_e4m3":
             parts.append("fp8")
+        elif self.precision == "f16":
+            parts.append("f16")
         if self.bf16_diagonal_band:
             parts.append("bf16diag")
         if not self.causal:
@@ -476,10 +485,10 @@ class AttentionVariant:
             raise EmitError(
                 "E-ATTN-VARIANT",
                 "AttentionVariant(precision='fp8_e4m3').program() is not materialized through the BF16 DSL PlanSchema; "
-                "FP8 E4M3 attention compiles via pure-PTX 8.8 kernels",
+                "FP8 E4M3 attention compiles via Layer-2 CuTe AOT kernels",
                 Where.here(),
-                "call sleek.attention(q_fp8, k_fp8, v_fp8, variant=variant, ...) or use "
-                "fp8_attn_tcgen05_ptx / fp8_attn_sm12x_ptx directly",
+                "call sleek.attention(q_fp8, k_fp8, v_fp8, variant=variant, ...) or precompile via "
+                "sleek.dsl.precompile_fp8_attention_kernels(...)",
             )
         from ._core.catalog import load_catalog
 
@@ -503,8 +512,9 @@ class AttentionVariant:
                 key_mask=self.key_mask,
                 head_bias=self.head_bias,
                 score_bias=self.score_bias,
+                precision=self.precision,
             )
-        elif self._uses_flex_abi():
+        elif self._uses_flex_abi() or self.precision == "f16":
             prog = _build_prefill_tc_program(
                 name or self.default_name(),
                 head_dim=self.head_dim,
@@ -516,6 +526,7 @@ class AttentionVariant:
                 key_mask=self.key_mask,
                 head_bias=self.head_bias,
                 score_bias=self.score_bias,
+                precision=self.precision,
             )
         else:
             cat = load_catalog(catalog)
@@ -527,7 +538,12 @@ class AttentionVariant:
         contracts = list(getattr(g, "contracts", ()) or ())
         if self.fast_softmax and "attn_fast_softmax" not in contracts:
             contracts.append("attn_fast_softmax")
-        prog.graph = dataclasses.replace(g, name=prog.name, target=prog.target, contracts=tuple(contracts))
+        domains = tuple(getattr(g, "domains", ()) or ())
+        if self.precision == "f16":
+            domains = tuple(kv for kv in domains if kv[0] != "attn.qkv_dtype") + (("attn.qkv_dtype", "float16"),)
+        prog.graph = dataclasses.replace(
+            g, name=prog.name, target=prog.target, contracts=tuple(contracts), domains=domains
+        )
         pdict = self.pins(target)
         if pdict:
             prog.pin(pdict, f"AttentionVariant({prog.name})")
@@ -577,7 +593,7 @@ class AttentionVariant:
             )
             if is_sm12:
                 sched_label = (
-                    "sm_12x pure-PTX 8.8 warp-MMA mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                    "sm_12x Layer-2 CuTe AOT warp-MMA mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                     "(128 threads, 4 warps)"
                 )
             else:
@@ -592,7 +608,7 @@ class AttentionVariant:
                     bf16_diagonal_band=use_diag,
                 )
                 sched_label = (
-                    f"sm_10x pure-PTX 8.8 tcgen05.mma.cta_group::1.kind::f8f6f4 FA4 "
+                    f"sm_10x Layer-2 CuTe AOT tcgen05.mma.cta_group::1.kind::f8f6f4 FA4 "
                     f"(192 threads, {tmem_cols} TMEM cols, "
                     f"tP=32 cols E4M3, smem={smem_bytes} B)"
                 )
@@ -689,6 +705,7 @@ class AttentionVariant:
 
         lines = [
             f"Attention: {self.default_name()}  [target={target}, layout={'4-D (B,H,T,D)' if self.batched else '3-D (T,H,D)'}]",
+            *(["  precision     : f16 (FP16 Q/K/V/O, FP32 accumulators & online softmax)"] if self.precision == "f16" else []),
             f"  schedule      : {sched_label}",
             f"  physical tiles: Br={q_blk}, Bc={kv_blk}, D={bd}  (plan_hash={plan.hash()[:12]})",
             f"  score pipeline: {' -> '.join(score_steps)}",
@@ -751,7 +768,7 @@ class AttentionVariant:
     ):
         """Pure-NumPy float64 reference oracle matching this variant's exact mathematical semantics."""
         if self.precision == "fp8_e4m3":
-            is_sm10 = bool(target is not None and str(target).startswith(("sm_100", "sm_103")))
+            is_sm10 = bool(target is not None and str(target).startswith(("sm_100", "sm_103", "sm_107")))
             default_blk = 128 if is_sm10 else 64
             eff_bq = int(block_q if block_q is not None else default_blk)
             eff_bkv = int(block_kv if block_kv is not None else (self.block_kv if self.block_kv is not None else default_blk))
@@ -772,7 +789,7 @@ class AttentionVariant:
                 block_kv=eff_bkv,
                 q_offset=q_offset,
             )
-        from ._oracle.model_oracles import attention_prefill_oracle
+        from ._oracle.graph_interp import attention_prefill_oracle
 
         eff_win = int(self.window if window is None else window)
         return attention_prefill_oracle(
@@ -810,6 +827,7 @@ class AttentionVariant:
         use_spt: bool | None = None,
         persistent: bool | None = None,
         score_bias_grad: bool | None = None,
+        use_pdl: bool = False,
         contracts: tuple[str, ...] = (),
         name: str | None = None,
     ):
@@ -825,6 +843,7 @@ class AttentionVariant:
                 "use precision='bf16' for Blackwell attention backward",
             )
         eff_sbg = self.score_bias_grad if score_bias_grad is None else bool(score_bias_grad)
+        qkv_dtype = "float16" if self.precision == "f16" else "bfloat16"
         if str(target).startswith("sm_12"):
             from ._core.emit.sm12x.attn_bwd import emit_sm12x_attn_bwd_module
 
@@ -844,6 +863,7 @@ class AttentionVariant:
                 head_bias=self.head_bias,
                 score_bias=self.score_bias,
                 score_bias_grad=eff_sbg,
+                qkv_dtype=qkv_dtype,
                 target=str(target),
                 name=name or f"{self.default_name()}_bwd",
             )
@@ -855,12 +875,137 @@ class AttentionVariant:
                 Where.here(),
                 "use sliding_window_block_mask(...) or mask_mod with block_mask=True for sm_100*/sm_103* sliding-window backward",
             )
-        from ._core.emit.sm10x.attn_bwd import emit_tcgen05_attn_bwd_module
         from ._core.ws.tcgen05_attn_bwd import ATTN_BWD_NONDET_CONTRACT
 
         eff_contracts = tuple(contracts)
         if nondet_dq and ATTN_BWD_NONDET_CONTRACT not in eff_contracts:
             eff_contracts = eff_contracts + (ATTN_BWD_NONDET_CONTRACT,)
+        if self.precision == "f16":
+            from ._core.emit.sm10x.attn_bwd.d256 import emit_bwd_d256_kernel
+            from ._core.emit.sm10x.attn_bwd.kernel import emit_bwd_kernel
+            from ._core.emit.sm12x.gemm import HEADER, _W
+            from ._core.plan.attn_bwd import plan_attn_bwd
+            from ._core.score_mod import trace_mask_mod as _tmm, trace_score_mod as _tsm
+            from ._core.ws.tcgen05_attn_bwd import (
+                attn_bwd_default_stages,
+                build_tcgen05_attn_bwd_spec,
+            )
+
+            d_val = int(self.head_dim)
+            eff_cg = (2 if d_val == 128 else 1) if cta_group is None else int(cta_group)
+            eff_qs = int(attn_bwd_default_stages(d_val, cta_group=eff_cg)[0] if q_stages is None else q_stages)
+            kname = name or f"{self.default_name()}_bwd"
+            plan = plan_attn_bwd(
+                d_val,
+                target=target,
+                cta_group=eff_cg,
+                q_stages=eff_qs,
+                nondet_dq=nondet_dq,
+                pack_factor=pack_factor,
+                use_spt=use_spt,
+                causal=self.causal,
+                softcap=float(self.softcap),
+                alibi=self.alibi,
+                alibi_scale=float(self.alibi_scale),
+                sink_logit=self.sink_logit,
+                score_mod=self.score_mod,
+                block_mask=self.block_mask,
+                mask_mod=self.mask_mod,
+                doc_mask=self.doc_mask,
+                key_mask=self.key_mask,
+                head_bias=self.head_bias,
+                score_bias=self.score_bias,
+                score_bias_grad=eff_sbg,
+                contracts=eff_contracts,
+                name=kname,
+            )
+            sm_expr = _tsm(self.score_mod) if self.score_mod is not None else None
+            mm_cond = _tmm(self.mask_mod) if self.mask_mod is not None else None
+            use_bm = bool(self.block_mask or (mm_cond is not None) or self.doc_mask)
+            eff_spt = True if use_spt is None else bool(use_spt)
+            if use_bm and (not nondet_dq):
+                eff_spt = False
+            has_sb = bool(self.score_bias) or bool(eff_sbg)
+            has_sm = (
+                (float(self.softcap) > 0.0) or bool(self.alibi) or (sm_expr is not None)
+                or (mm_cond is not None) or bool(self.key_mask) or bool(self.head_bias) or has_sb
+            )
+            eff_pers = bool(False if persistent is None else persistent)
+            tc_spec = build_tcgen05_attn_bwd_spec(
+                head_dim=d_val,
+                cta_group=eff_cg,
+                q_stages=eff_qs,
+                nondet_dq=bool(nondet_dq),
+                has_score_mod=has_sm,
+                has_score_bias=has_sb,
+                persistent=eff_pers,
+                target=target,
+            )
+            tc_spec.verify(allow_racy=False, stage_cap=None)
+            w = _W()
+            w(HEADER.format(
+                gen="sleek.dsl.tcgen05_attn_bwd v2",
+                name=kname,
+                phash=plan.hash(),
+                nhash=plan.numeric_hash(),
+            ).rstrip())
+            w("import cutlass")
+            w("import cutlass.cute as cute")
+            w("import cuda.bindings.driver as cuda")
+            w("")
+            if d_val == 256:
+                emit_bwd_d256_kernel(
+                    w,
+                    nondet_dq=bool(nondet_dq),
+                    use_spt=eff_spt,
+                    allow_racy=False,
+                    tc_spec=tc_spec,
+                    pack_factor=int(pack_factor),
+                    causal=self.causal,
+                    softcap=float(self.softcap),
+                    alibi=self.alibi,
+                    alibi_scale=float(self.alibi_scale),
+                    score_mod=sm_expr,
+                    block_mask=use_bm,
+                    mask_mod=mm_cond,
+                    doc_mask=self.doc_mask,
+                    key_mask=self.key_mask,
+                    head_bias=self.head_bias,
+                    score_bias=self.score_bias,
+                    score_bias_grad=eff_sbg,
+                    qkv_dtype="float16",
+                )
+            else:
+                emit_bwd_kernel(
+                    w,
+                    head_dim=d_val,
+                    cta_group=eff_cg,
+                    q_stages=eff_qs,
+                    nondet_dq=bool(nondet_dq),
+                    pack_factor=int(pack_factor),
+                    pack_gqa_5d=False,
+                    use_spt=eff_spt,
+                    allow_racy=False,
+                    tc_spec=tc_spec,
+                    causal=self.causal,
+                    softcap=float(self.softcap),
+                    alibi=self.alibi,
+                    alibi_scale=float(self.alibi_scale),
+                    score_mod=sm_expr,
+                    block_mask=use_bm,
+                    mask_mod=mm_cond,
+                    doc_mask=self.doc_mask,
+                    key_mask=self.key_mask,
+                    head_bias=self.head_bias,
+                    score_bias=self.score_bias,
+                    score_bias_grad=eff_sbg,
+                    persistent=eff_pers,
+                    use_pdl=bool(use_pdl),
+                    qkv_dtype="float16",
+                )
+            return w.text(), tc_spec, plan
+        from ._core.emit.sm10x.attn_bwd import emit_tcgen05_attn_bwd_module
+
         return emit_tcgen05_attn_bwd_module(
             head_dim=self.head_dim,
             cta_group=cta_group,
@@ -882,6 +1027,7 @@ class AttentionVariant:
             score_bias=self.score_bias,
             score_bias_grad=eff_sbg,
             persistent=persistent,
+            use_pdl=bool(use_pdl),
             contracts=eff_contracts,
             target=target,
             name=name or f"{self.default_name()}_bwd",
@@ -906,7 +1052,7 @@ class AttentionVariant:
         o=None,
     ):
         """Pure-NumPy float64 backward oracle returning ``(dq, dk, dv, delta)`` (or ``+ d_score_bias``)."""
-        from ._oracle.model_oracles import attn_bwd_gqa_f64
+        from ._oracle.graph_interp import attn_bwd_gqa_f64
 
         eff_win = int(self.window if window is None else window)
         return attn_bwd_gqa_f64(

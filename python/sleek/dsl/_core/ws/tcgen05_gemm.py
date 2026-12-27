@@ -193,7 +193,9 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
     )
 
     # Build schedules for each role
-    pro_sync = (SchedStep("cluster_sync", "init"),) if cta_group == 2 else (SchedStep("named_barrier", "init"),)
+    pdl_w = (SchedStep("pdl_wait", ""),) if use_pdl else ()
+    pdl_l = (SchedStep("pdl_launch", ""),) if use_pdl else ()
+    pro_sync = pdl_w + ((SchedStep("cluster_sync", "init"),) if cta_group == 2 else (SchedStep("named_barrier", "init"),))
     tail_sync = (SchedStep("named_barrier", "exit"),)
     post_dealloc = (SchedStep("cluster_sync", "done"),) if cta_group == 2 else ()
     clc_wait = (SchedStep("wait", "clc"), SchedStep("clc_wait_decode", "clc")) if use_clc else ()
@@ -273,7 +275,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         ) + epi_store_steps + (
             SchedStep("release", "acc"),
         ) + clc_rel,
-        tail=epi_tail_wait + tail_sync + post_dealloc,
+        tail=epi_tail_wait + tail_sync + post_dealloc + pdl_l,
     ))
     # MMA schedule (in dense BF16 & MX8 K-loop, LLVM peels k=0 + 2x-unrolls steady loop -> 3 ab releases;
     # in FP4 tile_k=256 with larger S2T scale copies, LLVM keeps a single un-unrolled loop body -> 1 ab release)
@@ -308,7 +310,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         per_tile=clc_wait + (SchedStep("acquire", "acc"),),
         per_k=mma_k,
         per_tile_epilogue=(SchedStep("commit", "acc"),) + clc_rel,
-        tail=(SchedStep("tail_drain", "acc"),) + tail_sync + (SchedStep("tmem_dealloc", "tAcc"),) + post_dealloc,
+        tail=(SchedStep("tail_drain", "acc"),) + tail_sync + (SchedStep("tmem_dealloc", "tAcc"),) + post_dealloc + pdl_l,
     ))
     # Loader schedule(s)
     if split_ab:
@@ -320,7 +322,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
             per_tile=clc_wait,
             per_k=(SchedStep("acquire", "a"), SchedStep("issue_tma", "a", bytes=a_bytes_cta, operand="a")) + sfa_step + (SchedStep("commit", "a"),),
             per_tile_epilogue=clc_rel,
-            tail=(SchedStep("tail_drain", "a"),) + tail_sync + post_dealloc,
+            tail=(SchedStep("tail_drain", "a"),) + tail_sync + post_dealloc + pdl_l,
         ))
         schedules.append(RoleSchedule(
             role="tma_b",
@@ -328,7 +330,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
             per_tile=clc_wait,
             per_k=(SchedStep("acquire", "b"), SchedStep("issue_tma", "b", bytes=b_bytes_cta, operand="b")) + sfb_step + (SchedStep("commit", "b"),),
             per_tile_epilogue=clc_rel,
-            tail=(SchedStep("tail_drain", "b"),) + tail_sync + post_dealloc,
+            tail=(SchedStep("tail_drain", "b"),) + tail_sync + post_dealloc + pdl_l,
         ))
     else:
         sf_steps = (
@@ -350,7 +352,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
                 SchedStep("commit", "ab"),
             ),
             per_tile_epilogue=clc_rel,
-            tail=(SchedStep("tail_drain", "ab"),) + tail_sync + post_dealloc,
+            tail=(SchedStep("tail_drain", "ab"),) + tail_sync + post_dealloc + pdl_l,
         ))
     if use_clc:
         schedules.append(RoleSchedule(
@@ -359,7 +361,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
             per_tile=(SchedStep("acquire", "clc"), SchedStep("clc_try_cancel", "clc"), SchedStep("commit", "clc")),
             per_k=(),
             per_tile_epilogue=(),
-            tail=tail_sync + post_dealloc,
+            tail=tail_sync + post_dealloc + pdl_l,
         ))
 
     return Tcgen05Spec(

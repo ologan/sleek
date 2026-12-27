@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from ... import expr as _expr
-from ...base import EmitError
+from ...base import TARGETS, EmitError
 from .common import _ForLoop, _Same, _args, _graph_stores, _leaf_names, _params
 
 
@@ -199,7 +199,7 @@ def _emit_merge_loop_8x(w, pg_name: str, base_expr: str, cnt_expr: str, prefix: 
 
 
 def _emit_canonical_merge(w, pg_name: str, og_name: str, c_lim: str, part_stride: int, merge_slices: int,
-                          is_colmean: bool, totals: list, k: int, *, hoist_stride: bool = False):
+                          is_colmean: bool, totals: list, k: int, *, hoist_stride: bool = False, use_pdl: bool = False):
     """Emit canonical balanced-binary-tree merge kernel over ``valid_parts = ceil(rows / part_stride)`` partials."""
     tt = "".join(f", {o.name}_part: cute.Tensor, {o.name}: cute.Tensor" for _, o in totals) if k == 0 else ""
     w("")
@@ -209,6 +209,8 @@ def _emit_canonical_merge(w, pg_name: str, og_name: str, c_lim: str, part_stride
         w("tx, ty, _ = cute.arch.thread_idx()")
         w("bidx, _, _ = cute.arch.block_idx()")
         w("col = bidx * MERGE_COLS + tx")
+        if use_pdl:
+            w("cute.arch.griddepcontrol_wait()")
         w(f"valid_parts = (rows + {part_stride - 1}) // {part_stride}")
         w("if valid_parts > parts:")
         with w.block():
@@ -269,6 +271,8 @@ def _emit_canonical_merge(w, pg_name: str, og_name: str, c_lim: str, part_stride
                         _emit_scalar_stack_push(w, f"_ts{ti}", 20, "_g", f"{o.name}_part[_g]", f"tm{ti}")
                     _emit_scalar_stack_drain(w, f"_ts{ti}", 20, None, "valid_parts", "tsum", f"tmd{ti}")
                     w(f"{o.name}[0] = tsum")
+        if use_pdl:
+            w("cute.arch.griddepcontrol_launch_dependents()")
 
 
 def emit_rows(w, prog, plan, tensors, scalars):
@@ -307,7 +311,10 @@ def emit_rows(w, prog, plan, tensors, scalars):
     mx_rows = [(st.node, st.out, st.sf) for st in stores if st.sf is not None and st.sf.along == "C"]
     mx_cols = [(st.node, st.out, st.sf) for st in stores if st.sf is not None and st.sf.along == "R"]
     mx_out = mx_rows + mx_cols
-    is_blackwell = plan.get("target") in ("sm_100f", "sm_120a")
+    _tgt_obj = TARGETS.get(plan.get("target", ""))
+    is_blackwell = _tgt_obj is not None and (_tgt_obj.is_sm10x or _tgt_obj.is_sm12x)
+    use_pdl = bool(plan.get("pdl"))
+    pdl_kw = ", use_pdl=True" if use_pdl else ""
     sm100_mx_colred = is_blackwell and bool(mx_cols) and bool(colreds) and not colcols
     bw_mx_vec = is_blackwell and bool(mx_out) and not colcols
     if sm100_mx_colred:
@@ -658,6 +665,8 @@ def emit_rows(w, prog, plan, tensors, scalars):
             with w.block():
                 w("tidx, _, _ = cute.arch.thread_idx()")
                 w("bidx, bidy, _ = cute.arch.block_idx()" if col_tile > 0 else "bidx, _, _ = cute.arch.block_idx()")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_wait()")
                 w(f"nrows = cute.size({first.name}, mode=[0])")
                 w(f"ncols_v = cute.size({first.name}, mode=[1])")
                 w("row_start = bidx * RPW")
@@ -698,25 +707,27 @@ def emit_rows(w, prog, plan, tensors, scalars):
                         _emit_scalar_stack_drain(w, f"_ds{k}", rpw_bits, rpw, "rcnt", f"acc{k}", f"dd{k}")
                         w(f"{pg.name}[bidx, col] = acc{k}")
                     w("col = col + THREADS")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             for k, cr in enumerate(colreds):
                 og, pg = cr.out, cr.part
                 _emit_canonical_merge(w, pg.name, og.name, f"cute.size({og.name}, mode=[0])",
-                                      rpw, plan["colred.merge_slices"], og.name in prog.colmean, [], k)
+                                      rpw, plan["colred.merge_slices"], og.name in prog.colmean, [], k, use_pdl=use_pdl)
             w("")
             w("@cute.jit")
             w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
             with w.block():
                 if col_tile > 0:
                     w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.ceil_div(cute.size({first.name}, mode=[0]), RPW), cute.ceil_div(cute.size({first.name}, mode=[1]), COL_TILE), 1], "
-                      "block=[THREADS, 1, 1], stream=stream)")
+                      f"block=[THREADS, 1, 1], stream=stream{pdl_kw})")
                 else:
                     w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.ceil_div(cute.size({first.name}, mode=[0]), RPW), 1, 1], "
-                      "block=[THREADS, 1, 1], stream=stream)")
+                      f"block=[THREADS, 1, 1], stream=stream{pdl_kw})")
                 for k, cr in enumerate(colreds):
                     og, pg = cr.out, cr.part
                     w(f"merge{k}({pg.name}, {og.name}, cute.size({pg.name}, mode=[0]), cute.size({first.name}, mode=[0])).launch("
                       f"grid=[cute.ceil_div(cute.size({og.name}, mode=[0]), MERGE_COLS), 1, 1], "
-                      "block=[MERGE_COLS, MERGE_SLICES, 1], stream=stream)")
+                      f"block=[MERGE_COLS, MERGE_SLICES, 1], stream=stream{pdl_kw})")
             w("")
             w("return host")
             w("")
@@ -728,6 +739,8 @@ def emit_rows(w, prog, plan, tensors, scalars):
             w("tidx, _, _ = cute.arch.thread_idx()")
             w("bidx, bidy, _ = cute.arch.block_idx()" if prog.batch else "bidx, _, _ = cute.arch.block_idx()")
             w("warp, lane = tidx // 32, tidx % 32")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             if prog.batch:                                 # batched rows: CTA (row m, block of ROWS_PER_CTA entries); a warp's entry is sliced off every tensor
                 if rowloop:
                     raise EmitError("E-FAMILY", "batched rows with several rows a warp: not built", prog.where, "row.rows_per_warp 1")
@@ -1404,27 +1417,29 @@ def emit_rows(w, prog, plan, tensors, scalars):
                                             w("mn = cg * 8 + e")
                                             w(f"{sf.name}[((mn // 128) * rk + bidx // 4) * 512 + (mn % 32) * 16 + ((mn // 32) % 4) * 4 + bidx % 4] = "
                                               f"sb_{n}[e].to(cutlass.Uint8)")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_launch_dependents()")
         for k, cr in enumerate(colreds):
             og, pg = cr.out, cr.part
             c_lim = f"cute.size({og.name}, mode=[0])" if cols is None else "COLS"
             _emit_canonical_merge(w, pg.name, og.name, c_lim, part_stride, plan["colred.merge_slices"],
-                                  og.name in prog.colmean, totals, k, hoist_stride=is_blackwell)
+                                  og.name in prog.colmean, totals, k, hoist_stride=is_blackwell, use_pdl=use_pdl)
         w("")
         w("@cute.jit")
         w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
         with w.block():
             if prog.batch:
                 w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.size({first.name}, mode=[1]), cute.ceil_div(cute.size({first.name}, mode=[0]), ROWS_PER_CTA), 1], "
-                  "block=[THREADS, 1, 1], stream=stream)")
+                  f"block=[THREADS, 1, 1], stream=stream{pdl_kw})")
             else:
                 w(f"kernel({_args(tensors, scalars)}).launch(grid=[cute.ceil_div(cute.size({first.name}, mode=[0]), "
-                  f"{'RPW' if colcols else 'ROWS_PER_CTA * RPW' if rowloop else 'ROWS_PER_CTA'}), 1, 1], block=[THREADS, 1, 1], stream=stream)")
+                  f"{'RPW' if colcols else 'ROWS_PER_CTA * RPW' if rowloop else 'ROWS_PER_CTA'}), 1, 1], block=[THREADS, 1, 1], stream=stream{pdl_kw})")
             for k, cr in enumerate(colreds):
                 og, pg = cr.out, cr.part
                 tt = "".join(f", {o.name}_part, {o.name}" for _, o in totals) if k == 0 else ""
                 c_grid = f"cute.size({og.name}, mode=[0])" if cols is None else "COLS"
                 w(f"merge{k}({pg.name}, {og.name}{tt}, cute.size({pg.name}, mode=[0]), cute.size({first.name}, mode=[0])).launch(grid=[cute.ceil_div({c_grid}, MERGE_COLS), 1, 1], "
-                  "block=[MERGE_COLS, MERGE_SLICES, 1], stream=stream)")
+                  f"block=[MERGE_COLS, MERGE_SLICES, 1], stream=stream{pdl_kw})")
         w("")
         w("return host")
     w("")

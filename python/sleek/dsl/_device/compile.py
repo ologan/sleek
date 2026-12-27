@@ -17,17 +17,21 @@ Outputs in OUT (``build/`` by default):
                             the fence lint must fail it)
 """
 import ast
+import base64
 import contextlib
 import glob
 import hashlib
 import json
+import operator
 import os
+import pickle
 import re
 import secrets
 import shutil
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
@@ -168,6 +172,98 @@ def _sanitize_cute_entry_names(cute: Any):
             cute.jit = orig_jit
 
 
+_MIN_BLOCKS_LOCK = threading.Lock()
+_MIN_BLOCKS_TLS = threading.local()
+_MIN_BLOCKS_PATCHED: dict[type, list[Any]] = {}
+
+
+def validate_min_blocks_per_mp(value: Any, *, context: str = "min_blocks_per_mp") -> int | None:
+    """Validate optional ``min_blocks_per_mp`` launch bound (``None`` or ``int`` in ``[1, 32]``, rejecting ``bool``)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{context} must be an int in [1, 32] or None, got bool ({value!r})")
+    try:
+        iv = operator.index(value)
+    except TypeError as exc:
+        raise TypeError(
+            f"{context} must be an int in [1, 32] or None, got {type(value).__name__} ({value!r})"
+        ) from exc
+    if not (1 <= iv <= 32):
+        raise ValueError(f"{context} must be in [1, 32], got {value!r}")
+    return int(iv)
+
+
+@contextlib.contextmanager
+def _override_min_blocks_per_mp(min_blocks_per_mp: int | None):
+    """Apply ``min_blocks_per_mp`` on CuTe 4.9 ``KernelLauncher.launch`` via a thread-safe, nesting-safe TLS stack."""
+    eff_mb = validate_min_blocks_per_mp(min_blocks_per_mp, context="compile.min_blocks_per_mp")
+    stack: list[int | None] | None = getattr(_MIN_BLOCKS_TLS, "stack", None)
+    if eff_mb is None:
+        if not stack:
+            yield
+            return
+        stack.append(None)
+        try:
+            yield
+        finally:
+            stack.pop()
+        return
+
+    import cutlass.cutlass_dsl as _cutlass_dsl
+
+    launcher_cls = getattr(_cutlass_dsl, "KernelLauncher", None)
+    if launcher_cls is None:
+        raise RuntimeError(
+            f"CuTe DSL KernelLauncher.launch is unavailable; cannot apply min_blocks_per_mp={eff_mb}"
+        )
+
+    with _MIN_BLOCKS_LOCK:
+        rec = _MIN_BLOCKS_PATCHED.get(launcher_cls)
+        if rec is None:
+            orig_launch = getattr(launcher_cls, "launch", None)
+            if not callable(orig_launch):
+                raise RuntimeError(
+                    f"CuTe DSL KernelLauncher.launch is unavailable; cannot apply min_blocks_per_mp={eff_mb}"
+                )
+
+            def _dispatch_launch(self, *largs, _orig=orig_launch, **lkwargs):
+                cur_stack = getattr(_MIN_BLOCKS_TLS, "stack", None)
+                if cur_stack:
+                    mb = cur_stack[-1]
+                    if mb is not None:
+                        if len(largs) >= 10:
+                            largs = largs[:9] + (mb,) + largs[10:]
+                            lkwargs.pop("min_blocks_per_mp", None)
+                        else:
+                            lkwargs["min_blocks_per_mp"] = mb
+                return _orig(self, *largs, **lkwargs)
+
+            _MIN_BLOCKS_PATCHED[launcher_cls] = [orig_launch, 1, _dispatch_launch]
+            launcher_cls.launch = _dispatch_launch
+        else:
+            rec[1] += 1
+
+    if stack is None:
+        stack = []
+        _MIN_BLOCKS_TLS.stack = stack
+    stack.append(eff_mb)
+    try:
+        yield
+    finally:
+        stack.pop()
+        if not stack:
+            with contextlib.suppress(AttributeError):
+                delattr(_MIN_BLOCKS_TLS, "stack")
+        with _MIN_BLOCKS_LOCK:
+            rec = _MIN_BLOCKS_PATCHED.get(launcher_cls)
+            if rec is not None:
+                rec[1] -= 1
+                if rec[1] == 0:
+                    launcher_cls.launch = rec[0]
+                    _MIN_BLOCKS_PATCHED.pop(launcher_cls, None)
+
+
 def verify_ptx_entry_names(ptx_paths, *, name: str = "", strict: bool = True) -> list[str]:
     """Verify dumped PTX ``.entry`` symbol names never contain ``"cutlass"`` (NVIDIA/cutlass#3389)."""
     offenders: list[str] = []
@@ -257,17 +353,27 @@ def _cute_compile_fn(cute: Any, *, frontend_next: bool = True):
     return cute.compile
 
 
-def _dsl_compile_options(nofma: bool, *, divmod_semantics_mode: str | None = None) -> dict[str, str]:
-    """Build CuTe-DSL ``options`` string combining ``--fmad=false``, optional CompileIQ ACF, and ``--divmod-semantics``."""
+def _dsl_compile_options(
+    nofma: bool,
+    *,
+    max_regs: int | None = None,
+    divmod_semantics_mode: str | None = None,
+) -> dict[str, str]:
+    """Build CuTe-DSL ``options`` string combining ``--fmad=false``, ``--maxrregcount``, ACF, and ``--divmod-semantics``."""
     tokens: list[str] = []
     ptxas_opts: list[str] = []
     if nofma:
         ptxas_opts.append("--fmad=false")
+    if max_regs is not None:
+        ptxas_opts.append(f"--maxrregcount={int(max_regs)}")
     acf_path, _ = _active_acf_provenance()
     if acf_path is not None:
         ptxas_opts.append(f"--apply-controls={acf_path}")
     if ptxas_opts:
-        tokens.append(f"--ptxas-options={','.join(ptxas_opts)}")
+        if len(ptxas_opts) == 1:
+            tokens.append(f"--ptxas-options={ptxas_opts[0]}")
+        else:
+            tokens.append(f'--ptxas-options="{" ".join(ptxas_opts)}"')
     eff_divmod = divmod_semantics(divmod_semantics_mode)
     if eff_divmod is not None:
         tokens.append(f"--divmod-semantics={eff_divmod}")
@@ -358,6 +464,8 @@ def cubin_cache_key(
     allow_racy: bool,
     control: bool = False,
     nofma: bool = False,
+    max_regs: int | None = None,
+    min_blocks_per_mp: int | None = None,
     fake_args_sig=None,
     cutlass_version: str | None = None,
     ptxas_version: str | None = None,
@@ -367,9 +475,11 @@ def cubin_cache_key(
     """Compute a deterministic SHA-256 cache key for compiled cubin/PTX/C-export artifacts.
 
     Includes ``module_name`` (embedded in exported C header and object symbol names), exact emitted
-    Python source, target arch, ``allow_racy``, ``control``, ``fmad=false`` option, fake-arg ABI
-    signature, ``cutlass_dsl`` version, ``ptxas --version`` output, and CuTe 4.9 compile toggles.
+    Python source, target arch, ``allow_racy``, ``control``, ``fmad=false``, ``max_regs``, and
+    ``min_blocks_per_mp`` options, fake-arg ABI signature, ``cutlass_dsl`` version, ``ptxas --version``
+    output, and CuTe 4.9 toggles.
     """
+    eff_mb = validate_min_blocks_per_mp(min_blocks_per_mp, context="cubin_cache_key(min_blocks_per_mp)")
     payload = {
         "cache_schema": _CUBIN_CACHE_SCHEMA,
         "module_sha256": hashlib.sha256(module_py_text.encode("utf-8")).hexdigest(),
@@ -382,6 +492,10 @@ def cubin_cache_key(
         "cutlass_dsl": _cutlass_dsl_version() if cutlass_version is None else str(cutlass_version),
         "ptxas_version": _ptxas_version_output() if ptxas_version is None else str(ptxas_version),
     }
+    if max_regs is not None:
+        payload["max_regs"] = int(max_regs)
+    if eff_mb is not None:
+        payload["min_blocks_per_mp"] = eff_mb
     if divmod_semantics_mode:
         payload["divmod_semantics"] = str(divmod_semantics_mode)
     if disable_ext_compile:
@@ -574,7 +688,7 @@ def _build_compile_meta(prog, art, mac_info: dict, elapsed_s: float) -> dict:
         if art.plan.get("family") == "attention":
             from .._core.graph.program import opaque_lowp_spec
             if opaque_lowp_spec(prog.graph if hasattr(prog, "graph") else prog) is not None:
-                from .._core.emit.sm10x.attn_lowp import build_tcgen05_attn_lowp_spec
+                from .._core.ws.tcgen05_attn_lowp import build_tcgen05_attn_lowp_spec
                 meta["expected_ptx"] = build_tcgen05_attn_lowp_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
             else:
                 meta["expected_ptx"] = build_tcgen05_attn_spec(prog, art.plan).expected_ptx_counts(allow_racy=False)
@@ -696,10 +810,18 @@ def fake_args(prog):
                   "float8_e4m3fn": cutlass.Float8E4M3FN, "float8_e5m2": cutlass.Float8E5M2,
                   "float4_e2m1fn": cutlass.Float4E2M1FN}[g.dtype.name]
             small_row = len(g.dims) == 2 and g.dims[-1].startswith(("Q", "K"))
-            align = (g.dtype.width // 8) if (_plan.get("family") == "histogram" and g.role == "input") else (
+            _fam = _plan.get("family")
+            _dyn_cta_row = (_fam == "row" and bool(_plan.get("row.threads")) and _plan.get("row.cols") is None)
+            _map_tail = (_fam == "map" and bool(_plan.get("map.tail")))
+            align = (g.dtype.width // 8) if ((_fam == "histogram" and g.role == "input") or _fam == "gemv" or _dyn_cta_row or _map_tail) else (
                 4 if small_row else 16)
             if len(g.dims) == 1:
                 out.append(make_fake_tensor(dt, (cute.sym_int(),), stride=(1,), assumed_align=align, memspace=gen))
+            elif len(g.dims) == 3:
+                div = sb * 8 // g.dtype.width if sb and not small_row else 1
+                out.append(make_fake_tensor(dt, (cute.sym_int(), cute.sym_int(), cute.sym_int()),
+                                            stride=(cute.sym_int64(divisibility=div), cute.sym_int64(divisibility=div), 1),
+                                            assumed_align=align, memspace=gen))
             else:
                 div = sb * 8 // g.dtype.width if sb and not small_row else 1        # row strides of 16 bytes: the vector copies' proof (packed row tables are element-addressed)
                 if static_cols is not None and g.dims[-1] == "C":      # W3: the row stride compiled in: constant offsets between rows
@@ -761,6 +883,10 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
 
     target_arch = resolve_compile_arch(getattr(prog, "target", None))
     nofma = art.plan.get("compile.fmad") is False             # W3: a program whose hand kernel rounds every product on its own
+    max_regs = art.plan.get("compile.max_regs")
+    min_blocks_per_mp = validate_min_blocks_per_mp(
+        art.plan.get("compile.min_blocks_per_mp"), context="compile.min_blocks_per_mp"
+    )
     eff_divmod = divmod_semantics()
     ext_disabled = cute_ext_compile_disabled()
     allow_racy = bool(_module_racy_flag(art.module) or control)
@@ -774,6 +900,8 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
             allow_racy=allow_racy,
             control=control,
             nofma=nofma,
+            max_regs=max_regs,
+            min_blocks_per_mp=min_blocks_per_mp,
             fake_args_sig=_fake_args_signature(prog, art.plan),
             divmod_semantics_mode=eff_divmod,
             disable_ext_compile=ext_disabled,
@@ -797,14 +925,14 @@ def compile_module(prog, out, *, catalog=None, control=False, check_lock=True, f
     import cuda.bindings.driver as cuda_driver
     import cutlass.cute as cute
     t0 = time.time()
-    with _sanitize_cute_entry_names(cute):
+    with _sanitize_cute_entry_names(cute), _override_min_blocks_per_mp(min_blocks_per_mp):
         mod = _load(path, ("ctl_" if control else "mod_") + sanitize_kernel_symbol(name))
         mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()   # none: map, row, reduction
         eff_racy = bool(mod.RACY or control)
         host_fn = sanitize_cute_callable(mod.make_kernel(allow_racy=eff_racy))
         compile_fn = _cute_compile_fn(cute, frontend_next=True)
         fn = compile_fn(host_fn, *fake_args(prog), *mac, cuda_driver.CUstream(0),
-                        **_dsl_compile_options(nofma, divmod_semantics_mode=eff_divmod))
+                        **_dsl_compile_options(nofma, max_regs=max_regs, divmod_semantics_mode=eff_divmod))
     dumped = sorted(glob.glob(os.path.join(ptx_dir, "*.ptx")))
     verify_ptx_target(dumped, getattr(prog, "target", None), name=name)
     verify_ptx_entry_names(dumped, name=name)
@@ -919,6 +1047,16 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
                     exp_map = json.loads(open(meta_p).read()).get("expected_ptx")
                 except Exception:
                     exp_map = None
+        _advice_ids = {r.rule_id for r in fl.RULES.values() if r.default_severity == "advice"} if hasattr(fl, "RULES") else {"SLK-FENCE-002", "SLK-TCGEN05-005", "SLK-TCGEN05-007"}
+        _err_v = 0
+        _adv_v = 0
+        for t in tc5_reps:
+            for v in t.get("violations", ()):
+                rid = v.get("rule_id") if isinstance(v, dict) else None
+                if rid in _advice_ids or (isinstance(v, dict) and v.get("severity_override") == "advice"):
+                    _adv_v += 1
+                else:
+                    _err_v += 1
         tc5_summary = {
             "active": True,
             "commits": actual_10["commit"],
@@ -931,7 +1069,8 @@ def fingerprint_and_lint(out, name, *, require_pdl_entry_wait=False, expected_tc
             "wait_st": actual_10["wait_st"],
             "tma_stores": actual_10["tma_store"],
             "fence_proxy_async": actual_10["fence_proxy_async"],
-            "violations": sum(len(t.get("violations", ())) for t in tc5_reps),
+            "violations": _err_v,
+            "advice": _adv_v,
         }
         if isinstance(exp_map, dict):
             diffs = {
@@ -968,22 +1107,55 @@ def build(prog, out_dir=None, *, catalog=None, check_lock=True, fresh=False):
         cat = load_catalog(catalog)
     else:
         cat = catalog
-    meta = compile_module(prog, out, catalog=cat, check_lock=check_lock, fresh=fresh)
-    # the control needs a fresh process, which rebuilds the program from the catalog: a program outside
-    # the catalog gets no control (its lint verdict then says "control not built")
     abi = manifest.program_abi(prog)
-    has_ctrl = abi.is_gemm or (abi.family == "grouped_gemm") or ("expected_ptx" in meta)
+    has_ctrl_pre = abi.is_gemm or (abi.family == "grouped_gemm")
+    if not has_ctrl_pre:
+        try:
+            from .._core.plan.core import make_plan as _make_plan
+
+            _pl = _make_plan(prog)
+            if str(_pl.get("mma_op", "")).startswith("tcgen05.") and _pl.get("shape") != "tcgen05_chain":
+                has_ctrl_pre = True
+        except Exception:
+            has_ctrl_pre = False
     target = getattr(prog, "target", None)
-    if cat is not None and prog.name in getattr(cat, "PROGRAMS", {}) and has_ctrl:
-        cmd = [sys.executable, "-m", f"{__package__.rsplit('.', 1)[0]}._device.compile", cat.__file__,
-               prog.name, out, "--control"]
+    can_have_ctrl = cat is not None and prog.name in getattr(cat, "PROGRAMS", {})
+
+    def _run_control_subproc(ctrl_env: dict[str, str]) -> None:
+        cmd = [
+            sys.executable,
+            "-m",
+            f"{__package__.rsplit('.', 1)[0]}._device.compile",
+            cat.__file__,
+            prog.name,
+            out,
+            "--control",
+        ]
         if fresh:
             cmd.append("--fresh")
-        eff_arch = resolve_compile_arch(target)
-        env = compile_subprocess_env(eff_arch, fresh=fresh)
         if target:
-            cmd.extend(["--target", eff_arch])
-        subprocess.run(cmd, check=True, env=env)
+            cmd.extend(["--target", resolve_compile_arch(target)])
+        subprocess.run(cmd, check=True, env=ctrl_env)
+
+    from ...ptx import _cpu_budget
+
+    ctrl_ran = False
+    if can_have_ctrl and has_ctrl_pre and _cpu_budget.max_workers(None) >= 2:
+        # Snapshot child subprocess env BEFORE compile_module() mutates os.environ in this process.
+        ctrl_env = compile_subprocess_env(resolve_compile_arch(target), fresh=fresh)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            main_fut = pool.submit(compile_module, prog, out, catalog=cat, check_lock=check_lock, fresh=fresh)
+            ctrl_fut = pool.submit(_run_control_subproc, ctrl_env)
+            meta = main_fut.result()
+            ctrl_fut.result()
+        ctrl_ran = True
+    else:
+        meta = compile_module(prog, out, catalog=cat, check_lock=check_lock, fresh=fresh)
+    # the control needs a fresh process, which rebuilds the program from the catalog: a program outside
+    # the catalog gets no control (its lint verdict then says "control not built")
+    has_ctrl = has_ctrl_pre or ("expected_ptx" in meta)
+    if (not ctrl_ran) and can_have_ctrl and has_ctrl:
+        _run_control_subproc(compile_subprocess_env(resolve_compile_arch(target), fresh=fresh))
     fp = fingerprint_and_lint(out, prog.name)
     return manifest.write(prog, meta, fp, out)
 
@@ -1013,6 +1185,7 @@ def main(argv):
 # ------------------------------------------------------------------------------ persistent compile pool
 _POOL_DUMP_DIR = None
 _POOL_CATS = {}
+_POOL_FACTORY_SIGS: dict[str, tuple[str, int, int]] = {}
 _POOL_SEQ = 0
 
 
@@ -1038,113 +1211,407 @@ def _pool_init():
     import cutlass.cute  # noqa: F401
 
 
+def _pool_get_catalog(cat_path: str | None):
+    """Load and cache a catalog module inside a warm worker, invalidating if its file changes on disk."""
+    from .._core.catalog import load_catalog
+
+    key = cat_path or ""
+    sig: tuple[int, int] | None = None
+    if key and os.path.isfile(key):
+        try:
+            st = os.stat(key)
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+    cached = _POOL_CATS.get(key)
+    if cached is not None and isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sig:
+        return cached[1]
+    cat = load_catalog(None if not key else key)
+    _POOL_CATS[key] = (sig, cat)
+    return cat
+
+
+def _pool_compile_prog(prog, cat, out: str, *, control: bool, check_lock: bool, fresh: bool):
+    """Compile one already-resolved ``Program`` inside a warm worker (reusing imported ``cutlass``)."""
+    global _POOL_SEQ
+    from .._core.artefacts import artefacts
+    from .._core.base import resolve_compile_target
+    from .._core.paths import LOCKS, locks_of
+    from .launch import mac_entry
+    from .manifest import program_abi
+    import cuda.bindings.driver as cuda_driver
+    import cutlass.cute as cute
+
+    raw_tgt = getattr(prog, "target", None)
+    if raw_tgt:
+        eff_tgt = resolve_compile_target(prog, raw_tgt)
+        if eff_tgt != raw_tgt:
+            prog.target = eff_tgt
+    pname = prog.name
+    if control and program_abi(prog).is_gemm:
+        prog.pin({"recipe.release_fence": False}, "the unfenced control: the fence lint must fail it")
+    os.makedirs(out, exist_ok=True)
+    lock_dir = locks_of(cat) if cat is not None else LOCKS
+    art = artefacts(prog, lock_dir=lock_dir, check_lock=check_lock and not control, control=control)
+    path = os.path.join(out, pname + ("_ctl.py" if control else ".py"))
+    _atomic_write_text(path, art.module)
+
+    target_arch = resolve_compile_arch(getattr(prog, "target", None))
+    nofma = art.plan.get("compile.fmad") is False
+    max_regs = art.plan.get("compile.max_regs")
+    min_blocks_per_mp = validate_min_blocks_per_mp(
+        art.plan.get("compile.min_blocks_per_mp"), context="compile.min_blocks_per_mp"
+    )
+    eff_divmod = divmod_semantics()
+    ext_disabled = cute_ext_compile_disabled()
+    allow_racy = bool(_module_racy_flag(art.module) or control)
+    cache_dir = None if fresh else cubin_cache_dir()
+    ckey = None
+    if cache_dir is not None:
+        ckey = cubin_cache_key(
+            module_py_text=art.module,
+            module_name=pname,
+            target_arch=target_arch,
+            allow_racy=allow_racy,
+            control=control,
+            nofma=nofma,
+            max_regs=max_regs,
+            min_blocks_per_mp=min_blocks_per_mp,
+            fake_args_sig=_fake_args_signature(prog, art.plan),
+            divmod_semantics_mode=eff_divmod,
+            disable_ext_compile=ext_disabled,
+        )
+        t_hit = time.time()
+        hit = _try_restore_cubin_cache(
+            cache_dir, ckey, out, pname, control=control, target_arch=target_arch
+        )
+        if hit is not None:
+            if control:
+                return None
+            meta = _build_compile_meta(prog, art, hit["mac_entry"], time.time() - t_hit)
+            _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
+            return meta
+
+    ptx_dir = os.path.join(out, pname + (".ctl.ptx" if control else ".ptx"))
+    shutil.rmtree(ptx_dir, ignore_errors=True)
+    os.makedirs(ptx_dir, exist_ok=True)
+    for f in glob.glob(os.path.join(_POOL_DUMP_DIR, "*")):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    _POOL_SEQ += 1
+    t0 = time.time()
+    with _sanitize_cute_entry_names(cute), _override_min_blocks_per_mp(min_blocks_per_mp):
+        mod = _load(path, ("ctl_" if control else "mod_") + sanitize_kernel_symbol(pname) + f"_{_POOL_SEQ}")
+        mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()
+        host_fn = sanitize_cute_callable(mod.make_kernel(allow_racy=mod.RACY or control))
+        compile_fn = _cute_compile_fn(cute, frontend_next=True)
+        fn = compile_fn(
+            host_fn,
+            *fake_args(prog), *mac, cuda_driver.CUstream(0),
+            **_dsl_compile_options(nofma, max_regs=max_regs, divmod_semantics_mode=eff_divmod),
+        )
+    dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
+    if not dumped:
+        raise RuntimeError(f"compile_batch: no PTX dumped for {pname}")
+    verify_ptx_target(dumped, getattr(prog, "target", None), name=pname)
+    verify_ptx_entry_names(dumped, name=pname)
+    copied_ptx = []
+    for p in dumped:
+        dst_p = os.path.join(ptx_dir, os.path.basename(p))
+        _atomic_copy_file(p, dst_p)
+        copied_ptx.append(dst_p)
+    if control:
+        if cache_dir is not None and ckey is not None:
+            _populate_cubin_cache(
+                cache_dir, ckey, out, pname, copied_ptx, control=True, target_arch=target_arch, mac_info={}
+            )
+        return None
+    fn.export_to_c(file_path=out, file_name=pname, function_prefix=pname)
+    mac_info = mac_entry(mod)
+    meta = _build_compile_meta(prog, art, mac_info, time.time() - t0)
+    _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
+    if cache_dir is not None and ckey is not None:
+        _populate_cubin_cache(
+            cache_dir, ckey, out, pname, copied_ptx, control=False, target_arch=target_arch, mac_info=mac_info
+        )
+    return meta
+
+
+def _pool_import_factory(mod_name: str, qualname: str, mod_file: str | None = None):
+    """Import ``mod_name`` and resolve dotted ``qualname`` inside a warm compile worker.
+
+    Tracks ``(realpath, sha256_bytes)`` per imported ``mod_name`` and reloads ``mod``
+    whenever the factory source file bytes change on disk (removing any stale ``.pyc``)
+    so ``fresh=True`` and same-byte-length edits within coarse mtime granularity always
+    recompile updated code.
+    """
+    import hashlib
+    import importlib
+    import importlib.util
+
+    try:
+        mod = importlib.import_module(mod_name)
+    except ModuleNotFoundError:
+        if mod_file and os.path.isfile(mod_file):
+            mod = _load(mod_file, mod_name)
+        else:
+            raise
+    else:
+        mod_origin = getattr(mod, "__file__", None)
+        if mod_file and os.path.isfile(mod_file) and (
+            not mod_origin or os.path.realpath(mod_file) != os.path.realpath(mod_origin)
+        ):
+            mod = _load(mod_file, mod_name)
+        else:
+            src_path = mod_file or mod_origin
+            if src_path and os.path.isfile(src_path):
+                try:
+                    real_p = os.path.realpath(src_path)
+                    with open(real_p, "rb") as _fh:
+                        digest = hashlib.sha256(_fh.read()).digest()
+                    sig = (real_p, digest)
+                except OSError:
+                    sig = None
+                if sig is not None:
+                    prev = _POOL_FACTORY_SIGS.get(mod_name)
+                    if prev is not None and prev != sig:
+                        try:
+                            pyc = importlib.util.cache_from_source(real_p)
+                            if os.path.isfile(pyc):
+                                os.unlink(pyc)
+                        except (OSError, NotImplementedError, ValueError):
+                            pass
+                        importlib.invalidate_caches()
+                        mod = importlib.reload(mod)
+                    _POOL_FACTORY_SIGS[mod_name] = sig
+    obj = mod
+    for part in str(qualname).split("."):
+        if not part:
+            continue
+        obj = getattr(obj, part)
+    return obj
+
+
+def _pool_compile_cute_factory(task: dict[str, Any]) -> None:
+    """Compile a hand-written ``@cute.jit`` factory inside a warm worker and export ``.o``/``.h``/``.ptx``/manifest."""
+    import cutlass.cute as cute
+    from .._core.base import default_card_for
+
+    mod_name = str(task["mod_name"])
+    qualname = str(task["qualname"])
+    mod_file = task.get("mod_file")
+    factory_kwargs = dict(task.get("factory_kwargs") or {})
+    target_arch = resolve_compile_arch(task.get("target"))
+    max_regs = task.get("max_regs")
+    if max_regs is not None:
+        max_regs = int(max_regs)
+    min_blocks_per_mp = validate_min_blocks_per_mp(
+        task.get("min_blocks_per_mp"), context="compile_cute_factory_aot(min_blocks_per_mp)"
+    )
+    nofma = bool(task.get("nofma", False))
+    out = str(task["out_dir"])
+    export_name = sanitize_kernel_symbol(str(task["export_name"]))
+    control = bool(task.get("control", False))
+    frontend_next = bool(task.get("frontend_next", True))
+    eff_divmod = divmod_semantics(task.get("divmod_semantics"))
+
+    os.makedirs(out, exist_ok=True)
+    ptx_dir = os.path.join(out, export_name + (".ctl.ptx" if control else ".ptx"))
+    shutil.rmtree(ptx_dir, ignore_errors=True)
+    os.makedirs(ptx_dir, exist_ok=True)
+    for f in glob.glob(os.path.join(_POOL_DUMP_DIR, "*")):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+
+    factory = _pool_import_factory(mod_name, qualname, mod_file=mod_file)
+    t0 = time.time()
+    with _sanitize_cute_entry_names(cute), _override_min_blocks_per_mp(min_blocks_per_mp):
+        produced = factory(**factory_kwargs)
+        if not isinstance(produced, tuple) or len(produced) not in (2, 3):
+            raise TypeError(
+                f"{mod_name}:{qualname} must return (host_fn, fake_args) or (host_fn, fake_args, extra_meta)"
+            )
+        if len(produced) == 3:
+            host_fn, fake_args_val, extra_meta = produced
+        else:
+            host_fn, fake_args_val = produced
+            extra_meta = {}
+        host_fn = sanitize_cute_callable(host_fn, prefix=export_name)
+        compile_fn = _cute_compile_fn(cute, frontend_next=frontend_next)
+        compiled = compile_fn(
+            host_fn,
+            *tuple(fake_args_val),
+            **_dsl_compile_options(nofma, max_regs=max_regs, divmod_semantics_mode=eff_divmod),
+        )
+    elapsed = round(time.time() - t0, 3)
+
+    dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
+    if not dumped:
+        raise RuntimeError(f"cute_factory: no PTX dumped for {export_name} ({mod_name}:{qualname})")
+    verify_ptx_target(dumped, target_arch, name=export_name)
+    verify_ptx_entry_names(dumped, name=export_name)
+    for p in dumped:
+        _atomic_copy_file(p, os.path.join(ptx_dir, os.path.basename(p)))
+    if control:
+        return
+
+    compiled.export_to_c(file_path=out, file_name=export_name, function_prefix=export_name)
+    extra_dict = dict(extra_meta) if isinstance(extra_meta, dict) else {}
+    meta = {
+        "kind": "cute_factory",
+        "obj": export_name + ".o",
+        "header": export_name + ".h",
+        "prefix": export_name,
+        "mod_name": mod_name,
+        "qualname": qualname,
+        "target": target_arch,
+        "max_regs": max_regs,
+        "nofma": nofma,
+        "toolchain": toolchain_signature(),
+        "seconds": elapsed,
+        "extra_meta": extra_dict,
+    }
+    if min_blocks_per_mp is not None:
+        meta["min_blocks_per_mp"] = min_blocks_per_mp
+    _atomic_write_text(os.path.join(out, export_name + ".meta.json"), json.dumps(meta, indent=1, sort_keys=True))
+
+    fp = fingerprint_and_lint(out, export_name)
+    if fp is None:
+        raise RuntimeError(f"cute_factory: fingerprint_and_lint produced no PTX entries for {export_name}")
+    manifest_doc: dict[str, Any] = {
+        "manifest_schema": 8,
+        "kind": "cute_factory",
+        "program": export_name,
+        "target": target_arch,
+        "card": default_card_for(target_arch),
+        "object": {
+            "file": export_name + ".o",
+            "header": export_name + ".h",
+            "symbol_prefix": export_name,
+        },
+        "ptx": {
+            "norm": fp["norm"],
+            "bag": fp["bag"],
+            "entries": fp["entries"],
+        },
+        "lint": {
+            "kernel": fp["lint"],
+            "unfenced_control": fp["control_lint"],
+            "releases": fp["releases"],
+            "fenced": fp["fenced"],
+            "async_free": fp["async_free"],
+            "pdl_wait_count": fp["pdl_wait_count"],
+            "pdl_launch_count": fp["pdl_launch_count"],
+            "pdl_lint": fp["pdl_lint"],
+        },
+        "toolchain": {
+            "cutlass_dsl": _cutlass_dsl_version(),
+            "ptxas": _ptxas_version_output(),
+            "signature": toolchain_signature(),
+        },
+        "extra_meta": extra_dict,
+    }
+    for passthrough_key in ("arguments", "extents", "launch_arguments", "family"):
+        if passthrough_key in extra_dict and passthrough_key not in manifest_doc:
+            manifest_doc[passthrough_key] = extra_dict[passthrough_key]
+    _atomic_write_text(
+        os.path.join(out, export_name + ".manifest.json"),
+        json.dumps(manifest_doc, indent=1, sort_keys=True),
+    )
+
+
+def _pool_build_aot_one(task: dict[str, Any]) -> tuple[str, bool, str]:
+    """Build one full AOT artifact (main + optional control + fingerprint/lint + manifest) inside a warm worker."""
+    tag = str(task.get("tag") or task.get("export_name") or task.get("name") or "aot")
+    env_ov = task.get("env") or {}
+    saved_env: dict[str, str | None] = {}
+    for k, v in env_ov.items():
+        saved_env[k] = os.environ.get(k)
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = str(v)
+    try:
+        kind = str(task.get("kind", "catalog"))
+        if kind == "cute_factory":
+            _pool_compile_cute_factory(task)
+            return tag, True, ""
+
+        from .._core.base import resolve_compile_target
+        from . import manifest
+
+        out = str(task["out_dir"])
+        target = task.get("target")
+        fresh = bool(task.get("fresh", False))
+        check_lock = bool(task.get("check_lock", False))
+        with_control = bool(task.get("with_control", True))
+        cat_path = task.get("catalog")
+        cat = _pool_get_catalog(cat_path)
+
+        if kind == "catalog":
+            name = str(task["name"])
+            prog = cat.program(name)
+            if target:
+                prog.target = resolve_compile_target(prog, str(target))
+            pins = task.get("pins") or {}
+            if pins:
+                norm = {}
+                for k, v in pins.items():
+                    if (
+                        isinstance(v, list)
+                        and len(v) == 2
+                        and isinstance(v[1], str)
+                        and not (k in ("rewrite.rules", "contracts") and isinstance(v[0], str))
+                    ):
+                        v = v[0]
+                    norm[k] = tuple(v) if isinstance(v, list) else v
+                prog.pin(norm, "sleek.remote worker")
+        elif kind == "program":
+            prog = pickle.loads(base64.b64decode(str(task["prog_b64"]).encode("ascii")))
+            if target:
+                prog.target = resolve_compile_target(prog, str(target))
+        else:
+            raise ValueError(f"Unsupported worker AOT task kind: {kind!r}")
+
+        meta = _pool_compile_prog(prog, cat, out, control=False, check_lock=check_lock, fresh=fresh)
+        abi = manifest.program_abi(prog)
+        has_ctrl = abi.is_gemm or (abi.family == "grouped_gemm") or ("expected_ptx" in meta)
+        if with_control and has_ctrl and cat is not None and prog.name in getattr(cat, "PROGRAMS", {}):
+            ctrl_prog = cat.program(prog.name)
+            if getattr(prog, "target", None):
+                ctrl_prog.target = prog.target
+            _pool_compile_prog(ctrl_prog, cat, out, control=True, check_lock=False, fresh=fresh)
+        fp = fingerprint_and_lint(out, prog.name)
+        manifest.write(prog, meta, fp, out)
+        return tag, True, ""
+    except Exception as e:  # noqa: BLE001
+        return tag, False, f"{type(e).__name__}: {e}"
+    finally:
+        for k, prev in saved_env.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
 def _pool_compile_one(task):
     """Compile one (tag, cat_path, name, out, control, sibling, check_lock[, target[, fresh]]) inside a warm worker."""
-    global _POOL_SEQ
     tag, cat_path, name, out, control, is_sibling, check_lock = task[:7]
     target_override = task[7] if len(task) > 7 else None
     fresh = bool(task[8]) if len(task) > 8 else False
     try:
-        from .._core.artefacts import artefacts
-        from .._core.catalog import load_catalog
-        from .._core.paths import locks_of
-        from .launch import mac_entry
-        from .manifest import program_abi
-        import cuda.bindings.driver as cuda_driver
-        import cutlass.cute as cute
-
-        cat = _POOL_CATS.get(cat_path)
-        if cat is None:
-            cat = load_catalog(cat_path)
-            _POOL_CATS[cat_path] = cat
+        cat = _pool_get_catalog(cat_path)
         prog = cat.program(name)
         if target_override:
             prog.target = target_override
         if is_sibling:
             from .._oracle.interp import sibling as _sibling
             prog = _sibling(prog)
-        pname = prog.name
-        if control and program_abi(prog).is_gemm:
-            prog.pin({"recipe.release_fence": False}, "the unfenced control: the fence lint must fail it")
-        os.makedirs(out, exist_ok=True)
-        art = artefacts(prog, lock_dir=locks_of(cat), check_lock=check_lock and not control, control=control)
-        path = os.path.join(out, pname + ("_ctl.py" if control else ".py"))
-        _atomic_write_text(path, art.module)
-
-        target_arch = resolve_compile_arch(getattr(prog, "target", None))
-        nofma = art.plan.get("compile.fmad") is False
-        eff_divmod = divmod_semantics()
-        ext_disabled = cute_ext_compile_disabled()
-        allow_racy = bool(_module_racy_flag(art.module) or control)
-        cache_dir = None if fresh else cubin_cache_dir()
-        ckey = None
-        if cache_dir is not None:
-            ckey = cubin_cache_key(
-                module_py_text=art.module,
-                module_name=pname,
-                target_arch=target_arch,
-                allow_racy=allow_racy,
-                control=control,
-                nofma=nofma,
-                fake_args_sig=_fake_args_signature(prog, art.plan),
-                divmod_semantics_mode=eff_divmod,
-                disable_ext_compile=ext_disabled,
-            )
-            t_hit = time.time()
-            hit = _try_restore_cubin_cache(
-                cache_dir, ckey, out, pname, control=control, target_arch=target_arch
-            )
-            if hit is not None:
-                if control:
-                    return tag, True, ""
-                meta = _build_compile_meta(prog, art, hit["mac_entry"], time.time() - t_hit)
-                _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
-                return tag, True, ""
-
-        ptx_dir = os.path.join(out, pname + (".ctl.ptx" if control else ".ptx"))
-        shutil.rmtree(ptx_dir, ignore_errors=True)
-        os.makedirs(ptx_dir, exist_ok=True)
-        for f in glob.glob(os.path.join(_POOL_DUMP_DIR, "*")):
-            try:
-                os.unlink(f)
-            except OSError:
-                pass
-        _POOL_SEQ += 1
-        t0 = time.time()
-        with _sanitize_cute_entry_names(cute):
-            mod = _load(path, ("ctl_" if control else "mod_") + sanitize_kernel_symbol(pname) + f"_{_POOL_SEQ}")
-            mac = (mod.MAX_ACTIVE_CLUSTERS,) if hasattr(mod, "MAX_ACTIVE_CLUSTERS") else ()
-            host_fn = sanitize_cute_callable(mod.make_kernel(allow_racy=mod.RACY or control))
-            compile_fn = _cute_compile_fn(cute, frontend_next=True)
-            fn = compile_fn(
-                host_fn,
-                *fake_args(prog), *mac, cuda_driver.CUstream(0),
-                **_dsl_compile_options(nofma, divmod_semantics_mode=eff_divmod),
-            )
-        dumped = sorted(glob.glob(os.path.join(_POOL_DUMP_DIR, "*.ptx")))
-        if not dumped:
-            raise RuntimeError(f"compile_batch: no PTX dumped for {pname}")
-        verify_ptx_target(dumped, getattr(prog, "target", None), name=pname)
-        verify_ptx_entry_names(dumped, name=pname)
-        copied_ptx = []
-        for p in dumped:
-            dst_p = os.path.join(ptx_dir, os.path.basename(p))
-            _atomic_copy_file(p, dst_p)
-            copied_ptx.append(dst_p)
-        if control:
-            if cache_dir is not None and ckey is not None:
-                _populate_cubin_cache(
-                    cache_dir, ckey, out, pname, copied_ptx, control=True, target_arch=target_arch, mac_info={}
-                )
-            return tag, True, ""
-        fn.export_to_c(file_path=out, file_name=pname, function_prefix=pname)
-        mac_info = mac_entry(mod)
-        meta = _build_compile_meta(prog, art, mac_info, time.time() - t0)
-        _atomic_write_text(os.path.join(out, pname + ".meta.json"), json.dumps(meta, indent=1))
-        if cache_dir is not None and ckey is not None:
-            _populate_cubin_cache(
-                cache_dir, ckey, out, pname, copied_ptx, control=False, target_arch=target_arch, mac_info=mac_info
-            )
+        _pool_compile_prog(prog, cat, out, control=control, check_lock=check_lock, fresh=fresh)
         return tag, True, ""
     except Exception as e:  # noqa: BLE001
         return tag, False, f"{type(e).__name__}: {e}"
@@ -1162,7 +1629,10 @@ def _worker_loop():
         if not line:
             continue
         task = json.loads(line)
-        tag, ok, err = _pool_compile_one(task)
+        if isinstance(task, dict):
+            tag, ok, err = _pool_build_aot_one(task)
+        else:
+            tag, ok, err = _pool_compile_one(task)
         reply.write(json.dumps([tag, ok, err]) + "\n")
         reply.flush()
 

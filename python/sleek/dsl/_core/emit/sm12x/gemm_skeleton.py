@@ -239,6 +239,14 @@ class _Facts:
         self.shuffles = [q for q in self.quants if q.shuffle]
         self.tile_a = next(t for t in self.tiles if t.role == "A" and not t.scale)
         self.dtypes = list(self.chl.dtypes)
+        pop = prog.product_op()
+        self.split_k = bool(pop.split_k)
+        sk_plan = plan.get("split_k")
+        self.split_k_static = (
+            int(sk_plan) if (self.split_k and isinstance(sk_plan, int) and not isinstance(sk_plan, bool)) else None
+        )
+        self.acc_dtype = str(plan.get("mma.acc_dtype", "f32"))
+        self.acc_cutlass = "cutlass.Float16" if self.acc_dtype == "f16" else "cutlass.Float32"
         self._agree()
 
     def _agree(self):
@@ -266,6 +274,9 @@ class _Facts:
                 _need(sites == SYNC_PDL[0][2] + int(self.clc), "pdl waits")
             if self._pdl_launch_roles:
                 _need(len(self._pdl_launch_roles) >= 1, "pdl launch dependents")
+        if self.split_k:
+            _need(not self.pingpong, "split-K requires cooperative (never pingpong)")
+            _need(self.tile_schedule == "direct", "split-K requires tile_schedule='direct'")
 
     # Tile reads, moves and coordinates, per schedule.
     def read(self, var="work"):
@@ -361,6 +372,8 @@ def _constants(w, f):
           f"MATH_GROUPS = {f.math_groups}")
     if f.pdl:
         w("USE_PDL = True")
+    if f.split_k:
+        w(f"SPLIT_K = {f.split_k_static!r}" if f.split_k_static is not None else "SPLIT_K = 'dynamic'")
     w(f"RASTER = {f.raster!r}\nEXTENTS = {_extents(plan)!r}")
 
 
@@ -592,6 +605,8 @@ def _kernel_body(w, f):
             w(f"{s.var}.views({', '.join(ptrs)})")
     w(f"k_tile_cnt = cute.size(cute.local_tile(m{f.tile_a.n}, (bM, bK), (None, None, None)), mode=[3])\n"
       "cute.arch.sync_threads()")
+    if f.split_k and f.split_k_static is None:
+        w(f"split_k_n = cute.size({f.others[0].acc_shape_tensor()}, mode=[2])")
     if not f.clc:
         w("sched = utils.StaticPersistentTileScheduler.create(tile_sched_params, cute.arch.block_idx(), "
           "cute.arch.grid_dim())\nwork = sched.initial_work_tile_info()")
@@ -643,17 +658,39 @@ def _scheduler_warp(f):
             "clc_phase = cutlass.Int32(0)\nsched_lane = cute.arch.lane_idx()", *body, *second]
 
 
+def _split_k_bounds(f):
+    """Partition ``k_tile_cnt`` evenly across split-K slices ``tl in [0..split_k)``."""
+    sk_n = "SPLIT_K" if f.split_k_static is not None else "split_k_n"
+    return (
+        f"sk_base = k_tile_cnt // {sk_n}\n"
+        f"sk_rem = k_tile_cnt - sk_base * {sk_n}\n"
+        f"k_start = tl * sk_base + cutlass.min(tl, sk_rem)\n"
+        f"k_len = sk_base + cutlass.select_(tl < sk_rem, cutlass.Int32(1), cutlass.Int32(0))"
+    )
+
+
 def _load_side(f):
     """The load-side warps: the scheduler warp under CLC, the load warp; padding warps do nothing."""
+    if f.split_k:
+        k_loop = [
+            _split_k_bounds(f),
+            "for kt in cutlass.range(k_len, unroll=1):",
+            ["ab_pipe.producer_acquire(prod)",
+             "ab.load_k_tile(tm, tn, cutlass.Int32(0), k_start + kt, prod.index, ab_pipe.producer_get_barrier(prod))",
+             "ab_pipe.producer_commit(prod)\nprod.advance()"],
+        ]
+    else:
+        k_loop = [
+            "for kt in cutlass.range(k_tile_cnt, unroll=1):",
+            ["ab_pipe.producer_acquire(prod)",
+             "ab.load_k_tile(tm, tn, tl, kt, prod.index, ab_pipe.producer_get_barrier(prod))",
+             "ab_pipe.producer_commit(prod)\nprod.advance()"],
+        ]
     load = [f.pdl and "cute.arch.griddepcontrol_wait()",
             "prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, num_ab_stages)",
             f.clc and _RS, f.clc and f.read(),
             f"while {f.valid()}:",
-            [f.coords(), "for kt in cutlass.range(k_tile_cnt, unroll=1):",
-             ["ab_pipe.producer_acquire(prod)",
-              "ab.load_k_tile(tm, tn, tl, kt, prod.index, ab_pipe.producer_get_barrier(prod))",
-              "ab_pipe.producer_commit(prod)\nprod.advance()"],
-             f.move(), f.read()],
+            [f.coords(), *k_loop, f.move(), f.read()],
             "ab_pipe.producer_tail(prod)", f.pdl and f.pdl_load and "cute.arch.griddepcontrol_launch_dependents()"]
     sched = ["if warp_idx == SCHED_WARP:", _scheduler_warp(f)] if f.clc else []
     return ["if warp_idx >= LOAD_WARP:", [f.load_regs and "cute.arch.setmaxregister_decrease(LOAD_REGS)", *sched,
@@ -686,19 +723,35 @@ def _math_groups(f):
     wait = "peek = ab_pipe.consumer_try_wait(cons)\nab_pipe.consumer_wait(cons, peek)\ns = cons.index"
     release = "release_stage(ab_pipe, cons, RELEASE_FENCE)\ncons.advance()"
     last = "if cutlass.const_expr(kb == NUM_K_BLOCKS - 1):"
-    tile = [
-        f.coords(), "out.acc.fill(0.0)", pp and "order.wait(order_state)", wait, "ab.drain(t, s, 0)",
-        "for kt in cutlass.range(k_tile_cnt - 1, unroll=1):",
-        ["for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
-         [last, [release, wait], *_k_block(f, "ab.drain(t, s, (kb + 1) % NUM_K_BLOCKS)")]],
-        "for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
-        [last, [release], *_k_block(f, "if cutlass.const_expr(kb + 1 < NUM_K_BLOCKS):\n    ab.drain(t, s, kb + 1)")],
-        pp and "order_state = order.arrive(order_state)\norder.wait(order_state)\n"
-               "cons = skip_tile(cons, k_tile_cnt, AB_STAGES)",
-        *_epilogue(f),
-        not f.ahead and f.move(), pp and f.move(), f.read(), f.ahead and "first_epi = cutlass.Int32(0)",
-        pp and f.shuffles and "if gwarp == 0:\n    cute.arch.cp_async_bulk_wait_group(0, read=True)",
-        pp and "order_state = order.arrive(order_state)"]
+    if f.split_k:
+        k_body = [
+            wait, "ab.drain(t, s, 0)",
+            "for kt in cutlass.range(k_len - 1, unroll=1):",
+            ["for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
+             [last, [release, wait], *_k_block(f, "ab.drain(t, s, (kb + 1) % NUM_K_BLOCKS)")]],
+            "for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
+            [last, [release], *_k_block(f, "if cutlass.const_expr(kb + 1 < NUM_K_BLOCKS):\n    ab.drain(t, s, kb + 1)")],
+        ]
+        tile = [
+            f.coords(), _split_k_bounds(f), "out.acc.fill(0.0)",
+            "if k_len > cutlass.Int32(0):", k_body,
+            *_epilogue(f),
+            not f.ahead and f.move(), f.read(), f.ahead and "first_epi = cutlass.Int32(0)",
+        ]
+    else:
+        tile = [
+            f.coords(), "out.acc.fill(0.0)", pp and "order.wait(order_state)", wait, "ab.drain(t, s, 0)",
+            "for kt in cutlass.range(k_tile_cnt - 1, unroll=1):",
+            ["for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
+             [last, [release, wait], *_k_block(f, "ab.drain(t, s, (kb + 1) % NUM_K_BLOCKS)")]],
+            "for kb in cutlass.range_constexpr(NUM_K_BLOCKS):",
+            [last, [release], *_k_block(f, "if cutlass.const_expr(kb + 1 < NUM_K_BLOCKS):\n    ab.drain(t, s, kb + 1)")],
+            pp and "order_state = order.arrive(order_state)\norder.wait(order_state)\n"
+                   "cons = skip_tile(cons, k_tile_cnt, AB_STAGES)",
+            *_epilogue(f),
+            not f.ahead and f.move(), pp and f.move(), f.read(), f.ahead and "first_epi = cutlass.Int32(0)",
+            pp and f.shuffles and "if gwarp == 0:\n    cute.arch.cp_async_bulk_wait_group(0, read=True)",
+            pp and "order_state = order.arrive(order_state)"]
     skip = ["# group 0 takes the CTA's tiles 0, 2, 4, ...; group 1 takes 1, 3, 5, ...", "if wg == 1:",
             [f.move(), f.read(), "cons = skip_tile(cons, k_tile_cnt, AB_STAGES)"]] if pp else []
     first = "first_epi = 1 - wg  # group 0 runs the CTA's first epilogue" if pp else "first_epi = cutlass.Int32(1)"
@@ -761,13 +814,19 @@ def _schedule(f):
 def _host(w, f, prog, params):
     tensors, scalars = _host_inputs(prog)
     mac = "cutlass.Int32" if f.plan.get("max_active_clusters") == "launch" else "cutlass.Constexpr"
+    scalar_params = [
+        f"{n}: cute.Tensor,"
+        if prog.values[n].kind == "dscalar"
+        else f"{n}: cutlass.{prog.values[n].vtype.dtype.cutlass},"
+        for n in scalars
+    ]
     w(_code(["@cute.jit\ndef host(",
-             [*(f"{n}: cute.Tensor," for n in tensors), *(f"{n}: cutlass.Float32," for n in scalars),
+             [*(f"{n}: cute.Tensor," for n in tensors), *scalar_params,
               f"max_active_clusters: {mac},", f.launch and "raster_m: cutlass.Int32,", "stream: cuda.CUstream,"],
              "):"]))
     with w.block():
         w(_code([*(f"{d}_dtype = {next(t.n for t in f.tiles if t.d == d)}.element_type" for d in f.dtypes),
-                 "acc_dtype = cutlass.Float32",
+                 f"acc_dtype = {f.acc_cutlass}",
                  *(f"{t.n}_layout = utils.LayoutEnum.from_tensor({t.n})" for t in f.tiles if not t.scale)]))
         f.mmal.host(w)
         w('info["ab_stage"] = AB_STAGES')

@@ -156,10 +156,10 @@ class Param(_expr.Proxy):
         # Step 5a: 3-D GQA prefill attention second product: [T, HQ, TKV] @ [TKV, HKV, D] -> [T, HQ, D]
         if (len(a.spec.dims) == 3 and len(b.spec.dims) == 3 and len(self.spec.dims) == 3
                 and a.spec.dims[0] != b.spec.dims[0] and a.spec.dims[2] == b.spec.dims[2]):
-            if (self.spec.kind != "data" or a.spec.dtype != dt.bf16
-                    or b.spec.dtype != dt.bf16 or self.spec.dtype != dt.bf16):
-                raise EmitError("E-DTYPE", "GQA prefill attention requires BF16 Q, K, V tensors", w,
-                                "declare q, k, v as BF16[T, HQ, D] / BF16[TKV, HKV, D]")
+            if (self.spec.kind != "data" or a.spec.dtype not in (dt.bf16, dt.f16)
+                    or b.spec.dtype != a.spec.dtype or self.spec.dtype != a.spec.dtype):
+                raise EmitError("E-DTYPE", "GQA prefill attention requires matching BF16 or F16 Q, K, V tensors", w,
+                                "declare q, k, v as matching BF16[T, HQ, D] or F16[T, HQ, D]")
             if tuple(self.spec.dims) != tuple(b.spec.dims):
                 raise EmitError("E-EXTENT", f"attention V operand {self.name}{list(self.spec.dims)} must match "
                                 f"K dims {list(b.spec.dims)}", w,
@@ -169,12 +169,12 @@ class Param(_expr.Proxy):
                                 f"declare {self.name}: BF16[{b.spec.dims[0]}, {b.spec.dims[1]}, {b.spec.dims[2]}]")
             if lhs.node.op == "row_softmax":
                 p_round_bf16 = False
-            elif lhs.node.op == "round" and lhs.node.dtype == dt.bf16 and lhs.node.args[0].op == "row_softmax":
+            elif lhs.node.op == "round" and lhs.node.dtype == a.spec.dtype and lhs.node.args[0].op == "row_softmax":
                 p_round_bf16 = True
             else:
                 raise EmitError("E-FAMILY", "GQA attention second product requires ex.row_softmax(...) or "
-                                "round_to(ex.row_softmax(...), dt.bf16) on its left operand", w,
-                                "write p = ex.row_softmax(...) and p @ v or round_to(p, dt.bf16) @ v")
+                                "round_to(ex.row_softmax(...), dt.bf16|dt.f16) on its left operand", w,
+                                "write p = ex.row_softmax(...) and p @ v or round_to(p, dt.bf16|dt.f16) @ v")
             tr.gqa_attn = (lhs.node, self, w, p_round_bf16)
             o_acc = _expr.Node("in", (), dt.f32, "full", (0, "o_acc"), w)
             return _expr.Proxy(o_acc)
@@ -280,10 +280,11 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
         if not isinstance(spec, Spec):
             raise EmitError("E-TYPE", f"parameter {pn} is not annotated with a tensor type", where,
                             f"{pn}: BF16[M, N] or {pn}: MX8[M, K]")
-    # a program without a product: the first 2-D parameter's dims are its rows and columns (S); a 1-D parameter
-    # is a row operand or a column vector, F32.scalar a run-time scalar (a product makes these errors later)
+    # a program without a product: the first 3-D (grouped) or 2-D parameter's dims are its shape;
+    # a 1-D (or 2-D group-weight) parameter is a row operand or a column vector, F32.scalar a run-time scalar
+    three = [sp for _, sp in specs if sp.kind != "scalar" and len(sp.dims) == 3 and sp.gather is None and sp.seg is None]
     two = [sp for _, sp in specs if sp.kind != "scalar" and len(sp.dims) == 2 and sp.gather is None and sp.seg is None]
-    shape = tuple(two[0].dims) if two else None
+    shape = tuple(three[0].dims) if three else (tuple(two[0].dims) if two else None)
     segidx = {nm for _, sp in specs if sp.kind != "scalar" and sp.seg is not None for nm in sp.seg[:2]}
     if shape is None:
         for _, sp in specs:                          # W2: only a segmented source: its segments are the rows
@@ -303,6 +304,10 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
             params.append(Param(pn, spec, tr, "param", scalars))
             scalars += 1
         elif pn in segidx:                           # W2: an index vector of a segmented source (read by ex.segsum's loop)
+            params.append(Param(pn, spec, tr, "row"))
+        elif shape and len(shape) == 3 and tuple(spec.dims) == shape[1:]:
+            params.append(Param(pn, spec, tr, "col"))
+        elif shape and len(shape) == 3 and tuple(spec.dims) == shape[:2]:
             params.append(Param(pn, spec, tr, "row"))
         elif shape and len(spec.dims) == 1 and spec.dims[0] in shape:
             params.append(Param(pn, spec, tr, "row" if spec.dims[0] == shape[0] else "col"))
@@ -417,6 +422,11 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
         for d in x.spec.dims:
             if d not in seen:
                 seen.append(d)
+    for _, v in stored:
+        if isinstance(v.type, Spec):
+            for d in v.type.dims:
+                if d not in seen:
+                    seen.append(d)
     dim_list = sorted(seen, key=lambda d: d.seq)
     _seen_dt: dict[str, int | None] = {}
     for d in dim_list:
@@ -500,20 +510,83 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
                 )
             if isinstance(ty, _PairStoreType):
                 spec = ty[dmn]
-                if ty.pair_mode == "compact":
-                    if v.value.node.kind != "pair":
-                        raise EmitError("E-EXPR-PAIR", f"output {k!r}: .compact_pairs expects a value on the pair grid",
-                                        v.where, "compute from ex.pairs(acc)")
-                    compact_val_ids.add(id(v.value.node))
-                elif ty.pair_mode == "expand":
-                    if v.value.node.kind != "paired":
-                        raise EmitError("E-EXPR-PAIR", f"output {k!r}: .paired expects ex.pack_pairs(u, v)",
-                                        v.where, "return BF16.paired(ex.pack_pairs(dg, du))")
-                    expand_val_ids.add(id(v.value.node))
+            elif isinstance(ty, Spec):
+                spec = ty
             else:
                 spec = ty[dmn] if isinstance(ty, (BlockScaled, TensorType)) else None
             if spec is None:
                 raise EmitError("E-TYPE", f"output {k!r}: {ty!r} is not a tensor type", v.where, "BF16 or MX8")
+            if spec.kind == "block" and spec.pair_mode == "expand":
+                raise EmitError(
+                    "E-TYPE",
+                    f"output {k!r}: {spec.bs.name} does not support .paired",
+                    v.where or rw,
+                    "use a dense type (e.g. BF16.paired) for .paired outputs, or store without .paired",
+                )
+            if spec.kind == "block" and spec.pair_mode == "compact":
+                if spec.bs.elem.width != 8 or spec.bs.block_shape != (1, 32) or spec.bs.rule != "mx":
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {k!r}: {spec.bs.name} does not support .compact_pairs",
+                        v.where or rw,
+                        "use MX8.compact_pairs / MX8_E5M2.compact_pairs, or NVFP4_RNE without .compact_pairs",
+                    )
+                if (spec.along is not None and spec.along != spec.dims[-1]) or (
+                    spec.contiguous is not None and spec.contiguous != spec.dims[-1]
+                ):
+                    raise EmitError(
+                        "E-QUANT-VIA",
+                        f"output {k!r}: {spec.bs.name}.compact_pairs requires row-major codes and blocks along {spec.dims[-1]}",
+                        v.where or rw,
+                        f"declare {k} row-major and blocked along {spec.dims[-1]}",
+                    )
+            if v.norm_const:
+                if tr.chain is not None:
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {k!r}: norm_const={v.norm_const!r} is not supported on a chained GEMM",
+                        v.where or rw,
+                        "use NVFP4_RNE(..., norm_const=...) on a single GEMM product",
+                    )
+                if spec.pair_mode:
+                    mode_lbl = ".compact_pairs" if spec.pair_mode == "compact" else ".paired"
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {k!r}: norm_const={v.norm_const!r} is not supported with {mode_lbl}",
+                        v.where or rw,
+                        "use NVFP4_RNE(..., norm_const=...) without .compact_pairs/.paired",
+                    )
+                if spec.kind != "block" or spec.bs.rule != "nv_rne":
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {k!r}: norm_const={v.norm_const!r} requires NVFP4_RNE (rule 'nv_rne'), got {spec!r}",
+                        v.where or rw,
+                        "use NVFP4_RNE(..., norm_const=...)",
+                    )
+                nc_t = t.get(v.norm_const)
+                if (
+                    nc_t is None
+                    or nc_t.role != "input"
+                    or nc_t.spec.kind != "scalar"
+                    or not nc_t.spec.device
+                    or nc_t.spec.dtype != dt.f32
+                ):
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {k!r}: norm_const={v.norm_const!r} must name an F32.device_scalar input parameter",
+                        v.where or rw,
+                        f"declare {v.norm_const}: F32.device_scalar in the kernel signature",
+                    )
+            if spec.pair_mode == "compact":
+                if v.value.node.kind != "pair":
+                    raise EmitError("E-EXPR-PAIR", f"output {k!r}: .compact_pairs expects a value on the pair grid",
+                                    v.where, "compute from ex.pairs(acc)")
+                compact_val_ids.add(id(v.value.node))
+            elif spec.pair_mode == "expand":
+                if v.value.node.kind != "paired":
+                    raise EmitError("E-EXPR-PAIR", f"output {k!r}: .paired expects ex.pack_pairs(u, v)",
+                                    v.where, "return BF16.paired(ex.pack_pairs(dg, du))")
+                expand_val_ids.add(id(v.value.node))
             outs[k] = _decl("output", k, spec, v.where or rw)
         elif isinstance(v, Tap):
             outs[k] = _decl("output", k, Spec("scalar", dt.f32, (), None, None, None, v.where), v.where or rw)
@@ -556,6 +629,7 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
 
     by_node = {id(v.node): v for v in vv.values()}
     stores_list = [(by_node[id(v.value.node)], outs[k], v.where) for k, v in stored]
+    norm_consts = {k: v.norm_const for k, v in stored if v.norm_const}
     taps_list = [(by_node[id(v.value.node)], "absmax", outs[k], v.where) for k, v in taps]
     blockreds_list = [
         (by_node[id(v.node.args[0].args[0])], v.node.op[1:], outs[k], v.node.where,
@@ -586,6 +660,7 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
         epi_inputs=epi_inputs,
         values_dict=vv,
         stores=stores_list,
+        norm_consts=norm_consts or None,
         taps=taps_list,
         blockreds=blockreds_list,
         picks=picks_list,
@@ -610,8 +685,16 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
         raise EmitError("E-TYPE", "the function returns no outputs", rw,
                         'return {"y": BF16(value)} -- a dict of typed outputs')
     stored = []
+    col_blocked = []
     items = []
     for k, v in out.items():
+        if isinstance(v, StoreSpec) and v.norm_const:
+            raise EmitError(
+                "E-TYPE",
+                f"output {k!r}: norm_const={v.norm_const!r} is only supported on NVFP4_RNE GEMM outputs",
+                v.where or rw,
+                "use NVFP4_RNE(..., norm_const=...) in a GEMM program",
+            )
         if isinstance(v, StoreSpec) and isinstance(v.value, tuple):
             items += [(k, StoreSpec(v.type, x, v.where, i)) for i, x in enumerate(v.value)]
         elif isinstance(v, StoreSpec) and (v.parity >= 0 or v.total or v.cta or v.bins):
@@ -622,6 +705,9 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
         if isinstance(v, Tap):
             raise EmitError("E-FAMILY", f"output {k!r}: a tap is a GEMM program's (the abs-max of a product's values)",
                             v.where, f'"{k}": F32(ex.max(abs(value), axis=-1)), a row value')
+        if isinstance(v, _expr.Proxy) and v.node.kind == "col_block":
+            col_blocked.append((k, v))
+            continue
         if not isinstance(v, StoreSpec):
             raise EmitError("E-TYPE", f"output {k!r} has no type", rw, f'"{k}": BF16(value), F32(value) or MX8(value)')
         if not isinstance(v.value, _expr.Proxy):
@@ -632,6 +718,12 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
     for _, v in stored:
         node = v.value.node
         free_check(node)
+        if all(x is not node for x in vals):
+            vals.append(node)
+    for k, v in col_blocked:
+        node = v.node.args[0].args[0]
+        free_check(node)
+        names.setdefault(id(node), f"{k}_src")
         if all(x is not node for x in vals):
             vals.append(node)
     for x in params:
@@ -703,7 +795,14 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
         else:
             x.node.attr = (i, x.name)
 
-    rows, cols = shape
+    if len(shape) == 3:
+        rows, grp_dim, cols = shape
+        full_dims = (rows, grp_dim, cols)
+        row_dims = (rows, grp_dim)
+    else:
+        rows, cols = shape
+        full_dims = (rows, cols)
+        row_dims = (rows,)
     outs: dict[str, Tensor] = {}
     for k, v in stored:
         kind = v.value.node.kind
@@ -717,7 +816,7 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
                                 "sum a full-size value over the rows")
             odims = (cols,)
         else:
-            odims = (rows, cols) if kind == "full" or isinstance(v.type, BlockScaled) else (rows,) if kind == "row" else ()
+            odims = full_dims if kind == "full" or isinstance(v.type, BlockScaled) else row_dims if kind == "row" else ()
         if not odims:
             raise EmitError("E-EXTENT", f"output {k!r} holds a scalar value: a reduction over everything is two "
                             "programs", v.where, "reduce each row (axis=-1), then the row values in a second program")
@@ -727,6 +826,16 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
         if batch_dim is not None:
             spec = dataclasses.replace(spec, batch=batch_dim)
         outs[k] = _decl("output", k, spec, v.where)
+    for k, v in col_blocked:
+        if batch_dim is not None:
+            raise EmitError("E-FAMILY", f"output {k!r}: col_blocks is not built for batched free programs",
+                            v.node.where or rw, "use a 2-D dual MX8 map program")
+        outs[k] = _decl(
+            "output",
+            k,
+            Spec("col_blocks", dt.f32, (rows, cols), cols, None, None, v.node.where, v.node.args[0].attr),
+            v.node.where or rw,
+        )
 
     epi_inputs = tuple(t[x.name] for x in epi)
     compact_val_ids: set[int] = set()
@@ -773,6 +882,7 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
                             "domains={input name: 'nonneg' or, for a run-time scalar, its value}")
         domains_dict[k] = dv
 
+    col_block_items = [(by_node[id(v.node.args[0].args[0])], outs[k], v.node.where) for k, v in col_blocked]
     g = build_free_graph(
         name=name,
         target=target,
@@ -784,6 +894,7 @@ def _build_free(f, target, name, pins, where, params, out, names, rw, inplace=No
         epi_inputs=epi_inputs,
         values_dict=vv,
         store_items=store_items,
+        col_block_items=col_block_items,
         inplace_pairs=inplace_list,
         domains_dict=domains_dict,
         pins_list=[(e[0], e[1], where) for e in pins],
@@ -814,11 +925,17 @@ def _build_gqa_prefill_attention(f, target, name, pins, where, params, tr, out, 
     softmax_order = smax_node.attr
 
     o_spec = out["o"]
+    if isinstance(o_spec, StoreSpec) and o_spec.norm_const:
+        raise EmitError("E-TYPE", f"output 'o': norm_const={o_spec.norm_const!r} is only supported on NVFP4_RNE GEMM outputs",
+                        o_spec.where or rw, "use NVFP4_RNE(..., norm_const=...) in a GEMM program")
     if not isinstance(o_spec, StoreSpec) or not isinstance(o_spec.value, _expr.Proxy) or o_spec.value.node.attr != (0, "o_acc"):
         raise EmitError("E-TYPE", "output 'o' must store the second product's result (e.g. BF16(o))", rw,
                         'return {"o": BF16(o), ...}')
     lse_spec = out.get("lse")
     if lse_spec is not None:
+        if isinstance(lse_spec, StoreSpec) and lse_spec.norm_const:
+            raise EmitError("E-TYPE", f"output 'lse': norm_const={lse_spec.norm_const!r} is only supported on NVFP4_RNE GEMM outputs",
+                            lse_spec.where or rw, "use NVFP4_RNE(..., norm_const=...) in a GEMM program")
         if (not isinstance(lse_spec, StoreSpec) or not isinstance(lse_spec.value, _expr.Proxy)
                 or lse_spec.value.node.op != "row_softmax_lse" or lse_spec.value.node.args[0] is not smax_node):
             raise EmitError("E-TYPE", "output 'lse' must store the lse returned by ex.row_softmax(..., return_lse=True)", rw,
@@ -862,14 +979,25 @@ def _build_gqa_prefill_attention(f, target, name, pins, where, params, tr, out, 
                 raise EmitError("E-TYPE", f"unexpected tensor parameter {x.name!r} in GQA prefill attention", where,
                                 "pass q, k, v and scalar parameters (q_offset, [window,] scale)")
 
-    q_t = Tensor(q_p.name, q_p.spec, "input", where)
-    k_t = Tensor(k_p.name, k_p.spec, "input", where)
-    v_t = Tensor(v_p.name, v_p.spec, "input", where)
-    extra_ts = tuple(Tensor(ep.name, ep.spec, "input", where) for ep in extra_tensor_params)
-    sc_ts = [Tensor(sp.name, sp.spec, "input", where) for sp in scalar_params]
-    o_t = Tensor("o", o_spec.type[t_dim, hq_dim, d_dim], "output", o_spec.where or rw)
+    def _check_attn_spec(sp: Spec, w: Where | None, role: str) -> Spec:
+        if sp.kind == "block":
+            sp.bs.realisable(w, role)
+        return sp
+
+    q_t = Tensor(q_p.name, _check_attn_spec(q_p.spec, q_p.spec.where or where, "input"), "input", where)
+    k_t = Tensor(k_p.name, _check_attn_spec(k_p.spec, k_p.spec.where or where, "input"), "input", where)
+    v_t = Tensor(v_p.name, _check_attn_spec(v_p.spec, v_p.spec.where or where, "input"), "input", where)
+    extra_ts = tuple(
+        Tensor(ep.name, _check_attn_spec(ep.spec, ep.spec.where or where, "input"), "input", where)
+        for ep in extra_tensor_params
+    )
+    sc_ts = [
+        Tensor(sp.name, _check_attn_spec(sp.spec, sp.spec.where or where, "input"), "input", where)
+        for sp in scalar_params
+    ]
+    o_t = Tensor("o", _check_attn_spec(o_spec.type[t_dim, hq_dim, d_dim], o_spec.where or rw, "output"), "output", o_spec.where or rw)
     lse_t = (
-        Tensor("lse", lse_spec.type[t_dim, hq_dim], "output", lse_spec.where or rw)
+        Tensor("lse", _check_attn_spec(lse_spec.type[t_dim, hq_dim], lse_spec.where or rw, "output"), "output", lse_spec.where or rw)
         if lse_spec is not None else None
     )
 
@@ -924,6 +1052,12 @@ def _build_opaque_op(f, target, name, pins, where, params, call: _expr.OpaqueCal
             )
         _seen_dt[d.name] = d.typical
 
+    for x in params:
+        if x.spec.kind == "block":
+            x.spec.bs.realisable(x.spec.where or where, "input")
+    for _onm, osp in call.out_specs:
+        if osp.kind == "block":
+            osp.bs.realisable(call.where or rw, "output")
     in_tensors = [Tensor(x.name, x.spec, "input", where) for x in params]
     out_tensors = [Tensor(onm, osp, "output", call.where or rw) for onm, osp in call.out_specs]
     g = build_opaque_op_graph(
@@ -950,6 +1084,9 @@ def _build_pre_mapped_product(f, target, name, pins, where, params, tr, out, rw)
         raise EmitError("E-TYPE", "pre-mapped product must return a single-entry output dict", rw,
                         'return {"y": BF16(...)}')
     (out_name, out_spec), = out.items()
+    if isinstance(out_spec, StoreSpec) and out_spec.norm_const:
+        raise EmitError("E-TYPE", f"output {out_name!r}: norm_const={out_spec.norm_const!r} is only supported on NVFP4_RNE GEMM outputs",
+                        out_spec.where or rw, "use NVFP4_RNE(..., norm_const=...) in a GEMM program")
     if not isinstance(out_spec, StoreSpec) or not isinstance(out_spec.value, _expr.Proxy):
         raise EmitError("E-TYPE", f"output {out_name!r} must store a typed expression", rw,
                         f'return {{{out_name!r}: BF16(...)}}')
@@ -1001,6 +1138,11 @@ def _build_pre_mapped_product(f, target, name, pins, where, params, tr, out, rw)
     for idx, sp in enumerate(scalar_params):
         sp.node.attr = idx
 
+    for p in params:
+        if p.spec.kind == "block":
+            p.spec.bs.realisable(p.spec.where or where, "input")
+    if out_tensor_spec.kind == "block":
+        out_tensor_spec.bs.realisable(out_spec.where or rw, "output")
     in_tensors = [Tensor(p.name, p.spec, "input", where) for p in params]
     out_tensor = Tensor(out_name, out_tensor_spec, "output", out_spec.where or rw)
     g = build_pre_mapped_product_graph(

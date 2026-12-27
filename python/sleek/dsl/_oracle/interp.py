@@ -182,8 +182,9 @@ class Model:
 #: erf also 2^-126), with log/sqrt/rsqrt 's measured ulps on this card (no program used them
 #: ).
 DSL = Model("dsl", rel={"add": U32, "sub": U32, "mul": U32, "mul_rn": U32, "div": U32, "fma": U32, "exp": 2.0 ** -20, "tanh": 2.0 ** -20,
-                        "erf": 2.0 ** -20, "exp2": 2.0 ** -20, "expm1": 2.0 ** -20, "rcp_approx": 2.0 ** -22}, ulps={"log": 1.0, "log1p": 2.0, "sqrt": 0.5, "rsqrt": 2.0, "log2": 2.0},
-            flush=("exp", "exp2", "rcp_approx"),
+                        "tanh_approx": 2.0 ** -20, "erf": 2.0 ** -20, "exp2": 2.0 ** -20, "ex2_approx_ftz": 2.0 ** -20, "expm1": 2.0 ** -20, "rcp_approx": 2.0 ** -22},
+            ulps={"log": 1.0, "log1p": 2.0, "sqrt": 0.5, "rsqrt": 2.0, "log2": 2.0, "lg2_approx": 2.0},
+            flush=("exp", "exp2", "ex2_approx_ftz", "rcp_approx"),
             # L2 step 3a: sin.approx / cos.approx at PTX ISA 8.5's figure (9.7.3.18-19: max abs error 2^-20.9), which the ISA
             # states for quadrant 00; assumed here for every quadrant, a claim the GPU bound check tests
             # W3: gradual underflow (the arithmetic is not compiled with .ftz): below 2^-126 a rounded operation's error is half the
@@ -633,12 +634,18 @@ def _exact(node, env, memo, model=None):
                 xf_ftz = np.where(np.isfinite(xf) & (np.abs(xf) < np.float32(TINY32)), np.copysign(np.float32(0.0), xf), xf)
                 rv = np.divide(np.float32(1.0), xf_ftz, dtype=np.float32)
                 v = np.where(np.isfinite(rv) & (np.abs(rv) < np.float32(TINY32)), np.copysign(np.float32(0.0), rv), rv)
-        elif op in ("erf", "exp", "log", "log1p", "expm1", "sqrt", "tanh", "rsqrt", "sin_approx", "cos_approx", "exp2", "log2"):
+        elif op == "ex2_approx_ftz":
+            xf = np.asarray(a[0], dtype=np.float32)
+            with np.errstate(all="ignore"):
+                xf_ftz = np.where(np.isfinite(xf) & (np.abs(xf) < np.float32(TINY32)), np.copysign(np.float32(0.0), xf), xf)
+                rv = np.exp2(xf_ftz.astype(np.float64)).astype(np.float32)
+                v = np.where(np.isfinite(rv) & (np.abs(rv) < np.float32(TINY32)), np.copysign(np.float32(0.0), rv), rv)
+        elif op in ("erf", "exp", "log", "log1p", "expm1", "sqrt", "tanh", "tanh_approx", "rsqrt", "sin_approx", "cos_approx", "exp2", "log2", "lg2_approx"):
             x = a[0].astype(np.float64)
             f = {"erf": erf64, "exp": np.exp, "log": np.log, "log1p": np.log1p, "expm1": np.expm1,
-                 "sqrt": np.sqrt, "tanh": np.tanh,
+                 "sqrt": np.sqrt, "tanh": np.tanh, "tanh_approx": np.tanh,
                  "rsqrt": lambda t: 1 / np.sqrt(t), "sin_approx": np.sin, "cos_approx": np.cos,
-                 "exp2": np.exp2, "log2": np.log2}[op]
+                 "exp2": np.exp2, "log2": np.log2, "lg2_approx": np.log2}[op]
             v = f(x).astype(np.float32)
         elif op == "fma":
             v = fma32(a[0], a[1], a[2])
@@ -718,17 +725,42 @@ def evaluate(root, inputs, mode="bound", *, shape, params=(), model=None):
 
 
 def fmt_of(bs):
-    """The interpreter's Format of a BlockScaled type or block TensorDecl (MX8, MXFP4, NVFP4)."""
+    """The interpreter's Format of a BlockScaled type or block TensorDecl (MX8, MXFP4, NVFP4, NVFP4_RNE)."""
     if hasattr(bs, "bs_elem"):
-        key = (bs.bs_elem.name, bs.bs_scale.name, bs.bs_block)
-        label = bs.bs_name
+        label = getattr(bs, "bs_name", repr(bs))
+        if bs.bs_elem is None or bs.bs_scale is None:
+            raise _bad(f"no format for {label}: missing element or scale dtype", "MX8, MXFP4, NVFP4 or NVFP4_RNE (docs/FORMATS.md)")
+        elem_nm = bs.bs_elem.name
+        scale_nm = bs.bs_scale.name
+        blk = bs.bs_block
+        raw_rule = getattr(bs, "bs_rule", "")
+        rule = raw_rule if raw_rule else ("nv" if scale_nm == "float8_e4m3fn" else "mx")
     else:
-        key = (bs.elem.name, bs.scale.name, bs.block)
-        label = bs.name
-    names = {("float8_e4m3fn", "float8_e8m0fnu", 32): "mxfp8", ("float8_e5m2", "float8_e8m0fnu", 32): "mxfp8_e5m2",
-             ("float4_e2m1fn", "float8_e8m0fnu", 32): "mxfp4", ("float4_e2m1fn", "float8_e4m3fn", 16): "nvfp4"}
+        label = getattr(bs, "name", repr(bs))
+        if getattr(bs, "is_2d_block", False):
+            raise _bad(
+                f"no format for {label}: 2-D block_shape {getattr(bs, 'block_shape', None)} is not supported by the interpreter",
+                "MX8, MXFP4, NVFP4 or NVFP4_RNE (docs/FORMATS.md)",
+            )
+        if getattr(bs, "tensor_scale", None) is not None:
+            raise _bad(
+                f"no format for {label}: tensor_scale {bs.tensor_scale} is not supported by the interpreter",
+                "MX8, MXFP4, NVFP4 or NVFP4_RNE (docs/FORMATS.md)",
+            )
+        elem_nm = bs.elem.name
+        scale_nm = bs.scale.name
+        blk = bs.block
+        rule = getattr(bs, "rule", "")
+    key = (elem_nm, scale_nm, blk, rule)
+    names = {
+        ("float8_e4m3fn", "float8_e8m0fnu", 32, "mx"): "mxfp8",
+        ("float8_e5m2", "float8_e8m0fnu", 32, "mx"): "mxfp8_e5m2",
+        ("float4_e2m1fn", "float8_e8m0fnu", 32, "mx"): "mxfp4",
+        ("float4_e2m1fn", "float8_e4m3fn", 16, "nv"): "nvfp4",
+        ("float4_e2m1fn", "float8_e4m3fn", 16, "nv_rne"): "nvfp4_rne",
+    }
     if key not in names:
-        raise _bad(f"no format for {label} {key}", "MX8, MXFP4 or NVFP4 (docs/FORMATS.md)")
+        raise _bad(f"no format for {label} {key}", "MX8, MXFP4, NVFP4 or NVFP4_RNE (docs/FORMATS.md)")
     return FORMATS[names[key]]
 
 

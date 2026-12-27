@@ -210,10 +210,12 @@ def _bound(prog, got, host, out, keep=None, model=None, stats=None):
     import math
     from concurrent.futures import ThreadPoolExecutor
     import numpy as np
+    from .._core.graph.nodes import QuantiseOp
     from .._oracle import interp
     gr = prog.graph
     m_name = dict(gr.dim_names)["M"]
     core = {td.name: td for td in gr.decls}
+    q_by_out = {op.out_codes: op for op in gr.ops if isinstance(op, QuantiseOp) and op.is_gemm_sink}
 
     def _eval_chunk(item):
         r0, r1, ref = item
@@ -260,10 +262,19 @@ def _bound(prog, got, host, out, keep=None, model=None, stats=None):
                 scale = np.moveaxis(np.repeat(fmt.scale_value(sc), fmt.block, axis=-1), -1, axis)
                 scale = scale[:deq.shape[0], :deq.shape[1]] if axis == 1 else scale[:deq.shape[0], :deq.shape[1]]
                 hu_b = _half_step(fmt, np.abs(deq) / np.maximum(scale, 1e-300)) * scale
+                if fmt.name == "nvfp4_rne":
+                    hu_b = np.maximum(hu_b, np.where(scale == 0, 6.0 * 2.0 ** -10, 3.0 * 2.0 ** -9))
+                sat = fmt.emax * 448.0  # NVFP4 UE4M3 scale saturates at 448 (max representable +-2688)
+                q_op = q_by_out.get(name)
+                if q_op is not None and q_op.norm_const:
+                    nc = float(np.asarray(host[q_op.norm_const]).ravel()[0])
+                    if np.isfinite(nc) and nc > 0.0:
+                        deq = deq / nc
+                        hu_b = hu_b / nc
+                        sat = (fmt.emax * 448.0) / nc
                 tol = alw + hu_b
                 bad, unb, mnf = bound_bad_and_unbounded(deq, val, alw, hu_b, block=True, return_matched_nonfinite=True)
                 if fmt.scale == "ue4m3":
-                    sat = fmt.emax * 448.0  # NVFP4 UE4M3 scale saturates at 448 (max representable +-2688)
                     with np.errstate(invalid="ignore"):
                         nan_any = np.isnan(deq) | np.isnan(val) | np.isnan(alw) | np.isnan(hu_b)
                         bad &= nan_any | ~((deq == sat) & (val + alw >= sat - tol))

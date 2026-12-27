@@ -290,7 +290,7 @@ class BlockMask:
         import numpy as np
 
         from .._core.score_mod import trace_mask_mod
-        from .model_oracles import eval_cond_numpy
+        from .graph_interp import eval_cond_numpy
 
         B = int(batch_size or self.batch_size)
         H = int(num_heads or self.num_heads)
@@ -364,7 +364,7 @@ def create_block_mask(
     import numpy as np
 
     from .._core.score_mod import ScoreCond, trace_mask_mod
-    from .model_oracles import eval_cond_numpy
+    from .graph_interp import eval_cond_numpy
 
     bm_b = 1 if B is None else int(B)
     bm_h = 1 if H is None else int(H)

@@ -592,3 +592,83 @@ ATTN_BWD_PROGRAMS = {
     "attn_bwd_tc_gqa_d128_nondet": lambda: _attn_bwd_tc_gqa_spec("attn_bwd_tc_gqa_d128_nondet", head_dim=128, nondet_dq=True, cta_group=2),
 }
 
+
+# ---- First-class declarative BF16 GEMV catalog (importable by sleek.models.layers / tests)
+def bf16_gemv_program(
+    name: str,
+    *,
+    b_tile: int = 1,
+    epilogue: str = "none",
+    has_bias: bool = False,
+    warps_per_row: int = 1,
+    lanes_per_row: int = 32,
+    pdl: bool = True,
+    target: str = "sm_120a",
+):
+    """Build a declarative ``@kernel`` BF16 small-batch GEMV (``none``/``relu2``/``row_mul``/``res_add`` + optional bias)."""
+    M, N, K = dims(M=None, N=None, K=None)
+    pins = [(
+        {
+            "schedule": "gemv",
+            "gemv.b_tile": int(b_tile),
+            "gemv.warps_per_row": int(warps_per_row),
+            "gemv.lanes_per_row": int(lanes_per_row),
+            "gemv.pdl": bool(pdl),
+        },
+        "declarative BF16 GEMV schedule",
+    )]
+    if epilogue == "none" and not has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K]):
+            return {"y": BF16(x @ w.T)}
+        return _f
+    if epilogue == "none" and has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], bias: BF16[N]):
+            return {"y": BF16((x @ w.T) + f32(bias))}
+        return _f
+    if epilogue == "relu2" and not has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K]):
+            return {"y": BF16(relu2(x @ w.T))}
+        return _f
+    if epilogue == "relu2" and has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], bias: BF16[N]):
+            return {"y": BF16(relu2((x @ w.T) + f32(bias)))}
+        return _f
+    if epilogue == "row_mul" and not has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], scale: BF16[N]):
+            return {"y": BF16((x @ w.T) * f32(scale))}
+        return _f
+    if epilogue == "row_mul" and has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], bias: BF16[N], scale: BF16[N]):
+            return {"y": BF16(((x @ w.T) + f32(bias)) * f32(scale))}
+        return _f
+    if epilogue == "res_add" and not has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], res: BF16[M, N]):
+            return {"y": BF16((x @ w.T) + f32(res))}
+        return _f
+    if epilogue == "res_add" and has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _f(x: BF16[M, K], w: BF16[N, K], bias: BF16[N], res: BF16[M, N]):
+            return {"y": BF16(((x @ w.T) + f32(bias)) + f32(res))}
+        return _f
+    raise ValueError(f"unsupported GEMV epilogue {epilogue!r}")
+
+
+GEMV_PROGRAMS = {
+    f"bf16_gemv_bt{bt}" + ("" if epi == "none" else f"_{epi}") + ("_bias" if hb else ""): (
+        lambda _bt=bt, _epi=epi, _hb=hb: bf16_gemv_program(
+            f"bf16_gemv_bt{_bt}" + ("" if _epi == "none" else f"_{_epi}") + ("_bias" if _hb else ""),
+            b_tile=_bt, epilogue=_epi, has_bias=_hb,
+        )
+    )
+    for bt in (1, 4, 8)
+    for epi in ("none", "relu2", "row_mul", "res_add")
+    for hb in (False, True)
+}
+

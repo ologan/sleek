@@ -1,0 +1,576 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+"""Unified CuTe AOT Tier-2 Pipelined W4A16/W8A16 Tensor-Core GEMM & Deterministic Split-K Engine."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .. import _capture
+from .._errors import CaptureError
+from .._tensor_checks import (
+    _allocation_stream,
+    _bump_version,
+    _check_cuda_tensor,
+    _check_same_cuda_device,
+    _check_writable,
+    _pick_stream_ref,
+    _ranges_overlap,
+    _record_foreign_stream,
+)
+from ..ptx import (
+    alloc_like,
+    dtype_name,
+    is_sm10x_target,
+    resolve_sm_count,
+    resolve_stream,
+    resolve_target,
+    supports_pdl,
+)
+from ._common import (
+    _MAX_GRID_X,
+    _MAX_U32,
+    _MODELOPT_BIAS_DTYPES,
+    _MODELOPT_X_DTYPES,
+    _check_ptr_align,
+    _normalize_modelopt_epilogue,
+    _quant_pdl_tag,
+)
+from ._cute_ops import QuantAotLauncher, get_quant_runner, resolve_stream_handle, tensor_ptr_u64
+
+_VALID_KINDS = ("nvfp4_modelopt", "mxfp8")
+_VALID_TILE_MS = (16, 32, 64)
+_MAX_SPLIT_K = 16
+_MAX_GRID_YZ = 65535
+
+_CUTE_GEMM_MOD = "sleek.quant._cute_gemm"
+_CUTE_GEMM_FILE = Path(__file__).resolve().with_name("_cute_gemm.py")
+
+
+def _validate_kind(kind: str, fn_name: str) -> str:
+    k = str(kind).strip().lower()
+    if k not in _VALID_KINDS:
+        raise ValueError(f"{fn_name}: kind must be in {_VALID_KINDS}, got {kind!r}")
+    return k
+
+
+def _validate_tile_m(tile_m: int, fn_name: str) -> int:
+    if isinstance(tile_m, bool) or not isinstance(tile_m, int):
+        raise TypeError(f"{fn_name}: tile_m must be an int in {_VALID_TILE_MS}, got {tile_m!r}")
+    if tile_m not in _VALID_TILE_MS:
+        raise ValueError(f"{fn_name}: tile_m must be in {_VALID_TILE_MS}, got {tile_m!r}")
+    return tile_m
+
+
+def _gemm_export_name(
+    kind: str,
+    x_dt: str,
+    b_dt: str,
+    epi: str,
+    tile_m: int,
+    split_k: bool,
+    pdl: bool,
+) -> str:
+    if split_k:
+        return f"sleek_{kind}_gemm_{x_dt}_m{tile_m}_sk{_quant_pdl_tag(pdl)}"
+    epi_tag = "" if epi == "none" else f"_e{epi}"
+    tm_tag = "" if tile_m == 64 else f"_m{tile_m}"
+    return f"sleek_{kind}_gemm_{x_dt}_b{b_dt}{epi_tag}{tm_tag}{_quant_pdl_tag(pdl)}"
+
+
+def _reduce_export_name(
+    kind: str,
+    x_dt: str,
+    b_dt: str,
+    epi: str,
+    pdl: bool,
+) -> str:
+    epi_tag = "" if epi == "none" else f"_e{epi}"
+    return f"sleek_{kind}_splitk_reduce_{x_dt}_b{b_dt}{epi_tag}{_quant_pdl_tag(pdl)}"
+
+
+def _get_quant_gemm_runner(
+    kind: str,
+    target: str,
+    x_dt: str,
+    bias_dt: str,
+    pdl: bool,
+    *,
+    epilogue: str = "none",
+    tile_m: int = 64,
+    split_k: bool = False,
+) -> QuantAotLauncher:
+    eff_kind = _validate_kind(kind, "_get_quant_gemm_runner")
+    tm = _validate_tile_m(tile_m, "_get_quant_gemm_runner")
+    eff_x = dtype_name(x_dt)
+    if eff_x not in _MODELOPT_X_DTYPES:
+        raise ValueError(f"_get_quant_gemm_runner: x_dtype must be in {_MODELOPT_X_DTYPES}, got {x_dt!r}")
+    is_sk = bool(split_k)
+    eff_b = "none" if (is_sk or bias_dt in (None, "none")) else dtype_name(bias_dt)
+    if eff_b not in _MODELOPT_BIAS_DTYPES:
+        raise ValueError(f"_get_quant_gemm_runner: bias_dtype must be in {_MODELOPT_BIAS_DTYPES}, got {bias_dt!r}")
+    eff_e = "none" if is_sk else _normalize_modelopt_epilogue(epilogue, "_get_quant_gemm_runner")
+    eff_target = str(resolve_target(target))
+    use_pdl = bool(pdl) and supports_pdl(eff_target)
+    use_l2 = is_sm10x_target(eff_target)
+    ename = _gemm_export_name(eff_kind, eff_x, eff_b, eff_e, tm, is_sk, use_pdl)
+    return get_quant_runner(
+        (f"{eff_kind}_gemm_v2", eff_target, eff_x, eff_b, use_pdl, eff_e, tm, is_sk),
+        _CUTE_GEMM_MOD,
+        "make_quant_gemm_kernel",
+        dict(
+            kind=eff_kind,
+            x_dtype=eff_x,
+            bias_dtype=eff_b,
+            pdl=use_pdl,
+            epilogue=eff_e,
+            tile_m=tm,
+            split_k=is_sk,
+            l2_256b=use_l2,
+        ),
+        target=eff_target,
+        export_name=ename,
+        mod_file=_CUTE_GEMM_FILE,
+    )
+
+
+def _get_nvfp4_modelopt_gemm_runner(
+    target: str,
+    x_dt: str,
+    bias_dt: str,
+    pdl: bool,
+    *,
+    epilogue: str = "none",
+    tile_m: int = 64,
+    split_k: bool = False,
+) -> QuantAotLauncher:
+    return _get_quant_gemm_runner(
+        "nvfp4_modelopt", target, x_dt, bias_dt, pdl, epilogue=epilogue, tile_m=tile_m, split_k=split_k
+    )
+
+
+def _get_mxfp8_gemm_runner(
+    target: str,
+    x_dt: str,
+    bias_dt: str,
+    pdl: bool,
+    *,
+    epilogue: str = "none",
+    tile_m: int = 64,
+    split_k: bool = False,
+) -> QuantAotLauncher:
+    return _get_quant_gemm_runner(
+        "mxfp8", target, x_dt, bias_dt, pdl, epilogue=epilogue, tile_m=tile_m, split_k=split_k
+    )
+
+
+def _get_quant_splitk_reduce_runner(
+    target: str,
+    kind: str,
+    x_dt: str,
+    bias_dt: str,
+    *,
+    epilogue: str = "none",
+    pdl: bool = True,
+) -> QuantAotLauncher:
+    eff_kind = _validate_kind(kind, "_get_quant_splitk_reduce_runner")
+    eff_x = dtype_name(x_dt)
+    if eff_x not in _MODELOPT_X_DTYPES:
+        raise ValueError(f"_get_quant_splitk_reduce_runner: x_dtype must be in {_MODELOPT_X_DTYPES}, got {x_dt!r}")
+    eff_b = "none" if bias_dt in (None, "none") else dtype_name(bias_dt)
+    if eff_b not in _MODELOPT_BIAS_DTYPES:
+        raise ValueError(
+            f"_get_quant_splitk_reduce_runner: bias_dtype must be in {_MODELOPT_BIAS_DTYPES}, got {bias_dt!r}"
+        )
+    eff_e = _normalize_modelopt_epilogue(epilogue, "_get_quant_splitk_reduce_runner")
+    eff_target = str(resolve_target(target))
+    use_pdl = bool(pdl) and supports_pdl(eff_target)
+    ename = _reduce_export_name(eff_kind, eff_x, eff_b, eff_e, use_pdl)
+    return get_quant_runner(
+        ("quant_splitk_reduce", eff_kind, eff_target, eff_x, eff_b, eff_e, use_pdl),
+        _CUTE_GEMM_MOD,
+        "make_quant_splitk_reduce_kernel",
+        dict(
+            kind=eff_kind,
+            x_dtype=eff_x,
+            bias_dtype=eff_b,
+            epilogue=eff_e,
+            pdl=use_pdl,
+        ),
+        target=eff_target,
+        export_name=ename,
+        mod_file=_CUTE_GEMM_FILE,
+    )
+
+
+def choose_quant_gemm_config(
+    M: int,
+    N: int,
+    K: int,
+    *,
+    target: str,
+    sm_count: int | None = None,
+    max_split_k: int | None = None,
+) -> tuple[int, int]:
+    """Select ``(tile_m, split_k)`` for Blackwell W4A16/W8A16 GEMM saturating all SMs.
+
+    Chooses ``tile_m = 16`` (``M <= 16``), ``32`` (``M <= 32``), or ``64`` (``M > 32``), and
+    enables deterministic Split-K (``2..16``, ``<= K // 192``) whenever ``K % 64 == 0`` and
+    ``base_ctas = ceil(N / 64) * ceil(M / tile_m) < 2 * sm_count``.
+    """
+    m, n, k = int(M), int(N), int(K)
+    if m <= 0 or n <= 0 or k <= 0:
+        raise ValueError(f"choose_quant_gemm_config: M, N, K must be >= 1, got {(m, n, k)}")
+
+    tile_m = 16 if m <= 16 else (32 if m <= 32 else 64)
+    if (k % 64) != 0:
+        return tile_m, 1
+
+    sms = resolve_sm_count(target, num_sms=sm_count)
+    n_tiles = (n + 63) // 64
+    m_tiles = (m + tile_m - 1) // tile_m
+    base_ctas = n_tiles * m_tiles
+    if base_ctas >= 2 * sms:
+        return tile_m, 1
+
+    # When base_ctas * (k // 256) still under-fills the GPU (< 1 CTA/SM), allow 3 K-tiles/split (k // 192).
+    min_k_per_split = 192 if (base_ctas * min(_MAX_SPLIT_K, k // 256) < sms) else 256
+    upper = min(_MAX_SPLIT_K, k // min_k_per_split)
+    if max_split_k is not None:
+        msk = int(max_split_k)
+        if msk <= 0:
+            raise ValueError(f"choose_quant_gemm_config: max_split_k must be >= 1, got {max_split_k!r}")
+        upper = min(upper, msk)
+    if upper <= 1:
+        return tile_m, 1
+
+    target_ctas = (3 * sms) if tile_m in (16, 32) else ((5 * sms) // 2)
+    raw_want = (target_ctas + base_ctas - 1) // base_ctas
+    want = max(1, min(raw_want, upper))
+
+    pow2_lo = 1 << (want.bit_length() - 1)
+    min_sat = (5 * sms) // 2 if tile_m in (16, 32) else (2 * sms)
+    if pow2_lo > 1 and pow2_lo < want and pow2_lo * base_ctas >= min_sat:
+        want = pow2_lo
+    return tile_m, int(want)
+
+
+def launch_quant_gemm(
+    kind: str,
+    *,
+    x: Any,
+    w: Any,
+    sc: Any,
+    s2_ptr: Any,
+    s2_val: float,
+    out: Any,
+    M: int,
+    N: int,
+    K: int,
+    x_dt: str,
+    bias: Any,
+    bias_dt: str,
+    epi: str,
+    epi_arg: Any,
+    eff_target: str,
+    eff_stream: Any,
+    use_pdl: bool,
+    workspace: Any = None,
+    split_k: int | str = "auto",
+) -> None:
+    """Dispatch Tier-2 CuTe AOT pipelined W4A16/W8A16 GEMM (+ deterministic Split-K when ``sk > 1``).
+
+    Strictly ``CUDAGraph``-safe with zero module-level mutable workspace caches.
+    """
+    eff_kind = _validate_kind(kind, "launch_quant_gemm")
+    fn = f"{eff_kind}_gemm"
+    m, n, k = int(M), int(N), int(K)
+    if m > _MAX_U32 or n > _MAX_U32 or k > _MAX_U32:
+        raise ValueError(f"{fn}: M, N, K must fit in uint32, got M={m}, N={n}, K={k}")
+    _check_ptr_align("x", x, 16, fn)
+    _check_ptr_align("weight", w, 16, fn)
+    if eff_kind == "nvfp4_modelopt":
+        _check_ptr_align("weight_scale", sc, 2, fn)
+    if getattr(s2_ptr, "is_cuda", False):
+        _check_ptr_align("weight_scale_2_f32", s2_ptr, 4, fn)
+    if bias is not None:
+        _check_ptr_align("bias", bias, 4 if bias_dt == "float32" else 2, fn)
+    if getattr(epi_arg, "is_cuda", False):
+        _check_ptr_align("epilogue_vec", epi_arg, 4 if x_dt == "float32" else 2, fn)
+    _check_ptr_align("out", out, 4 if x_dt == "float32" else 2, fn)
+
+    if isinstance(split_k, str):
+        if split_k.strip().lower() != "auto":
+            raise ValueError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {split_k!r}")
+        is_auto = True
+        req_sk = 1
+    elif isinstance(split_k, bool) or not isinstance(split_k, int):
+        raise TypeError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {type(split_k).__name__}")
+    else:
+        req_sk = int(split_k)
+        if req_sk < 1 or req_sk > _MAX_GRID_YZ:
+            raise ValueError(f"{fn}: split_k must be in 1..{_MAX_GRID_YZ}, got {req_sk}")
+        is_auto = False
+
+    if workspace is not None:
+        _check_cuda_tensor("workspace", workspace, ("float32",), fn)
+        _check_ptr_align("workspace", workspace, 4, fn)
+        _check_writable("workspace", workspace, fn)
+        other_items: list[tuple[str, Any]] = [
+            ("x", x),
+            ("weight", w),
+            ("weight_scale", sc),
+            ("out", out),
+        ]
+        if getattr(s2_ptr, "is_cuda", False):
+            other_items.append(("weight_scale_2_f32", s2_ptr))
+        if bias is not None:
+            other_items.append(("bias", bias))
+        if getattr(epi_arg, "is_cuda", False):
+            other_items.append(("epilogue_vec", epi_arg))
+        _check_same_cuda_device([*other_items, ("workspace", workspace)], fn)
+        for nm, buf in other_items:
+            if _ranges_overlap(workspace, buf):
+                raise ValueError(f"{fn}: workspace must not alias or overlap {nm}")
+
+    tile_m, auto_sk = choose_quant_gemm_config(m, n, k, target=eff_target)
+    grid_x = (n + 63) // 64
+    grid_y = (m + tile_m - 1) // tile_m
+    if grid_x > _MAX_GRID_X or grid_y > _MAX_GRID_YZ:
+        raise ValueError(
+            f"{fn}: launch grid ({grid_x}, {grid_y}) exceeds CUDA limits "
+            f"(grid_x <= {_MAX_GRID_X}, grid_y <= {_MAX_GRID_YZ})"
+        )
+    mn = m * n
+
+    all_live: list[tuple[str, Any]] = [
+        ("x", x),
+        ("weight", w),
+        ("weight_scale", sc),
+        ("out", out),
+    ]
+    opt_cuda: list[Any] = []
+    if hasattr(s2_ptr, "data_ptr") and getattr(s2_ptr, "is_cuda", False):
+        all_live.append(("weight_scale_2_f32", s2_ptr))
+        opt_cuda.append(s2_ptr)
+    if bias is not None and hasattr(bias, "data_ptr"):
+        all_live.append(("bias", bias))
+        opt_cuda.append(bias)
+    if hasattr(epi_arg, "data_ptr") and getattr(epi_arg, "is_cuda", False):
+        all_live.append(("epilogue_vec", epi_arg))
+        opt_cuda.append(epi_arg)
+    if workspace is not None and hasattr(workspace, "data_ptr"):
+        all_live.append(("workspace", workspace))
+
+    stream_ref = _pick_stream_ref(all_live)
+    resolved_stream = resolve_stream(ref=stream_ref, stream=eff_stream)
+    st_handle = resolve_stream_handle(ref=stream_ref, stream=resolved_stream)
+
+    partials_buf: Any = None
+    if is_auto:
+        sk = 1 if (k % 64) != 0 else auto_sk
+        if sk > 1 and mn >= (1 << 32):
+            sk = 1
+        if sk > 1:
+            if workspace is not None:
+                cap_sk = int(workspace.numel()) // mn
+                if cap_sk < 2:
+                    sk = 1
+                else:
+                    sk = min(sk, cap_sk)
+                    partials_buf = workspace
+            elif _capture.depth == 0:
+                alloc_ref = _pick_stream_ref([("x", x), ("out", out)])
+                with _allocation_stream(alloc_ref, resolved_stream) as foreign_ext:
+                    partials_buf = alloc_like(alloc_ref, (sk, m, n), dtype="float32")
+                    _record_foreign_stream(partials_buf, foreign_ext)
+            else:
+                sk = 1
+    else:
+        sk = req_sk
+        if sk > 1:
+            if (k % 64) != 0 or k < sk * 64:
+                raise ValueError(
+                    f"{fn}: explicit split_k={sk} requires K % 64 == 0 and K >= {sk * 64}, got K={k}"
+                )
+            if mn >= (1 << 32):
+                raise ValueError(f"{fn}: Split-K reduction requires M * N < 2^32, got {mn}")
+            need_elems = sk * mn
+            if workspace is not None:
+                if int(workspace.numel()) < need_elems:
+                    raise ValueError(
+                        f"{fn}: workspace has {int(workspace.numel())} float32 elements, "
+                        f"but split_k={sk} for M={m}, N={n} requires at least {need_elems}"
+                    )
+                partials_buf = workspace
+            else:
+                if _capture.depth > 0:
+                    raise CaptureError(
+                        f"{fn}: explicit split_k={sk} requires a pre-allocated float32 'workspace' "
+                        f"of at least {need_elems} elements during CUDA Graph capture"
+                    )
+                alloc_ref = _pick_stream_ref([("x", x), ("out", out)])
+                with _allocation_stream(alloc_ref, resolved_stream) as foreign_ext:
+                    partials_buf = alloc_like(alloc_ref, (sk, m, n), dtype="float32")
+                    _record_foreign_stream(partials_buf, foreign_ext)
+
+    eff_pdl = bool(use_pdl) and supports_pdl(eff_target)
+    s2_u64 = tensor_ptr_u64(s2_ptr)
+    bias_u64 = tensor_ptr_u64(bias)
+    epi_u64 = tensor_ptr_u64(epi_arg)
+
+    if sk == 1:
+        runner = _get_quant_gemm_runner(
+            eff_kind, eff_target, x_dt, bias_dt, eff_pdl, epilogue=epi, tile_m=tile_m, split_k=False
+        )
+        keep_single = (x, w, sc, out, *opt_cuda)
+        if _capture.depth > 0:
+            _capture.keep(*keep_single)
+        runner.launch(
+            st_handle,
+            tensor_ptr_u64(x),
+            tensor_ptr_u64(w),
+            tensor_ptr_u64(sc),
+            s2_u64,
+            float(s2_val),
+            tensor_ptr_u64(out),
+            bias_u64,
+            epi_u64,
+            m,
+            n,
+            k,
+            1,
+            grid_x,
+            grid_y,
+            1,
+            keep_tensors=keep_single,
+        )
+        return
+
+    assert partials_buf is not None
+    runner_sk = _get_quant_gemm_runner(
+        eff_kind, eff_target, x_dt, "none", eff_pdl, epilogue="none", tile_m=tile_m, split_k=True
+    )
+    runner_red = _get_quant_splitk_reduce_runner(
+        eff_target, eff_kind, x_dt, bias_dt, epilogue=epi, pdl=eff_pdl
+    )
+    keep_sk = (x, w, sc, partials_buf)
+    keep_red = (partials_buf, out, *opt_cuda)
+    if _capture.depth > 0:
+        _capture.keep(*keep_sk, out, *opt_cuda)
+    x_u64 = tensor_ptr_u64(x)
+    w_u64 = tensor_ptr_u64(w)
+    sc_u64 = tensor_ptr_u64(sc)
+    p_u64 = tensor_ptr_u64(partials_buf)
+    out_u64 = tensor_ptr_u64(out)
+    red_units = (m * (n // 2)) if (n % 2 == 0) else mn
+    red_grid_x = (red_units + 127) // 128
+
+    runner_sk.launch(
+        st_handle,
+        x_u64,
+        w_u64,
+        sc_u64,
+        0,
+        1.0,
+        p_u64,
+        0,
+        0,
+        m,
+        n,
+        k,
+        sk,
+        grid_x,
+        grid_y,
+        sk,
+        keep_tensors=keep_sk,
+    )
+    runner_red.launch(
+        st_handle,
+        p_u64,
+        s2_u64,
+        float(s2_val),
+        out_u64,
+        bias_u64,
+        epi_u64,
+        m,
+        n,
+        sk,
+        red_grid_x,
+        keep_tensors=keep_red,
+    )
+    _bump_version(partials_buf)
+
+
+def list_quant_gemm_aot_specs(
+    target: str,
+    *,
+    pdl: bool | None = None,
+    cache_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return CuTe AOT factory spec dicts for all Tier-2 W4A16/W8A16 GEMM + Split-K offline precompilation."""
+    eff_target = str(resolve_target(target))
+    eff_pdl = (True if pdl is None else bool(pdl)) and supports_pdl(eff_target)
+    use_l2 = is_sm10x_target(eff_target)
+    specs: list[dict[str, Any]] = []
+
+    def _add(qualname: str, fk: dict[str, Any], name: str) -> None:
+        s: dict[str, Any] = {
+            "mod_name": _CUTE_GEMM_MOD,
+            "qualname": qualname,
+            "factory_kwargs": fk,
+            "target": eff_target,
+            "name": name,
+            "allow_spill": False,
+            "mod_file": str(_CUTE_GEMM_FILE),
+        }
+        if cache_dir is not None:
+            s["cache_dir"] = str(cache_dir)
+        specs.append(s)
+
+    for kind in _VALID_KINDS:
+        for tm in _VALID_TILE_MS:
+            for b_dt in ("none", "bfloat16"):
+                for epi in ("none", "relu2", "row_mul", "res_add"):
+                    _add(
+                        "make_quant_gemm_kernel",
+                        dict(
+                            kind=kind,
+                            x_dtype="bfloat16",
+                            bias_dtype=b_dt,
+                            pdl=eff_pdl,
+                            epilogue=epi,
+                            tile_m=tm,
+                            split_k=False,
+                            l2_256b=use_l2,
+                        ),
+                        _gemm_export_name(kind, "bfloat16", b_dt, epi, tm, False, eff_pdl),
+                    )
+            _add(
+                "make_quant_gemm_kernel",
+                dict(
+                    kind=kind,
+                    x_dtype="bfloat16",
+                    bias_dtype="none",
+                    pdl=eff_pdl,
+                    epilogue="none",
+                    tile_m=tm,
+                    split_k=True,
+                    l2_256b=use_l2,
+                ),
+                _gemm_export_name(kind, "bfloat16", "none", "none", tm, True, eff_pdl),
+            )
+        for b_dt in ("none", "bfloat16"):
+            for epi in ("none", "relu2", "row_mul", "res_add"):
+                _add(
+                    "make_quant_splitk_reduce_kernel",
+                    dict(
+                        kind=kind,
+                        x_dtype="bfloat16",
+                        bias_dtype=b_dt,
+                        epilogue=epi,
+                        pdl=eff_pdl,
+                    ),
+                    _reduce_export_name(kind, "bfloat16", b_dt, epi, eff_pdl),
+                )
+    return specs

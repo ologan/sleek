@@ -1,5 +1,5 @@
 {
- "bag": "8da78ed7056712af",
+ "bag": "9315af913e039540",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
@@ -7,7 +7,8 @@
   "2026-12-09 11:01: norm a200b89d4ba1f165 bag 4cec3501f21db8e8, plan c703b3456e15b0d6: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "rebound: plan c703b3456e15b0d6 -> 1d40bd99452d9b4c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
   "2026-12-11 14:01: norm 6aa0ca72035774da bag 30194ea9fed2adcc, plan 1d40bd99452d9b4c: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "2026-12-14 16:41: norm fda37b11b03c4c91 bag 09e7384146a1ce7d, plan b72aa44aac556ab0: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
+  "2026-12-14 16:41: norm fda37b11b03c4c91 bag 09e7384146a1ce7d, plan b72aa44aac556ab0: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
+  "2026-12-15 18:01: norm 1be10ce394f29904 bag 8da78ed7056712af, plan b72aa44aac556ab0: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
  ],
  "lint": {
   "control_lint": "fail",
@@ -16,7 +17,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "1be10ce394f29904",
+ "norm": "b59e19961f354a38",
  "numeric_hash": "001eb313d380d618",
  "plan": "850bd19c67607b82",
  "probes": [
@@ -38,16 +39,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
+  "cuda_version": "13.5",
   "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "numpy": "2.5.5",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "date": "2026-12-15 18:01",
+  "date": "2026-12-27 08:59",
   "detail": [
    {
     "L": 3,
@@ -136,20 +137,20 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261215-175654.log",
+  "log": "baselines/runs/verify_20261227-085801.log",
   "matched_nonfinite_by_output": {},
   "oracle": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "pass": true,
-  "source": "cca615b060685dfa",
+  "source": "6250b6594eb27db4",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
+   "cuda_version": "13.5",
    "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "numpy": "2.5.5",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   }
  },
- "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+ "why": "CUDA 13.5 (ptxas 13.5.79) + clean-room FastDivmod tile_scheduler sm_120a GPU oracle refresh"
 }

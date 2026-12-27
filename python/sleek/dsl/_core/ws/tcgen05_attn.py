@@ -593,7 +593,7 @@ def build_tcgen05_attn_ring_spec(prog, plan) -> Tcgen05Spec:
         clc_consumers = ("softmax0", "softmax1", "correction", "mma", "epilogue")
         chans.append(Tcgen05Channel(
             "clc", "clc_fetch", "tma", clc_consumers,
-            stages=clc_stages, scope="cta", tx_bytes_per_cta=16, cta_group=1, resource="clc_resp",
+            stages=clc_stages, scope=ch_scope, tx_bytes_per_cta=16, cta_group=cta_group, resource="clc_resp",
         ))
 
     # 8 per-warp 64-thread NamedBarriers (IDs 1 + stage*4 + warp_idx -> 1..8, leaving ID 0 exclusively for CTA bar.sync 0)
@@ -627,10 +627,10 @@ def build_tcgen05_attn_ring_spec(prog, plan) -> Tcgen05Spec:
     tma_o_boxes = bd // 64  # full-width 128xBD sO emits BD//64 TMA box instructions per copy call
 
     # Fused w14 TMA Load + CLC warp
-    clc_fence_mult = 5 if use_clc else 0  # softmax(unified) + corr + mma + epi + tma = 5 fence_proxy sites for CLC decode
+    clc_fence_mult = (7 if is_2cta else 5) if use_clc else 0  # 1-CTA: sm+corr+mma+epi+tma=5; 2-CTA: +w12(non-leader)+w15=7
     tma_clc_steps = (
         SchedStep("acquire", "clc"),
-        SchedStep("clc_try_cancel", "clc"),
+        SchedStep("clc_try_cancel", "clc", scope=("leader" if is_2cta else "")),
         SchedStep("fence_proxy", "clc", multiplicity=clc_fence_mult),
         SchedStep("commit", "clc"),
     ) if use_clc else ()

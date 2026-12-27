@@ -7,6 +7,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
+### Added
+
+- **Unified CuTe DSL 4.9.0 Kernel Architecture & Layer-2 AOT Compiler (`sleek._aot`, all 47 kernel modules):**
+  - Unified **47 hand-written Pure-PTX kernel emitter files (`193` `.visible .entry` kernels, `~86.2k` LOC)** across `autograd/`, `algorithms/`, `models/`, `paged_kv/`, `quant/`, `ssm/`, `mla/`, `blockwise_fp8/`, `splitk/`, `tma_reduce/`, and `dsl/_device/` onto unpatched NVIDIA CuTe DSL (`nvidia-cutlass-dsl[cu13]==4.9.0` + `apache-tvm-ffi==0.1.14.post1`, now core dependencies of `ologan-sleek`; empty `compile`/`dsl` extras preserved for backwards compatibility).
+  - Added Layer-2 AOT compiler and runtime (`sleek._aot`: content-SHA256 stat-memoized AST-transitive dependency hashing, zero-alloc TLS C-ABI `CuteAotLauncher` with unified S1–S5 stream dispatch, target-aware spill-free `max_regs` fallback, `SLEEK_AOT_OFFLINE=1` air-gapped execution, and parallel `precompile_cute_factories` / `scripts/warm_aot_cache.py` warming `1,132/1,132` specs with `0 B` spills).
+  - Enforced a permanent AST guard (`tests/test_package_layers.py::test_no_raw_ptx_entries_outside_allowlist`) permitting raw `.visible .entry` PTX in **exactly 3 hardware/driver files** absent from CuTe 4.9.0 / NVVM (`graph/_cond_ptx.py`, `dist/_ptx.py`, `remote/_cuda_driver.py`).
+  - Verified **`1.0461×` geomean speedup (`-4.40%` average latency)** across 140 cold-L2 Blackwell micro-benchmarks vs. pre-refactor Pure-PTX (`fp8_attn_sm12x` `1.89×`, `top_k_p` `3.82×`, `gated_ema_scan_fwd` `2.93×`, `gdn_fwd`/`gdp_fwd` `1.23×–1.25×`, `paged_kv_decode` `1.18×`, `nvfp4`/`mxfp8` GEMM `+6.4%–+6.6%`).
+- **CuTe-4.9-Aligned Declarative `BlockScaled` Architecture (`sleek.dsl.BlockScaled`, `sleek.quant._blockscaled`):**
+  - Added layered hybrid `BlockScaled` descriptor, `QuantPolicy`, and layout algebra (`cutlass_128x4`, `sm103_8x4x4`, `flat_2d`) across Layer-0 `sleek.dsl._core.blockscaled`, graph/oracle IR, and Layer-2/3 CuTe AOT kernels (`BlockScaledTensor`, `quantize_blockscaled`, `NVFP4_RNE` + `norm_const`, `MXFP8`, `MXFP4`, `FP8_BLOCK128`), unifying `sleek.quant`, `sleek.blockwise_fp8`, `sleek.splitk`, and `sleek.autograd` NVFP4/FP8 quantization with `0 B` spills across Blackwell targets.
+- **Blackwell Launch-Bounds, Split-K Linear Dispatch, & Toolchain-Aware C5 Baselines (`sleek.dsl`, `sleek.models`, `sleek.quant`, `baselines/`):**
+  - Exposed `compile.min_blocks_per_mp` (`.minnctapersm`) launch-bounds metadata in `@kernel` / `sleek.dsl` plan schemas and code emission (`0/376` catalog lock churn).
+  - Upgraded `sleek.models.layers.linear_bf16` to auto-dispatch `M >= 8, N >= 512, K >= 64` to Blackwell Split-K Tensor-Core `sleek.splitk.splitk_bf16_gemm(mode="deterministic")` (with optional `workspace` for zero-alloc `CUDAGraph` capture, delivering `+79%` BF16 batched throughput at `B = 16..64` while keeping hosted `bf16_gemm` for compute-bound large-M prefill).
+  - Upgraded `sleek.quant.nvfp4_modelopt_linear` with format-aware `M = 5..8` (`N >= 256, K >= 256`) Split-K Tensor-Core dispatch (`1.10×–2.06×` faster than SIMT GEMV, preserving explicit `split_k=1` for 0-bit exact SMEM GEMV parity).
+  - Added `type(t) is _SleekTensor` fast paths across `sleek._tensor_checks` reducing per-op Python dispatch overhead on native Sleek tensors.
+  - Upgraded C5 verification baselines (`baselines/sm_120a/`, `scripts/check_baselines.py`) with fail-closed `ptxas`-toolchain-aware matching and refreshed all 15 `tile_schedule="clc"` `sm_120a` baselines against real RTX 5070 Ti GPU float64 oracles on CUDA 13.5 (`375/375` `sm_120a` C5 baselines green, `0` drifted).
+
+### Changed
+
+- **Core Dependencies & Packaging:** Promoted `nvidia-cutlass-dsl[cu13]==4.9.0` and `apache-tvm-ffi==0.1.14.post1` into core `[project].dependencies` in `pyproject.toml`; updated `README.md`, `docs/ARCHITECTURE.md`, `docs/api-v1.md`, `docs/GUARANTEES.md`, `docs/dsl/FIELD_CLASSES.md`, and bundled `.agents/skills/sleek-kernels/SKILL.md`.
+- **Modularity & Clean-Room Hygiene:** Modularised `sleek.mla`, `sleek.blockwise_fp8`, `sleek.splitk`, and `sleek.tma_reduce` into focused packages (`__init__.py` + `_cute.py`), retired legacy `*_ptx` internal modules and exports, and kept core Sleek strictly general-purpose primitives.
+
 ## [0.2.1] - 2026-12-23
 
 ### Added

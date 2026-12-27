@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Tests for sleek.compile, BlockMask/FlexAttention parity, skeleton emitter, and sleek audit."""
+"""Tests for Verification: sleek.compile, BlockMask/FlexAttention parity, skeleton emitter, and sleek audit."""
 from __future__ import annotations
 
 import json
@@ -43,7 +43,7 @@ from sleek.dsl.schedule import (
 )
 
 
-# --------------------------------------------------------------------------- Section: Duck Typing & Core API
+# --------------------------------------------------------------------------- Part: Duck Typing & Core API
 class _FakeCudaTensor:
     is_cuda = True
 
@@ -81,7 +81,7 @@ def test_sleek_compile_export():
     assert hasattr(AttentionVariant, "compile")
 
 
-# --------------------------------------------------------------------------- Section: BlockMask, mask_mod, Oracles
+# --------------------------------------------------------------------------- Part: BlockMask, mask_mod, Oracles
 def _assert_q_sem_ranks_invariant(bm: BlockMask) -> None:
     """Every active (b, h, qb) across all kb receives exact contiguous ranks 0..deg(qb)-1."""
     B, H, n_kv = bm.q_num_blocks.shape
@@ -228,7 +228,7 @@ def test_zero_lock_drift_on_legacy_3d_attention():
             assert k not in p.lock_dict(), f"Unexpected FlexAttention key {k!r} leaked into legacy 3-D plan!"
 
 
-# --------------------------------------------------------------------------- Section: Skeleton Emitter & sleek audit
+# --------------------------------------------------------------------------- Part: Skeleton Emitter & sleek audit
 def test_tcgen05_emit_skeleton_and_refusal():
     spec_gemm = auto_gemm_schedule("skel_gemm", target="sm_100f")
     src_gemm = spec_gemm.emit_skeleton()
@@ -346,7 +346,7 @@ def test_sleek_audit_cli_on_raw_ptx(tmp_path: Path, capsys):
 # --------------------------------------------------------------------------- Compile-time Preflight (0 B stack + fence_lint)
 @pytest.mark.compile
 @pytest.mark.parametrize("target", ["sm_120a", "sm_100f", "sm_103f"])
-def test_flex_attention_cpu_aot_preflight(target: str, tmp_path: Path):
+def test_flex_attention_cpu_aot_preflight(target: str):
     from sleek.remote.aot_cache import compile_program_aot
 
     variants = [
@@ -362,7 +362,7 @@ def test_flex_attention_cpu_aot_preflight(target: str, tmp_path: Path):
         ),
     ]
     for var in variants:
-        art = compile_program_aot(var.program(target=target), target=target, cache_dir=tmp_path)
+        art = compile_program_aot(var.program(target=target), target=target)
         rep = inspect_artifact(art, max_stack_bytes=0)
         assert rep.preflight_ok, f"{var.name}@{target} failed preflight: {rep.errors}"
         assert rep.stack_bytes == 0, f"{var.name}@{target} spilled {rep.stack_bytes} B"
@@ -370,7 +370,7 @@ def test_flex_attention_cpu_aot_preflight(target: str, tmp_path: Path):
 
 
 @pytest.mark.compile
-def test_flex_attention_bwd_cpu_aot_preflight(tmp_path: Path):
+def test_flex_attention_bwd_cpu_aot_preflight():
     from sleek.remote.attn_bwd import compile_attention_bwd_aot, preflight_attention_bwd
 
     for var in [
@@ -384,7 +384,7 @@ def test_flex_attention_bwd_cpu_aot_preflight(tmp_path: Path):
             score_mod=lambda s, q, k, h, h_q, hb: s + hb,
         ),
     ]:
-        art = compile_attention_bwd_aot(var, target="sm_100f", from_thd=False, cache_dir=tmp_path)
+        art = compile_attention_bwd_aot(var, target="sm_100f", from_thd=False)
         rep = preflight_attention_bwd(art, allow_spill=False)
         assert rep.ok, f"{var.name} bwd failed: {rep}"
         assert art.stack_bytes == 0

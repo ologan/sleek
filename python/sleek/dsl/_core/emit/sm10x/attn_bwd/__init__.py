@@ -127,6 +127,7 @@ def emit_tcgen05_attn_bwd(
     persistent: bool | None = None,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
+    use_pdl: bool = False,
     contracts: tuple[str, ...] = (),
     target: str | None = None,
     allow_racy: bool = False,
@@ -301,6 +302,7 @@ def emit_tcgen05_attn_bwd(
         nondet_dq=bool(nondet_dq),
         has_score_mod=has_sm,
         has_score_bias=has_sb,
+        persistent=bool(False if persistent is None else persistent),
         target=target,
     )
     tc_spec.verify(allow_racy=allow_racy, stage_cap=None)
@@ -361,6 +363,7 @@ def emit_tcgen05_attn_bwd(
         persistent=bool(False if persistent is None else persistent),
         dq_chunk_cols=int(dq_chunk_cols),
         nondet_grid_mode=str(nondet_grid_mode),
+        use_pdl=bool(use_pdl),
     )
 
 
@@ -393,6 +396,7 @@ def emit_tcgen05_attn_bwd_module(
     persistent: bool | None = None,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
+    use_pdl: bool = False,
     contracts: tuple[str, ...] = (),
     target: str = "sm_100f",
     allow_racy: bool = False,
@@ -465,6 +469,7 @@ def emit_tcgen05_attn_bwd_module(
         persistent=persistent,
         dq_chunk_cols=dq_chunk_cols,
         nondet_grid_mode=nondet_grid_mode,
+        use_pdl=bool(use_pdl),
         contracts=eff_contracts,
         allow_racy=allow_racy,
     )

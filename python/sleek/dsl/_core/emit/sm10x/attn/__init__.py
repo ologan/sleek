@@ -82,6 +82,13 @@ def emit_tcgen05_attn(
     if bool(plan.get("tcgen05.attn_ring_pipeline", False)):
         emit_ring_attn(w, g, plan, spec, order, params_str, args_str, allow_racy=allow_racy)
         return
+    if bool(plan.get("attn.pdl", False)):
+        raise EmitError(
+            "E-PIN",
+            "attn.pdl=True on SM10x requires tcgen05.attn_ring_pipeline=True",
+            g.where,
+            "pin tcgen05.attn_ring_pipeline=True alongside attn.pdl=True",
+        )
     if int(plan.get("tcgen05.attn_cta_group", 1)) == 2:
         emit_staged_attn(w, g, plan, spec, order, params_str, args_str, cta_group=2, allow_racy=allow_racy)
         return

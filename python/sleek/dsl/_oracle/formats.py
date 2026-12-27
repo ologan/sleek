@@ -197,9 +197,49 @@ class Format:
     def __repr__(self):
         return f"Format({self.name})"
 
-    def scale_of(self, amax):
+    def _nv_rne_params(self, amax, norm_const):
+        """Exact NumPy mirror of the 9-case ``nv_rne`` device contract (``QFmt.scale_and_rescale``)."""
+        a = np.asarray(amax, dtype=np.float32)
+        nc = np.float32(norm_const)
+        nc_u = np.uint32(nc.view(np.uint32))
+        nc_fin = bool((nc_u & np.uint32(0x7FFFFFFF)) < np.uint32(0x7F800000))
+        nc_ge0 = nc_fin and bool(nc >= np.float32(0.0))
+        nc_pos = nc_fin and bool(nc > np.float32(0.0))
+        with np.errstate(under="ignore", over="ignore", invalid="ignore", divide="ignore"):
+            p = np.multiply(
+                np.multiply(a, np.float32(1.0 / self.emax), dtype=np.float32),
+                nc,
+                dtype=np.float32,
+            )
+            # CuTe Float8E4M3FN(p) lowers to cvt.rn.satfinite.e4m3x2.f32:
+            # finite and +Inf saturate to 0x00..0x7E (+Inf -> 0x7E = 448.0); NaN -> 0x7F.
+            s0 = e4m3_encode(p)
+            su = (s0 & np.uint8(0x7F)).astype(np.uint8)
+            s_dec = e4m3_decode(s0).astype(np.float32)
+            p_ge0 = nc_ge0 & (p >= np.float32(0.0))
+            s_pos = nc_pos & (s_dec > np.float32(0.0))
+            safe_s = np.where(s_pos, s_dec, np.float32(1.0)).astype(np.float32)
+            r_raw = np.divide(nc, safe_s, dtype=np.float32)
+            r_u = np.asarray(r_raw, dtype=np.float32).view(np.uint32)
+            r_fin = (r_u & np.uint32(0x7FFFFFFF)) < np.uint32(0x7F800000)
+            ok_scale = s_pos & r_fin
+            b_valid = np.where(s_pos, r_fin, p_ge0)
+            b = np.where(b_valid, su, np.uint8(0x7F)).astype(np.uint8)
+            rescale = np.where(ok_scale, r_raw, np.float32(0.0)).astype(np.float32)
+        return b, ok_scale, rescale
+
+    def scale_of(self, amax, *, norm_const=1.0):
         """Scale byte of each block from its maximum |v| (NaN-propagating: Inf or NaN for a block holding a non-finite
-        element, whose byte is then the scale format's NaN, ``nan_scale``: 0xFF E8M0, 0x7F UE4M3)."""
+        element, whose byte is then the scale format's NaN, ``nan_scale``: 0xFF E8M0, 0x7F UE4M3).
+
+        For ``nvfp4_rne`` (``rule="nv_rne"``), mirrors the exact 9-case device ``cvt.rn.satfinite.e4m3x2.f32``
+        contract with optional ``norm_const`` (including ``+Inf -> 0x7E`` when ``norm_const > 0`` and
+        ``norm_const / 448`` is finite).
+        """
+        if self.name == "nvfp4_rne":
+            return self._nv_rne_params(amax, norm_const)[0]
+        if norm_const != 1.0:
+            raise ValueError(f"norm_const is only supported for nvfp4_rne (got {self.name!r})")
         if self.scale == "ue8m0":                 # MXFP8 and MXFP4 (ours): round up; 255 if not finite
             return mx_scale(amax, self.emax)
         with np.errstate(under="ignore", over="ignore", invalid="ignore"):     # NVFP4 (ours)
@@ -214,8 +254,30 @@ class Format:
     def scale_value(self, s):
         return e8m0_value(s) if self.scale == "ue8m0" else e4m3_decode(s)
 
-    def element_codes(self, g, s):
+    def element_codes(self, g, s, *, norm_const=1.0):
         """Codes of the blocks ``g`` [..., blocks, block] under their scale bytes ``s`` [..., blocks]."""
+        if self.name == "nvfp4_rne":
+            nc = np.float32(norm_const)
+            nc_u = np.uint32(nc.view(np.uint32))
+            nc_fin = bool((nc_u & np.uint32(0x7FFFFFFF)) < np.uint32(0x7F800000))
+            nc_pos = nc_fin and bool(nc > np.float32(0.0))
+            with np.errstate(under="ignore", over="ignore", invalid="ignore", divide="ignore"):
+                s_dec = e4m3_decode(s).astype(np.float32)
+                s_pos = nc_pos & (s_dec > np.float32(0.0))
+                safe_s = np.where(s_pos, s_dec, np.float32(1.0)).astype(np.float32)
+                r_raw = np.divide(nc, safe_s, dtype=np.float32)
+                r_u = np.asarray(r_raw, dtype=np.float32).view(np.uint32)
+                r_fin = (r_u & np.uint32(0x7FFFFFFF)) < np.uint32(0x7F800000)
+                ok_scale = s_pos & r_fin
+                f = np.where(ok_scale, r_raw, np.float32(0.0)).astype(np.float32)
+                scaled = np.where(
+                    ok_scale[..., None],
+                    np.multiply(np.asarray(g, dtype=np.float32), f[..., None], dtype=np.float32),
+                    np.float32(0.0),
+                )
+            return self.encode(scaled)
+        if norm_const != 1.0:
+            raise ValueError(f"norm_const is only supported for nvfp4_rne (got {self.name!r})")
         with np.errstate(under="ignore", over="ignore", invalid="ignore", divide="ignore"):
             if self.scale == "ue8m0":             # v * 2^(127 - e): one exact FP32 multiply (unless subnormal)
                 f = np.ldexp(np.float32(1), 127 - s.astype(np.int64)).astype(np.float32)
@@ -233,7 +295,7 @@ class Format:
             codes = np.where((s == self.nan_scale)[..., None], np.uint8(0), codes)   # NaN): every code 0 (E2M1 has no NaN)
         return codes
 
-    def quantise(self, v, axis):
+    def quantise(self, v, axis, *, norm_const=1.0):
         """float32 values -> (codes [unpacked, the input's shape], scale bytes [rows, blocks]); blocks of
         ``block`` along ``axis``; a partial last block is quantised as if padded with zeros ([cuBLAS])."""
         v = np.asarray(v, dtype=np.float32)
@@ -250,8 +312,8 @@ class Format:
                 amax = np.max(np.where(np.isnan(g), np.float32(0.0), np.abs(g)), axis=-1)
             else:
                 amax = np.max(np.abs(g), axis=-1)
-        s = self.scale_of(amax)
-        codes = self.element_codes(g, s).reshape(rows, kp)[:, :k]
+        s = self.scale_of(amax, norm_const=norm_const)
+        codes = self.element_codes(g, s, norm_const=norm_const).reshape(rows, kp)[:, :k]
         return np.moveaxis(codes, -1, axis), s
 
     def dequantise(self, codes, scales, axis):
@@ -264,7 +326,8 @@ class Format:
 FORMATS = {"mxfp8": Format("mxfp8", 32, "e4m3", "ue8m0", 448.0),
            "mxfp8_e5m2": Format("mxfp8_e5m2", 32, "e5m2", "ue8m0", 57344.0),
            "mxfp4": Format("mxfp4", 32, "e2m1", "ue8m0", 6.0),
-           "nvfp4": Format("nvfp4", 16, "e2m1", "ue4m3", 6.0)}
+           "nvfp4": Format("nvfp4", 16, "e2m1", "ue4m3", 6.0),
+           "nvfp4_rne": Format("nvfp4_rne", 16, "e2m1", "ue4m3", 6.0)}
 
 
 NVFP4_TENSOR_AMAX = 6.0 * 448.0          # 2688: E2M1's maximum times UE4M3's ([NVpaper] B.1, [TE])

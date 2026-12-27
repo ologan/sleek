@@ -16,19 +16,32 @@ import io
 import json
 import math
 import os
-import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from sleek import _cpu_budget
+from sleek._aot import (
+    _AOT_WORKER_POOL as _AOT_WORKER_POOL,
+    _DYNAMIC_WORKER_ENV_KEYS as _DYNAMIC_WORKER_ENV_KEYS,
+    _AotWorkerPool as _AotWorkerPool,
+    _compile_catalog_via_worker as _compile_catalog_via_worker,
+    _compile_one_subprocess as _compile_one_subprocess,
+    _compile_program_via_worker as _compile_program_via_worker,
+    _extract_prog_pins as _extract_prog_pins,
+    _unwrap_pins as _unwrap_pins,
+    _WorkerHandle as _WorkerHandle,
+    check_glibc_max as check_glibc_max,
+    shutdown_aot_worker_pool as shutdown_aot_worker_pool,
+)
 from sleek._dtype import bf16_u16_to_f32 as _bf16_u16_to_f32
 from sleek.dsl._core.base import default_card_for
 from sleek.dsl._core.paths import source_hash
@@ -124,20 +137,6 @@ class Bundle:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(self.archive_bytes)
         return p
-
-
-def check_glibc_max(binary_path: str | Path, *, max_ver: tuple[int, int] = (2, 39)) -> str:
-    """Verify every GLIBC symbol in ``binary_path`` is <= ``max_ver`` (Ubuntu 24.04 = 2.39)."""
-    out = subprocess.check_output(["objdump", "-T", str(binary_path)], text=True, stderr=subprocess.DEVNULL)
-    vers = [tuple(int(x) for x in m.split(".")) for m in re.findall(r"GLIBC_([0-9]+\.[0-9]+)", out)]
-    if not vers:
-        return "none"
-    hi = max(vers)
-    if hi > max_ver:
-        raise RuntimeError(
-            f"{binary_path}: requires GLIBC_{hi[0]}.{hi[1]} > target GLIBC_{max_ver[0]}.{max_ver[1]} (Modal Ubuntu 24.04)"
-        )
-    return f"GLIBC_{hi[0]}.{hi[1]}"
 
 
 def _compute_input_digest(inputs: dict[str, np.ndarray], scalars: dict[str, int | float]) -> str:
@@ -575,70 +574,20 @@ def build_inputs_and_oracle(
     return inputs, expected, checks, deterministic
 
 
-def _unwrap_pins(raw_pins: dict[str, Any] | None) -> dict[str, Any]:
-    """Unwrap ``Program.pins`` ``(val, why)`` 2-tuples (or JSON ``[val, why]``) into plain ``{k: val}``."""
-    out: dict[str, Any] = {}
-    for k, v in (raw_pins or {}).items():
-        if (
-            isinstance(v, (tuple, list))
-            and len(v) == 2
-            and isinstance(v[1], str)
-            and not (k in ("rewrite.rules", "contracts") and isinstance(v[0], str))
-        ):
-            v = v[0]
-        out[k] = v
-    return out
-
-
-def _extract_prog_pins(prog: Any, target: str) -> dict[str, Any]:
-    """Extract active plain ``{field: value}`` pins from ``prog`` for ``target``."""
-    graph = getattr(prog, "graph", None)
-    if graph is not None and hasattr(graph, "active_pin_items_for"):
-        return {k: v for k, (v, _why) in graph.active_pin_items_for(target).items()}
-    return _unwrap_pins(getattr(prog, "pins", None))
-
-
-def _compile_one_subprocess(prog_name: str, catalog_path: str | None, target: str, kdir: Path, pins: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Compile one Sleek program in a fresh CPU-only subprocess (isolates ``cutlass`` dump dir & arch)."""
-    code = (
-        "import json, sys\n"
-        "from sleek.dsl._core.catalog import load_catalog\n"
-        "from sleek.dsl._device import compile as dcomp\n"
-        "cat_path, name, target, out_dir, pins_json = sys.argv[1:6]\n"
-        "cat = load_catalog(None if cat_path == '' else cat_path)\n"
-        "p = cat.program(name)\n"
-        "p.target = target\n"
-        "pins = json.loads(pins_json)\n"
-        "if pins:\n"
-        "    norm = {}\n"
-        "    for k, v in pins.items():\n"
-        "        if isinstance(v, list) and len(v) == 2 and isinstance(v[1], str) and not (k in ('rewrite.rules', 'contracts') and isinstance(v[0], str)):\n"
-        "            v = v[0]\n"
-        "        norm[k] = tuple(v) if isinstance(v, list) else v\n"
-        "    p.pin(norm, 'sleek.remote bundle')\n"
-        "dcomp.build(p, out_dir, check_lock=False)\n"
-    )
-    env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = ""
-    env["CUTE_DSL_ARCH"] = target
-    cmd = [
-        sys.executable,
-        "-c", code,
-        catalog_path or "", prog_name, target, str(kdir), json.dumps(_unwrap_pins(pins)),
-    ]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"CPU cross-compile failed for {prog_name} ({target}):\n{proc.stderr or proc.stdout}")
-    return json.loads((kdir / f"{prog_name}.manifest.json").read_text())
-
-
-def _add_npz_bytes(tf: tarfile.TarFile, arcname: str, arrays: dict[str, np.ndarray]) -> None:
+def _serialize_npz_bytes(arrays: dict[str, np.ndarray]) -> bytes:
     buf = io.BytesIO()
     np.savez(buf, **arrays)
-    raw = buf.getvalue()
+    return buf.getvalue()
+
+
+def _add_raw_bytes(tf: tarfile.TarFile, arcname: str, raw: bytes) -> None:
     ti = tarfile.TarInfo(arcname)
     ti.size = len(raw)
     tf.addfile(ti, io.BytesIO(raw))
+
+
+def _add_npz_bytes(tf: tarfile.TarFile, arcname: str, arrays: dict[str, np.ndarray]) -> None:
+    _add_raw_bytes(tf, arcname, _serialize_npz_bytes(arrays))
 
 
 def build_bundle(
@@ -656,7 +605,6 @@ def build_bundle(
     watchdog_s: float | dict[str, float] | None = None,
 ) -> Bundle:
     """Cross-compile Sleek programs locally on CPU for ``target`` and pack into a content-addressed ``Bundle``."""
-    from concurrent.futures import ThreadPoolExecutor
     from importlib.metadata import version
 
     t0 = time.perf_counter()
@@ -698,25 +646,86 @@ def build_bundle(
             kdir.mkdir(parents=True, exist_ok=True)
             prepared.append((idx, pname, plan, kdir, dims, pins, scalars, item_watchdog))
 
-        with ThreadPoolExecutor(max_workers=min(6, max(1, len(prepared)))) as pool:
-            futs = [
-                pool.submit(_compile_one_subprocess, pname, catalog, target, kdir, pins)
+        workers = min(_cpu_budget.max_workers(), max(1, len(prepared)))
+        if len(prepared) <= 1 or workers <= 1:
+            manifests = [
+                _compile_catalog_via_worker(pname, catalog, target, kdir, pins)
                 for _, pname, _, kdir, _, pins, _, _ in prepared
             ]
-            manifests = [f.result() for f in futs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [
+                    pool.submit(_compile_catalog_via_worker, pname, catalog, target, kdir, pins)
+                    for _, pname, _, kdir, _, pins, _, _ in prepared
+                ]
+                manifests = [f.result() for f in futs]
+
+        from ..dsl._verify.records import default_deterministic
+
+        def _prep_entry(entry_and_manifest: tuple[tuple[Any, ...], dict[str, Any]]) -> dict[str, Any]:
+            (idx, pname, plan, kdir, dims, _, scalars, item_watchdog), manifest = entry_and_manifest
+            obj_file = kdir / manifest["object"]["file"]
+            hdr_file = kdir / manifest["object"]["header"]
+            man_file = kdir / f"{pname}.manifest.json"
+            so_file = kdir / f"{pname}.so"
+            subprocess.run([cc, "-shared", "-o", str(so_file), str(obj_file)], check=True, capture_output=True)
+            glibc_str = check_glibc_max(so_file, max_ver=max_glibc)
+
+            in_bytes: bytes | None = None
+            input_digest = ""
+            exp_bytes: bytes | None = None
+            oracle_checks: dict[str, dict[str, Any]] | None = None
+            deterministic = default_deterministic(pname)
+            if include_oracle:
+                in_arrs, exp_arrs, checks, deterministic = build_inputs_and_oracle(
+                    pname, manifest, dims, scalars, seed + idx,
+                )
+                in_bytes = _serialize_npz_bytes(in_arrs)
+                input_digest = _compute_input_digest(in_arrs, dict(scalars or {}))
+                if exp_arrs and checks:
+                    exp_bytes = _serialize_npz_bytes(exp_arrs)
+                    oracle_checks = checks
+            return {
+                "idx": idx,
+                "pname": pname,
+                "plan": plan,
+                "dims": dims,
+                "scalars": scalars,
+                "item_watchdog": item_watchdog,
+                "manifest": manifest,
+                "so_file": so_file,
+                "hdr_file": hdr_file,
+                "man_file": man_file,
+                "glibc_str": glibc_str,
+                "in_bytes": in_bytes,
+                "input_digest": input_digest,
+                "exp_bytes": exp_bytes,
+                "oracle_checks": oracle_checks,
+                "deterministic": deterministic,
+            }
+
+        pairs = list(zip(prepared, manifests, strict=True))
+        if len(pairs) <= 1 or workers <= 1:
+            prepped = [_prep_entry(p) for p in pairs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                prepped = list(pool.map(_prep_entry, pairs))
 
         specs: list[KernelSpec] = []
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for (idx, pname, plan, kdir, dims, _, scalars, item_watchdog), manifest in zip(
-                prepared, manifests, strict=True
-            ):
-                obj_file = kdir / manifest["object"]["file"]
-                hdr_file = kdir / manifest["object"]["header"]
-                man_file = kdir / f"{pname}.manifest.json"
-                so_file = kdir / f"{pname}.so"
-                subprocess.run([cc, "-shared", "-o", str(so_file), str(obj_file)], check=True, capture_output=True)
-                glibc_str = check_glibc_max(so_file, max_ver=max_glibc)
+            for item_d in prepped:
+                idx = item_d["idx"]
+                pname = item_d["pname"]
+                plan = item_d["plan"]
+                dims = item_d["dims"]
+                scalars = item_d["scalars"]
+                item_watchdog = item_d["item_watchdog"]
+                manifest = item_d["manifest"]
+                so_file = item_d["so_file"]
+                hdr_file = item_d["hdr_file"]
+                man_file = item_d["man_file"]
+                glibc_str = item_d["glibc_str"]
 
                 rel_prefix = f"kernels/{idx:02d}_{pname}"
                 so_rel = f"{rel_prefix}/{so_file.name}"
@@ -727,22 +736,17 @@ def build_bundle(
                 tf.add(man_file, arcname=man_rel)
 
                 inputs_rel = ""
-                input_digest = ""
                 expected_rel = ""
-                oracle_checks: dict[str, dict[str, Any]] | None = None
-                from ..dsl._verify.records import default_deterministic
-                deterministic = default_deterministic(pname)
-                if include_oracle:
-                    in_arrs, exp_arrs, checks, deterministic = build_inputs_and_oracle(
-                        pname, manifest, dims, scalars, seed + idx,
-                    )
+                if item_d["in_bytes"] is not None:
                     inputs_rel = f"{rel_prefix}/inputs.npz"
-                    _add_npz_bytes(tf, inputs_rel, in_arrs)
-                    input_digest = _compute_input_digest(in_arrs, dict(scalars or {}))
-                    if exp_arrs and checks:
-                        expected_rel = f"{rel_prefix}/expected.npz"
-                        _add_npz_bytes(tf, expected_rel, exp_arrs)
-                        oracle_checks = checks
+                    _add_raw_bytes(tf, inputs_rel, item_d["in_bytes"])
+                if item_d["exp_bytes"] is not None:
+                    expected_rel = f"{rel_prefix}/expected.npz"
+                    _add_raw_bytes(tf, expected_rel, item_d["exp_bytes"])
+
+                input_digest = item_d["input_digest"]
+                oracle_checks = item_d["oracle_checks"]
+                deterministic = item_d["deterministic"]
 
                 ptx_m = manifest.get("ptx") or {}
                 ptx_norm = str(ptx_m.get("norm") or "")

@@ -36,7 +36,7 @@ def blocked_bytes(rows, groups):
 
 def view(g, t):
     """The cute view of argument ``g``'s device tensor ``t`` (any DLPack tensor in the storage above)."""
-    if g.role == "scalar_out":
+    if g.role == "scalar_out" or g.kind == "dscalar":
         return from_dlpack(t, assumed_align=4)
     if g.kind == "scale":
         ct = from_dlpack(t, assumed_align=16).mark_layout_dynamic()

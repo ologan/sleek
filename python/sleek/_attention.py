@@ -19,6 +19,7 @@ Provides:
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import math
 import threading
@@ -143,6 +144,7 @@ def _resolve_causal(
 
 
 def _variant_cache_key(variant: AttentionVariant, target: str) -> str:
+    extra_pins_s = repr(sorted((str(k), v) for k, v in (variant.extra_pins or {}).items()))
     payload = (
         f"hd={variant.head_dim}|bk={variant.block_kv}|c={variant.causal}|w={variant.window}|"
         f"sc={variant.softcap}|al={variant.alibi}|as={variant.alibi_scale}|sk={variant.sink_logit}|"
@@ -151,7 +153,7 @@ def _variant_cache_key(variant: AttentionVariant, target: str) -> str:
         f"b={variant.batched}|bm={variant.block_mask}|dm={variant.doc_mask}|km={variant.key_mask}|"
         f"hb={variant.head_bias}|sb={variant.score_bias}|sbg={variant.score_bias_grad}|fs={variant.fast_softmax}|"
         f"pr={variant.precision}|vg={variant.v_scale_granularity}|bd={variant.bf16_diagonal_band}|"
-        f"al={variant.allow_causal_scale_leak}|t={target}"
+        f"al={variant.allow_causal_scale_leak}|ep={extra_pins_s}|t={target}"
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
@@ -293,6 +295,45 @@ def _check_variant_args(
     return variant
 
 
+def _merge_attn_schedule_pins(
+    base_pins: dict[str, Any] | None,
+    *,
+    pdl: bool,
+    cta_group: int | None,
+    head_dim: int,
+    target: str | None,
+    caller: str,
+) -> dict[str, Any]:
+    """Validate and merge ``pdl`` and ``cta_group`` kwargs into ``AttentionVariant.extra_pins``."""
+    if cta_group is not None:
+        if isinstance(cta_group, bool) or not isinstance(cta_group, int) or cta_group not in (1, 2):
+            raise ValueError(f"{caller}: cta_group must be None, 1, or 2, got {cta_group!r}")
+    merged: dict[str, Any] = dict(base_pins or {})
+    if not pdl and cta_group is None:
+        return merged
+    if pdl:
+        if "attn.pdl" in merged and not bool(merged["attn.pdl"]):
+            raise ValueError(f"{caller}: pdl=True conflicts with variant.extra_pins['attn.pdl']=False")
+        merged["attn.pdl"] = True
+    if cta_group is not None:
+        eff_target = _resolve_default_target(target)
+        if eff_target.startswith("sm_12"):
+            if cta_group == 2:
+                raise ValueError(
+                    f"{caller}: cta_group=2 requires datacenter Blackwell tcgen05 (sm_100*/sm_103*), not {eff_target!r}"
+                )
+        else:
+            if "tcgen05.attn_cta_group" in merged and int(merged["tcgen05.attn_cta_group"]) != int(cta_group):
+                raise ValueError(
+                    f"{caller}: cta_group={cta_group} conflicts with "
+                    f"variant.extra_pins['tcgen05.attn_cta_group']={merged['tcgen05.attn_cta_group']!r}"
+                )
+            merged["tcgen05.attn_cta_group"] = int(cta_group)
+            if int(cta_group) == 2 and int(head_dim) <= 128 and "tcgen05.attn_ring_pipeline" not in merged:
+                merged["tcgen05.attn_ring_pipeline"] = True
+    return merged
+
+
 def attention(
     q: Any,
     k: Any,
@@ -316,6 +357,9 @@ def attention(
     scale: float | None = None,
     q_offset: int = 0,
     fast_softmax: bool = False,
+    pdl: bool = False,
+    persistent: bool = False,
+    cta_group: int | None = None,
     precision: str | None = None,
     q_scale: Any = None,
     k_scale: Any = None,
@@ -346,6 +390,10 @@ def attention(
       - Guarantees empty (all-masked) rows return finite ``0.0`` output and ``-inf`` LSE.
       - Auto-builds & caches CSR ``BlockMask`` whenever ``mask_mod`` is given without ``block_mask``.
     """
+    if cta_group is not None:
+        if isinstance(cta_group, bool) or not isinstance(cta_group, int) or cta_group not in (1, 2):
+            raise ValueError(f"sleek.attention: cta_group must be None, 1, or 2, got {cta_group!r}")
+    _ = bool(persistent)  # accepted for API parity with sleek.torch.attention (applies to backward)
     if page_table is not None or kv_lens is not None:
         if page_table is None or kv_lens is None:
             raise ValueError(
@@ -362,6 +410,7 @@ def attention(
                 ("head_bias", head_bias),
                 ("score_bias", score_bias),
                 ("variant", variant),
+                ("cta_group", cta_group),
             )
             if val is not None
         ]
@@ -371,6 +420,10 @@ def attention(
             unsupported.append("window")
         if sink_logit is not None:
             unsupported.append("sink_logit")
+        if pdl:
+            unsupported.append("pdl=True")
+        if persistent:
+            unsupported.append("persistent=True")
         if unsupported:
             raise ValueError(
                 f"sleek.attention: paged-KV decode does not support {', '.join(unsupported)}; "
@@ -516,6 +569,12 @@ def attention(
             unsupported_fp8.append("softcap")
         if alibi or (variant is not None and variant.alibi):
             unsupported_fp8.append("alibi")
+        if pdl:
+            unsupported_fp8.append("pdl")
+        if persistent:
+            unsupported_fp8.append("persistent")
+        if cta_group is not None:
+            unsupported_fp8.append("cta_group")
         if unsupported_fp8:
             raise EmitError(
                 "E-ATTN-VARIANT",
@@ -613,6 +672,16 @@ def attention(
             allow_causal_scale_leak=allow_causal_scale_leak,
             caller="sleek.attention",
         )
+        merged_pins = _merge_attn_schedule_pins(
+            variant.extra_pins,
+            pdl=bool(pdl),
+            cta_group=cta_group,
+            head_dim=D,
+            target=target,
+            caller="sleek.attention",
+        )
+        if merged_pins != dict(variant.extra_pins or {}):
+            variant = dataclasses.replace(variant, extra_pins=merged_pins)
         _, compiled = _get_or_compile(variant, target=target)
         traced_mm = variant.mask_mod
         eff_window = int(variant.window)
@@ -623,7 +692,7 @@ def attention(
             D, batched, eff_causal, eff_window, float(softcap), bool(alibi), float(alibi_scale),
             sink_logit, score_mod, mask_mod, bm_mm,
             block_mask is not None, eff_doc is not None, key_mask is not None, head_bias is not None, score_bias is not None,
-            bool(fast_softmax), target,
+            bool(fast_softmax), bool(pdl), cta_group, target,
         )
         fast_hit = None
         try:
@@ -640,6 +709,14 @@ def attention(
                 traced_mm = bm_mm
             use_bm = (block_mask is not None) or (traced_mm is not None) or (eff_doc is not None)
             use_hb = (head_bias is not None) or ("head_bias" in uses_vars(traced_sm))
+            extra_pins = _merge_attn_schedule_pins(
+                None,
+                pdl=bool(pdl),
+                cta_group=cta_group,
+                head_dim=D,
+                target=target,
+                caller="sleek.attention",
+            )
             built = AttentionVariant(
                 head_dim=D,
                 causal=eff_causal,
@@ -657,6 +734,7 @@ def attention(
                 head_bias=use_hb,
                 score_bias=(score_bias is not None),
                 fast_softmax=bool(fast_softmax),
+                extra_pins=extra_pins,
             )
             _, compiled = _get_or_compile(built, target=target)
             if fast_key is not None:

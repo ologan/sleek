@@ -148,7 +148,7 @@ def test_cpu_cross_target_zero_spill_quant_and_adamw_sr():
 
         for with_clip in (False, True):
             kname_tk, cubin_tk, stats_tk, _ = compile_tick_u32_cubin(tgt, with_clip)
-            assert kname_tk.startswith("sleek_opt_tick_")
+            assert "sleek_opt_tick" in kname_tk and "cutlass" not in kname_tk.lower()
             assert len(cubin_tk) > 0
             assert stats_tk["stack_bytes"] == 0
 
@@ -298,6 +298,123 @@ def test_cpu_adamw_sr_and_custom_static_arena_optimizer_trainer(tmp_path):
     # 4. Unknown optimizer preset fails loudly
     with pytest.raises(ValueError, match="unknown optimizer"):
         ag.Trainer(loss_fn, params={"w": w0.copy()}, batch_specs={"x": ((8, 64), "float32"), "y": ((8, 16), "float32")}, optimizer="bogus")
+
+
+class _KwargInspectOptimizer(_MinimalCustomSGD):
+    """Custom optimizer class accepting standard Trainer kwargs plus custom options."""
+
+    def __init__(
+        self,
+        params,
+        *,
+        lr: float = 1e-3,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        param_lr_scales=None,
+        param_wd_scales=None,
+        max_grad_norm: float | None = None,
+        custom_flag: bool = False,
+        custom_tag: str = "default",
+    ):
+        super().__init__(params, lr=lr, max_grad_norm=max_grad_norm)
+        self.betas = betas
+        self.eps = eps
+        self.weight_decay = weight_decay
+        self.param_lr_scales = dict(param_lr_scales or {})
+        self.param_wd_scales = dict(param_wd_scales or {})
+        self.custom_flag = bool(custom_flag)
+        self.custom_tag = str(custom_tag)
+
+
+def test_trainer_custom_optimizer_class_and_kwargs_forwarding_cpu():
+    """Trainer forwards Trainer hyperparameters + optimizer_kwargs to custom classes/factories and rejects silent drops."""
+    rng = np.random.default_rng(7)
+    w0 = rng.standard_normal((16, 64), dtype=np.float32) * 0.1
+    b_specs = {"x": ((8, 64), "float32"), "y": ((8, 16), "float32")}
+
+    def loss_fn(w, x, y):
+        return ag.mse_loss(ag.linear(x, w), y)
+
+    # 1. Custom optimizer class receives Trainer-level kwargs + optimizer_kwargs (with optimizer_kwargs precedence)
+    tr_cls = ag.Trainer(
+        loss_fn,
+        params={"w": w0.copy()},
+        batch_specs=b_specs,
+        lr=3e-4,
+        betas=(0.9, 0.95),
+        eps=1e-6,
+        weight_decay=0.1,
+        param_lr_scales={"w": 2.0},
+        max_grad_norm=1.5,
+        optimizer=_KwargInspectOptimizer,
+        optimizer_kwargs={"custom_flag": True, "custom_tag": "kahan", "param_wd_scales": {"w": 0.5}},
+    )
+    opt = tr_cls.optimizer
+    assert isinstance(opt, _KwargInspectOptimizer)
+    assert opt.lr == pytest.approx(3e-4)
+    assert opt.betas == (0.9, 0.95)
+    assert opt.eps == pytest.approx(1e-6)
+    assert opt.weight_decay == pytest.approx(0.1)
+    assert opt.max_grad_norm == pytest.approx(1.5)
+    assert opt.param_lr_scales == {"w": 2.0}
+    assert opt.param_wd_scales == {"w": 0.5}
+    assert opt.custom_flag is True
+    assert opt.custom_tag == "kahan"
+
+    # 2. Custom class accepting only a subset of kwargs does not fail on unaccepted Trainer kwargs (e.g. betas/eps)
+    tr_sub = ag.Trainer(
+        loss_fn,
+        params={"w": w0.copy()},
+        batch_specs=b_specs,
+        lr=2e-2,
+        betas=(0.9, 0.95),
+        max_grad_norm=0.75,
+        optimizer=_MinimalCustomSGD,
+    )
+    assert isinstance(tr_sub.optimizer, _MinimalCustomSGD)
+    assert tr_sub.optimizer.lr == pytest.approx(2e-2)
+    assert tr_sub.optimizer.max_grad_norm == pytest.approx(0.75)
+
+    # 3. Callable factory receives optimizer_kwargs instead of silently dropping them
+    seen: dict[str, object] = {}
+
+    def make_opt(params, *, custom_tag: str = "unset"):
+        seen["custom_tag"] = custom_tag
+        return _KwargInspectOptimizer(params, lr=1e-2, custom_tag=custom_tag)
+
+    tr_fac = ag.Trainer(
+        loss_fn,
+        params={"w": w0.copy()},
+        batch_specs=b_specs,
+        optimizer=make_opt,
+        optimizer_kwargs={"custom_tag": "from_factory"},
+    )
+    assert seen["custom_tag"] == "from_factory"
+    assert tr_fac.optimizer.custom_tag == "from_factory"
+
+    # 4. Passing optimizer_kwargs alongside a pre-instantiated optimizer fails loudly (no silent drop)
+    p_inst = {"w": w0.copy()}
+    inst = _KwargInspectOptimizer(p_inst, lr=1e-2)
+    with pytest.raises(ValueError, match="optimizer_kwargs cannot be passed alongside an already-instantiated"):
+        ag.Trainer(
+            loss_fn,
+            params=p_inst,
+            batch_specs=b_specs,
+            optimizer=inst,
+            optimizer_kwargs={"custom_flag": True},
+        )
+
+    # 5. Duplicate param_lr_scales in both Trainer arg and optimizer_kwargs fails loudly
+    with pytest.raises(ValueError, match="specify param_lr_scales either directly or in optimizer_kwargs"):
+        ag.Trainer(
+            loss_fn,
+            params={"w": w0.copy()},
+            batch_specs=b_specs,
+            param_lr_scales={"w": 2.0},
+            optimizer=_KwargInspectOptimizer,
+            optimizer_kwargs={"param_lr_scales": {"w": 3.0}},
+        )
 
 
 @pytest.mark.gpu

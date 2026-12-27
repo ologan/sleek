@@ -332,13 +332,20 @@ def _emit_subtile_body(
                 with w.block():
                     w(f"rPre_ck_{idx}[_j] = pre_rval_{idx}")
                 c_args.append(f"rPre_ck_{idx}.load()")
-            c_args.extend([f"cutlass.Float32({sn})" for sn in ctx.slot_names if sn in el_st.scalars])
+            c_args.extend([
+                ctx.dscalar_vars.get(sn, f"s_dv_{sn}") if sn in ctx.dscalar_names else ctx.host_scalar_vars.get(sn, f"s_sc_{sn}")
+                for sn in ctx.slot_names if sn in el_st.scalars
+            ])
             w("rD_ck = cute.make_rmem_tensor(cute.make_layout(8), self.c_dtype)")
             w(f"rD_ck.store({el_st.fn}({', '.join(c_args)}).to(self.c_dtype))")
             w("for _j in cutlass.range_constexpr(8):")
             with w.block():
                 w("tTR_rD[_ck * 8 + _j] = rD_ck[_j]")
     else:
+        if ctx.is_split_k:
+            w("if k_len == cutlass.Int32(0):")
+            with w.block():
+                w("tTR_rAcc.fill(0.0)")
         w("acc_vec = tTR_rAcc.load()")
         for en, eg in ctx.epi_2d_tensors:
             if overlap_tma_epi and en in ctx.tma_epi_names:
@@ -402,7 +409,10 @@ def _emit_subtile_body(
                 ["acc_vec"]
                 + in_args
                 + [f"v_pre_{idx}" for idx, _ in el.prepass]
-                + [f"cutlass.Float32({sn})" for sn in ctx.slot_names if sn in el.scalars]
+                + [
+                    ctx.dscalar_vars.get(sn, f"s_dv_{sn}") if sn in ctx.dscalar_names else ctx.host_scalar_vars.get(sn, f"s_sc_{sn}")
+                    for sn in ctx.slot_names if sn in el.scalars
+                ]
             )
             yv = "y_vec" if single_plain_epi else f"y_vec_{vid}"
             y_var_by_vid[vid] = yv
@@ -991,6 +1001,11 @@ def _emit_tcgen05_epilogue_role(
             w("cp_stage_idx = cutlass.Int32(0)")
         for en, _eg in ctx.epi_1d_tensors:
             w(f"ext_{en} = cute.size({en}, mode=[0])")
+        for sn in ctx.dscalar_names:
+            w(f"{ctx.dscalar_vars.get(sn, f's_dv_{sn}')} = {sn}[cutlass.Int32(0)]")
+        for sn in ctx.host_scalar_names:
+            sc_dt = ctx.g.values[sn].vtype.dtype.cutlass
+            w(f"{ctx.host_scalar_vars.get(sn, f's_sc_{sn}')} = cutlass.{sc_dt}({sn})")
         for b in ctx.all_blockreds:
             w(f"nblk_dim_{b.out} = cute.size(mR_{b.out}, mode=[1])")
         if ctx.needs_neg_epi:
@@ -1005,6 +1020,11 @@ def _emit_tcgen05_epilogue_role(
         emit_tile_loop_open(w, True)
         with w.block():
             emit_tile_coords(w)
+            if ctx.is_split_k:
+                sk_n = "SPLIT_K" if ctx.split_k_static is not None else "l_dim"
+                w(f"sk_base = k_tiles // {sk_n}")
+                w(f"sk_rem = k_tiles - sk_base * {sk_n}")
+                w("k_len = sk_base + cutlass.select_(l_t < sk_rem, cutlass.Int32(1), cutlass.Int32(0))")
             if getattr(ctx, "is_multicast", False):
                 w("m_cta = m_cl * CTA_GROUP_N + cta_v")
             else:
@@ -1255,7 +1275,7 @@ def _emit_tcgen05_epilogue_role(
                     with w.block():
                         w(f"cute.arch.cp_async_bulk_wait_group({st.wait_group}, read=True)")
                 w("self.epi_barrier.arrive_and_wait()")
-            elif st.op in ("named_barrier", "cluster_sync", "tmem_dealloc") and st.target in ("init", "exit", "done", "tAcc"):
+            elif (st.op in ("named_barrier", "cluster_sync", "tmem_dealloc") and st.target in ("init", "exit", "done", "tAcc")) or st.op == "pdl_launch":
                 continue
             else:
                 print_extra_step(w, st)

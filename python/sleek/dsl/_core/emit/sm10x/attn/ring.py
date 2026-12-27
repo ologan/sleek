@@ -126,6 +126,7 @@ def emit_ring_attn(
     if P_REL_COLS >= BS:
         P_REL_COLS = BS - 32
     SPLIT_QK = bool(plan.get("tcgen05.attn_split_qk", False)) and (BD >= 64)
+    USE_PDL = bool(plan.get("attn.pdl", False))
     THREADS = 512
     ACTIVE_WARPS = 16 if IS_2CTA else 15  # 1-CTA: w15 early-exits; 2-CTA: w15 stays alive for cluster sync
     scale_in_exp = False if OVERRIDE_LOG2 else (order.scale == "exponent")
@@ -133,12 +134,28 @@ def emit_ring_attn(
     clc_st_sym = "CLC_STAGES" if CLC_STAGES > 1 else "1"
     clc_resp_expr = "clc_resp_ptr + clc_cons.index" if CLC_STAGES > 1 else "clc_resp_ptr"
 
-    # UMMA instruction descriptors (PTX ISA tcgen05.mma.kind::f16: D=f32, A=bf16 K, B=bf16 K/MN)
-    idesc_qk = ((BM_CL >> 4) << 24) | ((BS >> 3) << 17) | 0x00000490
-    idesc_pv = ((BM_CL >> 4) << 24) | ((BD >> 3) << 17) | 0x00010490
+    # Detect FP16 Q/K/V/O precision (keeping FP32 accumulators & online softmax)
+    _sm_pre = _slot_map(g, plan)
+    _dom_map = dict(getattr(g, "domains", ()) or ())
+    _q_decl_f16 = any(
+        getattr(d, "name", None) == _sm_pre.get("q", "q")
+        and str(getattr(d, "dtype", "")) in ("f16", "float16")
+        for d in (getattr(g, "decls", ()) or ())
+    )
+    IS_F16 = (
+        _dom_map.get("attn.qkv_dtype") == "float16"
+        or str(plan.get("attn.precision", "") or "") == "f16"
+        or _q_decl_f16
+    )
+    _qkv_cutlass = "cutlass.Float16" if IS_F16 else "cutlass.BFloat16"
+    # UMMA instruction descriptors (PTX ISA tcgen05.mma.kind::f16: D=f32, A/B=f16 (0x0010) or bf16 (0x0490))
+    _idesc_dt = 0x00000010 if IS_F16 else 0x00000490
+    idesc_qk = ((BM_CL >> 4) << 24) | ((BS >> 3) << 17) | _idesc_dt
+    idesc_pv = ((BM_CL >> 4) << 24) | ((BD >> 3) << 17) | 0x00010000 | _idesc_dt
     q_desc_stride = (BM * BD * 2) >> 4
     kv_desc_stride = ((BS // CTA_GROUP) * BD * 2) >> 4
     k_outer_desc_stride = ((BS // CTA_GROUP) * 64 * 2) >> 4  # 1024 for 1-CTA BS=128, 512 for 2-CTA BS=128 / 1-CTA BS=64
+    v_k_desc_stride = 2 * min(BD // CTA_GROUP, 64)  # 64 for 2-CTA BD=64 (SW64 atom), 128 otherwise (SW128 atom)
     mma_cg = "cta_group::2" if IS_2CTA else "cta_group::1"
     mbar_arrive_fn = "_v5_mbar_arrive_cluster_pred" if IS_2CTA else "_v5_mbar_arrive_pred"
     k_qk_blocks = BD // 16
@@ -201,6 +218,13 @@ def emit_ring_attn(
         emit_v5_helpers=True,
         emit_tanh=(SOFTCAP > 0.0 or ("tanh" in SM_OPS) or ("tanh" in MM_OPS)),
     )
+    if IS_F16:
+        w("@cute.jit")
+        w("def _cvt_bf16x2(lo: cutlass.Float32, hi: cutlass.Float32) -> cutlass.Uint32:")
+        with w.block():
+            # PTX ISA: cvt.rn.f16x2.f32 d, a, b -> d[31:16] = f16(a), d[15:0] = f16(b)
+            w("return cute.arch.inline_ptx('cvt.rn.f16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[cutlass.Uint32], read_only_args=[lo, hi], has_side_effects=False)")
+        w("")
     emit_ring_row_softmax_helpers(
         w,
         order,
@@ -307,7 +331,7 @@ def emit_ring_attn(
     ]
     for _kb_i in range(pv_split_k):
         _p_off = _kb_i * 8
-        _v_off = _kb_i * 128
+        _v_off = _kb_i * v_k_desc_stride
         _p_reg = "p0" if _kb_i == 0 else "p1"
         _pv_lo_ptx_lines.append(
             f"add.u32 ta, {{$r1}}, {_p_off}; add.u64 db, {{$r2}}, {_v_off}; "
@@ -321,7 +345,7 @@ def emit_ring_attn(
     ]
     for _kb_i in range(pv_split_k, k_pv_blocks):
         _p_off = _kb_i * 8
-        _v_off = _kb_i * 128
+        _v_off = _kb_i * v_k_desc_stride
         _pv_hi_ptx_lines.append(
             f"add.u32 ta, {{$r1}}, {_p_off}; add.u64 db, {{$r2}}, {_v_off}; "
             f"tcgen05.mma.{mma_cg}.kind::f16 [{{$r0}}], [ta], db, {{$r3}}, p1;"
@@ -447,7 +471,7 @@ def emit_ring_attn(
         w("):")
         with w.block():
             w("F32 = cutlass.Float32")
-            w("BF16 = cutlass.BFloat16")
+            w(f"BF16 = {_qkv_cutlass}")
             w("I32 = cutlass.Int32")
             w("tidx, _, _ = cute.arch.thread_idx()")
             w("bidx, bidy, _ = cute.arch.block_idx()")
@@ -590,6 +614,9 @@ def emit_ring_attn(
                 w("tOtO0 = cute.make_tensor(tmem_ptr + O0_TMEM_COL, tOtO_fake.layout)")
                 w("tOtO1 = cute.make_tensor(tmem_ptr + O1_TMEM_COL, tOtO_fake.layout)")
             w("")
+            if USE_PDL:
+                w("cute.arch.griddepcontrol_wait()")
+                w("")
 
             # ---- Warpgroup 3 (warps 12..15, 56 regs): w12 MMA, w13 Epilogue TMA S2G, w14 TMA Load + CLC, w15 pad
             w("if warp_idx >= 12:")
@@ -970,6 +997,9 @@ def emit_ring_attn(
             if IS_2CTA:
                 w("cute.arch.cluster_arrive_relaxed()")
                 w("cute.arch.cluster_wait()")
+            if USE_PDL:
+                w("cute.arch.cp_async_bulk_wait_group(0, read=False)")
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w(f"def host({params_str}, stream: cuda.CUstream):")
@@ -978,34 +1008,38 @@ def emit_ring_attn(
             cg_sym = "tcgen05.CtaGroup.TWO" if IS_2CTA else "tcgen05.CtaGroup.ONE"
             bm_mma = "BM_CL" if IS_2CTA else "BM"
             w("mma_qk = sm100_utils.make_trivial_tiled_mma(")
-            w("    cutlass.BFloat16, cutlass.BFloat16,")
+            w(f"    {_qkv_cutlass}, {_qkv_cutlass},")
             w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K,")
             w(f"    cutlass.Float32, {cg_sym}, ({bm_mma}, BS),")
             w(")")
             w("mma_pv = sm100_utils.make_trivial_tiled_mma(")
-            w("    cutlass.BFloat16, cutlass.BFloat16,")
+            w(f"    {_qkv_cutlass}, {_qkv_cutlass},")
             w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN,")
             w(f"    cutlass.Float32, {cg_sym}, ({bm_mma}, BD),")
             w("    a_source=tcgen05.OperandSource.TMEM,")
             w(")")
             if IS_2CTA:
                 w("cta_layout_vmnk = cute.tiled_divide(cute.make_layout((2, 1, 1)), (mma_qk.thr_id.shape,))")
-            w(f"sQ_layout = sm100_utils.make_smem_layout_a(mma_qk, ({bm_mma}, BS, BD), cutlass.BFloat16, 2)")
-            w(f"sK_layout = sm100_utils.make_smem_layout_b(mma_qk, ({bm_mma}, BS, BD), cutlass.BFloat16, KV_STAGES)")
-            w(f"sV_layout = sm100_utils.make_smem_layout_b(mma_pv, ({bm_mma}, BD, BS), cutlass.BFloat16, KV_STAGES)")
-            w("sO_layout = sm100_utils.make_smem_layout_epi(cutlass.BFloat16, utils.LayoutEnum.ROW_MAJOR, (BM, BD), 2)")
+            w(f"sQ_layout = sm100_utils.make_smem_layout_a(mma_qk, ({bm_mma}, BS, BD), {_qkv_cutlass}, 2)")
+            w(f"sK_layout = sm100_utils.make_smem_layout_b(mma_qk, ({bm_mma}, BS, BD), {_qkv_cutlass}, KV_STAGES)")
+            w(f"sV_layout = sm100_utils.make_smem_layout_b(mma_pv, ({bm_mma}, BD, BS), {_qkv_cutlass}, KV_STAGES)")
+            w(f"sO_layout = sm100_utils.make_smem_layout_epi({_qkv_cutlass}, utils.LayoutEnum.ROW_MAJOR, (BM, BD), 2)")
             _sm = _slot_map(g, plan)
             q_n, k_n, v_n, o_n, lse_n = _sm.get("q", "q"), _sm.get("k", "k"), _sm.get("v", "v"), _sm.get("o", "o"), _sm.get("lse", "lse")
             qo_n, win_n, sc_n = _sm.get("q_offset", "q_offset"), _sm.get("window", "window"), _sm.get("scale", "scale")
+            q_it = f"cute.recast_ptr({q_n}.iterator, dtype=cutlass.Float16)" if IS_F16 else f"{q_n}.iterator"
+            k_it = f"cute.recast_ptr({k_n}.iterator, dtype=cutlass.Float16)" if IS_F16 else f"{k_n}.iterator"
+            v_it = f"cute.recast_ptr({v_n}.iterator, dtype=cutlass.Float16)" if IS_F16 else f"{v_n}.iterator"
+            o_it = f"cute.recast_ptr({o_n}.iterator, dtype=cutlass.Float16)" if IS_F16 else f"{o_n}.iterator"
             if BATCHED_4D:
                 w("q_h_stride = cute.assume(t_len * I32(BD), divby=8)")
                 w("kv_h_stride = cute.assume(tkv * I32(BD), divby=8)")
-                w(f"mK_3d = cute.make_tensor({k_n}.iterator, cute.make_layout((tkv, BD, batch_size * h_kv), stride=(BD, 1, kv_h_stride)))")
-                w(f"mV_3d = cute.make_tensor({v_n}.iterator, cute.make_layout((BD, tkv, batch_size * h_kv), stride=(1, BD, kv_h_stride)))")
+                w(f"mK_3d = cute.make_tensor({k_it}, cute.make_layout((tkv, BD, batch_size * h_kv), stride=(BD, 1, kv_h_stride)))")
+                w(f"mV_3d = cute.make_tensor({v_it}, cute.make_layout((BD, tkv, batch_size * h_kv), stride=(1, BD, kv_h_stride)))")
                 if not IS_2CTA:
                     w("cl_1 = cute.make_layout((1, 1, 1))")
-                w(f"mQ_t = cute.make_tensor({q_n}.iterator, cute.make_layout((t_len, BD, batch_size * h_q), stride=(BD, 1, q_h_stride)))")
-                w(f"mO_t = cute.make_tensor({o_n}.iterator, cute.make_layout((t_len, BD, batch_size * h_q), stride=(BD, 1, q_h_stride)))")
+                w(f"mQ_t = cute.make_tensor({q_it}, cute.make_layout((t_len, BD, batch_size * h_q), stride=(BD, 1, q_h_stride)))")
+                w(f"mO_t = cute.make_tensor({o_it}, cute.make_layout((t_len, BD, batch_size * h_q), stride=(BD, 1, q_h_stride)))")
                 w("n_q_cta = (t_len + I32(511)) // I32(512)" if IS_2CTA else "n_q_cta = (t_len + I32(255)) // I32(256)")
                 w("grid_h = batch_size * h_q")
             else:
@@ -1013,24 +1047,24 @@ def emit_ring_attn(
                 w(f"k_s0 = cute.assume({k_n}.stride[0], divby=8)")
                 w(f"v_s0 = cute.assume({v_n}.stride[0], divby=8)")
                 w(f"o_s0 = cute.assume({o_n}.stride[0], divby=8)")
-                w(f"mK_3d = cute.make_tensor({k_n}.iterator, cute.make_layout((tkv, BD, h_kv), stride=(k_s0, 1, BD)))")
-                w(f"mV_3d = cute.make_tensor({v_n}.iterator, cute.make_layout((BD, tkv, h_kv), stride=(1, v_s0, BD)))")
+                w(f"mK_3d = cute.make_tensor({k_it}, cute.make_layout((tkv, BD, h_kv), stride=(k_s0, 1, BD)))")
+                w(f"mV_3d = cute.make_tensor({v_it}, cute.make_layout((BD, tkv, h_kv), stride=(1, v_s0, BD)))")
                 if not IS_2CTA:
                     w("cl_1 = cute.make_layout((1, 1, 1))")
                 if PACK_GQA_4D:
                     # Hardware TMA-native 4D pack_gqa: folds (GQA_PACK, t_len) into mode 0 -> UTMALDG.4D (Q) & UTMASTG.4D (O)
-                    w(f"mQ_t = cute.make_tensor({q_n}.iterator, cute.make_layout(((GQA_PACK, t_len), BD, h_kv), stride=((BD, q_s0), 1, GQA_PACK * BD)))")
-                    w(f"mO_t = cute.make_tensor({o_n}.iterator, cute.make_layout(((GQA_PACK, t_len), BD, h_kv), stride=((BD, o_s0), 1, GQA_PACK * BD)))")
+                    w(f"mQ_t = cute.make_tensor({q_it}, cute.make_layout(((GQA_PACK, t_len), BD, h_kv), stride=((BD, q_s0), 1, GQA_PACK * BD)))")
+                    w(f"mO_t = cute.make_tensor({o_it}, cute.make_layout(((GQA_PACK, t_len), BD, h_kv), stride=((BD, o_s0), 1, GQA_PACK * BD)))")
                     w("n_q_cta = (t_len + I32(TOK_CTA - 1)) // I32(TOK_CTA)")
                     w("grid_h = h_kv")
                 elif IS_2CTA:
-                    w(f"mQ_t = cute.make_tensor({q_n}.iterator, cute.make_layout((t_len, BD, h_q), stride=(q_s0, 1, BD)))")
-                    w(f"mO_t = cute.make_tensor({o_n}.iterator, cute.make_layout((t_len, BD, h_q), stride=(o_s0, 1, BD)))")
+                    w(f"mQ_t = cute.make_tensor({q_it}, cute.make_layout((t_len, BD, h_q), stride=(q_s0, 1, BD)))")
+                    w(f"mO_t = cute.make_tensor({o_it}, cute.make_layout((t_len, BD, h_q), stride=(o_s0, 1, BD)))")
                     w("n_q_cta = (t_len + I32(511)) // I32(512)")
                     w("grid_h = h_q")
                 else:
-                    w(f"mQ_t = cute.make_tensor({q_n}.iterator, cute.make_layout((t_len, BD, h_q), stride=(q_s0, 1, BD)))")
-                    w(f"mO_t = cute.make_tensor({o_n}.iterator, cute.make_layout((t_len, BD, h_q), stride=(o_s0, 1, BD)))")
+                    w(f"mQ_t = cute.make_tensor({q_it}, cute.make_layout((t_len, BD, h_q), stride=(q_s0, 1, BD)))")
+                    w(f"mO_t = cute.make_tensor({o_it}, cute.make_layout((t_len, BD, h_q), stride=(o_s0, 1, BD)))")
                     w("n_q_cta = (t_len + I32(255)) // I32(256)")
                     w("grid_h = h_q")
             if IS_2CTA:
@@ -1072,6 +1106,7 @@ def emit_ring_attn(
                 if SCORE_BIAS:
                     k_args.append("sb_b_div, sb_b_stride, sb_h_stride, sb_q_stride")
                 cl_tuple = "(2, 1, 1)" if IS_2CTA else "(1, 1, 1)"
+                pdl_kw = ", use_pdl=True" if USE_PDL else ""
                 if USE_CLC:
                     if IS_2CTA:
                         if ATTN_LPT:
@@ -1087,20 +1122,20 @@ def emit_ring_attn(
                     w("grid_xyz = tile_sched_params.launch_grid()")
                     k_args.append("tile_sched_params")
                     w(f"kernel({', '.join(k_args)}).launch(")
-                    w(f"    grid=grid_xyz, block=[THREADS, 1, 1], cluster={cl_tuple}, min_blocks_per_mp=1, stream=stream,")
+                    w(f"    grid=grid_xyz, block=[THREADS, 1, 1], cluster={cl_tuple}, min_blocks_per_mp=1, stream=stream{pdl_kw},")
                     w(")")
                 else:
                     w(f"kernel({', '.join(k_args)}).launch(")
                     if IS_2CTA:
                         if ATTN_LPT:
-                            w("    grid=[grid_h * I32(2), n_q_cta, 1], block=[THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                            w(f"    grid=[grid_h * I32(2), n_q_cta, 1], block=[THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                         else:
-                            w("    grid=[n_q_cta * I32(2), grid_h, 1], block=[THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                            w(f"    grid=[n_q_cta * I32(2), grid_h, 1], block=[THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                     else:
                         if ATTN_LPT:
-                            w("    grid=[grid_h, n_q_cta, 1], block=[THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                            w(f"    grid=[grid_h, n_q_cta, 1], block=[THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                         else:
-                            w("    grid=[n_q_cta, grid_h, 1], block=[THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                            w(f"    grid=[n_q_cta, grid_h, 1], block=[THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                     w(")")
         w("")
         w("return host")

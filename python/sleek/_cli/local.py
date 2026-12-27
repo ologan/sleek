@@ -183,6 +183,12 @@ def cmd_doctor(args) -> int:
             if R.target_matches_device(tgt, dev_arch):
                 matching_records += cnt
 
+    numa_info: dict[str, Any] | None = None
+    try:
+        numa_info = sleek.numa.doctor_summary(probe_cuda=not args.no_gpu)
+    except Exception:
+        numa_info = None
+
     bundled_skills: list[str] = []
     try:
         from sleek._skills import list_skills
@@ -222,6 +228,7 @@ def cmd_doctor(args) -> int:
             "nvdisasm": nvdisasm_v,
             "graph_capabilities": graph_caps,
             "locality": locality_dict,
+            "numa": numa_info,
             "device": dev_name,
             "target": dev_arch,
             "catalog_programs": shipped,
@@ -257,6 +264,8 @@ def cmd_doctor(args) -> int:
             f"uniform={locality_dict['per_domain_uniform_sms']} SMs, max={locality_dict['per_domain_max_sms']} SMs, "
             f"cosched_align={locality_dict['coscheduled_alignment']} ({mps_tag})"
         )
+    if numa_info is not None:
+        print(f"  numa:       {numa_info['summary']}")
     print(f"  device:     {dev_name} (target: {dev_arch or 'none'})")
     print(f"  catalog:    {shipped} shipped site programs")
     print(f"  records:    {per_target or 'none'}" + (f" ({matching_records} apply to {dev_arch})" if dev_arch else ""))

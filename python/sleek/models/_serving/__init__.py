@@ -1,20 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Internal package implementing continuous-batching Paged-KV, W4A16, and dual-die serving."""
+"""Internal package implementing continuous-batching Paged-KV, W4A16, argmax, and speculative serving."""
 from __future__ import annotations
 
 from ..tp import SimulatedTPTeam, TPGroup
 from ._engine import ContinuousBatchEngine
 from ._sampler import (
-    _INV_2POW24_HEX,
-    _LOG2E_HEX,
-    _NEG_INF_HEX,
-    _SCALE_2POW24_HEX,
     GpuSampler,
-    _get_greedy_sampler_kernel,
-    _get_topkp_sampler_kernel,
-    gpu_sample_greedy_ptx,
-    gpu_sample_top_k_p_ptx,
+    argmax_batch,
+    argmax_scratch_blocks,
+    argmax_step,
+    pos_add_i32,
+)
+from ._speculative import (
+    SERVING_AOT_TARGETS,
+    list_serving_aot_specs,
+    precompile_serving_kernels,
+    spec_prepare_verify,
 )
 from ._workspace import (
     _PWS_GEN,
@@ -29,8 +31,14 @@ __all__ = [
     "GpuSampler",
     "PagedWorkspace",
     "RequestState",
+    "SERVING_AOT_TARGETS",
     "SimulatedTPTeam",
     "TPGroup",
-    "gpu_sample_greedy_ptx",
-    "gpu_sample_top_k_p_ptx",
+    "argmax_batch",
+    "argmax_scratch_blocks",
+    "argmax_step",
+    "list_serving_aot_specs",
+    "pos_add_i32",
+    "precompile_serving_kernels",
+    "spec_prepare_verify",
 ]

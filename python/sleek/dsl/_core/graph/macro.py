@@ -65,6 +65,8 @@ def build_prefill_attention_graph(
 
     def _add_decl_val(t_obj, role: str):
         sp = t_obj.spec
+        if sp.kind == "block":
+            sp.bs.realisable(t_obj.where or where, "output" if role == "output" else "input")
         decls_list.append(_spec_to_decl(t_obj.name, role, sp))
         if sp.kind == "scalar":
             vt = ValueType(sp.dtype, (), None, 1)
@@ -94,8 +96,9 @@ def build_prefill_attention_graph(
     values["s"] = GraphValue("s", s_vt, "value", "prod0")
     values["sm"] = GraphValue("sm", s_vt, "value", "map0")
     values["p"] = GraphValue("p", s_vt, "value", "red0")
+    p_dt = q_tensor.spec.dtype
     if p_round_bf16:
-        values["p_bf16"] = GraphValue("p_bf16", ValueType(dt.bf16, (t_dim.name, hq_dim.name, tkv_dim.name), tkv_dim.name, 1), "value", "map1")
+        values["p_bf16"] = GraphValue("p_bf16", ValueType(p_dt, (t_dim.name, hq_dim.name, tkv_dim.name), tkv_dim.name, 1), "value", "map1")
     if lse_tensor is not None:
         values["lse_val"] = GraphValue("lse_val", ValueType(dt.f32, (t_dim.name, hq_dim.name), hq_dim.name, 1), "value", "red0")
     o_acc_vt = ValueType(dt.f32, (t_dim.name, hq_dim.name, d_dim.name), d_dim.name, 1)
@@ -136,7 +139,7 @@ def build_prefill_attention_graph(
     p_src = "p"
     if p_round_bf16:
         p_in_node = _expr.Node("in", (), dt.f32, "full", (0, "p"), where)
-        r_node = _expr.Node("round", (p_in_node,), dt.bf16, "full", dt.bf16.cutlass, where)
+        r_node = _expr.Node("round", (p_in_node,), p_dt, "full", p_dt.cutlass, where)
         r_interned, _ = intern_expr(r_node, where_map=wmap)
         ops.append(
             MapOp(
@@ -237,6 +240,8 @@ def build_opaque_op_graph(
 
     def _add_decl(t_obj, role: str):
         sp = t_obj.spec
+        if sp.kind == "block":
+            sp.bs.realisable(t_obj.where or where, "output" if role == "output" else "input")
         r_decl = "scalar_in" if sp.kind == "scalar" else role
         decls_list.append(_spec_to_decl(t_obj.name, r_decl, sp))
         if sp.kind == "scalar":

@@ -119,6 +119,7 @@ def emit_sm12x_attn_bwd_preprocess_module(
     head_dim: int,
     zero_sem: bool = True,
     from_thd: bool = False,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_120a",
     name: str | None = None,
 ) -> str:
@@ -127,6 +128,14 @@ def emit_sm12x_attn_bwd_preprocess_module(
     Computes ``delta[b, h, q] = rowsum(f32(do) * f32(o))`` and ``lse_log2[b, h, q]``,
     zeroes row-major FP32 ``dq_accum[b, h, q, 0:D]``, and zeroes ``dq_sem[b, h, qb]`` when ``zero_sem=True``.
     """
+    if qkv_dtype not in ("bfloat16", "float16"):
+        raise EmitError(
+            "E-DTYPE",
+            f"sm12x attn_bwd preprocess supports qkv_dtype in ('bfloat16', 'float16'), got {qkv_dtype!r}",
+            Where.here(),
+            "use qkv_dtype='bfloat16' or 'float16'",
+        )
+    qkv_ct = "Float16" if qkv_dtype == "float16" else "BFloat16"
     d_val = int(head_dim)
     q_tile, _ = sm12x_bwd_tile_shape(d_val)
     kname = name or f"sm12x_attn_bwd_pre_d{d_val}"
@@ -135,7 +144,7 @@ def emit_sm12x_attn_bwd_preprocess_module(
     w("import cutlass")
     w("import cutlass.cute as cute")
     w("import cuda.bindings.driver as cuda")
-    w("from cutlass import BFloat16, Float32, Int32, Int64")
+    w(f"from cutlass import {qkv_ct}, Float32, Int32, Int64")
     w("")
     w(f"BD = {d_val}")
     w(f"LOG2_E = {LOG2_E_F32!r}")
@@ -186,8 +195,8 @@ def emit_sm12x_attn_bwd_preprocess_module(
                 w("o_s0 = Int64(o.stride[0])")
                 w("o_s1 = Int64(o.stride[1])")
                 w("o_s2 = Int64(o.stride[2])")
-            w("r_do = cute.make_rmem_tensor((8,), BFloat16)")
-            w("r_o = cute.make_rmem_tensor((8,), BFloat16)")
+            w(f"r_do = cute.make_rmem_tensor((8,), {qkv_ct})")
+            w(f"r_o = cute.make_rmem_tensor((8,), {qkv_ct})")
             w(f"for rp in cutlass.range_constexpr({n_passes}):")
             with w.block():
                 w(f"rr = Int32(rp * {rows_per_pass}) + row_in_p")
@@ -200,8 +209,8 @@ def emit_sm12x_attn_bwd_preprocess_module(
                         w("o_off = Int64(q_idx) * o_s0 + Int64(h_q_idx * BD + lane_v * Int32(8))")
                     else:
                         w("o_off = Int64(batch) * o_s0 + Int64(h_q_idx) * o_s1 + Int64(q_idx) * o_s2 + Int64(lane_v * Int32(8))")
-                    w("p_do = cute.make_ptr(BFloat16, do_base + do_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
-                    w("p_o = cute.make_ptr(BFloat16, o_base + o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                    w(f"p_do = cute.make_ptr({qkv_ct}, do_base + do_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                    w(f"p_o = cute.make_ptr({qkv_ct}, o_base + o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
                     w("cute.autovec_copy(cute.make_tensor(p_do, cute.make_layout((8,))), r_do)")
                     w("cute.autovec_copy(cute.make_tensor(p_o, cute.make_layout((8,))), r_o)")
                     w("for j in cutlass.range_constexpr(8):")
@@ -261,10 +270,19 @@ def emit_sm12x_attn_bwd_preprocess_module(
 def emit_sm12x_attn_bwd_dq_postprocess_module(
     *,
     head_dim: int,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_120a",
     name: str | None = None,
 ) -> str:
-    """Emit SM12x row-major ``dQ`` postprocess kernel: ``dq = bf16(dq_accum * sm_scale)`` (arbitrary ``T``)."""
+    """Emit SM12x row-major ``dQ`` postprocess kernel: ``dq = qkv_dtype(dq_accum * sm_scale)`` (arbitrary ``T``)."""
+    if qkv_dtype not in ("bfloat16", "float16"):
+        raise EmitError(
+            "E-DTYPE",
+            f"sm12x attn_bwd postprocess supports qkv_dtype in ('bfloat16', 'float16'), got {qkv_dtype!r}",
+            Where.here(),
+            "use qkv_dtype='bfloat16' or 'float16'",
+        )
+    qkv_ct = "Float16" if qkv_dtype == "float16" else "BFloat16"
     d_val = int(head_dim)
     q_tile, _ = sm12x_bwd_tile_shape(d_val)
     kname = name or f"sm12x_attn_bwd_post_d{d_val}"
@@ -278,7 +296,7 @@ def emit_sm12x_attn_bwd_dq_postprocess_module(
     w("import cutlass")
     w("import cutlass.cute as cute")
     w("import cuda.bindings.driver as cuda")
-    w("from cutlass import BFloat16, Float32, Int32, Int64")
+    w(f"from cutlass import {qkv_ct}, Float32, Int32, Int64")
     w("")
     w(f"BD = {d_val}")
     w("")
@@ -298,7 +316,7 @@ def emit_sm12x_attn_bwd_dq_postprocess_module(
             w("out_bh = Int64(batch) * Int64(dq.stride[0]) + Int64(h_q_idx) * Int64(dq.stride[1]) + Int64(col4 * Int32(4))")
             w("out_s2 = Int64(dq.stride[2])")
             w("r4 = cute.make_rmem_tensor((4,), Float32)")
-            w("b4 = cute.make_rmem_tensor((4,), BFloat16)")
+            w(f"b4 = cute.make_rmem_tensor((4,), {qkv_ct})")
             w(f"for rp in cutlass.range_constexpr({n_passes}):")
             with w.block():
                 w(f"q_idx = qb * Int32({q_tile}) + Int32(rp * {rows_per_pass}) + row_in_p")
@@ -308,8 +326,8 @@ def emit_sm12x_attn_bwd_dq_postprocess_module(
                     w("cute.autovec_copy(cute.make_tensor(p_in, cute.make_layout((4,))), r4)")
                     w("for j in cutlass.range_constexpr(4):")
                     with w.block():
-                        w("b4[j] = BFloat16(r4[j] * sm_scale)")
-                    w("p_out = cute.make_ptr(BFloat16, out_base + (out_bh + Int64(q_idx) * out_s2) * Int64(2), cute.AddressSpace.gmem, assumed_align=8)")
+                        w(f"b4[j] = {qkv_ct}(r4[j] * sm_scale)")
+                    w(f"p_out = cute.make_ptr({qkv_ct}, out_base + (out_bh + Int64(q_idx) * out_s2) * Int64(2), cute.AddressSpace.gmem, assumed_align=8)")
                     w("cute.autovec_copy(b4, cute.make_tensor(p_out, cute.make_layout((4,))))")
         w("")
         w("@cute.jit")
@@ -342,6 +360,7 @@ def emit_sm12x_attn_bwd_module(
     head_bias: bool = False,
     score_bias: bool = False,
     score_bias_grad: bool = False,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_120a",
     name: str | None = None,
 ) -> tuple[str, None, dict[str, object]]:
@@ -349,6 +368,16 @@ def emit_sm12x_attn_bwd_module(
 
     Returns ``(module_source, None, plan_dict)``.
     """
+    if qkv_dtype not in ("bfloat16", "float16"):
+        raise EmitError(
+            "E-DTYPE",
+            f"sm12x attn_bwd supports qkv_dtype in ('bfloat16', 'float16'), got {qkv_dtype!r}",
+            Where.here(),
+            "use qkv_dtype='bfloat16' or 'float16'",
+        )
+    is_f16 = qkv_dtype == "float16"
+    qkv_ct = "Float16" if is_f16 else "BFloat16"
+    qkv_alias = "F16" if is_f16 else "BF16"
     d_val = int(head_dim)
     q_tile, kv_tile = sm12x_bwd_tile_shape(d_val)
     tile_shift = q_tile.bit_length() - 1
@@ -413,6 +442,8 @@ def emit_sm12x_attn_bwd_module(
         "score_bias": bool(score_bias),
         "score_bias_grad": bool(score_bias_grad),
     }
+    if is_f16:
+        plan_info["qkv_dtype"] = qkv_dtype
     phash = hashlib.sha256(repr(sorted(plan_info.items())).encode("utf-8")).hexdigest()[:16]
 
     # Exact same flat C-ABI parameter order as SM10x attn_bwd main_bwd!
@@ -482,7 +513,7 @@ def emit_sm12x_attn_bwd_module(
     w("import cutlass")
     w("import cutlass.cute as cute")
     w("import cuda.bindings.driver as cuda")
-    w("from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint64")
+    w(f"from cutlass import {qkv_ct}, Float32, Int32, Int64, Uint8, Uint64")
     w("from cutlass.cute.nvgpu import cpasync, warp")
     w("")
     w(f"BD = {d_val}")
@@ -505,6 +536,8 @@ def emit_sm12x_attn_bwd_module(
     w("def _load_tile_4d_g2s(src: cute.Tensor, dst: cute.Tensor, b: Int32, h: Int32, tile_idx: Int32, t_len: Int32, atom: cute.CopyAtom):")
     with w.block():
         w("tid, _, _ = cute.arch.thread_idx()")
+        if is_f16:
+            w("src_t = cute.make_tensor(cute.recast_ptr(src.iterator, dtype=Float16), src.layout)")
         w(f"c_idx = tid & Int32({vecs_per_row - 1})")
         w(f"r_off = tid >> Int32({vec_shift})")
         w(f"for p in cutlass.range_constexpr({load_passes}):")
@@ -514,11 +547,12 @@ def emit_sm12x_attn_bwd_module(
             w("dst_s = cute.local_tile(dst[rr, None], (8,), (c_idx,))")
             w("if row_g < t_len:")
             with w.block():
-                w("src_s = cute.local_tile(src[b, h, row_g, None], (8,), (c_idx,))")
+                src_v = "src_t" if is_f16 else "src"
+                w(f"src_s = cute.local_tile({src_v}[b, h, row_g, None], (8,), (c_idx,))")
                 w("cute.copy(atom, src_s, dst_s)")
             w("else:")
             with w.block():
-                w("dst_s.fill(BFloat16(0.0))")
+                w(f"dst_s.fill({qkv_ct}(0.0))")
     w("")
 
     # Streaming SMEM x SMEM warp-MMA helper (allocates 1 K-slice of A and 1 K-slice of B -> 0 B stack!)
@@ -527,8 +561,8 @@ def emit_sm12x_attn_bwd_module(
     with w.block():
         w("tid, _, _ = cute.arch.thread_idx()")
         w("th = tiled_mma.get_slice(tid)")
-        w("ca = cute.make_tiled_copy_A(cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=a_trans, num_matrices=4), BFloat16), tiled_mma)")
-        w("cb = cute.make_tiled_copy_B(cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=b_trans, num_matrices=b_nmat), BFloat16), tiled_mma)")
+        w(f"ca = cute.make_tiled_copy_A(cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=a_trans, num_matrices=4), {qkv_ct}), tiled_mma)")
+        w(f"cb = cute.make_tiled_copy_B(cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=b_trans, num_matrices=b_nmat), {qkv_ct}), tiled_mma)")
         w("ta = ca.get_slice(tid)")
         w("tb = cb.get_slice(tid)")
         w("sa = ta.partition_S(a)")
@@ -553,7 +587,7 @@ def emit_sm12x_attn_bwd_module(
         w(f"def kernel({host_params_str}, mma32: cute.TiledMma):")
         with w.block():
             w("F32 = Float32")
-            w("BF16 = BFloat16")
+            w(f"{qkv_alias} = {qkv_ct}")
             w("I32 = Int32")
             w("I64 = Int64")
             w("U64 = Uint64")
@@ -565,13 +599,13 @@ def emit_sm12x_attn_bwd_module(
             w("gqa_ratio = h_q // h_kv")
             w("is_hq_split = dk_h == h_q and h_q > h_kv")
             w("h_kv_idx = (h_blk // gqa_ratio) if is_hq_split else h_blk")
-            w("atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), BF16, num_bits_per_copy=128)")
+            w(f"atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), {qkv_alias}, num_bits_per_copy=128)")
             w("allocator = cutlass.utils.SmemAllocator()")
-            w(f"sK = allocator.allocate_tensor(BF16, _shared_layout({kv_tile}, {d_val}), byte_alignment=128)")
-            w(f"sV = allocator.allocate_tensor(BF16, _shared_layout({kv_tile}, {d_val}), byte_alignment=128)")
-            w(f"sQ = allocator.allocate_tensor(BF16, _shared_layout({q_tile}, {d_val}), byte_alignment=128)")
-            w(f"sdO = allocator.allocate_tensor(BF16, _shared_layout({q_tile}, {d_val}), byte_alignment=128)")
-            w(f"sW = allocator.allocate_tensor(BF16, _shared_layout({q_tile}, {kv_tile}), byte_alignment=128)")
+            w(f"sK = allocator.allocate_tensor({qkv_alias}, _shared_layout({kv_tile}, {d_val}), byte_alignment=128)")
+            w(f"sV = allocator.allocate_tensor({qkv_alias}, _shared_layout({kv_tile}, {d_val}), byte_alignment=128)")
+            w(f"sQ = allocator.allocate_tensor({qkv_alias}, _shared_layout({q_tile}, {d_val}), byte_alignment=128)")
+            w(f"sdO = allocator.allocate_tensor({qkv_alias}, _shared_layout({q_tile}, {d_val}), byte_alignment=128)")
+            w(f"sW = allocator.allocate_tensor({qkv_alias}, _shared_layout({q_tile}, {kv_tile}), byte_alignment=128)")
             needs_spf = (sc_val > 0.0) or (not sm_diff_is_one)
             if needs_spf:
                 w(f"sPf = allocator.allocate_tensor(F32, cute.make_layout(({q_tile}, {kv_tile}), stride=({kv_tile}, 1)), byte_alignment=128)")
@@ -798,7 +832,7 @@ def emit_sm12x_attn_bwd_module(
                                     w(f"s_v = {sm_res}")
 
                             w("p_val = cutlass.select_(ok_e, _ex2_hw(s_v * F32(LOG2_E) - lse_r), F32(0.0))")
-                            w("sW[qr_loc, kc_loc] = BF16(p_val)")
+                            w(f"sW[qr_loc, kc_loc] = {qkv_alias}(p_val)")
                             if needs_spf:
                                 if has_df:
                                     w("sPf[qr_loc, kc_loc] = cutlass.select_(ok_e, p_val * df_v, F32(0.0))")
@@ -837,7 +871,7 @@ def emit_sm12x_attn_bwd_module(
                                 w("if qi_sb < t_len and kj_sb < t_len and ds_val != F32(0.0):")
                                 with w.block():
                                     w("_red_add_f32(U64(dsb_base + (sb_row_off_b + I64(kj_sb)) * I64(4)), ds_val)")
-                            w("sW[qr_loc, kc_loc] = BF16(ds_val)")
+                            w(f"sW[qr_loc, kc_loc] = {qkv_alias}(ds_val)")
                     w("cute.arch.barrier()")
                     w("_mma_ss(_transposed(sW), _transposed(sQ), acc_dk, mma32, True, True)")
                     w("acc_dq = cute.make_rmem_tensor(d_shape, F32)")
@@ -892,9 +926,14 @@ def emit_sm12x_attn_bwd_module(
                         w("qb = qb + I32(1)")
                 w("h_cur = h_cur + I32(1)")
 
-            # Epilogue: write dK (* sm_scale) and dV to global BF16 (row-factored)
+            # Epilogue: write dK (* sm_scale) and dV to global BF16/FP16 (row-factored)
             w("dk_mat = _mn_view(acc_dk)")
             w("dv_mat = _mn_view(acc_dv)")
+            if is_f16:
+                w("dk_out = cute.make_tensor(cute.recast_ptr(dk.iterator, dtype=F16), dk.layout)")
+                w("dv_out = cute.make_tensor(cute.recast_ptr(dv.iterator, dtype=F16), dv.layout)")
+            dk_s = "dk_out" if is_f16 else "dk"
+            dv_s = "dv_out" if is_f16 else "dv"
             w("for dr in cutlass.range_constexpr(d_row_count):")
             with w.block():
                 w(f"kj_g = kb * I32({kv_tile}) + d_coord[dr, 0][0]")
@@ -903,14 +942,14 @@ def emit_sm12x_attn_bwd_module(
                     w("for dc in cutlass.range_constexpr(d_col_count):")
                     with w.block():
                         w("dd_e = d_coord[dr, dc][1]")
-                        w("dk[b_idx, h_blk, kj_g, dd_e] = BF16(dk_mat[dr, dc] * sm_scale)")
-                        w("dv[b_idx, h_blk, kj_g, dd_e] = BF16(dv_mat[dr, dc])")
+                        w(f"{dk_s}[b_idx, h_blk, kj_g, dd_e] = {qkv_alias}(dk_mat[dr, dc] * sm_scale)")
+                        w(f"{dv_s}[b_idx, h_blk, kj_g, dd_e] = {qkv_alias}(dv_mat[dr, dc])")
         w("")
         w("@cute.jit")
         w(f"def host({host_params_str}, stream: cuda.CUstream):")
         with w.block():
             w("mma32 = cute.make_tiled_mma(")
-            w("    warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)),")
+            w(f"    warp.MmaF16BF16Op({qkv_ct}, Float32, (16, 8, 16)),")
             w(f"    {atom_layout!r},")
             w(f"    permutation_mnk={perm_mnk!r},")
             w(")")

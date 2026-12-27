@@ -62,19 +62,55 @@ class GemmFacts:
 
 # --------------------------------------------------------------------------- 1. tcgen05 GEMM Schema
 def _is_plain_bs_bf16_gemm(f: GemmFacts) -> bool:
-    """True for non-batched K-major plain BF16-output block-scaled GEMMs (mx8/mxfp4/nvfp4)."""
-    from ..graph.nodes import QuantiseOp, TapOp
+    """True for non-batched BF16/FP16-output block-scaled GEMMs eligible for 256x256 (acc_stages=1).
+
+    Covers plain K/K block-scaled GEMMs (MX8/MXFP4/NVFP4) plus MXFP8 forward (optional 1D N-bias
+    and/or explicit ``round_to(..., dt.bf16|dt.f16)``) and MXFP8 dX (``a_major='K', b_major='N'``
+    with optional BF16/FP16 round). Keeps FP32-output ``dW``, ``a_major='M'``, batched, tapped,
+    reduced, and quantized-sink GEMMs on ``256x128 (acc_stages=2)``.
+    """
+    from ..graph.nodes import QuantiseOp, ReduceOp, StoreOp, TapOp
     if not f.is_blockscaled or f.prog.batch:
         return False
-    if f.prog.values[f.mma.a].vtype.major != "K" or f.prog.values[f.mma.b].vtype.major != "K":
+    is_mx8 = f.mma_op == "tcgen05.MmaMXF8F6F4Op"
+    a_maj = f.prog.values[f.mma.a].vtype.major
+    b_maj = f.prog.values[f.mma.b].vtype.major
+    if a_maj != "K":
         return False
-    if f.c_out_bytes != 2 or any(isinstance(op, TapOp) for op in f.prog.ops):
+    if b_maj != "K" and not (b_maj == "N" and is_mx8):
+        return False
+    if f.c_out_bytes != 2 or f.pre_items:
+        return False
+    if any(isinstance(op, (TapOp, ReduceOp)) for op in f.prog.ops):
         return False
     if any(isinstance(op, QuantiseOp) and op.is_gemm_sink for op in f.prog.ops):
         return False
-    if len(f.epilogues) != 1 or f.epilogues[0][2]:
+    stores = [op for op in f.prog.ops if isinstance(op, StoreOp) and not op.dest.endswith("_mirror")]
+    if len(stores) != 1 or stores[0].pair_mode:
         return False
-    return _expr.canonical(f.epilogues[0][1]) == "in:float32:(0, 'acc'):[]"
+    if len(f.epilogues) != 1:
+        return False
+    _vid, root, extra, _w = f.epilogues[0]
+    node = root.args[0] if (root.op == "round" and root.dtype.name in ("bfloat16", "float16")) else root
+
+    def _is_acc(nd) -> bool:
+        return nd.op == "in" and nd.attr == (0, "acc")
+
+    def _is_1d_col_bias(nd) -> bool:
+        inner = nd.args[0] if (nd.op == "cast" and nd.dtype.name == "float32") else nd
+        if inner.op != "col" or not isinstance(inner.attr, tuple) or len(inner.attr) < 2:
+            return False
+        gv = extra.get(inner.attr[1])
+        return gv is not None and gv.role == "input" and gv.vtype.shape == ("N",)
+
+    if not extra:
+        return _is_acc(node)
+    if is_mx8 and len(extra) == 1 and node.op == "add":
+        return (
+            (_is_acc(node.args[0]) and _is_1d_col_bias(node.args[1]))
+            or (_is_acc(node.args[1]) and _is_1d_col_bias(node.args[0]))
+        )
+    return False
 
 
 def _tcgen05_default_tile_k(facts: GemmFacts) -> int:
@@ -99,7 +135,7 @@ def _tcgen05_fast_axis(facts: GemmFacts, mma_mn: tuple[int, int]) -> str:
     return "N"
 
 
-def _tcgen05_extents(facts: GemmFacts) -> tuple:
+def _tcgen05_extents(facts: GemmFacts, split_k_val: Any = None) -> tuple:
     from ..graph.nodes import QuantiseOp, ReduceOp, StoreOp
     g = facts.prog
     ext = []
@@ -148,7 +184,13 @@ def _tcgen05_extents(facts: GemmFacts) -> tuple:
         else:
             ext.append((d, dname, mult, "16-byte TMA alignment" if mult > 1 else "any extent"))
     if g.batch:
-        ext.append(("L", g.dim_name("L"), 1, "any batch extent"))
+        if facts.mma.split_k:
+            if isinstance(split_k_val, int) and not isinstance(split_k_val, bool):
+                ext.append(("L", g.dim_name("L"), 1, f"pinned split_k={split_k_val}: K-split partial output slices", split_k_val))
+            else:
+                ext.append(("L", g.dim_name("L"), 1, "any extent >= 1: dynamic split-K partial output slices (S = c.shape[0])"))
+        else:
+            ext.append(("L", g.dim_name("L"), 1, "any batch extent"))
     return tuple(ext)
 
 
@@ -315,10 +357,32 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         require_target_form(f.tgt, "tma_load_2d", f.mma_where)
         return None
 
+    is_split_k = bool(facts.mma.split_k)
     fields: list[PlanField] = common_gemm_plan_fields(
         facts.core_hash, facts.tgt, facts.mma_op, card_name=facts.card_name,
     )
     fields.extend([
+        PlanField(
+            "split_k",
+            legal=AnyOf((ChoiceSet(("dynamic",)), IntRange(1, 64))) if is_split_k else ChoiceSet((1,)),
+            omit_when_unpinned=not is_split_k,
+            error_code="E-PIN",
+            legal_hint=(
+                "'dynamic' or positive integer in [1, 64]"
+                if is_split_k
+                else "1 (split_k > 1 requires a 3-D partial output F32[S, M, N](a @ b.T))"
+            ),
+            rules=(
+                DefaultRule(
+                    "tcgen05_split_k_dynamic", lambda f: bool(f.mma.split_k), "dynamic", "derived",
+                    "runtime split-K slice count S = c.shape[0] (pin an integer >= 1 to specialize and lock S)",
+                ),
+                DefaultRule(
+                    "tcgen05_split_k_default", lambda f: not f.mma.split_k, 1, "derived",
+                    "no K-splitting (2-D output)",
+                ),
+            ),
+        ),
         # Update §5.5: shape is target-fixed ("tcgen05") on sm_100f; never clobbered by SM120 desk pins!
         PlanField("shape", legal=ChoiceSet(("tcgen05",)), pinnable=False, rules=(
             DefaultRule("tcgen05_fixed_shape", lambda _f: True, "tcgen05", "derived",
@@ -1029,9 +1093,10 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
 
     fields.append(PlanField(
         "extents",
+        inputs=("split_k",) if is_split_k else (),
         legal=Unbounded("tuple"),
         pinnable=False,
-        rules=(DefaultRule("tcgen05_tma_extents", lambda _f: True, lambda f, _r: _tcgen05_extents(f), "derived",
+        rules=(DefaultRule("tcgen05_tma_extents", lambda _f: True, lambda f, r: _tcgen05_extents(f, r.get("split_k")), "derived",
                            "TMA alignment rules for tcgen05 operands and output"),),
     ))
 
@@ -1045,6 +1110,17 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
                 "program symmetric=True contract: caller guarantees M = N and symmetric inputs; tcgen05 computes full tiles",
             ),),
         ))
+
+    fields.append(PlanField(
+        "pdl",
+        legal=BoolDomain(),
+        omit_when_unpinned=True,
+        rules=(DefaultRule(
+            "tcgen05_pdl_default", lambda _f: True, False, "derived",
+            "Blackwell Programmatic Dependent Launch (use_pdl=True, griddepcontrol_wait before role global reads, "
+            "griddepcontrol_launch_dependents after exit sync)",
+        ),),
+    ))
 
     fields.append(PlanField(
         "partial_tiles",

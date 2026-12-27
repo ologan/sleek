@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Live RTX 5070 Ti CUDA 13.5 GPU integration tests for (100% SLEEK_DSL_BLOCK=torch clean)."""
+"""Live RTX 5070 Ti CUDA 13.5 GPU integration tests for Verification (100% SLEEK_DSL_BLOCK=torch clean)."""
 
 import dataclasses
 import gc
@@ -241,6 +241,9 @@ def test_trainer_memcpy_batch_and_single_graph_post_step_fn():
     w_g2 = sleek.from_numpy(w_np).to(sleek.bfloat16).to("cuda")
     x_g = sleek.from_numpy(x_np).to(sleek.bfloat16).to("cuda")
     y_g = sleek.from_numpy(y_np).to(sleek.bfloat16).to("cuda")
+
+    # Warm up compiled kernel handle outside CUDA Graph capture (CUDAGraph Law: no cold dlopen inside capture)
+    k_post.prepare(w_in=w_g1, w_out=w_g1)
 
     # 1. Trainer with post_step_fn captured INSIDE the single CUDAGraph
     tr_fused = ag.Trainer(

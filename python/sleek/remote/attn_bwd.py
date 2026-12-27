@@ -20,10 +20,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -67,9 +74,25 @@ class AttnBwdArtifact:
     from_thd: bool = False
     q_block_size: int = 128
     kv_block_size: int = 128
+    persistent: bool = False
+    use_pdl: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@contextmanager
+def _entry_file_lock(lock_path: Path):
+    """Cross-process (and cross-thread via distinct open file descriptions) exclusive lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as lock_f:
+        if fcntl is not None:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_attention_variant(variant_or_spec: Any) -> AttentionVariant:
@@ -272,6 +295,8 @@ def compile_attention_bwd_aot(
     use_spt: bool | None = None,
     pack_factor: int = 0,
     from_thd: bool = False,
+    use_pdl: bool | None = False,
+    persistent: bool | None = None,
     cache_dir: str | Path | None = None,
     fresh: bool = False,
     max_glibc: tuple[int, int] = (2, 39),
@@ -303,7 +328,10 @@ def compile_attention_bwd_aot(
 
         eff_cg = 1
         eff_qs = 1
+        eff_pdl = False
+        eff_persistent = False
         q_blk, kv_blk = sm12x_bwd_tile_shape(variant.head_dim)
+        qkv_dt = "float16" if variant.precision == "f16" else "bfloat16"
         main_src, _spec, bwd_plan = variant.backward_module(
             target=tgt,
             nondet_dq=nondet_dq,
@@ -313,11 +341,13 @@ def compile_attention_bwd_aot(
             head_dim=variant.head_dim,
             zero_sem=(not nondet_dq),
             from_thd=bool(from_thd),
+            qkv_dtype=qkv_dt,
             target=tgt,
             name=f"{c_safe}_pre",
         )
         post_src = emit_sm12x_attn_bwd_dq_postprocess_module(
             head_dim=variant.head_dim,
+            qkv_dtype=qkv_dt,
             target=tgt,
             name=f"{c_safe}_post",
         )
@@ -333,6 +363,18 @@ def compile_attention_bwd_aot(
         eff_cg = int(sched.cta_group if cta_group is None else cta_group)
         eff_qs = int(attn_bwd_default_stages(variant.head_dim, cta_group=eff_cg)[0] if q_stages is None else q_stages)
         kv_blk, q_blk, _ = attn_bwd_tile_shape(variant.head_dim, cta_group=eff_cg)
+        if int(variant.head_dim) == 256:
+            if use_pdl is True:
+                raise ValueError(
+                    "compile_attention_bwd_aot: use_pdl=True is not supported for head_dim=256 "
+                    "(d256 backward kernel does not emit PDL griddepcontrol); pass use_pdl=False"
+                )
+            eff_pdl = False
+            eff_persistent = False
+        else:
+            eff_pdl = bool(use_pdl)
+            eff_persistent = bool(persistent)
+        qkv_dt = "float16" if variant.precision == "f16" else "bfloat16"
         main_src, _spec, bwd_plan = variant.backward_module(
             target=tgt,
             cta_group=eff_cg,
@@ -340,6 +382,8 @@ def compile_attention_bwd_aot(
             nondet_dq=nondet_dq,
             use_spt=use_spt,
             pack_factor=int(pack_factor),
+            persistent=eff_persistent,
+            use_pdl=eff_pdl,
             name=f"{c_safe}_main",
         )
         pre_src = emit_attn_bwd_preprocess_module(
@@ -347,12 +391,16 @@ def compile_attention_bwd_aot(
             cta_group=eff_cg,
             zero_sem=(not nondet_dq),
             from_thd=bool(from_thd),
+            use_pdl=eff_pdl,
+            qkv_dtype=qkv_dt,
             target=tgt,
             name=f"{c_safe}_pre",
         )
         post_src = emit_attn_bwd_dq_postprocess_module(
             head_dim=variant.head_dim,
             cta_group=eff_cg,
+            use_pdl=eff_pdl,
+            qkv_dtype=qkv_dt,
             target=tgt,
             name=f"{c_safe}_post",
         )
@@ -415,10 +463,15 @@ def compile_attention_bwd_aot(
             from_thd=bool(meta.get("from_thd", False)),
             q_block_size=int(meta.get("q_block_size", q_blk)),
             kv_block_size=int(meta.get("kv_block_size", kv_blk)),
+            persistent=bool(meta.get("persistent", False)),
+            use_pdl=bool(meta.get("use_pdl", False)),
         )
 
     if (not fresh) and meta_file.is_file():
-        hit = _load_cached_bwd(entry_dir, json.loads(meta_file.read_text(encoding="utf-8")))
+        try:
+            hit = _load_cached_bwd(entry_dir, json.loads(meta_file.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            hit = None
         if hit is not None:
             return hit
 
@@ -434,6 +487,8 @@ def compile_attention_bwd_aot(
                     meta.get("plan_hash") == plan_hash
                     and int(meta.get("cta_group", -1)) == eff_cg
                     and bool(meta.get("nondet_dq", False)) == bool(nondet_dq)
+                    and bool(meta.get("use_pdl", False)) == eff_pdl
+                    and bool(meta.get("persistent", False)) == eff_persistent
                 ):
                     hit = _load_cached_bwd(cand_dir, meta)
                     if hit is not None:
@@ -443,146 +498,173 @@ def compile_attention_bwd_aot(
             f"(target={tgt}, cta_group={eff_cg}, plan={plan_hash[:12]}) in {tgt_dir}"
         )
 
-    t0 = time.perf_counter()
-    fcs = _bwd_fake_calls(
-        variant.head_dim,
-        eff_cg,
-        nondet_dq=nondet_dq,
-        from_thd=bool(from_thd),
-        block_mask=bool(variant.block_mask),
-        doc_mask=bool(variant.doc_mask),
-        key_mask=bool(variant.key_mask),
-        head_bias=bool(variant.head_bias),
-        score_bias=bool(variant.score_bias),
-        score_bias_grad=bool(variant.score_bias_grad),
-        t_divisibility=(1 if (is_sm12 or variant.head_dim == 256) else 128),
-    )
-    stage_jobs = [
-        ("preprocess", pre_src, f"{c_safe}_pre", fcs["preprocess"]),
-        ("main_bwd", main_src, f"{c_safe}_main", fcs["main_bwd"]),
-        ("dq_postprocess", post_src, f"{c_safe}_post", fcs["dq_postprocess"]),
-    ]
-    stage_tmp = Path(tempfile.mkdtemp(prefix=f"sleek_bwd_aot_{c_safe}_"))
-    try:
-        results: dict[str, dict[str, Any]] = {}
-        n_workers = max(1, min(int(jobs), 3))
-        if n_workers == 1:
-            for sk, ssrc, pref, fc in stage_jobs:
-                results[sk] = _compile_stage_cpu(
-                    sk, ssrc, c_prefix=pref, target=tgt, fake_call=fc, out_dir=stage_tmp / sk, max_glibc=max_glibc,
-                )
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-                futs = {
-                    pool.submit(
-                        _compile_stage_cpu,
-                        sk,
-                        ssrc,
-                        c_prefix=pref,
-                        target=tgt,
-                        fake_call=fc,
-                        out_dir=stage_tmp / sk,
-                        max_glibc=max_glibc,
-                    ): sk
-                    for sk, ssrc, pref, fc in stage_jobs
-                }
-                for fut, sk in futs.items():
-                    results[sk] = fut.result()
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    with _entry_file_lock(entry_dir / ".aot.lock"):
+        if (not fresh) and meta_file.is_file():
+            try:
+                hit = _load_cached_bwd(entry_dir, json.loads(meta_file.read_text(encoding="utf-8")))
+            except (OSError, json.JSONDecodeError):
+                hit = None
+            if hit is not None:
+                return hit
 
-        entry_dir.mkdir(parents=True, exist_ok=True)
-        final_stages: dict[str, dict[str, Any]] = {}
-        for sk in ("preprocess", "main_bwd", "dq_postprocess"):
-            r = results[sk]
-            so_dst = entry_dir / Path(r["so_path"]).name
-            hdr_dst = entry_dir / Path(r["header_path"]).name
-            shutil.copy2(r["so_path"], so_dst)
-            shutil.copy2(r["header_path"], hdr_dst)
-            final_stages[sk] = {
-                "name": sk,
-                "c_prefix": r["c_prefix"],
-                "so_path": str(so_dst),
-                "header_path": str(hdr_dst),
-                "regs": r["regs"],
-                "stack_bytes": r["stack_bytes"],
-                "fence_lint": r["fence_lint"],
-                "max_glibc": r["max_glibc"],
-                "compile_s": r["compile_s"],
-            }
-
-        main_r = results["main_bwd"]
-        worst_glibc = max((r["max_glibc"] for r in results.values()), key=_glibc_tuple)
-        max_stack = max((int(r["stack_bytes"] or 0) for r in results.values()), default=0)
-        lint_info = {
-            "lint": main_r["fence_lint"],
-            "releases": int(main_r.get("fence_releases") or 0),
-            "fenced": int(main_r.get("fence_fenced") or 0),
-            "async_free": bool(main_r.get("async_free", False)),
-        }
-        card = default_card_for(tgt)
-        sh = source_hash()
-        dsl_ver = _cutlass_dsl_version()
-        meta = {
-            "schema": "sleek.aot.bwd.v1",
-            "name": base_name,
-            "target": tgt,
-            "card": card,
-            "head_dim": int(variant.head_dim),
-            "cta_group": eff_cg,
-            "nondet_dq": bool(nondet_dq),
-            "q_stages": eff_qs,
-            "plan_hash": plan_hash,
-            "ptx_norm": main_r["ptx_norm"],
-            "ptx_bag": main_r["ptx_bag"],
-            "toolchain_sig": tc_sig,
-            "cache_key": ckey,
-            "max_glibc": worst_glibc,
-            "stages": final_stages,
-            "regs": main_r["regs"],
-            "stack_bytes": max_stack,
-            "lint": lint_info,
-            "dsl_version": dsl_ver,
-            "source_hash": sh,
-            "use_spt": use_spt,
-            "pack_factor": int(pack_factor),
-            "from_thd": bool(from_thd),
-            "q_block_size": int(q_blk),
-            "kv_block_size": int(kv_blk),
-        }
-        tmp_meta = entry_dir / f"bwd_aot_meta.json.tmp.{os.getpid()}"
-        tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp_meta, meta_file)
-        elapsed = round(time.perf_counter() - t0, 3)
-
-        return AttnBwdArtifact(
-            name=base_name,
-            target=tgt,
-            card=card,
-            head_dim=int(variant.head_dim),
-            cta_group=eff_cg,
-            nondet_dq=bool(nondet_dq),
-            q_stages=eff_qs,
-            plan_hash=plan_hash,
-            ptx_norm=main_r["ptx_norm"],
-            ptx_bag=main_r["ptx_bag"],
-            toolchain_sig=tc_sig,
-            cache_key=ckey,
-            max_glibc=worst_glibc,
-            compile_s=elapsed,
-            cached=False,
-            stages=final_stages,
-            regs=main_r["regs"],
-            stack_bytes=max_stack,
-            lint=lint_info,
-            dsl_version=dsl_ver,
-            source_hash=sh,
-            use_spt=use_spt,
-            pack_factor=int(pack_factor),
+        t0 = time.perf_counter()
+        fcs = _bwd_fake_calls(
+            variant.head_dim,
+            eff_cg,
+            nondet_dq=nondet_dq,
             from_thd=bool(from_thd),
-            q_block_size=int(q_blk),
-            kv_block_size=int(kv_blk),
+            block_mask=bool(variant.block_mask),
+            doc_mask=bool(variant.doc_mask),
+            key_mask=bool(variant.key_mask),
+            head_bias=bool(variant.head_bias),
+            score_bias=bool(variant.score_bias),
+            score_bias_grad=bool(variant.score_bias_grad),
+            t_divisibility=(1 if (is_sm12 or variant.head_dim == 256) else 128),
         )
-    finally:
-        shutil.rmtree(stage_tmp, ignore_errors=True)
+        stage_jobs = [
+            ("preprocess", pre_src, f"{c_safe}_pre", fcs["preprocess"]),
+            ("main_bwd", main_src, f"{c_safe}_main", fcs["main_bwd"]),
+            ("dq_postprocess", post_src, f"{c_safe}_post", fcs["dq_postprocess"]),
+        ]
+        stage_tmp = Path(tempfile.mkdtemp(prefix=f"sleek_bwd_aot_{c_safe}_"))
+        tid_tag = f"{os.getpid()}.{threading.get_ident()}"
+        pending_tmps: list[Path] = []
+        try:
+            results: dict[str, dict[str, Any]] = {}
+            n_workers = max(1, min(int(jobs), 3))
+            if n_workers == 1:
+                for sk, ssrc, pref, fc in stage_jobs:
+                    results[sk] = _compile_stage_cpu(
+                        sk, ssrc, c_prefix=pref, target=tgt, fake_call=fc, out_dir=stage_tmp / sk, max_glibc=max_glibc,
+                    )
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = {
+                        pool.submit(
+                            _compile_stage_cpu,
+                            sk,
+                            ssrc,
+                            c_prefix=pref,
+                            target=tgt,
+                            fake_call=fc,
+                            out_dir=stage_tmp / sk,
+                            max_glibc=max_glibc,
+                        ): sk
+                        for sk, ssrc, pref, fc in stage_jobs
+                    }
+                    for fut, sk in futs.items():
+                        results[sk] = fut.result()
+
+            final_stages: dict[str, dict[str, Any]] = {}
+            for sk in ("preprocess", "main_bwd", "dq_postprocess"):
+                r = results[sk]
+                so_dst = entry_dir / Path(r["so_path"]).name
+                hdr_dst = entry_dir / Path(r["header_path"]).name
+                so_tmp = entry_dir / f"{so_dst.name}.tmp.{tid_tag}"
+                hdr_tmp = entry_dir / f"{hdr_dst.name}.tmp.{tid_tag}"
+                pending_tmps.extend((so_tmp, hdr_tmp))
+                shutil.copy2(r["so_path"], so_tmp)
+                os.replace(so_tmp, so_dst)
+                shutil.copy2(r["header_path"], hdr_tmp)
+                os.replace(hdr_tmp, hdr_dst)
+                final_stages[sk] = {
+                    "name": sk,
+                    "c_prefix": r["c_prefix"],
+                    "so_path": str(so_dst),
+                    "header_path": str(hdr_dst),
+                    "regs": r["regs"],
+                    "stack_bytes": r["stack_bytes"],
+                    "fence_lint": r["fence_lint"],
+                    "max_glibc": r["max_glibc"],
+                    "compile_s": r["compile_s"],
+                }
+
+            main_r = results["main_bwd"]
+            worst_glibc = max((r["max_glibc"] for r in results.values()), key=_glibc_tuple)
+            max_stack = max((int(r["stack_bytes"] or 0) for r in results.values()), default=0)
+            lint_info = {
+                "lint": main_r["fence_lint"],
+                "releases": int(main_r.get("fence_releases") or 0),
+                "fenced": int(main_r.get("fence_fenced") or 0),
+                "async_free": bool(main_r.get("async_free", False)),
+            }
+            card = default_card_for(tgt)
+            sh = source_hash()
+            dsl_ver = _cutlass_dsl_version()
+            meta = {
+                "schema": "sleek.aot.bwd.v1",
+                "name": base_name,
+                "target": tgt,
+                "card": card,
+                "head_dim": int(variant.head_dim),
+                "cta_group": eff_cg,
+                "nondet_dq": bool(nondet_dq),
+                "q_stages": eff_qs,
+                "plan_hash": plan_hash,
+                "ptx_norm": main_r["ptx_norm"],
+                "ptx_bag": main_r["ptx_bag"],
+                "toolchain_sig": tc_sig,
+                "cache_key": ckey,
+                "max_glibc": worst_glibc,
+                "stages": final_stages,
+                "regs": main_r["regs"],
+                "stack_bytes": max_stack,
+                "lint": lint_info,
+                "dsl_version": dsl_ver,
+                "source_hash": sh,
+                "use_spt": use_spt,
+                "pack_factor": int(pack_factor),
+                "from_thd": bool(from_thd),
+                "use_pdl": eff_pdl,
+                "persistent": eff_persistent,
+                "q_block_size": int(q_blk),
+                "kv_block_size": int(kv_blk),
+            }
+            tmp_meta = entry_dir / f"bwd_aot_meta.json.tmp.{tid_tag}"
+            pending_tmps.append(tmp_meta)
+            tmp_meta.write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp_meta, meta_file)
+            elapsed = round(time.perf_counter() - t0, 3)
+
+            return AttnBwdArtifact(
+                name=base_name,
+                target=tgt,
+                card=card,
+                head_dim=int(variant.head_dim),
+                cta_group=eff_cg,
+                nondet_dq=bool(nondet_dq),
+                q_stages=eff_qs,
+                plan_hash=plan_hash,
+                ptx_norm=main_r["ptx_norm"],
+                ptx_bag=main_r["ptx_bag"],
+                toolchain_sig=tc_sig,
+                cache_key=ckey,
+                max_glibc=worst_glibc,
+                compile_s=elapsed,
+                cached=False,
+                stages=final_stages,
+                regs=main_r["regs"],
+                stack_bytes=max_stack,
+                lint=lint_info,
+                dsl_version=dsl_ver,
+                source_hash=sh,
+                use_spt=use_spt,
+                pack_factor=int(pack_factor),
+                from_thd=bool(from_thd),
+                q_block_size=int(q_blk),
+                kv_block_size=int(kv_blk),
+                persistent=eff_persistent,
+                use_pdl=eff_pdl,
+            )
+        finally:
+            for _tp in pending_tmps:
+                try:
+                    if _tp.exists():
+                        _tp.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(stage_tmp, ignore_errors=True)
 
 
 def preflight_attention_bwd(
@@ -784,6 +866,7 @@ def _bwd_buffer_specs(
 ) -> list[dict[str, Any]]:
     B, Hq, Hkv, T, D = int(dims["B"]), int(dims["Hq"]), int(dims["Hkv"]), int(dims["T"]), int(dims["D"])
     qb_end = (T + int(q_block_size) - 1) // int(q_block_size)
+    t_pad = qb_end * int(q_block_size)
     in_init = "bf16_rand" if for_bench else "input"
     bufs: list[dict[str, Any]] = [
         {"name": "q", "shape": [B, Hq, T, D], "dtype": "bfloat16", "init": in_init},
@@ -792,9 +875,9 @@ def _bwd_buffer_specs(
         {"name": "do", "shape": [B, Hq, T, D], "dtype": "bfloat16", "init": in_init},
         {"name": "o", "shape": [B, Hq, T, D], "dtype": "bfloat16", "init": in_init},
         {"name": "lse", "shape": [B, Hq, T], "dtype": "float32", "init": ("zeros" if for_bench else "input")},
-        {"name": "delta", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-        {"name": "lse_log2", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-        {"name": "dq_accum", "shape": [B, Hq, T, D], "dtype": "float32", "init": "zeros"},
+        {"name": "delta", "shape": [B, Hq, t_pad], "dtype": "float32", "init": "zeros"},
+        {"name": "lse_log2", "shape": [B, Hq, t_pad], "dtype": "float32", "init": "zeros"},
+        {"name": "dq_accum", "shape": [B, Hq, t_pad, D], "dtype": "float32", "init": "zeros"},
         {"name": "dq", "shape": [B, Hq, T, D], "dtype": "bfloat16", "init": "zeros"},
         {"name": "dk", "shape": [B, Hkv, T, D], "dtype": "bfloat16", "init": "zeros"},
         {"name": "dv", "shape": [B, Hkv, T, D], "dtype": "bfloat16", "init": "zeros"},
@@ -1102,9 +1185,9 @@ def prepare_attention_fwd_bwd_bundle_item(
                 {"name": "o_fwd", "shape": [B * Hq * T, Dv], "dtype": "bfloat16", "alias_of": "o"},
                 {"name": "lse_fwd", "shape": [B * Hq, T], "dtype": "float32", "alias_of": "lse"},
                 {"name": "do", "shape": [B, Hq, T, Dv], "dtype": "bfloat16", "init": in_init},
-                {"name": "delta", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-                {"name": "lse_log2", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-                {"name": "dq_accum", "shape": [B, Hq, T, Dv], "dtype": "float32", "init": "zeros"},
+                {"name": "delta", "shape": [B, Hq, qb_end * bwd_q_blk], "dtype": "float32", "init": "zeros"},
+                {"name": "lse_log2", "shape": [B, Hq, qb_end * bwd_q_blk], "dtype": "float32", "init": "zeros"},
+                {"name": "dq_accum", "shape": [B, Hq, qb_end * bwd_q_blk, Dv], "dtype": "float32", "init": "zeros"},
                 {"name": "dq", "shape": [B, Hq, T, Dv], "dtype": "bfloat16", "init": "zeros"},
                 {"name": "dk", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": "zeros"},
                 {"name": "dv", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": "zeros"},
@@ -1122,9 +1205,9 @@ def prepare_attention_fwd_bwd_bundle_item(
                 {"name": "k", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": in_init},
                 {"name": "v", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": in_init},
                 {"name": "do", "shape": [B, Hq, T, Dv], "dtype": "bfloat16", "init": in_init},
-                {"name": "delta", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-                {"name": "lse_log2", "shape": [B, Hq, T], "dtype": "float32", "init": "zeros"},
-                {"name": "dq_accum", "shape": [B, Hq, T, Dv], "dtype": "float32", "init": "zeros"},
+                {"name": "delta", "shape": [B, Hq, qb_end * bwd_q_blk], "dtype": "float32", "init": "zeros"},
+                {"name": "lse_log2", "shape": [B, Hq, qb_end * bwd_q_blk], "dtype": "float32", "init": "zeros"},
+                {"name": "dq_accum", "shape": [B, Hq, qb_end * bwd_q_blk, Dv], "dtype": "float32", "init": "zeros"},
                 {"name": "dq", "shape": [B, Hq, T, Dv], "dtype": "bfloat16", "init": "zeros"},
                 {"name": "dk", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": "zeros"},
                 {"name": "dv", "shape": [B, Hkv, T, Dv], "dtype": "bfloat16", "init": "zeros"},

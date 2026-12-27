@@ -13,19 +13,40 @@ class QFmt:
     reduction (the quantiser's, by ``via``), scale expression, code expression, scale layout (the 128 x 4
     blocked layout).  The rules are docs/FORMATS.md's; the interpreter's instance is sleek/dsl/_oracle/formats.py's FORMATS."""
 
-    EMAX = {"Float8E4M3FN": 448, "Float4E2M1FN": 6}
+    EMAX = {"Float8E4M3FN": 448, "Float8E5M2": 57344, "Float4E2M1FN": 6}
 
-    def __init__(self, codes, scales):
+    def __init__(self, codes, scales, rule: str = "", norm_const: str = "", norm_const_var: str = ""):
+        sf_layout = getattr(scales, "sf_layout", "cutlass_128x4")
+        if sf_layout != "cutlass_128x4":
+            raise EmitError(
+                "E-QUANT-SCALES",
+                f"QFmt does not support scale layout {sf_layout!r} ('cutlass_128x4' only)",
+                None,
+                "use cutlass_128x4 scales for GEMM epilogue quantisers",
+            )
         self.elem, self.scale, self.vec = codes.vtype.dtype.cutlass, scales.vtype.dtype.cutlass, scales.vtype.vec
         self.emax = self.EMAX[self.elem]
         self.bits = codes.vtype.dtype.width
+        self.row = scales.along == codes.vtype.shape[1]
         self.rcp = f"rcp{self.emax}"
-        # The block maximum propagates NaN (FMNMX.NaN), so a block holding an Inf or a NaN has maximum Inf or NaN and
-        # scale byte 255 (cvt.rp.ue8m0: [ev:mx-nonfinite-block]).  Its codes: E4M3, every code the NaN 0x7F (the
-        # rescale below); E2M1 (no NaN code), every code 0.
+        # The block maximum propagates NaN (FMNMX.NaN) for E4M3/E2M1, so a block holding an Inf or a NaN has maximum
+        # Inf or NaN and scale byte 255 (cvt.rp.ue8m0: [ev:mx-nonfinite-block]). For E5M2, block max is NaN-quiet
+        # (nan=False) and scale byte 255 uses +FLT_MAX rescale.
         self.nan = self.elem == "Float8E4M3FN"
+        self.is_e5m2 = self.elem == "Float8E5M2"
         self.is_nvfp4 = self.scale == "Float8E4M3FN"
-        self.max_kw = ", nan=True"
+        self.rule = rule or ("nv" if self.is_nvfp4 else "mx")
+        self.norm_const = norm_const or ""
+        self.norm_const_var = norm_const_var or ""
+        if self.norm_const and not (self.is_nvfp4 and self.rule == "nv_rne"):
+            raise EmitError(
+                "E-TYPE",
+                f"norm_const={self.norm_const!r} is only valid with NVFP4_RNE (rule='nv_rne', got rule={self.rule!r})",
+                None,
+                "use NVFP4_RNE(..., norm_const=...)",
+            )
+        self.is_nv_rne = self.is_nvfp4 and self.rule == "nv_rne"
+        self.max_kw = ", nan=False" if self.is_e5m2 else ", nan=True"
 
     def constants(self, w):
         w(f"{self.rcp} = cutlass.Float32(1.0 / {float(self.emax)})")
@@ -34,6 +55,36 @@ class QFmt:
         """``b`` (the scale byte, Uint32) and ``rescale`` (the FP32 multiplier of the elements) from the
         block's maximum ``a``: E8M0 = cvt.rp.ue8m0(fl32(a * fl32(1/emax))); rescale = 2^(127 - e),
         or NVFP4 UE4M3 (round-up E4M3 scale + 1.0/fp32(s), 0x7F NaN on non-finite, 0x00 on all-zero)."""
+        if self.is_nv_rne:
+            if self.norm_const:
+                nc = self.norm_const_var or f"s_dv_{self.norm_const}"
+                w(f"{ind}_q_nc_fin = ({nc}.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x7F800000)")
+                w(f"{ind}_q_nc_ge0 = _q_nc_fin & ({nc} >= cutlass.Float32(0.0))")
+                w(f"{ind}_q_nc_pos = _q_nc_fin & ({nc} > cutlass.Float32(0.0))")
+                w(f"{ind}_q_p = (a * {self.rcp}) * {nc}")
+                w(f"{ind}_q_s0 = cutlass.Float8E4M3FN(_q_p)")
+                w(f"{ind}_q_s_dec = cutlass.Float32(_q_s0)")
+                w(f"{ind}_q_su = cutlass.Uint32(_q_s0.bitcast(cutlass.Uint8)) & cutlass.Uint32(0x7F)")
+                w(f"{ind}_q_p_ge0 = _q_nc_ge0 & (_q_p >= cutlass.Float32(0.0))")
+                w(f"{ind}_q_s_pos = _q_nc_pos & (_q_s_dec > cutlass.Float32(0.0))")
+                w(f"{ind}_q_safe_s = cutlass.select_(_q_s_pos, _q_s_dec, cutlass.Float32(1.0))")
+                w(f"{ind}_q_r_raw = {nc} / _q_safe_s")
+            else:
+                w(f"{ind}_q_p = a * {self.rcp}")
+                w(f"{ind}_q_s0 = cutlass.Float8E4M3FN(_q_p)")
+                w(f"{ind}_q_s_dec = cutlass.Float32(_q_s0)")
+                w(f"{ind}_q_su = cutlass.Uint32(_q_s0.bitcast(cutlass.Uint8)) & cutlass.Uint32(0x7F)")
+                w(f"{ind}_q_p_ge0 = _q_p >= cutlass.Float32(0.0)")
+                w(f"{ind}_q_s_pos = _q_s_dec > cutlass.Float32(0.0)")
+                w(f"{ind}_q_safe_s = cutlass.select_(_q_s_pos, _q_s_dec, cutlass.Float32(1.0))")
+                w(f"{ind}_q_r_raw = cutlass.Float32(1.0) / _q_safe_s")
+            w(f"{ind}_q_r_fin = (_q_r_raw.bitcast(cutlass.Uint32) & cutlass.Uint32(0x7FFFFFFF)) < cutlass.Uint32(0x7F800000)")
+            w(f"{ind}_q_ok_scale = _q_s_pos & _q_r_fin")
+            w(f"{ind}_q_b_valid = cutlass.select_(_q_s_pos, _q_r_fin, _q_p_ge0)")
+            w(f"{ind}b = cutlass.select_(_q_b_valid, _q_su, cutlass.Uint32(0x7F))")
+            w(f"{ind}bad_or_zero = cutlass.select_(_q_ok_scale, cutlass.Boolean(False), cutlass.Boolean(True))")
+            w(f"{ind}rescale = cutlass.select_(_q_ok_scale, _q_r_raw, cutlass.Float32(0.0))")
+            return
         if self.is_nvfp4:
             w(f"{ind}p = a * {self.rcp}")
             w(f"{ind}s0 = cutlass.Float8E4M3FN(p)")
@@ -50,13 +101,16 @@ class QFmt:
         if self.nan:                    # scale byte 255: the rescale is a quiet NaN, so every code is the E4M3 NaN
             w(f"{ind}rescale = cutlass.select_(b == cutlass.Uint32(255), cutlass.Uint32(0x7FC00000),")
             w(f"{ind}                          (cutlass.Uint32(254) - b) << 23).bitcast(cutlass.Float32)")
+        elif self.is_e5m2:              # E5M2 saturating rule: scale byte 255 -> +FLT_MAX rescale
+            w(f"{ind}rescale = cutlass.select_(b == cutlass.Uint32(255), cutlass.Uint32(0x7F7FFFFF),")
+            w(f"{ind}                          (cutlass.Uint32(254) - b) << 23).bitcast(cutlass.Float32)")
         else:
             w(f"{ind}rescale = ((cutlass.Uint32(254) - b) << 23).bitcast(cutlass.Float32)")
 
     def codes(self, w, rf, rq, n, ind=""):
         """``rq`` (``n`` codes) from the FP32 values ``rf`` of one block under ``b`` and ``rescale``.  E2M1: a block
         whose byte is 255 (MXFP4) or 0 / 0x7F (NVFP4) gets every code 0, by an explicit select on the FP32 value."""
-        if self.nan:
+        if self.nan or self.is_e5m2:
             w(f"{ind}{rq}.store(({rf}.load() * rescale).to(cutlass.{self.elem}))")
             return
         if self.is_nvfp4:
@@ -97,7 +151,7 @@ class QuantL(SinkL):
         self.body = f"Quant{self.c.upper()}Body"
         self.var = f"quant_{self.c}"
         self.round = q.round_to.cutlass if q.round_to is not None else None
-        self.fmt = QFmt(codes_gv, scales_gv)                  # the format's expressions
+        self.fmt = QFmt(codes_gv, scales_gv, rule=q.rule, norm_const=q.norm_const)  # the format's expressions
         if self.shuffle:
             self.xch = plan[f"sink.{self.c}.xch_floats"]
         else:
@@ -144,7 +198,8 @@ class QuantL(SinkL):
         _body_begin(w, self.body)
         w(f"class {self.body}:")
         with w.block():
-            w(f'"""MX image of {self.c}: {"E4M3" if self.fmt.nan else "E2M1"} codes and E8M0 scales, '
+            code_lbl = "E4M3" if self.fmt.nan else ("E5M2" if self.fmt.is_e5m2 else "E2M1")
+            w(f'"""MX image of {self.c}: {code_lbl} codes and E8M0 scales, '
               f'{"rows" if self.row else "columns"} of 32, block maxima via {self.via}."""')
             w("")
             w("@cute.jit")
@@ -189,6 +244,8 @@ class QuantL(SinkL):
         w("m_dim = cute.size(self.mQ, mode=[0])")
         w("n_dim = cute.size(self.mQ, mode=[1])")
         self.fmt.constants(w)
+        if self.fmt.norm_const:
+            w(f"s_dv_{self.fmt.norm_const} = self.vals.p_{self.fmt.norm_const}[cutlass.Int32(0)]")
         w(f"acc = self.vals.v{self.epi.i}  # v = {self.q.round_to}(epilogue {self.epi.i}), the tile's value node")
         if self.shuffle:
             self._shuffle(w)
@@ -432,6 +489,13 @@ class QuantL(SinkL):
                 w("        tCsV[i] = acc[i].to(cutlass.BFloat16)")
             w("sync.arrive_and_wait()")
             if vec == 16:
+                if not self.row:
+                    raise EmitError(
+                        "E-QUANT-VIA",
+                        f"4-bit quantiser {self.c}: vec=16 column-blocked quantisation is not built",
+                        self.where,
+                        "declare blocks along the row-major column dimension",
+                    )
                 w("r = tidx % V_ROWS")
                 w("jb0 = (tidx // V_ROWS) * 2")
                 w(f"for sub in {R}(2):")
@@ -515,14 +579,8 @@ class QuantL(SinkL):
                     w(f"    self.mQ.iterator + cute.assume(row * n_dim + col0, divby={divby}),")
                     w(f"    cute.make_layout({vec}))")
                     w("cute.autovec_copy(rq, dst)")
-                    if vec == 32:
-                        w("self.mSFD[(tm * ((n_dim + 127) // 128) + tn) * 512 + (r % 32) * 16")
-                        w("          + (V_ROWS // 32 * h + r // 32) * 4 + jb] = cutlass.Uint8(b)")
-                    else:
-                        # 16-element NVFP4 blocks: 2 512B atoms per 128-col tile along N
-                        w("rt = V_ROWS * h + r")
-                        w("self.mSFD[(tm * ((n_dim + 63) // 64) + tn * 2 + (jb // 4)) * 512 + (rt % 32) * 16")
-                        w("          + (rt // 32) * 4 + (jb % 4)] = cutlass.Uint8(b)")
+                    w("self.mSFD[(tm * ((n_dim + 127) // 128) + tn) * 512 + (r % 32) * 16")
+                    w("          + (V_ROWS // 32 * h + r // 32) * 4 + jb] = cutlass.Uint8(b)")
             else:
                 w(f"row0 = tm * bM + V_ROWS * h + {vec} * g")
                 w("col = tn * bN + c")

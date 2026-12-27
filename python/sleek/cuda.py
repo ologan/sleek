@@ -714,6 +714,14 @@ def get_device_capability(device=None):
 
 
 class _DeviceProperties:
+    @staticmethod
+    def _safe_attr(getter, attr_id: int) -> int | None:
+        try:
+            val = getter(attr_id)
+            return int(val) if val is not None else None
+        except Exception:
+            return None
+
     def __init__(self):
         a = _native.device_attribute
         self.name = _native.device_name()
@@ -727,6 +735,19 @@ class _DeviceProperties:
         self.access_policy_max_window_size = a(109)
         self.warp_size = a(10)
         self.clock_rate = a(13)
+        self.pci_domain_id = self._safe_attr(a, 50)
+        self.pci_bus_id = self._safe_attr(a, 33)
+        self.pci_device_id = self._safe_attr(a, 34)
+        if (
+            self.pci_domain_id is not None
+            and self.pci_bus_id is not None
+            and self.pci_device_id is not None
+        ):
+            self.pci_bus_id_str = (
+                f"{self.pci_domain_id:04x}:{self.pci_bus_id:02x}:{self.pci_device_id:02x}.0"
+            )
+        else:
+            self.pci_bus_id_str = ""
 
     def __repr__(self):
         return (f"_DeviceProperties(name='{self.name}', major={self.major}, minor={self.minor}, "

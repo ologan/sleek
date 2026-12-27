@@ -10,7 +10,7 @@
   "releases": 0
  },
  "norm": "b725b0ce22249a54",
- "plan": "ff6294423b0421c2",
+ "plan": "eb9e4932b9b16f54",
  "program": "attn_decode_gqa_split",
  "schema": 2,
  "target": "sm_100a",

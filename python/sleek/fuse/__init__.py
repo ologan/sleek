@@ -16,9 +16,12 @@ user's line and the fix.
 """
 from sleek.dsl._core.base import EmitError, dt
 from sleek.dsl._core.expr import ex
-from sleek.dsl._core.stdlib import gelu, relu, relu2
+from sleek.dsl._core.stdlib import gelu, relu, relu2, sigmoid, silu, softplus
 
 from ._fuse import Fused, ShapeError, fuse
 from ._grad import grad
 
-__all__ = ["ex", "fuse", "grad", "Fused", "EmitError", "ShapeError", "dt", "relu", "relu2", "gelu"]
+__all__ = [
+    "ex", "fuse", "grad", "Fused", "EmitError", "ShapeError", "dt",
+    "relu", "relu2", "gelu", "silu", "sigmoid", "softplus",
+]

@@ -1,16 +1,17 @@
 {
- "bag": "8f80acbf7c18c31e",
+ "bag": "0d7610d863bae981",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
-  "rebound: plan 4e700eebfb699e53 -> 6e7bde633b607c66, PTX equal: design t3b: plan schema 12 (tile_schedule = static): plan hash moves by the new field, PTX equal",
-  "2026-12-03 13:44: norm 7ddef8e1c184ad0d bag 9bf32d569a95fb52, plan 6e7bde633b607c66: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "2026-12-08 13:52: norm e2fae35106b7027e bag 544e90650a94000f, plan 3a0a26d37456da5b: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "2026-12-08 14:15: norm 282f27e2f929f508 bag f29276d841cda119, plan 3a0a26d37456da5b: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "2026-12-08 19:05: norm 555cd21a64e0f9bf bag 8f87f2c3f3cf74bf, plan 3a0a26d37456da5b: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "rebound: plan 3a0a26d37456da5b -> 363215e9c6482305, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
-  "2026-12-11 14:01: norm d159cf2fae2ce7aa bag 06f6bc7d50be935f, plan 363215e9c6482305: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "2026-12-14 16:41: norm 54296e717fe2178d bag 27fc955494f178d4, plan 54eb28c3e1becd8e: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)"
+  "rebound: schema -> 6e7bde633b607c66, PTX equal: schema t3b: plan schema 12 (tile_schedule = static): plan hash moves by the new field, PTX equal",
+  "2026-12-03 13:44: norm 7ddef8e1c184ad0d bag 9bf32d569a95fb52, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "2026-12-08 13:52: norm e2fae35106b7027e bag 544e90650a94000f, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "2026-12-08 14:15: norm 282f27e2f929f508 bag f29276d841cda119, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "2026-12-08 19:05: norm 555cd21a64e0f9bf bag 8f87f2c3f3cf74bf, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "rebound: schema -> 363215e9c6482305, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-11 14:01: norm d159cf2fae2ce7aa bag 06f6bc7d50be935f, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "2026-12-14 16:41: norm 54296e717fe2178d bag 27fc955494f178d4, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
+  "2026-12-15 18:01: norm da6c3769dfb4fd83 bag 8f80acbf7c18c31e, schema: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -19,7 +20,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "da6c3769dfb4fd83",
+ "norm": "df1a38b927468ffa",
  "numeric_hash": "7391d1540639101c",
  "plan": "f24199c95d4e142f",
  "probes": [
@@ -40,16 +41,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
+  "cuda_version": "13.5",
   "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "numpy": "2.5.5",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
-  "date": "2026-12-15 18:01",
+  "date": "2026-12-27 08:59",
   "detail": [
    {
     "bound_stats": {
@@ -146,25 +147,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261215-175654.log",
+  "log": "baselines/runs/verify_20261227-085801.log",
   "matched_nonfinite_by_output": {
    "c": 0
   },
   "oracle": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768, 32768x3072x768)",
   "pass": true,
-  "source": "cca615b060685dfa",
+  "source": "6250b6594eb27db4",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
+   "cuda_version": "13.5",
    "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "numpy": "2.5.5",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   },
   "unbounded_by_output": {
    "c": 0
   }
  },
- "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+ "why": "CUDA 13.5 (ptxas 13.5.79) + clean-room FastDivmod tile_scheduler sm_120a GPU oracle refresh"
 }

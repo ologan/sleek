@@ -14,7 +14,7 @@ Sleek is distributed as two Python packages:
 |---|---|
 | install and use CPU parts (`sleek-ptx`, plans, `sleek explain`, host tensors, flat tensor I/O, memory plans) | Linux (`x86_64` or `aarch64`, glibc >= 2.28), CPython >= 3.11 |
 | place tensors on a local GPU and launch verified kernels | an NVIDIA GPU and its driver (`libcuda.so.1`); no CUDA toolkit |
-| compile kernels on CPU (`sleek build`, `.so` bundles) | the `compile` extra (`nvidia-cutlass-dsl[cu13]==4.9.0`, `apache-tvm-ffi==0.1.14.post1`) |
+| compile kernels on CPU (`sleek build`, `.so` bundles) | included by default (`nvidia-cutlass-dsl[cu13]==4.9.0`, `apache-tvm-ffi==0.1.14.post1`) |
 | run pre-compiled `.so` bundles on Modal (`B200` / `B300` / `H100`) | the `remote` extra (`modal>=1.0,<2`) and `modal setup` |
 
 Sleek targets NVIDIA Blackwell: workstation cards (`sm_120a`), B200 (`sm_100f` / `sm_100a`), and B300 (`sm_100f`
@@ -26,9 +26,9 @@ Prebuilt `manylinux_2_28` `cp311-abi3` wheels (`x86_64` and `aarch64`) are publi
 `sleek-ptx` automatically):
 
 ```bash
-pip install ologan-sleek              # base runtime + sleek-ptx + CLI (zero PyTorch)
-pip install "ologan-sleek[compile]"   # + CuTe DSL compiler (CPU AOT compilation)
-pip install "ologan-sleek[all]"       # + CuTe DSL + Modal SDK
+pip install ologan-sleek              # runtime + CuTe DSL 4.9.0 + sleek-ptx + CLI (zero PyTorch)
+pip install "ologan-sleek[remote]"    # + Modal SDK for B200/B300 verification
+pip install "ologan-sleek[all]"       # full install (+ Modal SDK)
 ```
 
 ## From GitHub Releases
@@ -37,7 +37,7 @@ Tagged releases and rolling `dev` wheels from `main` are also published as GitHu
 
 ```bash
 # Tagged release:
-pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.2.0 ologan-sleek
+pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.2.2 ologan-sleek
 
 # Rolling dev wheels from main:
 pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded_assets/dev ologan-sleek
@@ -48,9 +48,9 @@ pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded
 Build them once (see [Building wheels](../guides/building-wheels.md)); they land in `dist/`. Then:
 
 ```bash
-pip install --no-index --find-links dist ologan-sleek sleek-ptx
-pip install --find-links dist "ologan-sleek[compile]"    # adds CuTe DSL compiler
-pip install --find-links dist "ologan-sleek[all]"        # adds CuTe DSL compiler + Modal SDK
+pip install --find-links dist ologan-sleek sleek-ptx
+pip install --find-links dist "ologan-sleek[remote]"     # adds Modal SDK
+pip install --find-links dist "ologan-sleek[all]"        # full install (+ Modal SDK)
 ```
 
 ## Check the Installation

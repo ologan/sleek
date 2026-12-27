@@ -963,8 +963,18 @@ except ImportError:
 
 if __name__ == "__main__":
     # Short-lived CLI invocation: flush and exit cleanly without slow teardown hooks.
+    _main = globals().get("main")
+    if not callable(_main):
+        sys.stderr.write(
+            "sleek.kernels CLI is unavailable in release wheels "
+            "(development-only `sleek._kernel_precompile` is excluded).\n"
+            "Use `sleek build`, `sleek cache`, or `sleek audit` instead, "
+            "or run from a development source checkout.\n"
+        )
+        sys.stderr.flush()
+        os._exit(2)
     try:
-        rc = main()
+        rc = _main()
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
     sys.stdout.flush()

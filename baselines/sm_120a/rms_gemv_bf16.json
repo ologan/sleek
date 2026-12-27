@@ -1,15 +1,16 @@
 {
- "bag": "2926da0a10af7580",
+ "bag": "bc04d96f60a3f335",
  "class": "bound",
  "deterministic": true,
  "history": [
-  "2026-12-10 01:47: norm 377141c8a74c3047 bag 6a26a64eefdebe53, plan 00e6bcf4502f2a89: sleek.models oracle (rms_gemv): exact/float64 parity",
-  "2026-12-10 09:45: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, plan 00e6bcf4502f2a89: sleek.models oracle (rms_gemv): exact/float64 parity",
-  "2026-12-10 09:55: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, plan 00e6bcf4502f2a89: sleek.models oracle (rms_gemv): exact/float64 parity",
+  "2026-12-10 01:47: norm 377141c8a74c3047 bag 6a26a64eefdebe53, schema: sleek.models oracle (rms_gemv): exact/float64 parity",
+  "2026-12-10 09:45: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, schema: sleek.models oracle (rms_gemv): exact/float64 parity",
+  "2026-12-10 09:55: norm 7bc02f2ef51cfbd2 bag 11a0fb8a4b40a9a5, schema: sleek.models oracle (rms_gemv): exact/float64 parity",
   "rebound: plan fb26697c612d9b8a -> 543cb9e1400aa389, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
-  "rebound: plan 543cb9e1400aa389 -> efb8dcb8c50d23a8, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "rebound: schema -> efb8dcb8c50d23a8, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (spec/spec)",
   "2026-12-10 17:04: norm 74f2b35183cba6c5 bag 2926da0a10af7580, plan efb8dcb8c50d23a8: sleek.models oracle (rms_gemv): exact/float64 parity",
-  "2026-12-14 10:52: norm 74f2b35183cba6c5 bag 2926da0a10af7580, plan efb8dcb8c50d23a8: sleek.models oracle (rms_gemv): derived bound parity on 1-row decode GEMV sweep (1x768x768, 1x3072x768; R1=1 fixed by decode GEMV contract)"
+  "2026-12-14 10:52: norm 74f2b35183cba6c5 bag 2926da0a10af7580, plan efb8dcb8c50d23a8: sleek.models oracle (rms_gemv): derived bound parity on 1-row decode GEMV sweep (1x768x768, 1x3072x768; verified=1 fixed by decode GEMV contract)",
+  "2026-12-14 13:36: norm 74f2b35183cba6c5 bag 2926da0a10af7580, plan efb8dcb8c50d23a8: interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; verified=1 fixed by decode GEMV contract)"
  ],
  "lint": {
   "async_free": true,
@@ -20,7 +21,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "74f2b35183cba6c5",
+ "norm": "5608979c75272e6a",
  "numeric_hash": "ca3de26ce4d053e1",
  "plan": "5ef178b3d62cb045",
  "probes": [
@@ -40,16 +41,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
+  "cuda_version": "13.5",
   "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "numpy": "2.5.5",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
-  "check": "interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
-  "date": "2026-12-14 13:36",
+  "check": "interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; verified=1 fixed by decode GEMV contract)",
+  "date": "2026-12-26 00:05",
   "detail": [
    {
     "bound_stats": {
@@ -165,25 +166,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261214-133638.log",
+  "log": "baselines/runs/verify_20261226-000525.log",
   "matched_nonfinite_by_output": {
    "y": 0
   },
   "oracle": "interpreter eval_graph (rms_gemv): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
   "pass": true,
-  "source": "7ba759a54d28abd5",
+  "source": "f162b7bcd2e7428c",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
+   "cuda_version": "13.5",
    "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "numpy": "2.5.5",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   },
   "unbounded_by_output": {
    "y": 0
   }
  },
- "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+ "why": "update: fix post-store PDL placement in emit/families/model_ops.py (pdl_lint=PASS, entry_wait_ok=True)"
 }

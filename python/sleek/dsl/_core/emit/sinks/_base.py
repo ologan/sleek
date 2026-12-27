@@ -273,6 +273,7 @@ class StoreL(SinkL):
         self.atom = tuple(plan[f"sink.{self.o}.store_atom"])
         self.epi_stage = plan[f"sink.{self.o}.epi_stage"]
         self.epi_tile = tuple(plan[f"sink.{self.o}.epi_tile"])
+        self.acc_f16 = plan.get("mma.acc_dtype", "f32") == "f16"
 
     def constants(self, w):
         w(f"{self.o.upper()}_EPI_STAGES = {self.epi_stage}")
@@ -352,6 +353,8 @@ class StoreL(SinkL):
         w("thr_copy_r2s = tiled_copy_r2s.get_slice(tidx)")
         w("tRS_sD = thr_copy_r2s.partition_D(self.sC)")
         src = self.vals.source(self.epi)
+        direct_f16_acc = self.acc_f16 and src == "self.out.acc" and self.out_dtype == dt.f16
+        upcast_f16_acc = self.acc_f16 and src == "self.out.acc" and self.out_dtype != dt.f16
         w(f"tRS_rAcc = tiled_copy_r2s.retile({src})" + ("  # the value node's registers" if src != "self.out.acc"
                                                         else ""))
         w("rD_shape = cute.shape(thr_copy_r2s.partition_S(self.sC))")
@@ -378,10 +381,21 @@ class StoreL(SinkL):
                         w("mma_m = epi_m * mma_m_per_epi_m + mma_m_in_epi")
                         w("mma_n = epi_n * mma_n_per_epi_n + mma_n_in_epi")
                         w("rD_slice = tRS_rD[(None, mma_m_in_epi, mma_n_in_epi)]")
-                        w("acc_vec = tRS_rAcc[(None, mma_m, mma_n)].load()", node=f"value {self.epi.i}")
-                        w("for e in cutlass.range_constexpr(cute.size(rD_slice)):")
-                        with w.block():
-                            w("rD_slice[e] = acc_vec[e].to(self.c_dtype)", node="store rounding (once)")
+                        if direct_f16_acc:
+                            w("rD_slice.store(tRS_rAcc[(None, mma_m, mma_n)].load())", node=f"value {self.epi.i}")
+                        elif upcast_f16_acc:
+                            w("acc_vec = tRS_rAcc[(None, mma_m, mma_n)].load().to(cutlass.Float32)", node=f"value {self.epi.i}")
+                            w("for e in cutlass.range_constexpr(cute.size(rD_slice)):")
+                            with w.block():
+                                if self.out_dtype == dt.f32:
+                                    w("rD_slice[e] = acc_vec[e]", node="store rounding (once)")
+                                else:
+                                    w("rD_slice[e] = acc_vec[e].to(self.c_dtype)", node="store rounding (once)")
+                        else:
+                            w("acc_vec = tRS_rAcc[(None, mma_m, mma_n)].load()", node=f"value {self.epi.i}")
+                            w("for e in cutlass.range_constexpr(cute.size(rD_slice)):")
+                            with w.block():
+                                w("rD_slice[e] = acc_vec[e].to(self.c_dtype)", node="store rounding (once)")
                 w("cute.copy(tiled_copy_r2s, tRS_rD, tRS_sD[(None, None, None, epi_buffer)])")
                 w("cute.arch.fence_view_async_shared()")
                 w("sync.arrive_and_wait()")

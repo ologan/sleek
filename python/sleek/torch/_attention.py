@@ -3,6 +3,7 @@
 """PyTorch Blackwell attention custom_op bridge and Paged-KV decode integration."""
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any
 
@@ -11,6 +12,7 @@ from .._attention import (
     _check_variant_args,
     _get_or_build_block_mask,
     _get_or_compile,
+    _merge_attn_schedule_pins,
     _resolve_causal,
     _validate_qkv_layout,
     attention as _core_attention,
@@ -47,6 +49,7 @@ from ._common import (
 )
 
 _ATTN_REGISTRY = _BoundedRegistry(maxsize=256)
+_ATTN_BWD_OPTS = _BoundedRegistry(maxsize=256)
 _CUSTOM_OPS_READY = False
 _COMPILE_WHERE = Where("sleek.torch.attention", 0, "")
 
@@ -359,6 +362,7 @@ def _ensure_attn_custom_ops() -> None:
             score_bias: torch.Tensor | None,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             ca, bm = _ATTN_REGISTRY[op_key]
+            bwd_pdl, bwd_persistent, bwd_cg = _ATTN_BWD_OPTS.get(op_key) or (False, False, None)
             bi_extra = batch_invariant_extra_kwargs(ca.backward, is_batch_invariant_enabled())
             if ca.variant.score_bias_grad:
                 dq, dk, dv, dsb = ca.backward(
@@ -376,6 +380,9 @@ def _ensure_attn_custom_ops() -> None:
                     score_bias=score_bias,
                     return_d_score_bias=True,
                     nondet_dq=nondet_dq,
+                    cta_group=bwd_cg,
+                    use_pdl=bwd_pdl,
+                    persistent=bwd_persistent,
                     **bi_extra,
                 )
                 return dq, dk, dv, dsb
@@ -393,6 +400,9 @@ def _ensure_attn_custom_ops() -> None:
                 head_bias=head_bias,
                 score_bias=score_bias,
                 nondet_dq=nondet_dq,
+                cta_group=bwd_cg,
+                use_pdl=bwd_pdl,
+                persistent=bwd_persistent,
                 **bi_extra,
             )
             return dq, dk, dv, torch.empty((0,), device=q.device, dtype=torch.float32)
@@ -671,12 +681,23 @@ def _prepare_attn_op_key(
     target: str | None,
     block_mask: Any,
     bm_dims: tuple[int, int, int, int] | None,
+    pdl: bool = False,
+    persistent: bool = False,
+    cta_group: int | None = None,
 ) -> tuple[str, int]:
     _ensure_attn_custom_ops()
     if variant is None:
         traced_sm = trace_score_mod(score_mod) if score_mod is not None else None
         traced_mm = trace_mask_mod(mask_mod) if mask_mod is not None else None
         eff_hb = bool(use_hb or ("head_bias" in uses_vars(traced_sm)))
+        extra_pins = _merge_attn_schedule_pins(
+            None,
+            pdl=bool(pdl),
+            cta_group=cta_group,
+            head_dim=head_dim,
+            target=target,
+            caller="sleek.torch.attention",
+        )
         variant = AttentionVariant(
             head_dim=head_dim,
             causal=causal,
@@ -695,6 +716,7 @@ def _prepare_attn_op_key(
             score_bias=use_sb,
             score_bias_grad=use_sbg,
             fast_softmax=fast_softmax,
+            extra_pins=extra_pins,
         )
     else:
         if use_sb and not variant.score_bias:
@@ -703,6 +725,16 @@ def _prepare_attn_op_key(
             raise ValueError(
                 "sleek.torch.attention: score_bias.requires_grad=True requires variant.score_bias_grad=True"
             )
+        merged_pins = _merge_attn_schedule_pins(
+            variant.extra_pins,
+            pdl=bool(pdl),
+            cta_group=cta_group,
+            head_dim=head_dim,
+            target=target,
+            caller="sleek.torch.attention",
+        )
+        if merged_pins != dict(variant.extra_pins or {}):
+            variant = dataclasses.replace(variant, extra_pins=merged_pins)
     vkey, ca = _get_or_compile(variant, target=target)
     eff_bm = block_mask
     if eff_bm is None and variant.mask_mod is not None and not use_doc and bm_dims is not None:
@@ -717,8 +749,22 @@ def _prepare_attn_op_key(
             kv_block_size=ca.kv_block_size,
         )
     bm_tag = _block_mask_fingerprint(eff_bm)
-    op_key = f"{vkey}:{bm_tag}"
+    eff_bwd_pdl = bool(pdl or (variant.extra_pins or {}).get("attn.pdl", False))
+    eff_bwd_persistent = bool(persistent)
+    eff_bwd_cg: int | None
+    if cta_group is None:
+        eff_bwd_cg = None
+    elif int(cta_group) == 1:
+        eff_bwd_cg = 1
+    else:
+        # 2-CTA backward is supported for head_dim=128; head_dim=64 uses 2-CTA fwd + 1-CTA bwd.
+        eff_bwd_cg = 2 if int(head_dim) == 128 else None
+    if eff_bwd_pdl or eff_bwd_persistent or eff_bwd_cg is not None:
+        op_key = f"{vkey}:{bm_tag}:p{int(eff_bwd_pdl)}r{int(eff_bwd_persistent)}c{eff_bwd_cg or 0}"
+    else:
+        op_key = f"{vkey}:{bm_tag}"
     _ATTN_REGISTRY.set(op_key, (ca, eff_bm))
+    _ATTN_BWD_OPTS.set(op_key, (eff_bwd_pdl, eff_bwd_persistent, eff_bwd_cg))
     return op_key, int(variant.window)
 
 
@@ -885,6 +931,9 @@ def attention(
     q_offset: int = 0,
     fast_softmax: bool = False,
     nondet_dq: bool = False,
+    pdl: bool = False,
+    persistent: bool = False,
+    cta_group: int | None = None,
     precision: str = "auto",
     q_scale: torch.Tensor | float | None = None,
     k_scale: torch.Tensor | float | None = None,
@@ -908,6 +957,9 @@ def attention(
     ``bf16_diagonal_band=True``), ``torch.compile(fullgraph=True)``, ``CUDAGraph``, and Paged-KV
     decode when ``page_table`` and ``kv_lens`` are supplied.
     """
+    if cta_group is not None:
+        if isinstance(cta_group, bool) or not isinstance(cta_group, int) or cta_group not in (1, 2):
+            raise ValueError(f"sleek.torch.attention: cta_group must be None, 1, or 2, got {cta_group!r}")
     nondet_dq, fast_softmax, eff_bi = resolve_attention_batch_invariant(
         nondet_dq=bool(nondet_dq),
         fast_softmax=bool(fast_softmax),
@@ -943,6 +995,7 @@ def attention(
                 ("head_bias", head_bias),
                 ("score_bias", score_bias),
                 ("variant", variant),
+                ("cta_group", cta_group),
             )
             if val is not None
         ]
@@ -952,6 +1005,10 @@ def attention(
             unsupported.append("window")
         if sink_logit is not None:
             unsupported.append("sink_logit")
+        if pdl:
+            unsupported.append("pdl=True")
+        if persistent:
+            unsupported.append("persistent=True")
         if precision == "fp8_e4m3" or any(_is_fp8_or_u8_dtype(t.dtype, fp8_dt) for t in (q, k, v)):
             unsupported.append("precision='fp8_e4m3'")
         if unsupported:
@@ -1059,6 +1116,16 @@ def attention(
             want_fp8 = any_fp8
 
     if want_fp8:
+        if pdl or persistent or cta_group is not None:
+            unsup_fp8_sched = [
+                nm for nm, act in (("pdl", pdl), ("persistent", persistent), ("cta_group", cta_group is not None)) if act
+            ]
+            raise EmitError(
+                "E-ATTN-VARIANT",
+                f"sleek.torch.attention (fp8_e4m3) does not yet support {', '.join(unsup_fp8_sched)}",
+                _fp8_where(),
+                "use standard BF16 sleek.torch.attention for pdl/persistent/cta_group options",
+            )
         if fp8_dt is None:
             raise RuntimeError("sleek.torch.attention (fp8_e4m3) requires torch.float8_e4m3fn support")
         qs_t, qs_f = _split_fp8_scale(q_scale, "q_scale")
@@ -1263,6 +1330,9 @@ def attention(
         target,
         block_mask,
         bm_dims,
+        bool(pdl),
+        bool(persistent),
+        cta_group,
     )
 
     eff_scale = float(scale) if scale is not None else (1.0 / math.sqrt(float(head_dim)))

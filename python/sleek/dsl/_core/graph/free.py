@@ -93,8 +93,13 @@ def _infer_free_roles(inputs: list[Any], all_tensors: list[Any], w: Where | None
         if gathered or segd:
             raise EmitError("E-FAMILY", "batched rows with a gathered or segmented input: not built", w, "one program per batch entry")
         batch_dim = next(iter(bds))
+    three = [t for t in inputs if t.spec.kind != "scalar" and len(t.spec.dims) == 3 and t.name not in gathered and t.name not in segd]
     two = [t for t in inputs if t.spec.kind != "scalar" and len(t.spec.dims) == 2 and t.name not in gathered and t.name not in segd]
-    if not two and segd:
+    if three:
+        if gathered or segd or batch_dim is not None:
+            raise EmitError("E-FAMILY", "3-D grouped rows with gathered, segmented, or batched inputs: not built", w, "plain 3-D grouped tensors BF16[R, G, GS]")
+        shape = tuple(three[0].spec.dims)
+    elif not two and segd:
         g = next(iter(segd.values()))
         shape = (g.spec.seg[2], g.spec.dims[1])
     elif not two and gathered:
@@ -105,6 +110,8 @@ def _infer_free_roles(inputs: list[Any], all_tensors: list[Any], w: Where | None
     else:
         raise EmitError("E-EXTENT", "a program without a product has no 2-D input: nothing sets its rows and columns", w, "pass the 2-D input it maps or reduces, e.g. x: BF16[M, C]")
 
+    is_3d = len(shape) == 3
+    cols_dim = shape[-1]
     kinds: list[str] = []
     for t in inputs:
         sp = t.spec
@@ -133,17 +140,23 @@ def _infer_free_roles(inputs: list[Any], all_tensors: list[Any], w: Where | None
         elif sp.dtype not in (dt.bf16, dt.f16, dt.f32, dt.e4m3, dt.e2m1, dt.i32, dt.u32, dt.u16, dt.u8, dt.i64):
             raise EmitError("E-DTYPE", f"input {t.name}: {sp.dtype.name} data; a program without a product reads BF16, F16, F32, I32, U32, U16, I64 or U8 (8-bit float inputs are not built)", t.where, f"declare {t.name} as BF16, F16, F32, I32, U32, U16, I64 or U8")
         elif tuple(sp.dims) == shape:
-            if sp.contiguous != shape[1]:
-                raise EmitError("E-LAYOUT", f"input {t.name} is contiguous along {sp.contiguous}, not along the columns dim {shape[1]}", t.where, f"declare {t.name} contiguous along {shape[1]}")
+            if sp.contiguous != cols_dim:
+                raise EmitError("E-LAYOUT", f"input {t.name} is contiguous along {sp.contiguous}, not along the columns dim {cols_dim}", t.where, f"declare {t.name} contiguous along {cols_dim}")
             kinds.append("in")
+        elif is_3d and tuple(sp.dims) == shape[1:]:
+            if sp.contiguous != cols_dim:
+                raise EmitError("E-LAYOUT", f"input {t.name} is contiguous along {sp.contiguous}, not along the columns dim {cols_dim}", t.where, f"declare {t.name} contiguous along {cols_dim}")
+            kinds.append("col")
+        elif is_3d and tuple(sp.dims) == shape[:2]:
+            kinds.append("row")
         elif tuple(sp.dims) == shape[:1]:
             kinds.append("row")
-        elif len(sp.dims) == 2 and sp.dims[0] == shape[0] and sp.dims[1].typical is not None and sp.dims[1] != shape[1]:
+        elif not is_3d and len(sp.dims) == 2 and sp.dims[0] == shape[0] and sp.dims[1].typical is not None and sp.dims[1] != shape[1]:
             kinds.append("in")
-        elif tuple(sp.dims) == shape[1:]:
+        elif tuple(sp.dims) == (cols_dim,):
             kinds.append("col")
         else:
-            raise EmitError("E-EXTENT", f"input {t.name}{list(sp.dims)} is not over the program's rows and columns {list(shape)}, its rows {shape[0]} or its columns {shape[1]}", t.where, f"declare it over ({shape[0]}, {shape[1]}), ({shape[0]},) or ({shape[1]},)")
+            raise EmitError("E-EXTENT", f"input {t.name}{list(sp.dims)} is not over the program's rows and columns {list(shape)}, its rows {shape[0]} or its columns {cols_dim}", t.where, f"declare it over {list(shape)}, ({shape[0]},) or ({cols_dim},)")
     return shape, kinds, batch_dim
 def build_free_graph(
     *,
@@ -162,6 +175,7 @@ def build_free_graph(
     pins_list: list[tuple[dict[str, Any], str, Where | None]],
     contracts: tuple[str, ...] = (),
     sugar: str | None = None,
+    col_block_items: list[tuple[Any, Any, Where | None]] = (),
 ) -> ProgramGraph:
     """Validate and construct a non-product (map/row/reduction/family) ``ProgramGraph`` directly."""
     _seen_dim_typ: dict[str, int | None] = {}
@@ -177,7 +191,15 @@ def build_free_graph(
     from ..lfam import registry
     from ..lang import BinsOf, ColumnOf, CtaOf, Dim, ParityOf, TotalOf
 
-    rows, cols = shape
+    if len(shape) == 3:
+        rows, grp_dim, cols = shape
+        full_want = (rows, grp_dim, cols)
+        row_want = (rows, grp_dim)
+    else:
+        rows, cols = shape
+        grp_dim = None
+        full_want = (rows, cols)
+        row_want = (rows,)
     stores: list[tuple[Any, Any, Where | None]] = []
     colreds: list[tuple[Any, Any, Where | None]] = []
     colmean: set[str] = set()
@@ -223,7 +245,7 @@ def build_free_graph(
             wrapped = BinsOf(out_t.name, out_t.spec, out_t.role, out_t.where, out_t)
 
         kind = val.node.kind
-        if kind == "full" and tuple(wrapped.spec.dims) == (cols,) and wrapped.spec.kind == "data" and wrapped.spec.dtype in (dt.f32, dt.bf16):
+        if kind == "full" and tuple(wrapped.spec.dims) == (cols,) and wrapped.spec.kind == "data" and wrapped.spec.dtype in (dt.f32, dt.bf16, dt.f16):
             colreds.append((val, wrapped, sw))
             if is_mean:
                 if wrapped.spec.dtype is not dt.f32:
@@ -233,12 +255,20 @@ def build_free_graph(
         if is_mean:
             raise EmitError("E-TYPE", "mean=True: a full-size value into an FP32 vector over the columns", sw, "F32[C]")
 
-        want = tuple(wrapped.spec.dims) if isinstance(wrapped, (ColumnOf, ParityOf, TotalOf, CtaOf, BinsOf)) else ((rows, cols) if kind == "full" else (rows,) if kind == "row" else None)
+        want = tuple(wrapped.spec.dims) if isinstance(wrapped, (ColumnOf, ParityOf, TotalOf, CtaOf, BinsOf)) else (full_want if kind == "full" else row_want if kind == "row" else None)
         if want is None:
             raise EmitError("E-EXTENT", f"store of a scalar value {val.name}: a reduction over everything is two programs", sw, "reduce each row (axis=-1), then the row values in a second program")
         if tuple(wrapped.spec.dims) != want:
             raise EmitError("E-EXTENT", f"output {wrapped.name}{list(wrapped.spec.dims)} does not hold a {kind} value: it is over {list(want)}", sw, f"declare {wrapped.name} over ({', '.join(d.name for d in want)},)")
         if wrapped.spec.kind == "block":
+            if wrapped.spec.bs.is_2d_block:
+                raise EmitError(
+                    "E-BLOCK",
+                    f"block-scaled output {wrapped.name}: 2-D block_shape {wrapped.spec.bs.block_shape} is not built without a product",
+                    sw,
+                    f"MX8.along({cols.name})",
+                )
+            wrapped.spec.bs.realisable(sw or where, "output")
             if wrapped.spec.along not in (cols, rows):
                 raise EmitError("E-BLOCK", f"block-scaled output {wrapped.name} along {wrapped.spec.along}: without a product the row image (blocks along the columns dim {cols}) and the column image (along the rows dim {rows}) are built", sw, f"MX8.along({cols.name}) or MX8.along({rows.name})")
             if wrapped.spec.along == rows and kind != "full":
@@ -271,7 +301,7 @@ def build_free_graph(
         elif not reduces:
             fam = "map"
         else:
-            fam = "row" if any(o.spec.kind == "block" or len(o.spec.dims) == 2 for _, o, _ in stores) else "reduction"
+            fam = "row" if any(o.spec.kind == "block" or len(o.spec.dims) == len(full_want) for _, o, _ in stores) else "reduction"
 
     # Validate domains & inplace
     for k, dv in domains_dict.items():
@@ -314,9 +344,9 @@ def build_free_graph(
             pin_where[pk] = pw
 
     # Build _SinkTensor table & host input order (matching legacy families/lower.py without constructing ir.Program)
-    ren = {rows: "R", cols: "C"}
-    dim_map: dict[str, Any] = {"R": rows, "C": cols}
-    size_hints_d: dict[str, int] = {ren[d]: d.typical for d in (rows, cols) if d.typical is not None}
+    ren = {rows: "R", grp_dim: "G", cols: "C"} if grp_dim is not None else {rows: "R", cols: "C"}
+    dim_map: dict[str, Any] = {"R": rows, "G": grp_dim, "C": cols} if grp_dim is not None else {"R": rows, "C": cols}
+    size_hints_d: dict[str, int] = {ren[d]: d.typical for d in shape if d.typical is not None}
     ir_inputs_gt: list[_SinkTensor] = []
     gt: dict[str, _SinkTensor] = {}
     scalars: list[_SinkTensor] = []
@@ -324,6 +354,8 @@ def build_free_graph(
     segs.update({t.spec.seg[1]: ("S", t) for t in tensors if t.spec.kind == "data" and t.spec.seg is not None})
 
     for t in tensors:
+        if t.spec.kind == "block":
+            t.spec.bs.realisable(t.where or where, t.role)
         if t.spec.kind == "scalar":
             g = _SinkTensor(t.name, t.spec.dtype, (), "", "scalar_in", t.where, "dscalar" if t.spec.device else "data")
             scalars.append(g)
@@ -377,7 +409,10 @@ def build_free_graph(
         except KeyError as e:
             raise EmitError("E-DIM", f"{t.name} uses dim {e.args[0]}, which is not the program's rows or columns", t.where, f"declare it over ({rows}, {cols}), ({rows},) or ({cols},)")
         major = ren[t.spec.contiguous] if t.spec.contiguous in ren else tdims[-1]
-        g = _SinkTensor(t.name, t.spec.dtype, tdims, major, t.role, t.where)
+        if t.role == "output" and t.spec.kind == "col_blocks":
+            g = _SinkTensor(t.name, dt.f32, tdims, major, t.role, t.where, kind="col_blocks", vec=int(t.spec.per), along="R")
+        else:
+            g = _SinkTensor(t.name, t.spec.dtype, tdims, major, t.role, t.where)
         ir_inputs_gt.append(g)
         if t.spec.kind == "data" and t.spec.gather is not None:
             g.gather = t.spec.gather
@@ -447,8 +482,44 @@ def build_free_graph(
         raise EmitError("E-FAMILY", "a map stores a row value: a row value without a reduction is a row operand's", where, "store it from a row or reduction program, or broadcast it: value * ones")
     if fam == "reduction" and any(o.spec.kind == "block" for _, o, _ in stores):
         raise EmitError("E-FAMILY", "an MX8 output of a reduction program", where, "a row or map program")
+    if fam == "row":
+        for _, o, sw in stores:
+            if o.spec.kind == "block":
+                if o.spec.bs.elem == dt.e5m2:
+                    raise EmitError(
+                        "E-BLOCK",
+                        f"row program block-scaled output {o.name}: MX8_E5M2 is not built for row programs",
+                        sw or where,
+                        "use MX8 (E4M3) in a row program, or quantise MX8_E5M2 in a map or GEMM program",
+                    )
+                sf = gt[f"{o.name}_sf"]
+                if sf.sf_layout != "cutlass_128x4":
+                    raise EmitError(
+                        "E-BLOCK",
+                        f"row program block-scaled output {o.name}: scale layout {sf.sf_layout!r} is not built for row programs ('cutlass_128x4' only)",
+                        sw or where,
+                        "use cutlass_128x4 scales for row programs, or flat_2d on a single-orientation row-blocked map program",
+                    )
     if fam == "row" and any(o.spec.kind == "block" and (v.node.dtype != dt.bf16 or v.node.kind != "full") for v, o, _ in stores):
         raise EmitError("E-BLOCK", "an MX8 output of a row program quantises a BF16-rounded full-size value (both images are coded from the value as published)", where, "MX8.along(C)(round_to(y, BF16)), and BF16(...) of the same value")
+    if fam != "map":
+        for _, o, sw in stores:
+            if o.spec.kind == "block":
+                sf = gt[f"{o.name}_sf"]
+                if sf.sf_layout != "cutlass_128x4":
+                    raise EmitError(
+                        "E-BLOCK",
+                        f"{fam} program block-scaled output {o.name}: scale layout {sf.sf_layout!r} is not built ('cutlass_128x4' only)",
+                        sw or where,
+                        "use cutlass_128x4 scales, or flat_2d on a single-orientation row-blocked map program",
+                    )
+    if col_block_items and fam != "map":
+        raise EmitError(
+            "E-BLOCK",
+            f"col_blocks output in a {fam} program: only dual MX8 map programs support fused 32-row col_blocks",
+            col_block_items[0][2] or where,
+            "use ex.sum(ex.col_blocks(x, 32), axis=0) alongside MX8.along(C)(x) and MX8.along(R)(x)",
+        )
     if fam == "map":
         mx_st = [(v, gt[o.name], gt[f"{o.name}_sf"]) for v, o, _ in stores if o.spec.kind == "block"]
         pl_st = [(v, gt[o.name]) for v, o, _ in stores if o.spec.kind != "block"]
@@ -457,11 +528,58 @@ def build_free_graph(
             len(mx_st) == 2 and len(pl_st) <= 1
             and {sf.along for _, _, sf in mx_st} == {"C", "R"}
             and mx_st[0][1].dtype == mx_st[1][1].dtype and mx_st[0][1].dtype in (dt.e4m3, dt.e5m2)
-            and (not pl_st or pl_st[0][1].dtype == dt.bf16)
-            and all(v.node.dtype == dt.bf16 and v.node.kind == "full" for v, _, _ in mx_st)
-            and all(v.node.dtype == dt.bf16 and v.node.kind == "full" for v, _ in pl_st)
+            and all(v.node.dtype in (dt.bf16, dt.f16) and v.node.kind == "full" for v, _, _ in mx_st)
+            and len({v.node.dtype for v, _, _ in mx_st}) == 1
+            and (
+                not pl_st
+                or (
+                    pl_st[0][1].dtype == mx_st[0][0].node.dtype
+                    and pl_st[0][0].node.dtype == mx_st[0][0].node.dtype
+                    and pl_st[0][0].node.kind == "full"
+                )
+            )
             and len({_expr.canonical(v.node) for v, _, _ in mx_st} | {_expr.canonical(v.node) for v, _ in pl_st}) == 1
         )
+        if col_block_items:
+            if not is_dual or len(col_block_items) != 1:
+                raise EmitError(
+                    "E-BLOCK",
+                    "free-map col_blocks requires a single 32-row column block sum on a dual MX8 map program",
+                    col_block_items[0][2] or where,
+                    "return {'qr': MX8.along(C)(x), 'qc': MX8.along(R)(x), 'cs': ex.sum(ex.col_blocks(x, 32), axis=0)}",
+                )
+            cb_val, cb_out, cb_w = col_block_items[0]
+            if int(cb_out.spec.per) != 32:
+                raise EmitError(
+                    "E-BLOCK",
+                    f"dual MX8 col_blocks block size {cb_out.spec.per}: DualTile owns 32-row blocks",
+                    cb_w or where,
+                    "use ex.sum(ex.col_blocks(x, 32), axis=0)",
+                )
+            cb_inner = cb_val.node.args[0] if (cb_val.node.op == "cast" and cb_val.node.dtype == dt.f32 and len(cb_val.node.args) == 1) else cb_val.node
+            if _expr.canonical(cb_inner) != _expr.canonical(mx_st[0][0].node):
+                raise EmitError(
+                    "E-BLOCK",
+                    f"dual MX8 col_blocks output {cb_out.name!r} must sum the same BF16 value being dual-quantized",
+                    cb_w or where,
+                    "pass the same BF16 value to MX8.along(C), MX8.along(R), and ex.col_blocks(..., 32)",
+                )
+        for _, _, sf in mx_st:
+            if sf.sf_layout not in ("cutlass_128x4", "flat_2d"):
+                raise EmitError(
+                    "E-BLOCK",
+                    f"block-scaled map output {sf.of.name}: scale layout {sf.sf_layout!r} is not built ('cutlass_128x4' or 'flat_2d' only)",
+                    sf.where or where,
+                    "use cutlass_128x4 or flat_2d scales on a single-orientation row-blocked map program",
+                )
+        if (has_colimg or is_dual or any(sf.along != "C" for _, _, sf in mx_st)) and any(sf.sf_layout != "cutlass_128x4" for _, _, sf in mx_st):
+            bad_sf = next(sf for _, _, sf in mx_st if sf.sf_layout != "cutlass_128x4")
+            raise EmitError(
+                "E-BLOCK",
+                f"block-scaled map output {bad_sf.of.name}: scale layout {bad_sf.sf_layout!r} is only built for single-orientation row-blocked (along {cols.name}) map outputs",
+                bad_sf.where or where,
+                "use cutlass_128x4 scales for column-blocked or dual MX8 map outputs",
+            )
         if has_colimg and not is_dual and any(o.spec.kind != "block" or gt[f"{o.name}_sf"].along != "R" for _, o, _ in stores):
             raise EmitError("E-BLOCK", "a column image (MX8 along the rows) shares a program with an output of another kind: its threads cover 8 columns of 32 rows each", where, "one program per orientation (a row image, a column image, BF16 outputs)")
 
@@ -528,6 +646,35 @@ def build_free_graph(
                     val_inputs=tuple(t.name for t in val.inputs),
                 )
             )
+        col_block_ops: list[ReduceOp] = []
+        for bidx, (val, out_t, bw) in enumerate(col_block_items):
+            vid = vid_by_val_id.get(id(val))
+            if vid is None:
+                vid = f"free_bcs_{bidx}"
+                vid_by_val_id[id(val)] = vid
+                node_in, _ = intern_expr(val.node, table=tbl, where_map=wmap)
+                bodies_free[vid] = node_in
+                free_outs.append(vid)
+                expr_spans[f"free:{vid}"] = _capture_spans(val.node, span_seen)
+                node_where[f"free_val:{vid}"] = val.where
+                values[f"$val:{vid}"] = GraphValue(vid=vid, vtype=_gtensor_to_vtype(gt[out_t.name]), role="value")
+            else:
+                node_in = bodies_free[vid]
+            boid = _oid("bcs")
+            node_where[f"op:{boid}"] = bw
+            col_block_ops.append(
+                ReduceOp(
+                    op_id=boid,
+                    kind="col_block",
+                    reduce_op="colsum",
+                    source=vid,
+                    out=out_t.name,
+                    order="dual_tile_32",
+                    body=node_in,
+                    part=val.name,
+                    val_inputs=tuple(t.name for t in val.inputs),
+                )
+            )
         primary_ops.append(
             MapOp(
                 op_id=_oid("map"),
@@ -538,6 +685,7 @@ def build_free_graph(
             )
         )
         primary_ops.extend(store_ops)
+        primary_ops.extend(col_block_ops)
 
     for val, out_t, cw in colreds:
         node_in, _ = intern_expr(val.node, table=tbl, where_map=wmap)
@@ -593,7 +741,7 @@ def build_free_graph(
         decls=decls,
         epi_input_order=tuple(t.name for t in epi_inputs),
         domains=tuple(sorted(domains_dict.items())),
-        shape_dims=(rows.name, cols.name),
+        shape_dims=tuple(d.name for d in shape),
         batch_dim_name=batch_dim.name if batch_dim is not None else "",
         block_nodes=(),
         pick_nodes=(),

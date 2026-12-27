@@ -25,7 +25,7 @@ _DTYPE_BYTES = {
     "float16": 2, "f16": 2, "bfloat16": 2, "bf16": 2, "int16": 2, "i16": 2, "uint16": 2, "u16": 2,
     "float64": 8, "f64": 8, "int64": 8, "i64": 8, "uint64": 8, "u64": 8,
     "float8_e4m3fn": 1, "e4m3": 1, "float8_e5m2": 1, "e5m2": 1,
-    "float8_e8m0fnu": 1, "e8m0": 1, "uint8": 1, "u8": 1, "int8": 1, "i8": 1,
+    "float8_e8m0fnu": 1, "e8m0": 1, "float4_e2m1fn_x2": 1, "uint8": 1, "u8": 1, "int8": 1, "i8": 1,
 }
 
 

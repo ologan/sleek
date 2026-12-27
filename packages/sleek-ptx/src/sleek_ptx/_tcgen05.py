@@ -82,6 +82,20 @@ def _is_cta_wide_bar_sync(stmt: str, op: str) -> bool:
     return len(ops) == 1 and ops[0].strip() == "0"
 
 
+def _named_bar_sync_threads(stmt: str, op: str) -> int | None:
+    """Return constant thread count ``N`` for an unconditional named ``bar.sync <id>, <N>``, else ``None``."""
+    if stmt.lstrip().startswith("@") or not BAR_SYNC_ANY.match(op):
+        return None
+    ops = operands(stmt)
+    if len(ops) != 2:
+        return None
+    try:
+        n_thr = int(ops[1].strip(), 0)
+    except ValueError:
+        return None
+    return n_thr if n_thr > 0 else None
+
+
 def _tmem_read_keys(stmt: str, defs, cache) -> list[tuple | None]:
     """Return TMEM address keys for read operands ``[...]`` of ``tcgen05.mma`` (excluding dst operand 0)."""
     if defs is None or cache is None:
@@ -174,6 +188,7 @@ def lint_tcgen05(ins, blocks, bid, preds, refill_barriers, *, defs=None, cache=N
         "mbar_init": 0, "fence_mbar_init": 0,
     }
     cta_groups: dict[str, set[str]] = {key: set() for key, _ in _CTA_GROUP_OPS}
+    alloc_indices: list[int] = []
     commit_lines: list[tuple[int, str]] = []
     cp_indices: list[int] = []
     dealloc_indices: list[int] = []
@@ -191,7 +206,9 @@ def lint_tcgen05(ins, blocks, bid, preds, refill_barriers, *, defs=None, cache=N
         for key, pat in _CTA_GROUP_OPS:
             if pat.match(op):
                 counts[key] += 1
-                if key == "commit":
+                if key == "alloc":
+                    alloc_indices.append(i)
+                elif key == "commit":
                     commit_lines.append((i, stmt))
                 elif key == "cp":
                     cp_indices.append(i)
@@ -454,7 +471,36 @@ def lint_tcgen05(ins, blocks, bid, preds, refill_barriers, *, defs=None, cache=N
                 })
 
     # Rule 9 (SLK-TCGEN05-009):
-    # 9a: Premature tcgen05.dealloc lacking CTA/cluster sync
+    # 9a: Premature tcgen05.dealloc lacking CTA/cluster sync.
+    # For early-exit warp-specialized 1-CTA kernels (where padding warps exit before TMEM usage and
+    # all active TMEM-participating threads N sync via a named retrieval barrier `barrier.sync id, N`
+    # immediately after `tcgen05.alloc`), an unconditional named exit barrier with the exact same
+    # thread count N (>= 64 and >= all other named barriers in the kernel) synchronizes all TMEM warps.
+    max_named_bar_thr = 0
+    for _, kind, stmt in ins:
+        if kind != "ins":
+            continue
+        nt = _named_bar_sync_threads(stmt, opcode(stmt)[0])
+        if nt is not None and nt > max_named_bar_thr:
+            max_named_bar_thr = nt
+    tmem_active_bar_threads: int | None = None
+    if alloc_indices and max_named_bar_thr >= 64:
+        ret_counts: set[int] = set()
+        for a_i in alloc_indices:
+            for j in range(a_i + 1, len(ins)):
+                _, kind, stmt = ins[j]
+                if kind != "ins":
+                    continue
+                op_j = opcode(stmt)[0]
+                if TCGEN05_DATA_OP.match(op_j) or TCGEN05_DEALLOC.match(op_j):
+                    break
+                nt = _named_bar_sync_threads(stmt, op_j)
+                if nt is not None and nt >= 64 and nt == max_named_bar_thr:
+                    ret_counts.add(nt)
+                    break
+        if len(ret_counts) == 1:
+            tmem_active_bar_threads = next(iter(ret_counts))
+
     for d_i in dealloc_indices:
         d_op = opcode(ins[d_i][2])[0]
         is_2cta = ("2" in core_groups) or ("cta_group::2" in d_op)
@@ -508,7 +554,15 @@ def lint_tcgen05(ins, blocks, bid, preds, refill_barriers, *, defs=None, cache=N
                     if kind != "ins":
                         continue
                     op = opcode(stmt)[0]
-                    if _is_cta_wide_bar_sync(stmt, op) or CLUSTER_WAIT.match(op) or TRYWAIT.match(op):
+                    if (
+                        _is_cta_wide_bar_sync(stmt, op)
+                        or (
+                            tmem_active_bar_threads is not None
+                            and _named_bar_sync_threads(stmt, op) == tmem_active_bar_threads
+                        )
+                        or CLUSTER_WAIT.match(op)
+                        or TRYWAIT.match(op)
+                    ):
                         ended = True
                         break
                     if not multi_warp_sync and (TCGEN05_WAIT_LD.match(op) or TCGEN05_WAIT_ST.match(op)):

@@ -14,7 +14,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 
 ## Summary
 
-- Enumerable pinnable fields swept: **130** (`bits`: 10, `code`: 119, `launch`: 1)
+- Enumerable pinnable fields swept: **132** (`bits`: 10, `code`: 121, `launch`: 1)
 - Desk GPU verified fields: **86** (253 variant runs across 2 partial-tile order-sensitive shapes each)
 - `code` or `launch` fields that moved an output bit on the desk GPU: **0**
 - `sm_100f`-only fields marked `compiled only` (queued for B200 L1 / W1.5): **44** (63 `other_ptx` variants)
@@ -59,6 +59,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `attn.block_mask` | `bits` | sm_100f, sm_103f, sm_120a | every value | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (CSR `BlockMask` O(1) sparse block-skipping fwd + deterministic `q_sem_ranks` bwd, float64 oracle pass, 0 B stack, B200==B300 bit-exact) |
 | `attn.doc_mask` | `bits` | sm_100f, sm_103f, sm_120a | every value | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (exact unaligned `doc_id[b,q]==doc_id[b,k]` masking fwd+bwd, float64 oracle pass, 0 B stack, B200==B300 bit-exact) |
 | `attn.head_bias` | `bits` | sm_100f, sm_103f, sm_120a | every value | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (captured 1-D per-head float32 `head_bias[H_q]` fwd+bwd, float64 oracle pass, 0 B stack, B200==B300 bit-exact) |
+| `attn.key_mask` | `bits` | sm_100f, sm_103f, sm_120a | every value | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (zero-copy 5-D/2-D `uint8` key validity mask fwd+bwd, exact `O=0, LSE=-inf` on all-masked rows, 0 B stack) |
 | `attn.mask_mod` | `bits` | sm_100f, sm_103f, sm_120a | sampled | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (declarative boolean `ScoreCond` partial-block masking fwd+bwd, float64 oracle pass, 0 B stack, B200==B300 bit-exact) |
 | `attn.bwd_nondet_dq` | `bits` | sm_100f | every value | 2 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 40/40 probes + 8/8 determinism; `OPT_CONTRACT('attn_bwd_nondet_dq')` opt-in) |
 | `attn.bwd_pack_factor` | `code` | sm_100f | every value | 2 | 0 | 0 | 0 | 2 | 0 | compiled only (B200 verified pf=0,1,2 vs float64 oracle + 2-run bit-exact determinism) |
@@ -69,6 +70,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `attn.fixed_shift` | `bits` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 opt-in `OPT_CONTRACT('attn_fixed_shift')` zero-rescale dense forward verified vs float64 oracle) |
 | `attn.fixed_shift_val` | `bits` | sm_100f | sampled | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 opt-in `OPT_CONTRACT('attn_fixed_shift')` log-space shift parameter verified vs float64 oracle) |
 | `attn.pdl` | `code` | sm_100f, sm_120a | every value | 5 | 0 | 0 | 10 | 2 | 0 | desk verified |
+| `attn.score_bias` | `bits` | sm_100f, sm_103f, sm_120a | every value | 5 | 0 | 0 | 0 | 5 | 5 | desk & B200/B300 verified (zero-copy broadcast 4-D/5-D FP32/BF16 score bias + fused L2-atomic `dBias` backward, 0 B stack) |
 | `attn.score_mod` | `bits` | sm_100f, sm_103f, sm_120a | sampled | 4 | 0 | 0 | 0 | 4 | 4 | desk & B200/B300 verified (pure-Python symbolic `ScoreExpr` forward + symbolic autodiff `diff_score()` SM10x backward, 0 B stack, B200==B300 bit-exact) |
 | `attn.sink_logit` | `bits` | sm_100f, sm_103f, sm_120a | sampled | 4 | 0 | 0 | 0 | 4 | 4 | desk & B200/B300 verified (exact virtual attention-sink logit folded into online softmax + SM10x backward, 0 B stack, B200==B300 bit-exact) |
 | `attn.softcap` | `bits` | sm_100f, sm_103f, sm_120a | sampled | 4 | 0 | 0 | 0 | 4 | 4 | desk & B200/B300 verified (`cap * tanh.approx(s / cap)` on scaled logits + SM10x backward, 0 B stack on `sm_100f`/`sm_120a`, B200==B300 bit-exact) |
@@ -76,6 +78,8 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `colred.partial` | `code` | sm_100f, sm_120a | every value | 1 | 4 | 0 | 0 | 0 | 0 | desk verified (0 other_ptx) |
 | `colred.whole` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 2 | 0 | desk verified |
 | `compile.fmad` | `bits` | sm_100f, sm_120a | every value | 33 | 0 | 0 | 126 | 0 | 0 | desk verified |
+| `compile.max_regs` | `code` | sm_100f, sm_120a | sampled: 4 of 241 | 1 | 0 | 0 | 4 | 0 | 0 | desk verified (ptxas `--maxrregcount=N`, same PTX, bit-equal) |
+| `compile.min_blocks_per_mp` | `code` | sm_100f, sm_120a | sampled: 3 of 33 | 1 | 0 | 0 | 0 | 6 | 0 | compiled only (emits PTX `.minnctapersm N` launch bound via CuTe `LaunchConfig`; code-only occupancy hint) |
 | `compile.static_stride` | `code` | sm_100f, sm_120a | every value | 2 | 0 | 0 | 0 | 4 | 0 | desk verified |
 | `doc_bounds.max_seq` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 6 | 0 | 0 | desk verified (0 other_ptx) |
 | `epilogue.0.contract` | `bits` | sm_100f, sm_120a | every value | 2 | 0 | 0 | 1 | 2 | 1 | desk verified |
@@ -91,7 +95,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `ntr.threads` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 10 | 0 | desk verified |
 | `ntr.vec` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 2 | 0 | desk verified |
 | `ntr.watchdog` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 2 | 2 | 0 | desk verified |
-| `partial_tiles` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 2 | 0 | desk verified (B200 4/4 + B300 2/2 SM120 == B200 == B300 3-way bit-exact, `0xA5` canaries intact, `0` bit diffs) |
+| `partial_tiles` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 2 | 0 | desk verified (B200 4/4 + B300 verified 2/2 SM120 == B200 == B300 3-way bit-exact, `0xA5` canaries intact, `0` bit diffs) |
 | `pdl` | `code` | sm_120a | every value | 1 | 0 | 0 | 0 | 1 | 0 | desk verified |
 | `pdl.release` | `code` | sm_120a | every value | 1 | 0 | 0 | 0 | 2 | 0 | desk verified |
 | `radix_sort.threads` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 10 | 0 | desk verified |
@@ -139,11 +143,11 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `tcgen05.acc_stages` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.attn_clc_late_claim` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs vs v4_u_clc2 & v51_exact on b128_d128) |
 | `tcgen05.attn_clc_stages` | `code` | sm_100f | every value | 4 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs across all 4 prefill programs; promoted 2 on b128_d128) |
-| `tcgen05.attn_cta_group` | `code` | sm_100f, sm_103f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 & B300 verified 2-CTA v5.4 bit-exact & FP64 oracle PASS) |
-| `tcgen05.attn_l2_group` | `code` | sm_100f, sm_103f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B300 & B200 verified 0 bit diffs vs l2_group=1; +4.6% on B300 16K MHA causal) |
+| `tcgen05.attn_cta_group` | `code` | sm_100f, sm_103f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 & verified + B300 verified verified 2-CTA v5.4 bit-exact & FP64 oracle PASS) |
+| `tcgen05.attn_l2_group` | `code` | sm_100f, sm_103f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B300 verified & B200 verified 0 bit diffs vs l2_group=1; +4.6% on B300 16K MHA causal) |
 | `tcgen05.attn_lpt` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified LPT True vs False bit-equal across all 4 attention programs) |
-| `tcgen05.attn_p_release_cols` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 2 | 0 | compiled only (B200 verified 0 bit diffs for 32/64 vs 96 on `v53_exact`) |
-| `tcgen05.attn_split_qk` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs vs `v53_exact`) |
+| `tcgen05.attn_p_release_cols` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 2 | 0 | compiled only (B200 verified 0 bit diffs for 32/64 vs 96 on `v53_exact`; `r38_l2_fa4_fwd_b200.json`) |
+| `tcgen05.attn_split_qk` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs vs `v53_exact`; `r38_l2_fa4_fwd_b200.json`) |
 | `tcgen05.attn_o_interior_skip` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs on b128_d128) |
 | `tcgen05.attn_opt` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 20/20 bit-equal) |
 | `tcgen05.attn_pack_gqa_4d` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 0 bit diffs vs v4_u_clc2 & v51_exact on b128_d128) |
@@ -159,7 +163,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `tcgen05.cluster_shape_mn` | `code` | sm_100f | every value | 1 | 1 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.correction_wg` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.cta_group` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
-| `tcgen05.ctas_per_sm` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 12/12 bit-exact on mlp_backward, mlp_backward_vjp, nl_mlp_backward; 1.668x speedup; promoted 2 on quant_tma_store) |
+| `tcgen05.ctas_per_sm` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only (B200 verified 12/12 bit-exact on mlp_backward, mlp_backward_vjp, nl_mlp_backward; 1.668x vs verified; promoted 2 on quant_tma_store) |
 | `tcgen05.early_acc_release` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.epi_1bar` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.epi_elect` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
@@ -183,10 +187,10 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `tcgen05.tmem_cols` | `code` | sm_100f | every value | 1 | 4 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.use_tma_o` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.use_tma_store` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
-| `tcgen05.values.addend.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200 verified 0 bit diffs) |
-| `tcgen05.values.c.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200 verified 0 bit diffs) |
+| `tcgen05.values.addend.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200/verified/verified verified 0 bit diffs) |
+| `tcgen05.values.c.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200/verified/verified verified 0 bit diffs) |
 | `tcgen05.values.pre.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200 verified `0` bit diffs across all 6 outputs on `nl_mlp_backward`/`mlp_backward`/`mlp_backward_vjp`; SM120 == B200 == B300 3-way bit-exact) |
-| `tcgen05.values.r.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200 verified 0 bit diffs) |
+| `tcgen05.values.r.load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only (B200/verified/verified verified 0 bit diffs) |
 | `tcgen05.warp_skip_unit_o` | `code` | sm_100f | every value | 1 | 0 | 0 | 2 | 0 | 0 | compiled only |
 | `threads` | `code` | sm_100f, sm_120a | every value | 32 | 32 | 0 | 211 | 20 | 0 | desk verified |
 | `three_way.threads` | `code` | sm_100f, sm_120a | every value | 1 | 0 | 0 | 0 | 10 | 0 | desk verified |

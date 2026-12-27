@@ -341,7 +341,7 @@ class Fused:
         """The program key ("program hash:plan hash") when a program takes the tree, else the tree's key."""
         t = self.trace(*args, out=out)
         if _front.why_not(t, self.pdl) is None:
-            key, _ = _front.program_key(t)
+            key, _ = _front.program_key(t, pdl=self.pdl)
             if key is not None:
                 return key
         return t.key
@@ -349,7 +349,7 @@ class Fused:
     def _launch(self, t, args, out):
         why = _front.why_not(t, self.pdl)
         if why is None:
-            key, spec = _front.program_key(t)
+            key, spec = _front.program_key(t, pdl=self.pdl)
             if key is None:
                 why = spec
             else:

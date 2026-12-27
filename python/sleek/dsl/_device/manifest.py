@@ -165,16 +165,18 @@ def program_abi(prog) -> ProgramABI:
         def _add_ps(nm: str, dtype):
             args.append(HostArg(nm, dtype, (), "", "scalar_in", "data"))
 
+        q_decl = next((d for d in g.decls if d.name == _sp("q")), None)
+        qkv_dt = q_decl.dtype if q_decl is not None else dt.bf16
         if binding.batched:
-            _add_pt(_sp("q"), dt.bf16, ("BHT", "D"), "input")
-            _add_pt(_sp("k"), dt.bf16, ("BHKV", "D"), "input")
-            _add_pt(_sp("v"), dt.bf16, ("BHKV", "D"), "input")
-            _add_pt(_sp("o"), dt.bf16, ("BHT", "D"), "output")
+            _add_pt(_sp("q"), qkv_dt, ("BHT", "D"), "input")
+            _add_pt(_sp("k"), qkv_dt, ("BHKV", "D"), "input")
+            _add_pt(_sp("v"), qkv_dt, ("BHKV", "D"), "input")
+            _add_pt(_sp("o"), qkv_dt, ("BHT", "D"), "output")
         else:
-            _add_pt(_sp("q"), dt.bf16, ("R", "HQD"), "input")
-            _add_pt(_sp("k"), dt.bf16, ("TKV", "HKVD"), "input")
-            _add_pt(_sp("v"), dt.bf16, ("TKV", "HKVD"), "input")
-            _add_pt(_sp("o"), dt.bf16, ("R", "HQD"), "output")
+            _add_pt(_sp("q"), qkv_dt, ("R", "HQD"), "input")
+            _add_pt(_sp("k"), qkv_dt, ("TKV", "HKVD"), "input")
+            _add_pt(_sp("v"), qkv_dt, ("TKV", "HKVD"), "input")
+            _add_pt(_sp("o"), qkv_dt, ("R", "HQD"), "output")
         if binding.is_tc:
             if binding.batched:
                 _add_pt(_sp("lse"), dt.f32, ("BH", "T"), "output")
@@ -359,6 +361,17 @@ def program_abi(prog) -> ProgramABI:
         else:
             by_name[vid] = ha
     args = [by_name[nm] for nm in g.ir_input_order]
+    from .._core.selection import match_gemv_dataflow
+    if g.has_product and match_gemv_dataflow(g) is not None:
+        return ProgramABI(
+            is_gemm=False,
+            family="gemv",
+            dim_names=dim_names,
+            size_hints=size_hints,
+            slot_map=(),
+            args=tuple(args),
+            batch=False,
+        )
     if g.has_product:
         ch_name = next((op.channel_name for op in g.ops if isinstance(op, ProductOp)), None)
         return ProgramABI(
@@ -431,7 +444,7 @@ def _argument(i, g, dims_of, free=False, batch=None):
                              "C struct {data, dynamic_shapes[1]}")
         if getattr(g.of, "pair_mode", ""):
             a["pair_mode"] = g.of.pair_mode
-        if batch:                                              # L images back to back
+        if batch and getattr(g, "batch", ""):                   # L images back to back
             a.update(batch=batch, bytes=f"{batch} * " + a["bytes"],
                      storage="a flat byte buffer: the batch's images of the 128 x 4 blocked layout back to back "
                              "(docs/FORMATS.md); C struct {data, dynamic_shapes[1]}")
@@ -443,10 +456,13 @@ def _argument(i, g, dims_of, free=False, batch=None):
                          f"dynamic_shapes[3] = ({names[0]}, {names[1]} / {g.vec}, 1), dynamic_strides[2]}}")
         return a
     if g.kind == "col_blocks":                                 # R29b CODA: one FP32 per row-block of g.vec rows and column
+        tail = (
+            f"dynamic_shapes[2] = ({names[0]} / {g.vec}, {names[1]}), dynamic_strides[1]"
+            if free else f"dynamic_shapes[3] = ({names[0]} / {g.vec}, {names[1]}, 1), dynamic_strides[2]"
+        )
         a.update(kind="col_blocks", dtype="float32", dims=names, block=g.vec, contiguous=dims_of(g.major), element_bits=32,
                  shape=f"({names[0]} / {g.vec}, {names[1]})",
-                 storage=f"float32 ({names[0]} / {g.vec}, {names[1]}), contiguous along {names[1]}; C struct {{data, "
-                         f"dynamic_shapes[3] = ({names[0]} / {g.vec}, {names[1]}, 1), dynamic_strides[2]}}")
+                 storage=f"float32 ({names[0]} / {g.vec}, {names[1]}), contiguous along {names[1]}; C struct {{data, {tail}}}")
         return a
     width = g.dtype.width
     a.update(kind="data", dtype=_dtype_name(g.dtype), dims=names, contiguous=dims_of(g.major),
@@ -457,7 +473,10 @@ def _argument(i, g, dims_of, free=False, batch=None):
              + (f"; C struct {{data, dynamic_shapes[2] = ({names[0]}, 1), dynamic_strides[1]}}: a vector (L2), 1-D on the host"
                 if not free and len(names) == 1 else
                 f"; C struct {{data, dynamic_shapes[3] = ({names[0]}, {names[1]}, 1), dynamic_strides[2]}}"
-                if not free else f"; C struct {{data, dynamic_shapes[2] = ({names[0]}, {names[1]}), dynamic_strides[1]}}"
+                if not free else
+                f"; C struct {{data, dynamic_shapes[3] = ({names[0]}, {names[1]}, {names[2]}), dynamic_strides[2]}}"
+                if len(names) == 3 else
+                f"; C struct {{data, dynamic_shapes[2] = ({names[0]}, {names[1]}), dynamic_strides[1]}}"
                 if len(names) == 2 else f"; C struct {{data, dynamic_shapes[1] = ({names[0]},)}}, stride 1"))
     if batch and getattr(g, "batch", "") and free:             # batched rows: the host tensor is (L, rows[, cols]) as it is
         a.update(batch=batch, storage=f"{width // 8} byte(s) per element; the host tensor is ({batch}, {', '.join(names)}), the batch the "
@@ -504,17 +523,19 @@ def describe(prog, meta):
             a["align"] = 4
         elif plan.get("family") == "segmented_radix_sort" and arg.name in ("seg_beg", "seg_end"):
             a["align"] = 4
-        elif plan.get("family") == "map" and plan.get("elems_per_thread") == 1 and a["kind"] == "data":
+        elif plan.get("family") == "map" and (plan.get("elems_per_thread") == 1 or plan.get("map.tail")) and a["kind"] == "data":
             a["align"] = arg.dtype.width // 8
         elif plan.get("family") == "rope" and a["kind"] == "data":
             a["align"] = 4
-        elif plan.get("family") in ("batched_transpose", "health_scan", "health_merge", "muon_arena", "anvil_bank", "dion_bank", "attention", "model_ops") and a["kind"] == "data":
+        elif plan.get("family") in ("batched_transpose", "health_scan", "health_merge", "muon_arena", "anvil_bank", "dion_bank", "attention", "model_ops", "gemv") and a["kind"] == "data":
             a["align"] = arg.dtype.width // 8
         elif plan.get("family") == "windowed_pointer" and a["kind"] == "data":
             a["align"] = 16 if arg.name in ("qk", "dnorm", "part", "sink") else arg.dtype.width // 8
         elif plan.get("colred.partial") == "cols" and plan.get("reduce.vec") == 1 and a["kind"] == "data":
             a["align"] = arg.dtype.width // 8
-        elif plan.get("family") == "row" and a["kind"] == "data" and arg.dims == ("R",):
+        elif plan.get("family") == "row" and a["kind"] == "data" and (
+            arg.dims == ("R",) or (plan.get("row.threads") and plan.get("row.cols") is None)
+        ):
             a["align"] = arg.dtype.width // 8
     launch = []
     if (not free or plan.get("family") in ("grouped_gemm", "histogram")) and meta.get("mac") == "launch":

@@ -360,3 +360,44 @@ def test_r87_gpu_trainer_bf16_warning_and_parameterized_graph_aliasing_guards():
     out_ok = pg_alias(x_full, x_alias)
     sleek.cuda.synchronize()
     assert tuple(out_ok.shape) == (32, 16)
+
+
+def test_no_future_annotations_with_dsl_kernel_decorator():
+    """PEP 563 stringified annotations break ``@sleek.dsl.kernel`` closure Spec resolution."""
+    import ast
+
+    pkg_root = Path(sleek.__file__).resolve().parent
+    conflicts: list[str] = []
+    for p in sorted(pkg_root.rglob("*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        has_fut = any(
+            isinstance(n, ast.ImportFrom)
+            and n.module == "__future__"
+            and any(a.name == "annotations" for a in n.names)
+            for n in ast.walk(tree)
+        )
+        if not has_fut:
+            continue
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and any(
+                (isinstance(d, ast.Name) and d.id == "kernel")
+                or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "kernel")
+                for d in n.decorator_list
+            ):
+                conflicts.append(p.relative_to(pkg_root).as_posix())
+                break
+    assert not conflicts, f"Modules combining `from __future__ import annotations` with `@kernel`: {conflicts}"
+
+    # Also verify `_gpu_kernels` constructs live `@kernel` programs cleanly across Python 3.11-3.14.
+    from sleek.autograd import _gpu_kernels as gk
+
+    class _DryCache:
+        target = "sm_120a"
+
+        def get_or_compile(self, _key, build_prog):
+            return build_prog()
+
+    prog = gk._make_add_rmsnorm_fwd(_DryCache(), "bfloat16", "bfloat16", "bfloat16", "bfloat16", 16, 128, 1e-5)
+    assert prog.name.startswith("ag_add_rmsnorm_fwd_")

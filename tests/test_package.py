@@ -41,3 +41,32 @@ def test_import_loads_only_the_standard_library():
         "assert 'sleek._native' not in sys.modules\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_catalog_locks_and_baselines_match():
+    """Every packaged catalog program matches its numeric/schedule locks and committed baselines."""
+    import json
+
+    from sleek.dsl._core.artefacts import LOCKS, artefacts
+    from sleek.dsl._core.catalog import load_catalog
+
+    locks_dir = pathlib.Path(LOCKS)
+    baselines_dir = locks_dir.parent / "baselines"
+    cat = load_catalog(None)
+    mismatches: list[str] = []
+    for name in sorted(cat.PROGRAMS):
+        for tgt in ("sm_120a", "sm_100f", "sm_100a"):
+            bp = baselines_dir / tgt / f"{name}.json"
+            lp = locks_dir / tgt / f"{name}.lock.json"
+            if not bp.is_file() and not lp.is_file():
+                continue
+            prog = cat.program(name)
+            prog.target = tgt
+            art = artefacts(prog)
+            if bp.is_file():
+                bd = json.loads(bp.read_text(encoding="utf-8"))
+                if bd.get("numeric_hash") and bd["numeric_hash"] != art.plan.numeric_hash():
+                    mismatches.append(f"{tgt}/{name} numeric_hash")
+                if bd.get("plan") and bd["plan"] != art.plan.hash():
+                    mismatches.append(f"{tgt}/{name} plan")
+    assert not mismatches, f"Catalog lock/baseline mismatches: {mismatches[:10]}"

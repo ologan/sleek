@@ -56,6 +56,17 @@ def is_tcgen05_only_field(key: str) -> bool:
     return key.startswith("tcgen05.")
 
 
+def require_target_form(tgt: Target, form_key: str, where: Where | None = None) -> None:
+    """Refuse any plan requiring a probed instruction form that does not assemble on ``tgt``."""
+    if not tgt.has(form_key):
+        raise EmitError(
+            "E-ARCH",
+            f"instruction form {form_key!r} does not assemble on target {tgt.arch}",
+            where,
+            f"choose an architecture that supports {form_key!r} (see sleek.dsl._core.target_caps)",
+        )
+
+
 @dataclass(frozen=True)
 class RefusalReason:
     """One structured target-support refusal reason."""

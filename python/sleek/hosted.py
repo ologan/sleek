@@ -33,7 +33,9 @@ program dim the same extent in every argument that has it, and a multiple of its
 and the manifest's `why`). Each refusal is an `ArgumentError` (or its `ExtentError`) naming the argument or the dim, before
 any launch. A tap's target is zeroed on the stream before each launch; `max_active_clusters` is the device's SM count.
 """
+import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -43,7 +45,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from . import _capture, _native
+from . import _capture, _hosted_launch, _native
 from ._hosted_launch import (  # noqa: F401
     _C_TYPES,
     _CODE_BYTES,
@@ -72,7 +74,8 @@ from ._hosted_launch import (  # noqa: F401
 
 __all__ = ["kernel", "is_cached", "Kernel", "Launch", "LaunchCache", "ArgumentError", "ExtentError", "AliasError", "UnverifiedError", "check_arguments",
            "extent_refusal", "alias_refusal", "identity", "resolve_target", "store", "ensure", "ensure_many",
-           "launch_stats", "reset_launch_stats", "record_class_launch"]
+           "launch_stats", "reset_launch_stats", "record_class_launch",
+           "native_extension_path", "preload_runtime_lib"]
 
 _lock = threading.Lock()
 _KERNELS = {}          # (program, catalog, target) -> Kernel, this process
@@ -430,6 +433,23 @@ def _verdict_full(name, ptx_path, manifest, catalog=None, *, check_device=True):
             if fb is not None:
                 _, base = fb
             else:
+                drift = (
+                    _rec.diagnose_toolchain_drift(
+                        name,
+                        target,
+                        search_dirs,
+                        norm=norm,
+                        bag=bag,
+                        plan_hash=str(manifest.get("plan_hash") or "") or None,
+                        numeric_hash=man_nh,
+                        required_contracts=req_contracts,
+                    )
+                    if search_dirs
+                    else None
+                )
+                if drift is not None:
+                    drift_detail, drift_rec = drift
+                    return ("toolchain drift", drift_detail, drift_rec)
                 return (
                     "no baseline",
                     f"no C5 verification record for norm={norm} bag={bag} target={target} in {cbase}",
@@ -443,9 +463,9 @@ def _verdict_full(name, ptx_path, manifest, catalog=None, *, check_device=True):
         )
     if check_device and dev_arch is not None:
         v_cards = base.get("verified_on")
-        if isinstance(v_cards, list) and len(v_cards) > 0:
+        if v_cards is not None:
             active_card = _rec.card_for_device_arch(dev_arch)
-            if active_card is None or active_card not in v_cards:
+            if not isinstance(v_cards, list) or active_card is None or active_card not in v_cards:
                 return (
                     "card unverified",
                     f"record verified_on={v_cards!r} does not include active card {active_card or dev_arch!r} ({dev_arch})",
@@ -481,6 +501,8 @@ def _module_cache_dir(st):
 
 def _module_cache_key(prog, art, ident):
     """Deterministic content hash of the exact emitted module and compilation inputs."""
+    from .dsl._verify import records as _rec
+
     h = hashlib.sha256()
     parts = [
         ident["program"],
@@ -490,6 +512,15 @@ def _module_cache_key(prog, art, ident):
         "1" if prog.acc is not None else "0",
         art.module,
     ]
+    ptxas_ver = _rec.active_compiler_toolchain().get("ptxas", "")
+    if ptxas_ver:
+        parts.append(f"ptxas={ptxas_ver}")
+    max_regs = art.plan.get("compile.max_regs")
+    if max_regs is not None:
+        parts.append(f"max_regs={int(max_regs)}")
+    min_blocks = art.plan.get("compile.min_blocks_per_mp")
+    if min_blocks is not None:
+        parts.append(f"min_blocks_per_mp={int(min_blocks)}")
     for p in parts:
         b = p.encode("utf-8")
         h.update(len(b).to_bytes(8, "little"))
@@ -497,8 +528,24 @@ def _module_cache_key(prog, art, ident):
     return h.hexdigest()[:32]
 
 
-def _commit_built_files(st, program, key, meta, ident, files, ptx_src, manifest, mod_key=None):
+def _link_or_copy(src, dst):
+    """Hardlink ``src`` -> ``dst`` when on the same filesystem to avoid duplicating objects, else copy."""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def _content_ident_json(ident):
+    """Canonical identity JSON excluding repo-wide ``source_hash`` so unrelated edits keep the same key."""
+    return json.dumps({k: v for k, v in ident.items() if k != "source_hash"}, sort_keys=True)
+
+
+def _commit_built_files(
+    st, program, key, meta, ident, files, ptx_src, manifest, mod_key=None, *, link_sources=False, write_module_cache=True
+):
     """Atomically install built `.o`, `.h`, `.ptx`, `.so` and index entry into `st` (and optionally `by_module`)."""
+    from .dsl._verify import records as _rec
     from .kernels import _fsync_replace, _link
     for k, v in ident.items():
         if k not in ("program", "source_hash") and k in manifest and manifest[k] != v:
@@ -511,13 +558,14 @@ def _commit_built_files(st, program, key, meta, ident, files, ptx_src, manifest,
     for d in (st.objects, st.index):
         d.mkdir(parents=True, exist_ok=True)
     tag = f"tmp.{os.getpid()}.{threading.get_ident()}"
+    place = _link_or_copy if link_sources else shutil.copyfile
     for src, dst in ((files["o"], st.object(key)), (files["h"], st.objects / f"{key}.h"), (ptx_src, st.ptx(key))):
         t = dst.with_name(dst.name + "." + tag)
-        shutil.copyfile(src, t)
+        place(src, t)
         _fsync_replace(t, dst)
     if files.get("so") and Path(files["so"]).exists():
         t = st.shared(key).with_name(st.shared(key).name + "." + tag)
-        shutil.copyfile(files["so"], t)
+        place(files["so"], t)
         _fsync_replace(t, st.shared(key))
     elif not _link(st.object(key), st.shared(key)):
         raise RuntimeError(f"sleek.hosted: {program}: could not link the object (a C compiler driver: $CC or cc)")
@@ -525,8 +573,15 @@ def _commit_built_files(st, program, key, meta, ident, files, ptx_src, manifest,
                  compiled_by="python -m sleek.dsl build (the DSL's own compile: FrontendNext, its defaults)",
                  object_sha256=_sha256(st.object(key).read_bytes()), ptx_sha256=_sha256(st.ptx(key).read_bytes()),
                  header_sha256=_sha256((st.objects / f"{key}.h").read_bytes()))
-    st._write_entry(key, entry)
     if mod_key:
+        entry["module_cache_key"] = mod_key
+    cur_ptxas = _rec.active_compiler_toolchain().get("ptxas", "")
+    if cur_ptxas:
+        entry["ptxas"] = cur_ptxas
+    st._write_entry(key, entry)
+    with _lock:
+        _PRECOMPILED_IDX.pop(str(st.root.resolve()), None)
+    if mod_key and write_module_cache:
         mdir = _module_cache_dir(st) / mod_key
         if not (mdir / "manifest.json").exists():
             mdir.mkdir(parents=True, exist_ok=True)
@@ -534,7 +589,7 @@ def _commit_built_files(st, program, key, meta, ident, files, ptx_src, manifest,
                             (st.ptx(key), "k.ptx"), (st.shared(key), "k.so")):
                 dst = mdir / nm
                 t = dst.with_name(nm + "." + tag)
-                shutil.copyfile(src, t)
+                _link_or_copy(src, t)
                 _fsync_replace(t, dst)
             mj = mdir / "manifest.json"
             tm = mj.with_name("manifest.json." + tag)
@@ -577,7 +632,9 @@ def _try_module_cache(st, program, key, meta, ident, mod_key, prog=None):
             if k_keep in manifest:
                 fresh[k_keep] = manifest[k_keep]
         manifest = fresh
-    return _commit_built_files(st, program, key, meta, ident, req, ptx, manifest, mod_key=None)
+    return _commit_built_files(
+        st, program, key, meta, ident, req, ptx, manifest, mod_key=mod_key, link_sources=True, write_module_cache=False
+    )
 
 
 def _needs_unfenced_control(prog, plan=None):
@@ -638,7 +695,7 @@ def _build_into(st, program, key, meta, ident, catalog, *, mod_key=None, prog=No
         shutil.rmtree(out, ignore_errors=True)
 
 
-_PRECOMPILED_IDX = {}  # str(st.root) -> {(program, program_hash, plan_hash, numeric_hash, target, fp_schema): (key, entry)}
+_PRECOMPILED_IDX = {}  # str(st.root) -> {(program, program_hash, plan_hash, numeric_hash, target, fp_schema): [(mtime, key, entry), ...]}
 
 
 def _precompiled_sig(ident):
@@ -652,8 +709,15 @@ def _precompiled_sig(ident):
     )
 
 
-def _lookup_precompiled(st, ident):
-    """Find a precompiled store entry matching ``ident`` by content hashes (zero cutlass/tvm_ffi)."""
+def _lookup_precompiled(st, ident, *, mod_key=None, prefer_mod_key=None):
+    """Find a precompiled store entry matching ``ident`` by content hashes (zero cutlass/tvm_ffi).
+
+    When ``mod_key`` is provided, only entries whose recorded ``module_cache_key`` equals
+    ``mod_key`` are accepted so emitter edits can never be shadowed by stale cached objects.
+    When ``mod_key`` is omitted (runtime-only / ``SLEEK_PRECOMPILED_ONLY=1``), prefers an
+    entry matching ``prefer_mod_key`` if present and otherwise selects the newest entry by
+    modification time.
+    """
     root_key = str(st.root.resolve())
     with _lock:
         idx = _PRECOMPILED_IDX.get(root_key)
@@ -663,20 +727,52 @@ def _lookup_precompiled(st, ident):
             for p in sorted(st.index.glob("*.json")):
                 try:
                     ent = json.loads(p.read_text())
+                    mtime = p.stat().st_mtime
                 except (OSError, ValueError):
+                    continue
+                if not isinstance(ent, dict):
                     continue
                 eid = ent.get("identity")
                 ekey = ent.get("key") or p.stem
-                if not isinstance(eid, dict):
+                if not isinstance(eid, dict) or not isinstance(ekey, str) or not ekey:
                     continue
-                if ent.get("manifest", {}).get("manifest_schema") not in MANIFEST_SCHEMAS:
+                man = ent.get("manifest")
+                if not isinstance(man, dict) or man.get("manifest_schema") not in MANIFEST_SCHEMAS:
                     continue
                 if not (st.shared(ekey).exists() and st.ptx(ekey).exists() and (st.objects / f"{ekey}.h").exists()):
                     continue
-                idx[_precompiled_sig(eid)] = (ekey, ent)
+                idx.setdefault(_precompiled_sig(eid), []).append((mtime, ekey, ent))
+        for cands in idx.values():
+            cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
         with _lock:
             _PRECOMPILED_IDX[root_key] = idx
-    return idx.get(_precompiled_sig(ident))
+    cands = idx.get(_precompiled_sig(ident))
+    if not cands:
+        return None
+    if mod_key is not None:
+        for _mt, ekey, ent in cands:
+            if ent.get("module_cache_key") == mod_key:
+                return ekey, ent
+        return None
+    if prefer_mod_key is not None:
+        for _mt, ekey, ent in cands:
+            if ent.get("module_cache_key") == prefer_mod_key:
+                return ekey, ent
+    _mt, ekey, ent = cands[0]
+    return ekey, ent
+
+
+def _best_effort_module_key(prog, catalog, ident):
+    """Compute ``_module_cache_key`` in pure Python without importing ``cutlass``, or ``None``."""
+    try:
+        from sleek.dsl._core.artefacts import artefacts
+        from sleek.dsl._core.catalog import load_catalog
+        from sleek.dsl._core.paths import locks_of
+        cat = load_catalog(catalog)
+        art = artefacts(prog, lock_dir=locks_of(cat), check_lock=False)
+        return _module_cache_key(prog, art, ident)
+    except Exception:
+        return None
 
 
 def _ensure_impl(program, catalog=None, target=None):
@@ -686,12 +782,13 @@ def _ensure_impl(program, catalog=None, target=None):
     from sleek.dsl._core.artefacts import artefacts
     from sleek.dsl._core.catalog import load_catalog
     from sleek.dsl._core.paths import locks_of
+    from .dsl._verify import records as _rec
     from .kernels import _link, key_of
     prog, ident = identity(program, catalog, target=target)
     st = store()
     precompiled_only = os.environ.get("SLEEK_PRECOMPILED_ONLY", "").strip() == "1"
     if precompiled_only:
-        hit = _lookup_precompiled(st, ident)
+        hit = _lookup_precompiled(st, ident, prefer_mod_key=_best_effort_module_key(prog, catalog, ident))
         if hit is None:
             raise RuntimeError(
                 f"sleek.hosted: {program} ({ident['target']}) not found in precompiled store {st.root} "
@@ -700,9 +797,9 @@ def _ensure_impl(program, catalog=None, target=None):
         key, entry = hit
         return st, key, entry, entry.get("identity") or ident
     try:
-        key, meta = key_of(_dsl_object, (program,), {}, plan=json.dumps(ident, sort_keys=True))
+        key, meta = key_of(_dsl_object, (program,), {}, plan=_content_ident_json(ident))
     except PackageNotFoundError:
-        hit = _lookup_precompiled(st, ident)
+        hit = _lookup_precompiled(st, ident, prefer_mod_key=_best_effort_module_key(prog, catalog, ident))
         if hit is None:
             raise RuntimeError(
                 f"sleek.hosted: {program} ({ident['target']}) not found in precompiled store {st.root} "
@@ -713,19 +810,37 @@ def _ensure_impl(program, catalog=None, target=None):
     with st.lock(key):
         entry = st.entry(key)
         stale_schema = (entry is not None and entry.get("manifest", {}).get("manifest_schema") not in MANIFEST_SCHEMAS)
-        if entry is None or stale_schema or not st.object(key).exists() or not st.ptx(key).exists():
+        valid_entry = entry is not None and not stale_schema and st.object(key).exists() and st.ptx(key).exists()
+        cur_ptxas = _rec.active_compiler_toolchain().get("ptxas", "")
+        same_ptxas = (not cur_ptxas) or (entry.get("ptxas") == cur_ptxas if entry is not None else False)
+        same_src = (
+            valid_entry
+            and same_ptxas
+            and (entry.get("identity") or {}).get("source_hash") == ident.get("source_hash")
+        )
+        if not same_src:
             cat = load_catalog(catalog)
             art = artefacts(prog, lock_dir=locks_of(cat), check_lock=False)
             mk = _module_cache_key(prog, art, ident)
-            entry = _try_module_cache(st, program, key, meta, ident, mk, prog=prog)
-            if entry is None:
-                if _capture.depth > 0:
-                    from ._errors import CaptureError
-                    raise CaptureError(
-                        f"sleek.hosted: cannot compile uncached kernel {program!r} during CUDA graph capture; "
-                        "call sleek.hosted.kernel(...) before sleek.cuda.graph(...)"
-                    )
-                entry = _build_into(st, program, key, meta, ident, catalog, mod_key=mk, prog=prog)
+            if not (valid_entry and entry.get("module_cache_key") == mk):
+                # Reuse an existing store entry ONLY when its emitted module matches ``mk``.
+                pre_hit = _lookup_precompiled(st, ident, mod_key=mk)
+                if pre_hit is not None:
+                    ekey, eent = pre_hit
+                    eid = eent.get("identity") or {}
+                    if eid.get("dsl_version") == ident.get("dsl_version") and st.object(ekey).exists() and st.ptx(ekey).exists():
+                        if not st.shared(ekey).exists() and not _link(st.object(ekey), st.shared(ekey)):
+                            raise RuntimeError(f"sleek.hosted: {program}: could not link the object (a C compiler driver: $CC or cc)")
+                        return st, ekey, eent, ident
+                entry = _try_module_cache(st, program, key, meta, ident, mk, prog=prog)
+                if entry is None:
+                    if _capture.depth > 0:
+                        from ._errors import CaptureError
+                        raise CaptureError(
+                            f"sleek.hosted: cannot compile uncached kernel {program!r} during CUDA graph capture; "
+                            "call sleek.hosted.kernel(...) before sleek.cuda.graph(...)"
+                        )
+                    entry = _build_into(st, program, key, meta, ident, catalog, mod_key=mk, prog=prog)
         if not st.shared(key).exists() and not _link(st.object(key), st.shared(key)):
             raise RuntimeError(f"sleek.hosted: {program}: could not link the object (a C compiler driver: $CC or cc)")
     return st, key, entry, ident
@@ -740,6 +855,7 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
     ``by_module`` cache first, then compiles all remaining misses in one persistent ``cutlass`` worker pool
     ordered longest-module-first (LPT) so CPU cores stay saturated with zero straggler tail."""
     from concurrent.futures import ThreadPoolExecutor
+    from importlib.metadata import PackageNotFoundError
 
     from .kernels import _link, key_of, worker_limit
     names = list(dict.fromkeys(programs))
@@ -747,8 +863,9 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
         return {}
     lim = worker_limit()[0]
     n = max(1, min(jobs or lim, lim, len(names)))
-    # Preserve monkeypatch compatibility for tests that patch `hosted.ensure`.
-    if ensure is not _ensure_impl:
+    precompiled_only = os.environ.get("SLEEK_PRECOMPILED_ONLY", "").strip() == "1"
+    # Preserve monkeypatch compatibility for tests that patch `hosted.ensure` and honor precompiled-only mode.
+    if ensure is not _ensure_impl or precompiled_only:
         def _call_ensure(p):
             return ensure(p, catalog) if target is None else ensure(p, catalog, target=target)
         if n == 1:
@@ -762,26 +879,61 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
     from sleek.dsl._core.paths import locks_of
     from .dsl._device import manifest as _manifest
     from .dsl._device.compile import compile_batch, fingerprint_and_lint
+    from .dsl._verify import records as _rec
 
     cat = load_catalog(catalog)
     ld = locks_of(cat)
     st = store()
+    cur_ptxas = _rec.active_compiler_toolchain().get("ptxas", "")
     out_map = {}
     misses = []  # (weight, program, prog, key, meta, ident, mod_key)
     for p in names:
         prog, ident = identity(p, catalog, target=target)
-        key, meta = key_of(_dsl_object, (p,), {}, plan=json.dumps(ident, sort_keys=True))
+        try:
+            key, meta = key_of(_dsl_object, (p,), {}, plan=_content_ident_json(ident))
+        except PackageNotFoundError:
+            out_map[p] = _ensure_impl(p, catalog, target=target)
+            continue
         entry = st.entry(key)
-        if entry is not None and st.object(key).exists() and st.ptx(key).exists():
+        stale_schema = (entry is not None and entry.get("manifest", {}).get("manifest_schema") not in MANIFEST_SCHEMAS)
+        valid_entry = entry is not None and not stale_schema and st.object(key).exists() and st.ptx(key).exists()
+        same_ptxas = (not cur_ptxas) or (entry.get("ptxas") == cur_ptxas if entry is not None else False)
+        same_src = (
+            valid_entry
+            and same_ptxas
+            and (entry.get("identity") or {}).get("source_hash") == ident.get("source_hash")
+        )
+        if same_src:
             if not st.shared(key).exists() and not _link(st.object(key), st.shared(key)):
                 raise RuntimeError(f"sleek.hosted: {p}: could not link the object")
             out_map[p] = (st, key, entry, ident)
             continue
         art = artefacts(prog, lock_dir=ld, check_lock=False)
         mk = _module_cache_key(prog, art, ident)
+        if valid_entry and entry.get("module_cache_key") == mk:
+            if not st.shared(key).exists() and not _link(st.object(key), st.shared(key)):
+                raise RuntimeError(f"sleek.hosted: {p}: could not link the object")
+            out_map[p] = (st, key, entry, ident)
+            continue
+        pre_hit = _lookup_precompiled(st, ident, mod_key=mk)
+        if pre_hit is not None:
+            ekey, eent = pre_hit
+            eid = eent.get("identity") or {}
+            if eid.get("dsl_version") == ident.get("dsl_version") and st.object(ekey).exists() and st.ptx(ekey).exists():
+                if not st.shared(ekey).exists() and not _link(st.object(ekey), st.shared(ekey)):
+                    raise RuntimeError(f"sleek.hosted: {p}: could not link the object")
+                out_map[p] = (st, ekey, eent, ident)
+                continue
         with st.lock(key):
             entry = st.entry(key)
-            if entry is None or not st.object(key).exists() or not st.ptx(key).exists():
+            stale_schema = (entry is not None and entry.get("manifest", {}).get("manifest_schema") not in MANIFEST_SCHEMAS)
+            if (
+                entry is None
+                or stale_schema
+                or entry.get("module_cache_key") != mk
+                or not st.object(key).exists()
+                or not st.ptx(key).exists()
+            ):
                 entry = _try_module_cache(st, p, key, meta, ident, mk, prog=prog)
         if entry is not None:
             out_map[p] = (st, key, entry, ident)
@@ -877,7 +1029,7 @@ def main(argv=None):
         try:
             from .kernels import key_of
             _, ident = identity(n, a.catalog, target=a.target)
-            key, _ = key_of(_dsl_object, (n,), {}, plan=json.dumps(ident, sort_keys=True))
+            key, _ = key_of(_dsl_object, (n,), {}, plan=_content_ident_json(ident))
             st, entry = store(), store().entry(key)
             if entry is None:
                 return n, key, "not stored", ""
@@ -892,6 +1044,48 @@ def main(argv=None):
             print(f"{n}: {status} {(key or '')[:16]} {detail[:200]}")
     print(f"sleek.hosted {a.cmd}: {len(names) - bad} of {len(names)} verified")
     return 1 if bad else 0
+
+
+# -------------------------------------------------------------------------------------- native extension & runtime libs
+def native_extension_path() -> Path:
+    """Locate Sleek's compiled native extension (``sleek/_native*.so``) without external probing."""
+    spec = importlib.util.find_spec("sleek._native")
+    if spec is not None and spec.origin and spec.origin not in ("built-in", "frozen"):
+        p = Path(spec.origin).resolve()
+        if p.is_file():
+            return p
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = sorted(pkg_dir.glob("_native*.so"))
+    if candidates:
+        return candidates[0].resolve()
+    raise FileNotFoundError(f"sleek.hosted.native_extension_path: compiled _native extension not found in {pkg_dir}")
+
+
+def preload_runtime_lib(path: str | os.PathLike[str]) -> ctypes.CDLL:
+    """Load a runtime shared library with ``RTLD_GLOBAL`` and register it in ``sleek.hosted``'s process cache.
+
+    Idempotent for repeated calls targeting the same library path or symlink; ensures subsequent
+    ``sleek.hosted.kernel()`` loads see the preloaded runtime library.
+    """
+    p_str = os.fspath(path)
+    if not isinstance(p_str, str):
+        p_str = os.fsdecode(p_str)
+    resolved = str(Path(p_str).resolve())
+    with _hosted_launch._libs_lock:
+        for existing in _hosted_launch._LIBS:
+            ex_name = getattr(existing, "_name", None)
+            if not isinstance(ex_name, str):
+                continue
+            if ex_name == p_str or ex_name == resolved:
+                return existing
+            try:
+                if str(Path(ex_name).resolve()) == resolved:
+                    return existing
+            except OSError:
+                pass
+        handle = ctypes.CDLL(p_str, mode=ctypes.RTLD_GLOBAL)
+        _hosted_launch._LIBS.append(handle)
+        return handle
 
 
 # ------------------------------------------------------------------------------------------------- kernel cache

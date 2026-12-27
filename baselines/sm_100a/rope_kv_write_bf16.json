@@ -10,7 +10,7 @@
   "releases": 0
  },
  "norm": "d1bb544f80c66a6b",
- "plan": "f0c644758d7212f0",
+ "plan": "6b0e8d38f37f0924",
  "program": "rope_kv_write_bf16",
  "schema": 2,
  "target": "sm_100a",

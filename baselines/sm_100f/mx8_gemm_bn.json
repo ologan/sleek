@@ -1,10 +1,11 @@
 {
- "bag": "710a4fdc5c98acb9",
+ "bag": "b76c59e9337c0d01",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
-  "2026-12-12 verified B1a rebind (0 module/PTX diffs): plan 1534b15d2a3a054d -> 17f6586c32fa2d15 after fixing SM120 desk shape/tile_order pin clobber on sm_100f (Update \u00a75.5)",
-  "2026-12-12 verified Launch S1 M3c: added 3 B200 multi-shape bit-exact probes (384x384x256, 256x256x1024, 1024x1024x256; r27_launch_s1_b200.json)"
+  "2026-12-12 verified B1a rebind (0 module/PTX diffs): schema -> 17f6586c32fa2d15 after fixing SM120 desk shape/tile_order pin clobber on sm_100f (Update \u00a75.5)",
+  "2026-12-12 verified Launch S1 M3c: added 3 B200 multi-shape bit-exact probes (384x384x256, 256x256x1024, 1024x1024x256; verified_launch.json)",
+  "2026-12-24 verified W1-A unlock: tcgen05.mma_tiler_mn [256, 128] -> [256, 256] (acc_stages 2 -> 1, ab_stages 7 -> 5, sfb_tmem_cols 4 -> 8) for MXFP8 b_major='N' BF16-output GEMMs; schema -> 5c81e32a0bf0aed0, norm 149fed4486f29150 -> 40880fe5ba859359, bag 710a4fdc5c98acb9 -> b76c59e9337c0d01 (0 B stack, 42 regs, lint=pass, control_lint=fail; B200 verified via r37_l1_ref_b200.json ab__gemm_bn_256 4/4 bit-exact probes and verified B200 MXFP8-Hybrid dX run)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -18,19 +19,19 @@
    "commits": 4,
    "deallocs": 1,
    "expected_ptx_match": true,
-   "fence_proxy_async": 4,
+   "fence_proxy_async": 8,
    "relinquish": 1,
-   "tma_stores": 4,
-   "tmem_load": 4,
+   "tma_stores": 8,
+   "tmem_load": 8,
    "tmem_store": 0,
    "violations": 0,
    "wait_ld": 1,
    "wait_st": 0
   }
  },
- "norm": "149fed4486f29150",
+ "norm": "40880fe5ba859359",
  "numeric_hash": "9010e984db5cc5e1",
- "plan": "f55d6e3c86a58ec8",
+ "plan": "13e97c2d75887eeb",
  "probes": [
   {
    "input_digest": "cf6a18d3eb9a08c40387356f",
@@ -98,6 +99,7 @@
     "nvidia_driver": "620.70.10"
    },
    "r27_m3c_results_file": "r27_launch_s1_b200.json",
+   "results_file": "r26_call_c_b200.json",
    "shapes_verified": 4
   },
   "device": "NVIDIA B200",

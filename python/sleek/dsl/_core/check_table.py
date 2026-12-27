@@ -65,6 +65,7 @@ CHECK_TABLE: tuple[CheckRule, ...] = (
     CheckRule("E-SOFTMAX-ORDER", "plan", "invalid `SoftmaxOrder` specification on `ex.row_softmax` or `ex.attention`"),
     CheckRule("E-ATTN-VARIANT", "plan", "invalid `AttentionVariant` configuration or unsupported feature combination"),
     CheckRule("E-ATTN-CONFLICT", "plan", "conflicting attention options or unsupported feature combination"),
+    CheckRule("E-ATTN-CAUSAL-SCALE-LEAK", "plan", "causal FP8 attention with future-token-coupled V scale requires `bf16_diagonal_band=True` or safe V scaling"),
     CheckRule("E-SCORE-MOD", "plan", "invalid declarative `score_mod` or `mask_mod` expression"),
     CheckRule("E-SCORE-MOD-BRANCH", "plan", "unsupported control-flow branch inside declarative `score_mod` or `mask_mod`"),
     CheckRule("E-TMEM", "plan", "tensor memory (`tmem`) column allocation exceeds target capacity or alignment"),

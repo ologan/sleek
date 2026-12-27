@@ -42,6 +42,7 @@ class AttnFacts:
     has_diag_pin: bool = False
     is_lowp_tcgen05: bool = False
     has_variant_pin: bool = False
+    has_pdl_pin: bool = False
 
 
 
@@ -109,9 +110,16 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
                 where=g.where,
             )
 
-    _active_pins = g.active_pins_for(tgt.arch)
+    _active_pins = dict(g.active_pins_for(tgt.arch))
+    for _pk, (_pv, _pwhy) in pins.items():
+        _active_pins[_pk] = _pv
+    _pdl_pin_active = bool(_active_pins.get("attn.pdl", False))
+    _sc_pin = _active_pins.get("attn.softcap", 0.0)
+    _has_softcap_pin = (
+        isinstance(_sc_pin, (int, float)) and not isinstance(_sc_pin, bool) and float(_sc_pin) > 0.0
+    )
     _variant_pin_active = (
-        float(_active_pins.get("attn.softcap", 0.0) or 0.0) > 0.0
+        _has_softcap_pin
         or bool(_active_pins.get("attn.alibi", False))
         or (_active_pins.get("attn.sink_logit", None) is not None)
         or (_active_pins.get("attn.score_mod", None) is not None)
@@ -131,6 +139,7 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
         has_diag_pin=("attn.diag_mode" in _active_pins),
         is_lowp_tcgen05=is_lowp_tcgen05,
         has_variant_pin=_variant_pin_active,
+        has_pdl_pin=_pdl_pin_active,
     )
 
     core_hash = hashlib.sha256(core.core_text(canonical=True).encode()).hexdigest()[:16] if core is not None else None
@@ -511,13 +520,17 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
                         "tcgen05.attn_o_interior_skip",
                     ),
                     legal=BoolDomain(),
-                    omit_when_unpinned=not ((d_val == 128 and bc == 128) or (_variant_pin_active and d_val <= 128)),
+                    omit_when_unpinned=not ((d_val == 128 and bc == 128) or ((_variant_pin_active or _pdl_pin_active) and d_val <= 128)),
                     rules=(
                         DefaultRule(
                             "attn_tcgen05_v5_pipeline_b128_d128_measured",
-                            lambda f: ((f.d_val == 128 and f.order.block == 128) or (f.has_variant_pin and f.d_val <= 128)) and not f.has_diag_pin,
-                            lambda _f, r: (
-                                int(r.get("tcgen05.attn_cta_group", 1)) == 1
+                            lambda f: ((f.d_val == 128 and f.order.block == 128) or ((f.has_variant_pin or f.has_pdl_pin) and f.d_val <= 128)) and not f.has_diag_pin,
+                            lambda f, r: (
+                                (
+                                    int(r.get("tcgen05.attn_cta_group", 1)) in (1, 2)
+                                    if (f.has_variant_pin or f.has_pdl_pin)
+                                    else int(r.get("tcgen05.attn_cta_group", 1)) == 1
+                                )
                                 and int(r.get("tcgen05.q_stage", 1)) == 2
                                 and bool(r.get("tcgen05.correction_wg", False))
                                 and bool(r.get("tcgen05.use_tma_o", False))
@@ -1197,6 +1210,8 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
         )
         if is_tcgen05 and has_var and not (r.get("tcgen05.attn_ring_pipeline") or int(r.get("tcgen05.q_stage", 1)) == 1):
             return "[attn_clc_requires_q2] Tier-1 attention variant fields (softcap/alibi/sink_logit/score_mod/causal=False) require tcgen05.attn_ring_pipeline=True or tcgen05.q_stage=1 on SM10x"
+        if is_tcgen05 and bool(r.get("attn.pdl", False)) and not bool(r.get("tcgen05.attn_ring_pipeline", False)):
+            return "[attn_clc_requires_q2] attn.pdl=True on SM10x requires tcgen05.attn_ring_pipeline=True"
         return None
 
     def _attn_pool_check(_f: AttnFacts, r: dict[str, Any]) -> str | None:
@@ -1326,7 +1341,7 @@ def plan_attention_schema(prog, core, tgt, pins, card_key, card_name, *, binding
              "tcgen05.pack_gqa", "tcgen05.attn_cta_group", "tcgen05.attn_so_stages", "tcgen05.attn_rescale_pipe",
              "tcgen05.attn_unified_softmax", "tcgen05.attn_clc_stages", "tcgen05.attn_so_alias_sq",
              "tcgen05.attn_o_interior_skip", "tcgen05.attn_ring_pipeline", "tcgen05.attn_pack_gqa_4d",
-             "tcgen05.attn_clc_late_claim"),
+             "tcgen05.attn_clc_late_claim", "attn.pdl"),
             _clc_requires_q2, resource="rule",
         ),
         ResourceConstraint(

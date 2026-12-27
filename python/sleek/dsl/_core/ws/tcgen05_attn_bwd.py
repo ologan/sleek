@@ -97,6 +97,7 @@ def attn_bwd_reg_budget(
     head_dim: int = 128,
     has_score_mod: bool = False,
     has_score_bias: bool = False,
+    persistent: bool = False,
 ) -> tuple[int, int, int, int]:
     """Return ``(regs_dq_reduce, regs_compute_0, regs_compute_1, regs_wg3_active)``.
 
@@ -116,6 +117,10 @@ def attn_bwd_reg_budget(
         # Exact 65,536-reg CTAPOOL (88+184+184+56=512): 64-bit score_bias / d_score_bias pointer
         # arithmetic in compute_0/1 requires 184 regs to compile with 0 B local stack spills.
         return (88, 184, 184, 56)
+    if persistent and d == 128 and cg == 1:
+        # Exact 65,536-reg CTAPOOL (80+176+176+80=512): persistent outer-loop state in 1-CTA D=128
+        # compute_0/1 needs 176 regs for 0 B local stack spills on sm_100f and sm_103f.
+        return (80, 176, 176, 80)
     if has_score_mod:
         # Exact 65,536-reg CTAPOOL (128+144+144+96=512): keeps dq_reduce at default 128 regs and
         # wg3 at 96 regs while giving compute_0/1 144 regs so softcap/ALiBi/score_mod/mask_mod/
@@ -241,6 +246,7 @@ def build_tcgen05_attn_bwd_spec(
     smem_cap: int | None = None,
     has_score_mod: bool = False,
     has_score_bias: bool = False,
+    persistent: bool = False,
 ) -> Tcgen05Spec:
     """Build the declarative ``Tcgen05Spec`` for 5-MMA KV-outer ``tcgen05`` causal GQA backward.
 
@@ -294,6 +300,7 @@ def build_tcgen05_attn_bwd_spec(
         nondet_dq=nondet_dq,
         has_score_mod=has_score_mod,
         has_score_bias=has_score_bias,
+        persistent=persistent,
     )
 
     # 16 warps (512 threads), exact 65,536-register CTAPOOL split across 4 warpgroups:

@@ -1505,27 +1505,19 @@ wheels = [
 
 [[package]]
 name = "ologan-sleek"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "." }
 dependencies = [
+    { name = "apache-tvm-ffi" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
     { name = "sleek-ptx" },
 ]
 
 [package.optional-dependencies]
 all = [
-    { name = "apache-tvm-ffi" },
     { name = "modal" },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
-]
-compile = [
-    { name = "apache-tvm-ffi" },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
-]
-dsl = [
-    { name = "apache-tvm-ffi" },
-    { name = "nvidia-cutlass-dsl", extra = ["cu13"] },
 ]
 remote = [
     { name = "modal" },
@@ -1544,15 +1536,11 @@ docs = [
 
 [package.metadata]
 requires-dist = [
-    { name = "apache-tvm-ffi", marker = "extra == 'all'", specifier = "==0.1.14.post1" },
-    { name = "apache-tvm-ffi", marker = "extra == 'compile'", specifier = "==0.1.14.post1" },
-    { name = "apache-tvm-ffi", marker = "extra == 'dsl'", specifier = "==0.1.14.post1" },
+    { name = "apache-tvm-ffi", specifier = "==0.1.14.post1" },
     { name = "modal", marker = "extra == 'all'", specifier = ">=1.0,<2" },
     { name = "modal", marker = "extra == 'remote'", specifier = ">=1.0,<2" },
     { name = "numpy", specifier = ">=1.26" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "extra == 'all'", specifier = "==4.9.0" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "extra == 'compile'", specifier = "==4.9.0" },
-    { name = "nvidia-cutlass-dsl", extras = ["cu13"], marker = "extra == 'dsl'", specifier = "==4.9.0" },
+    { name = "nvidia-cutlass-dsl", extras = ["cu13"], specifier = "==4.9.0" },
     { name = "sleek-ptx", editable = "packages/sleek-ptx" },
 ]
 provides-extras = ["compile", "dsl", "remote", "all"]
@@ -1982,7 +1970,7 @@ wheels = [
 
 [[package]]
 name = "sleek-ptx"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "packages/sleek-ptx" }
 
 [[package]]

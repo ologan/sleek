@@ -30,7 +30,7 @@ import os
 import threading
 from pathlib import Path
 
-from sleek.dsl._core.base import DType, EmitError, dt
+from sleek.dsl._core.base import TARGETS, DType, EmitError, dt
 
 from ..dsl._core import expr as T
 
@@ -41,10 +41,20 @@ _PROGRAMS: dict = {}          # (tree key, serialised tree, roles, dtypes) -> (p
 _SHAPES: dict = {}            # (program key, R, C) -> None or the extent rule's refusal
 
 
-def why_not(t, pdl=False):
+def _resolve_target(target: str | None = None) -> str:
+    """Resolve active CUDA target via ``sleek.hosted.resolve_target`` (never hardcoded)."""
+    from sleek.hosted import resolve_target
+
+    return resolve_target(target, fallback="sm_120a")
+
+
+def why_not(t, pdl=False, *, target: str | None = None):
     """None when a program without a product takes the trace's tree; else why it keeps the template route."""
     if pdl:
-        return "pdl=True: sleek.hosted's objects launch without programmatic dependent launch"
+        tgt_name = _resolve_target(target)
+        tgt = TARGETS.get(tgt_name)
+        if tgt is None or not tgt.has("pdl"):
+            return f"pdl=True: target {tgt_name!r} does not support programmatic dependent launch"
     if t.template not in ("map", "row"):
         return "a reduction over everything: two passes (the template route's split)"
     ops = {n[0] for n in t.canon["nodes"]}
@@ -57,15 +67,18 @@ def why_not(t, pdl=False):
     return None
 
 
-def spec_of(t) -> dict:
+def spec_of(t, *, pdl: bool = False, target: str | None = None) -> dict:
     """What the program is built from (JSON): the arguments' roles and dtypes, the tree, the output's dtype and kind."""
     args = [[role, t.slots[0][slot] if role == "full" else t.slots[1][slot] if role == "row" else "float32"]
             for role, slot in t.roles]
-    return {"args": args, "nodes": t.canon["nodes"], "root": t.canon["roots"][0], "out": t.out_dtype,
-            "kind": t.out_kind}
+    out = {"args": args, "nodes": t.canon["nodes"], "root": t.canon["roots"][0], "out": t.out_dtype,
+           "kind": t.out_kind, "target": _resolve_target(target)}
+    if pdl:
+        out["pdl"] = True
+    return out
 
 
-def program_from_spec(spec, name=NAME):
+def program_from_spec(spec, name=NAME, *, target: str | None = None):
     """Build a graph-backed ``Program`` directly from a traced fuse spec via ``pgraph.build_free_graph``."""
     from sleek.dsl._core.base import Where
     from sleek.dsl._core.graph.free import _infer_free_roles, build_free_graph
@@ -111,9 +124,11 @@ def program_from_spec(spec, name=NAME):
     used |= {scalars[n.attr].name for n in T.nodes_of(node) if n.op == "param"}
     val = Value("value", node, tuple(t for t in ins if t.name in used), w)
     flags = {"column": None, "parity": None, "total": False, "cta": False, "bins": False, "mean": False}
+    eff_target = _resolve_target(target if target is not None else spec.get("target"))
+    pins_list = [({"pdl": True}, "sleek.fuse pdl=True", w)] if spec.get("pdl") else []
     g = build_free_graph(
         name=name,
-        target="sm_120a",
+        target=eff_target,
         where=w,
         dim_list=[R, C],
         tensors=all_tensors,
@@ -124,7 +139,7 @@ def program_from_spec(spec, name=NAME):
         store_items=[(val, out_t, w, flags)],
         inplace_pairs=[],
         domains_dict={},
-        pins_list=[],
+        pins_list=pins_list,
     )
     return Program(g)
 
@@ -153,16 +168,17 @@ def catalogs():
     return Path(store().root) / "fuse"
 
 
-def program_key(t):
+def program_key(t, *, pdl: bool = False, target: str | None = None):
     """(the program key "program hash:plan hash", its spec), or (None, why the template route keeps the tree). Writes
     nothing."""
-    k = (t.key, t.canon_json, tuple(t.roles), t.slots)
+    eff_target = _resolve_target(target)
+    k = (t.key, t.canon_json, tuple(t.roles), t.slots, bool(pdl), eff_target)
     with _lock:
         got = _PROGRAMS.get(k)
     if got is not None:
         return got
     from sleek.dsl._core.plan.core import make_plan
-    spec = spec_of(t)
+    spec = spec_of(t, pdl=bool(pdl), target=eff_target)
     try:
         plan = make_plan(program_from_spec(spec))
     except EmitError as e:

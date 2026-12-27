@@ -7,9 +7,10 @@
   "2026-12-10 09:45: norm de634163b5ecf051 bag 1c7cc4f521e207c8, plan a9e1358f6d64319c: sleek.models oracle (gemv_residual): exact/float64 parity",
   "2026-12-10 09:55: norm a1527bfbc048bb77 bag c261ae13f3cb0763, plan c9803e28f3baa0f5: sleek.models oracle (gemv_residual): exact/float64 parity",
   "rebound: plan e65e732927505f2c -> fa8fb94d84381563, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
-  "rebound: plan fa8fb94d84381563 -> cbcfd7770404573c, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (check/check)",
+  "rebound: plan fa8fb94d84381563 -> cbcfd7770404573c, PTX equal: verified refactor Step 5b: pure data-flow model ops & typed opaque ops (spec/spec)",
   "2026-12-10 17:04: norm 927faf904bfc9dd5 bag 2f7dd9a91590c2cd, plan cbcfd7770404573c: sleek.models oracle (gemv_residual): exact/float64 parity",
-  "2026-12-14 10:52: norm 927faf904bfc9dd5 bag 2f7dd9a91590c2cd, plan cbcfd7770404573c: sleek.models oracle (gemv_residual): derived bound parity on 1-row decode GEMV sweep (1x768x768, 1x3072x768; R1=1 fixed by decode GEMV contract)"
+  "2026-12-14 10:52: norm 927faf904bfc9dd5 bag 2f7dd9a91590c2cd, plan cbcfd7770404573c: sleek.models oracle (gemv_residual): derived bound parity on 1-row decode GEMV sweep (1x768x768, 1x3072x768; verified=1 fixed by decode GEMV contract)",
+  "2026-12-14 13:36: norm 927faf904bfc9dd5 bag 2f7dd9a91590c2cd, plan cbcfd7770404573c: interpreter eval_graph (gemv_residual): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; verified=1 fixed by decode GEMV contract)"
  ],
  "lint": {
   "async_free": true,
@@ -20,7 +21,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "927faf904bfc9dd5",
+ "norm": "8ed1e3b6bc0aef95",
  "numeric_hash": "ee913ce688ab5e35",
  "plan": "77ab8f54ad5f1979",
  "probes": [
@@ -40,16 +41,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
+  "cuda_version": "13.5",
   "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "numpy": "2.5.5",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
-  "check": "interpreter eval_graph (gemv_residual): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
-  "date": "2026-12-14 13:36",
+  "check": "interpreter eval_graph (gemv_residual): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; verified=1 fixed by decode GEMV contract)",
+  "date": "2026-12-26 00:05",
   "detail": [
    {
     "bound_stats": {
@@ -165,25 +166,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261214-133638.log",
+  "log": "baselines/runs/verify_20261226-000525.log",
   "matched_nonfinite_by_output": {
    "y": 0
   },
   "oracle": "interpreter eval_graph (gemv_residual): derived bound parity on 1-row decode GEMV sweep and partial widths (1x768x768, 1x3072x768, 1x37x192, 1x19x53; R1=1 fixed by decode GEMV contract)",
   "pass": true,
-  "source": "7ba759a54d28abd5",
+  "source": "f162b7bcd2e7428c",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
+   "cuda_version": "13.5",
    "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "numpy": "2.5.5",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   },
   "unbounded_by_output": {
    "y": 0
   }
  },
- "why": "F1 partial-width shapes, F3 matched_nonfinite counts, F5 accurate check text"
+ "why": "update: fix post-store PDL placement in emit/families/model_ops.py (pdl_lint=PASS, entry_wait_ok=True)"
 }

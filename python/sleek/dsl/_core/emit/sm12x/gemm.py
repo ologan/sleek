@@ -562,8 +562,12 @@ def lower(prog, plan):
         for nm in e.scalars:
             if nm not in scal:
                 scal.append(nm)
+    extra_dscalars = [q.norm_const for q in sink_ops if isinstance(q, QuantiseOp) and q.norm_const]
     val_where = {nm: g.node_where.get(f"val:{nm}", g.where) for nm, _ in ins}
-    vals = ValuesL(order, ins, plan, taps, scal, prepass=pre_items, prog_where=g.where, val_where=val_where)
+    vals = ValuesL(
+        order, ins, plan, taps, scal, prepass=pre_items, prog_where=g.where,
+        val_where=val_where, extra_dscalars=extra_dscalars,
+    )
     vals.rows_dim = "M" if any(k == "M" for k, _ in g.dim_names) else None     # L2: row vectors
     sinks = [vals]
     for snk in sink_ops:
@@ -814,6 +818,7 @@ def _emit_example_args(w, prog):
     g = prog if isinstance(prog, ProgramGraph) else prog.graph
     g.validate_derived_ops()
     batch = g.batch
+    is_split_k = bool(g.has_product and g.product_op().split_k)
     w("def example_args(m, n, k" + (", l=2" if batch else "") + "):")
     with w.block():
         w('"""CPU tensors (zeros) for every host parameter, in order: data tensors with the program\'s')
@@ -849,9 +854,14 @@ def _emit_example_args(w, prog):
         w("    ct.mark_compact_shape_dynamic(mode=1, stride_order=(2, 0, 1), divisibility=2)")
         w("    return ct")
         w("")
-        w("def blocked(rows, groups, vec=32, cute_dtype=None):")
-        w("    x = torch.zeros(" + ("ext['L'] * " if batch else "")
-          + "-(-ext[rows] // 128) * -(-ext[groups] // (4 * vec)) * 512, dtype=torch.uint8)")
+        if is_split_k:
+            w("def blocked(rows, groups, vec=32, cute_dtype=None, batched=True):")
+            w("    x = torch.zeros((ext['L'] if batched else 1) * "
+              "-(-ext[rows] // 128) * -(-ext[groups] // (4 * vec)) * 512, dtype=torch.uint8)")
+        else:
+            w("def blocked(rows, groups, vec=32, cute_dtype=None):")
+            w("    x = torch.zeros(" + ("ext['L'] * " if batch else "")
+              + "-(-ext[rows] // 128) * -(-ext[groups] // (4 * vec)) * 512, dtype=torch.uint8)")
         w("    ct = from_dlpack(x, assumed_align=16).mark_layout_dynamic()")
         w("    if cute_dtype is not None:")
         w("        ct.element_type = cute_dtype")
@@ -878,7 +888,8 @@ def _emit_example_args(w, prog):
                     of_dims = of_gv.vtype.shape
                     rows = of_dims[0] if t.along == of_dims[1] else of_dims[1]
                     cd = f"cutlass.{dtype.cutlass}" if t.role == "input" else "None"
-                    w(f'blocked("{rows}", "{t.along}", {vec}, {cd}),  # {t.vid}: scales of {of_gv.vid}')
+                    bat_kw = ", batched=False" if (is_split_k and not t.batch) else ""
+                    w(f'blocked("{rows}", "{t.along}", {vec}, {cd}{bat_kw}),  # {t.vid}: scales of {of_gv.vid}')
                 elif len(dims) == 1:        # L2: a row / column vector, (extent, L)
                     tdt = {"bfloat16": "torch.bfloat16", "float16": "torch.float16", "float32": "torch.float32",
                            "int32": "torch.int32", "int64": "torch.int64"}[dtype.name]
@@ -886,17 +897,23 @@ def _emit_example_args(w, prog):
                       f'.mark_layout_dynamic(leading_dim=0),  # {t.vid}: a vector')
                 else:
                     lead = 1 if major == dims[1] else 0
+                    bat_kw = ", batched=False" if (is_split_k and not t.batch) else ""
                     if dtype.width == 4:
                         w(f'data4("{dims[0]}", "{dims[1]}"),  # {t.vid}: FP4')
                     elif dtype.width == 8:
-                        w(f'data("{dims[0]}", "{dims[1]}", {lead}, torch.uint8, cutlass.{dtype.cutlass}),  # {t.vid}')
+                        w(f'data("{dims[0]}", "{dims[1]}", {lead}, torch.uint8, cutlass.{dtype.cutlass}{bat_kw}),  # {t.vid}')
                     else:
                         tdt = {"bfloat16": "torch.bfloat16", "float16": "torch.float16",
                                "float32": "torch.float32"}[dtype.name]
-                        w(f'data("{dims[0]}", "{dims[1]}", {lead}, {tdt}),  # {t.vid}')
+                        w(f'data("{dims[0]}", "{dims[1]}", {lead}, {tdt}{bat_kw}),  # {t.vid}')
             for t in inputs:
                 if t.role == "scalar_in":
-                    w(f"0.0,  # {t.vid}: a run-time scalar (by value, after the tensors)")
+                    if t.kind == "dscalar":
+                        tdt = "torch.int32" if t.vtype.dtype.name == "int32" else "torch.float32"
+                        w(f"from_dlpack(torch.ones(1, dtype={tdt}), assumed_align=4),  # {t.vid}: a device scalar")
+                    else:
+                        lit = "0" if not t.vtype.dtype.is_float else "0.0"
+                        w(f"{lit},  # {t.vid}: a run-time scalar (by value, after the tensors)")
         w("]")
     w("")
     w("")

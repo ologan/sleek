@@ -24,7 +24,9 @@ _NP_DTYPE = {
     "bfloat16": np.float32,  # NumPy reference stores BF16 inputs/activations in float32 unless rounded
     "int32": np.int32,
     "int64": np.int64,
+    "uint32": np.uint32,
     "uint8": np.uint8,
+    "float4_e2m1fn_x2": np.uint8,
 }
 
 
@@ -302,11 +304,15 @@ class AutogradStep:
         poison_freed: bool = False,
         allow_spill: bool = False,
         locality_domain: int | None = None,
+        enable_pdl: bool = False,
+        attn_nondet_dq: bool = False,
+        attn_fwd_cta_group: int | None = None,
+        attn_bwd_persistent: bool | None = None,
     ):
         """Compile Sleek GPU kernels and bind them into a static-slab ``StepGraphRunner`` (zero PyTorch)."""
         from ._gpu import compile_step_gpu
 
-        return compile_step_gpu(
+        runner = compile_step_gpu(
             self,
             persistent=persistent,
             device=device,
@@ -315,7 +321,13 @@ class AutogradStep:
             poison_freed=poison_freed,
             allow_spill=allow_spill,
             locality_domain=locality_domain,
+            enable_pdl=enable_pdl,
+            attn_nondet_dq=attn_nondet_dq,
+            attn_fwd_cta_group=attn_fwd_cta_group,
+            attn_bwd_persistent=attn_bwd_persistent,
         )
+        runner._enable_pdl = bool(enable_pdl)
+        return runner
 
     def precompile(
         self,
@@ -323,6 +335,10 @@ class AutogradStep:
         *,
         micro_steps: int = 1,
         allow_spill: bool = False,
+        enable_pdl: bool = False,
+        attn_nondet_dq: bool = False,
+        attn_fwd_cta_group: int | None = None,
+        attn_bwd_persistent: bool | None = None,
     ) -> dict[str, tuple[tuple[int, ...], str]]:
         """Precompile all GPU ``.so`` kernels on CPU for ``target`` without touching any GPU.
 
@@ -338,4 +354,8 @@ class AutogradStep:
             allow_spill=allow_spill,
             precompile_only=True,
             micro_steps=int(micro_steps),
+            enable_pdl=enable_pdl,
+            attn_nondet_dq=attn_nondet_dq,
+            attn_fwd_cta_group=attn_fwd_cta_group,
+            attn_bwd_persistent=attn_bwd_persistent,
         )

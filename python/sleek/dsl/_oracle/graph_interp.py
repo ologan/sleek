@@ -38,6 +38,11 @@ from . import cub_ops as _cub_ops
 from . import interp as _interp
 from . import model_oracles as _mo
 
+# Canonical re-exports so _oracle.model_oracles is imported solely through graph_interp.
+attention_prefill_oracle = _mo.attention_prefill_oracle
+attn_bwd_gqa_f64 = _mo.attn_bwd_gqa_f64
+eval_cond_numpy = _mo.eval_cond_numpy
+
 
 def _bad(msg: str, fix: str) -> EmitError:
     return EmitError("E-INTERP", msg, None, fix)
@@ -259,7 +264,7 @@ def _product_rule(op: ProductOp, state: EvalState, mode: str) -> None:
     n_name = state.dim_names["N"]
     k_name = state.dim_names["K"]
     epi_decls = [decls[nm] for nm in g.epi_input_order]
-    scal = [float(given[td.name]) for td in epi_decls if td.kind == "scalar"]
+    scal = [float(np.asarray(given[td.name]).ravel()[0]) for td in epi_decls if td.kind == "scalar"]
 
     def _inp(td: TensorDecl, np_dtype: Any) -> np.ndarray:
         x = np.asarray(given[td.name])
@@ -667,7 +672,12 @@ def _quantise_rule(op: QuantiseOp, state: EvalState, mode: str) -> None:
         }
         return
     x = np.transpose(state.values[op.source], inv_perm)
-    codes, scales = _interp.fmt_of(td).quantise(x, td.dims.index(td.along))
+    fmt = _interp.fmt_of(td)
+    if op.norm_const:
+        nc = float(np.asarray(state.given[op.norm_const]).ravel()[0])
+        codes, scales = fmt.quantise(x, td.dims.index(td.along), norm_const=nc)
+    else:
+        codes, scales = fmt.quantise(x, td.dims.index(td.along))
     state.outputs[td.name] = {"codes": codes, "scales": scales}
 
 

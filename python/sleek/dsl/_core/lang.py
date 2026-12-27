@@ -12,10 +12,30 @@ from dataclasses import dataclass, field, replace
 
 from . import expr as _expr
 from .base import DType, EmitError, Where, dt
+from .blockscaled import (
+    FP8_BLOCK_1X128,
+    FP8_BLOCK_128X128,
+    MX8,
+    MX8_E5M2,
+    MXFP4,
+    MXFP8_E4M3,
+    MXFP8_E5M2,
+    MXFP8_FLAT,
+    NVFP4,
+    NVFP4_MODELOPT,
+    NVFP4_RNE,
+    BlockScaled,
+    QuantPolicy,
+)
 
 # the surface (LANGUAGE.md): what a program may name
-__all__ = ["Program", "BF16", "F16", "F32", "E4M3", "E5M2", "E2M1", "I32", "U32", "U16", "U8", "I64", "MX8", "MX8_E5M2", "MXFP4", "NVFP4", "BlockScaled",
-           "round_to", "f32", "cast", "erf", "absf", "dt", "ex"]
+__all__ = [
+    "Program", "BF16", "F16", "F32", "E4M3", "E5M2", "E2M1", "I32", "U32", "U16", "U8", "I64",
+    "MX8", "MXFP8_E4M3", "MX8_E5M2", "MXFP8_E5M2", "MXFP8_FLAT", "MXFP4",
+    "NVFP4", "NVFP4_RNE", "NVFP4_MODELOPT", "FP8_BLOCK_1X128", "FP8_BLOCK_128X128",
+    "BlockScaled", "QuantPolicy",
+    "round_to", "f32", "cast", "erf", "absf", "dt", "ex",
+]
 
 # re-exported expression functions
 ex = _expr.ex
@@ -62,9 +82,11 @@ class Spec:
     batch: object = None              # batched rows: the batch dim L, the slowest dim of the host tensor (L, rows, cols); the program is the same for every entry
     pair_mode: str = ""               # R29b CODA: "" | "compact" (2N->N SwiGLU fwd output) | "expand" (N->2N paired SwiGLU bwd tensor)
 
-    def __call__(self, value):
+    def __call__(self, value, *, norm_const=None):
         """Math form (Step 5b): an output of this explicit spec holding ``value`` (e.g. ``BF16[R1, N](y)``)."""
-        return StoreSpec(self, value, Where.here())
+        w = Where.here()
+        nc = _normalize_norm_const(norm_const, w)
+        return StoreSpec(self, value, w, norm_const=nc)
 
     def paired(self):
         """R29b CODA: ``BF16[M, N].paired()``: a 2-D float epilogue input with interleaved column pairs ``[M, 2N]``."""
@@ -132,7 +154,7 @@ class Spec:
         along = None
         if self.kind == "block":
             along = self.bs.blocked if self.bs.blocked is not None else d
-        return Spec(self.kind, self.dtype, self.dims, d, along, self.bs, Where.here())
+        return replace(self, contiguous=d, along=along, where=Where.here())
 
     def __repr__(self):
         name = self.bs.name if self.kind == "block" else self.dtype.name
@@ -171,11 +193,11 @@ class TensorType:
 
     @property
     def colsum(self):
-        """W1: ``BF16.colsum(value)``: a vector over the columns holding the sum of a full-size value over every row,
+        """W1: ``BF16.colsum(value)`` / ``F16.colsum(value)``: a vector over the columns holding the sum of a full-size value over every row,
         rounded once into this dtype (the plan fixes the order: per-lane rows, the warps, the CTAs)."""
-        if self.d not in (dt.f32, dt.bf16):
-            raise EmitError("E-TYPE", f"{self.d.name}.colsum: a column sum is stored in FP32 or BF16", Where.here(),
-                            "F32.colsum or BF16.colsum")
+        if self.d not in (dt.f32, dt.bf16, dt.f16):
+            raise EmitError("E-TYPE", f"{self.d.name}.colsum: a column sum is stored in FP32, BF16, or FP16", Where.here(),
+                            "F32.colsum, BF16.colsum, or F16.colsum")
         return _ColSumType(self.d)
 
     @property
@@ -277,8 +299,40 @@ class _PairStoreType:
         sp = self.inner[dims]
         return replace(sp, pair_mode=self.pair_mode, where=Where.here())
 
-    def __call__(self, value):
+    def __call__(self, value, *, norm_const=None):
+        if norm_const is not None:
+            mode_lbl = ".compact_pairs" if self.pair_mode == "compact" else ".paired"
+            raise EmitError(
+                "E-TYPE",
+                f"{mode_lbl} does not support norm_const",
+                Where.here(),
+                "use NVFP4_RNE(..., norm_const=...) without .compact_pairs/.paired",
+            )
         return StoreSpec(self, value, Where.here())
+
+
+def _normalize_norm_const(norm_const, where) -> str:
+    """Normalize optional ``norm_const`` (strictly checking ``is not None`` for Proxy safety) to a plain param name."""
+    if norm_const is None:
+        return ""
+    if isinstance(norm_const, str):
+        if not norm_const:
+            raise EmitError(
+                "E-TYPE",
+                "norm_const must be a non-empty parameter name or F32.device_scalar parameter",
+                where,
+                "pass an F32.device_scalar kernel parameter (e.g. NVFP4_RNE(y, norm_const=inv_s))",
+            )
+        return norm_const
+    from .mathform import Param
+    if isinstance(norm_const, Param):
+        return norm_const.name
+    raise EmitError(
+        "E-TYPE",
+        f"norm_const must be an F32.device_scalar kernel parameter (or its name), got {type(norm_const).__name__}",
+        where,
+        "declare inv_s: F32.device_scalar in the kernel signature and pass norm_const=inv_s",
+    )
 
 
 @dataclass(frozen=True)
@@ -290,98 +344,13 @@ class StoreSpec:
     column: int = -1                  # W2: item i of ``Spec.columns(...)``: column i of a packed row output
     parity: int = -1                  # W3: ``Spec.even(v)`` / ``Spec.odd(v)``: element r // 2 of a half-length output, by the rows of this parity
     total: bool = False               # W3: ``Spec.total(v)``: the row value summed over every row into a one-element output
-    column: int = -1                  # W2: value i of ``Spec.columns(...)``: column i of a packed row output
     cta: bool = False                 # CUB pilot: ``Spec.per_cta(v)``: element b of a vector, written by CTA b (its partial)
     bins: bool = False                # CUB pilot step 6a: ``Spec.bins(v)``: 1-D histogram output over its own dim B
-
-
-@dataclass(frozen=True)
-class BlockScaled:
-    """A block-scaled element type: ``elem`` values, one ``scale`` per ``block`` elements along one dim.
-
-    rule        how a block's scale is chosen -- "mx": E8M0 = 2^ceil(log2(amax / max(elem))) (OCP MX)
-    rounding    how a value becomes an element -- "rn_satfinite": round to nearest even, saturate
-    layout      the scale tensor's layout -- "cutlass_128x4": CUTLASS's blocked SF layout
-    blocked     the dim the blocks run along; None = the contiguous one.  ``MX8.along(d)`` sets it.
-    """
-    elem: DType
-    scale: DType = dt.e8m0
-    block: int = 32
-    rule: str = "mx"
-    rounding: str = "rn_satfinite"
-    layout: str = "cutlass_128x4"
-    blocked: object = None
-    name: str = "MX8"
-
-    def __getitem__(self, dims):
-        dims = dims if isinstance(dims, tuple) else (dims,)
-        _check_dims(dims)
-        if self.blocked is not None and self.blocked not in dims:
-            raise EmitError("E-DIM", f"blocks along {self.blocked}, which is not a dim of {dims}", Where.here(),
-                            f"along one of {dims}")
-        return Spec("block", self.elem, dims, dims[-1], self.blocked or dims[-1], self, Where.here())
-
-    def __call__(self, value):
-        """Math form (mathform.py): an output of this type holding ``value``."""
-        return StoreSpec(self, value, Where.here())
-
-    def along(self, d):
-        """The same type with its blocks along ``d`` (an output chooses its own block dim)."""
-        if not isinstance(d, Dim):
-            raise EmitError("E-DIM", f"along {d!r}: not a dim", Where.here(), "MX8.along(F)")
-        return BlockScaled(self.elem, self.scale, self.block, self.rule, self.rounding, self.layout, d, self.name)
-
-    def flat(self):
-        """The same block-scaled type with a flat 2-D scale buffer ``[rows, blocks]`` instead of 128x4 blocked."""
-        return BlockScaled(self.elem, self.scale, self.block, self.rule, self.rounding, "flat_2d", self.blocked, self.name)
-
-    @property
-    def compact_pairs(self):
-        """R29b CODA: ``MX8.compact_pairs(y)``: compact half-width ``[M, N/2]`` block-scaled GEMM output (SwiGLU forward)."""
-        return _PairStoreType(self, "compact")
-
-    @property
-    def paired(self):
-        """R29b CODA: ``MX8.paired(ex.pack_pairs(u, v))``: expanded double-width ``[M, 2N]`` block-scaled GEMM output (SwiGLU backward)."""
-        return _PairStoreType(self, "expand")
-
-    # (elem, scale, block, rule) the emitter builds, as product operands / as quantised outputs
-    OPERANDS = {(dt.e4m3, dt.e8m0, 32, "mx"): "MXFP8 (MmaMXF8Op)", (dt.e5m2, dt.e8m0, 32, "mx"): "MXFP8-E5M2 (MmaMXF8F6F4Op)",
-                (dt.e2m1, dt.e8m0, 32, "mx"): "MXFP4 (MmaMXF4Op)",
-                (dt.e2m1, dt.e4m3, 16, "nv"): "NVFP4 (MmaMXF4NVF4Op)"}
-    OUTPUTS = {(dt.e4m3, dt.e8m0, 32, "mx"): "MXFP8", (dt.e5m2, dt.e8m0, 32, "mx"): "MXFP8-E5M2",
-               (dt.e2m1, dt.e8m0, 32, "mx"): "MXFP4", (dt.e2m1, dt.e4m3, 16, "nv"): "NVFP4"}
-
-    def realisable(self, where, role="input"):
-        """What the emitter can build; anything else fails naming what is missing (docs/FORMATS.md)."""
-        key = (self.elem, self.scale, self.block, self.rule)
-        missing = []
-        if self.rounding != "rn_satfinite":
-            missing.append(f"rounding {self.rounding!r} ('rn_satfinite' only)")
-        ok_layouts = ("cutlass_128x4",) if role == "input" else ("cutlass_128x4", "flat_2d")
-        if self.layout not in ok_layouts:
-            missing.append(f"scale layout {self.layout!r} ({ok_layouts} only)")
-        built = self.OPERANDS if role == "input" else self.OUTPUTS
-        if key not in built:
-            if role != "input" and key in self.OPERANDS:
-                missing.append(f"{self.name} outputs: the quantisers' block -> thread maps are written for "
-                               "32-element blocks; 16-element blocks are not built (MXFP4 outputs are)")
-            else:
-                missing.append(f"{self.elem} elements with {self.scale} scales per {self.block} (rule "
-                               f"{self.rule!r}); built: {', '.join(built.values())}")
-        if missing:
-            raise EmitError("E-BLOCK", "this block-scaled type cannot be realised: " + "; ".join(missing), where,
-                            "MX8 for an output; MX8, MXFP4 or NVFP4 for a product operand" if role != "input"
-                            else "one of MX8, MXFP4, NVFP4")
+    norm_const: str = ""              # optional F32.device_scalar parameter name for NVFP4_RNE 2-level scaling
 
 
 BF16, F16, F32, E4M3, E5M2, E2M1 = TensorType(dt.bf16), TensorType(dt.f16), TensorType(dt.f32), TensorType(dt.e4m3), TensorType(dt.e5m2), TensorType(dt.e2m1)
 I32, U32, U16, U8, I64 = TensorType(dt.i32), TensorType(dt.u32), TensorType(dt.u16), TensorType(dt.u8), TensorType(dt.i64)  # L2/CUB: index vectors, flags, and integer data tensors
-MX8 = BlockScaled(dt.e4m3, scale=dt.e8m0, block=32)
-MX8_E5M2 = BlockScaled(dt.e5m2, scale=dt.e8m0, block=32, name="MX8_E5M2")
-# library definitions of the FP4 formats (docs/FORMATS.md; UE4M3 scales are held as E4M3 bytes)
-MXFP4 = BlockScaled(dt.e2m1, scale=dt.e8m0, block=32, name="MXFP4")
-NVFP4 = BlockScaled(dt.e2m1, scale=dt.e4m3, block=16, rule="nv", name="NVFP4")
 
 
 def _check_dims(dims):

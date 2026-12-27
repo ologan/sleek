@@ -107,6 +107,7 @@ def build_product_graph(
     block_nodes: tuple[_expr.Node, ...] = (),
     pick_nodes: tuple[_expr.Node, ...] = (),
     sugar: str | None = None,
+    norm_consts: dict[str, str] | None = None,
 ) -> ProgramGraph:
     """Validate and construct a product (GEMM / chained GEMM) ``ProgramGraph`` directly."""
     # Validate matmul operands
@@ -132,6 +133,13 @@ def build_product_graph(
     acc_k = shared[0]
     acc_m = next(d for d in da if d != acc_k)
     acc_n = next(d for d in db if d != acc_k)
+    _seen_blk: set[int] = set()
+    for t in (a_tensor, b_tensor, *tensors, *(out_t for _, out_t, _ in stores)):
+        if id(t) in _seen_blk:
+            continue
+        _seen_blk.add(id(t))
+        if t.spec.kind == "block":
+            t.spec.bs.realisable(t.where or matmul_where or where, t.role)
     _mxf8f6f4_ok = (
         a_tensor.spec.kind == "block"
         and b_tensor.spec.kind == "block"
@@ -179,9 +187,73 @@ def build_product_graph(
             raise EmitError("E-LAYOUT", f"chained operand {v_tensor.name} must be contiguous along {v_tensor.spec.dims[1]}", cw, f"BF16[{acc_n}, {acc_k}]")
         chain_spec = (acc_m, acc_n, acc_k)
 
+    # Detect Split-K: 2-D operands with a single 3-D FP32 partial output F32[S, M, N](a @ b.T)
+    split_k = False
+    if acc_l is None and chain is None and any(len(out_t.spec.dims) == 3 for _, out_t, _ in stores):
+        if taps or blockreds or picks or inplace_pairs or symmetric:
+            raise EmitError(
+                "E-FAMILY",
+                f"program {name!r}: split-K output does not support taps, block reductions, picks, in-place, or symmetric mode",
+                stores[0][2] or where,
+                "return a single FP32 partial output F32[S, M, N](a @ b.T)",
+            )
+        if len(stores) != 1:
+            raise EmitError(
+                "E-FAMILY",
+                f"program {name!r}: split-K requires a single FP32 partial output",
+                stores[0][2] or where,
+                'return {"c": F32[S, M, N](a @ b.T)}',
+            )
+        if epi_inputs:
+            raise EmitError(
+                "E-FAMILY",
+                f"program {name!r}: split-K output does not support epilogue inputs (apply epilogue after reducing partials)",
+                stores[0][2] or where,
+                'return {"c": F32[S, M, N](a @ b.T)} and fuse any epilogue in the reduction kernel',
+            )
+        val0, out0, sw0 = stores[0]
+        dims0 = tuple(out0.spec.dims)
+        if out0.spec.kind != "data" or out0.spec.dtype != dt.f32:
+            raise EmitError(
+                "E-DTYPE",
+                f"split-K output {out0.name}: expected dense float32 partial output, got {out0.spec}",
+                sw0,
+                "use F32[S, M, N](a @ b.T)",
+            )
+        if len(dims0) != 3 or dims0[1:] != (acc_m, acc_n) or dims0[0] in (acc_m, acc_n, acc_k):
+            raise EmitError(
+                "E-EXTENT",
+                f"split-K output {out0.name}{list(dims0)} must have shape [S, {acc_m}, {acc_n}] with a fresh split dim S",
+                sw0,
+                f"declare {out0.name} as F32[S, {acc_m}, {acc_n}](a @ b.T)",
+            )
+        if out0.spec.contiguous == dims0[0]:
+            raise EmitError(
+                "E-LAYOUT",
+                f"split-K output {out0.name} is contiguous along its split dim {dims0[0]}",
+                sw0,
+                f"declare {out0.name} contiguous along {acc_m} or {acc_n}",
+            )
+        if not (val0.node.op == "in" and val0.node.attr == (0, "acc")):
+            raise EmitError(
+                "E-FAMILY",
+                f"split-K output {out0.name} must store the accumulator directly (apply elementwise epilogue after reducing slices)",
+                sw0,
+                'return {"c": F32[S, M, N](a @ b.T)}',
+            )
+        split_k = True
+        acc_l = dims0[0]
+
     # Validate epilogue inputs (scalar, 1-D row/col vector, or full product dims)
     for t in epi_inputs:
         if t.spec.kind == "scalar":
+            if t.spec.device and t.spec.dtype != dt.f32:
+                raise EmitError(
+                    "E-DTYPE",
+                    f"GEMM device scalar input {t.name}: {t.spec.dtype.name}",
+                    t.where,
+                    "F32.device_scalar",
+                )
             continue
         if len(t.spec.dims) == 1:
             if _check_vector_kind(t, acc_m, acc_n, acc_l, t.where) is None:
@@ -278,7 +350,13 @@ def build_product_graph(
             if t.spec.kind == "block" and t not in (a_tensor, b_tensor):
                 raise EmitError("E-TYPE", f"block-scaled input {t.name} is not a product operand", t.where, "a block-scaled input feeds the product")
             if t.spec.kind == "scalar":
-                gv = GraphValue(t.name, ValueType(t.spec.dtype, (), major=None), "scalar_in", in_ir_inputs=True)
+                gv = GraphValue(
+                    t.name,
+                    ValueType(t.spec.dtype, (), major=None),
+                    "scalar_in",
+                    kind="dscalar" if t.spec.device else "data",
+                    in_ir_inputs=True,
+                )
             else:
                 gv = GraphValue(t.name, ValueType(t.spec.dtype, _dims_of(t), major=ren[t.spec.contiguous]), "input", batch=_batch_of(t), in_ir_inputs=True, pair_mode=str(t.spec.pair_mode or ""))
         elif t.spec.kind == "scalar":
@@ -308,6 +386,7 @@ def build_product_graph(
                 kind="scale",
                 of=t.name,
                 along=ren[t.spec.along],
+                sf_layout=t.spec.bs.layout,
                 batch=gv.batch,
                 in_ir_inputs=True,
                 pair_mode=gv.pair_mode,
@@ -327,6 +406,7 @@ def build_product_graph(
                     kind="scale",
                     of=o.name,
                     along=og.vtype.major if og.vtype.major is not None else "",
+                    sf_layout=o.spec.bs.layout,
                     batch=og.batch,
                     in_ir_inputs=True,
                 )
@@ -414,7 +494,8 @@ def build_product_graph(
             b=b_tensor.name,
             out="acc",
             scales=scales,
-            batched=(acc_l is not None),
+            batched=(acc_l is not None and not split_k),
+            split_k=split_k,
             symmetric=bool(symmetric),
             mma_op=mma_op,
             atom=None,
@@ -458,11 +539,52 @@ def build_product_graph(
         ops.append(MapOp(op_id=eid, inputs=ins, outputs=(v.name,), bodies={v.name: node_in}, is_epilogue=True, acc_name="acc"))
 
     # 3. Stores & Quantizes
+    nc_map = norm_consts or {}
+    block_out_names = {o.name for _v, o, _sw in stores if o.spec.kind == "block"}
+    for bad_k, bad_nc in nc_map.items():
+        if bad_nc and bad_k not in block_out_names:
+            raise EmitError(
+                "E-TYPE",
+                f"output {bad_k!r}: norm_const={bad_nc!r} requires a block-scaled NVFP4_RNE output",
+                where,
+                "use NVFP4_RNE(..., norm_const=...)",
+            )
     for v, o, sw in stores:
         if o.spec.kind == "block":
             qid = _oid("q")
             node_where[f"op:{qid}"] = sw
             sf_gv = values[f"{o.name}_sf"]
+            nc_name = nc_map.get(o.name, "")
+            if nc_name:
+                if chain is not None:
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {o.name!r}: norm_const={nc_name!r} is not supported on a chained GEMM",
+                        sw,
+                        "use NVFP4_RNE(..., norm_const=...) on a single GEMM product",
+                    )
+                if o.spec.pair_mode:
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {o.name!r}: norm_const={nc_name!r} is not supported with pair_mode={o.spec.pair_mode!r}",
+                        sw,
+                        "use NVFP4_RNE(..., norm_const=...) without .compact_pairs/.paired",
+                    )
+                if o.spec.bs.rule != "nv_rne":
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {o.name!r}: norm_const={nc_name!r} requires NVFP4_RNE (rule 'nv_rne'), got rule {o.spec.bs.rule!r}",
+                        sw,
+                        "use NVFP4_RNE(..., norm_const=...)",
+                    )
+                nc_gv = values.get(nc_name)
+                if nc_gv is None or nc_gv.role != "scalar_in" or nc_gv.kind != "dscalar" or nc_gv.vtype.dtype != dt.f32:
+                    raise EmitError(
+                        "E-TYPE",
+                        f"output {o.name!r}: norm_const={nc_name!r} must name an F32.device_scalar input parameter",
+                        sw,
+                        f"declare {nc_name}: F32.device_scalar in the kernel signature",
+                    )
             ops.append(
                 QuantiseOp(
                     op_id=qid,
@@ -476,6 +598,8 @@ def build_product_graph(
                     role="compute",
                     is_gemm_sink=True,
                     pair_mode=str(o.spec.pair_mode or ""),
+                    rule=o.spec.bs.rule,
+                    norm_const=nc_name,
                 )
             )
         else:
@@ -587,11 +711,20 @@ def build_pre_mapped_product_graph(
 
     for t_in in in_tensors:
         sp = t_in.spec
+        if sp.kind == "block":
+            sp.bs.realisable(t_in.where or where, "input")
         r_decl = "scalar_in" if sp.kind == "scalar" else "input"
         decls_list.append(_spec_to_decl(t_in.name, r_decl, sp))
         if sp.kind == "scalar":
             vt = ValueType(sp.dtype, (), None, 1)
-            gv = GraphValue(t_in.name, vt, "scalar_in", None, "data", in_ir_inputs=True)
+            gv = GraphValue(
+                t_in.name,
+                vt,
+                "scalar_in",
+                None,
+                "dscalar" if sp.device else "data",
+                in_ir_inputs=True,
+            )
             sc_names.append(t_in.name)
         else:
             vt = ValueType(sp.dtype, tuple(d.name for d in sp.dims), sp.contiguous.name, 1)
@@ -602,6 +735,8 @@ def build_pre_mapped_product_graph(
         node_where[f"decl:{t_in.name}"] = t_in.where or where
 
     osp = out_tensor.spec
+    if osp.kind == "block":
+        osp.bs.realisable(out_tensor.where or where, "output")
     decls_list.append(_spec_to_decl(out_tensor.name, "output", osp))
     ovt = ValueType(osp.dtype, tuple(d.name for d in osp.dims), osp.contiguous.name, 1)
     values[out_tensor.name] = GraphValue(out_tensor.name, ovt, "output", None, "data", in_ir_inputs=False)

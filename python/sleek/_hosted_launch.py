@@ -14,6 +14,7 @@ import sys
 import threading
 import weakref
 from collections import OrderedDict
+from typing import Any
 
 from . import _capture, _native
 
@@ -149,21 +150,29 @@ def _is_foreign_cuda_tensor(t) -> bool:
     return hasattr(t, "data_ptr") and not type(t).__module__.startswith("sleek")
 
 
-_CU_MEMSET_D32_ASYNC = None
+def _is_torch_tensor(t) -> bool:
+    """True when ``t`` is a PyTorch CUDA/CPU tensor (or torch mock), without importing ``torch``."""
+    if t is None or not hasattr(t, "data_ptr"):
+        return False
+    mod = type(t).__module__
+    if mod == "torch" or mod.startswith("torch."):
+        return True
+    torch_mod = sys.modules.get("torch")
+    tensor_cls = getattr(torch_mod, "Tensor", None) if torch_mod is not None else None
+    return isinstance(tensor_cls, type) and isinstance(t, tensor_cls)
 
 
-def _get_cu_memset_d32_async():
-    global _CU_MEMSET_D32_ASYNC
-    if _CU_MEMSET_D32_ASYNC is None:
-        lib = ctypes.CDLL("libcuda.so.1")
-        fn = lib.cuMemsetD32Async
-        fn.argtypes = [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p]
-        fn.restype = ctypes.c_int
-        _CU_MEMSET_D32_ASYNC = fn
-    return _CU_MEMSET_D32_ASYNC
+def _is_cuda_device(dev: Any) -> bool:
+    if dev is None:
+        return False
+    if isinstance(dev, int) and not isinstance(dev, bool):
+        return True
+    if isinstance(dev, str):
+        return dev.startswith("cuda")
+    return getattr(dev, "type", None) == "cuda"
 
 
-def _stream_handle_or_none(stream) -> int | None:
+def _stream_handle_or_none(stream: Any) -> int | None:
     if stream is None:
         return None
     if isinstance(stream, int) and not isinstance(stream, bool):
@@ -177,20 +186,89 @@ def _stream_handle_or_none(stream) -> int | None:
     raise TypeError(f"Unsupported stream type: {type(stream).__name__}")
 
 
-def _torch_current_stream_handle() -> int | None:
-    """Return the active PyTorch CUDA stream handle if ``torch`` is already loaded, else ``None``."""
+def _torch_current_stream_handle(device: Any = None) -> int | None:
+    """Return the active PyTorch CUDA stream handle for ``device`` if ``torch`` is already loaded, else ``None``."""
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
         return None
     cuda_mod = getattr(torch_mod, "cuda", None)
     if cuda_mod is None or not cuda_mod.is_available():
         return None
+    if device is not None and _is_cuda_device(device):
+        return int(cuda_mod.current_stream(device).cuda_stream)
     return int(cuda_mod.current_stream().cuda_stream)
+
+
+def _record_torch_tensors_stream(torch_tensors: tuple[Any, ...], exec_handle: int, device: Any = None) -> None:
+    """Record ``exec_handle`` on all foreign PyTorch tensors so PyTorch's caching allocator preserves stream lifetime."""
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    if cuda_mod is None or not cuda_mod.is_available():
+        return
+    dev = device if _is_cuda_device(device) else None
+    if exec_handle != 0:
+        ext_cls = getattr(cuda_mod, "ExternalStream", None)
+        if ext_cls is None:
+            return
+        ext = ext_cls(int(exec_handle), device=dev)
+    else:
+        def_fn = getattr(cuda_mod, "default_stream", None)
+        if def_fn is None:
+            return
+        ext = def_fn(dev)
+    for t in torch_tensors:
+        if getattr(t, "is_cuda", True) is False:
+            continue
+        rec = getattr(t, "record_stream", None)
+        if callable(rec):
+            rec(ext)
 
 
 def _dtype_ok(want, t):
     got = _dtype_name(t)
-    return got == want or (want in _CODE_BYTES and got == "uint8") or (want == "uint8" and got == "bool")
+    return (
+        got == want
+        or (want in _CODE_BYTES and got == "uint8")
+        or (want == "float4_e2m1fn" and got == "float4_e2m1fn_x2")
+        or (want == "uint8" and got == "bool")
+    )
+
+
+def _packed_fp4_logical_layout(
+    t, lead: int | None = None, *, name: str = ""
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Expand a 1-byte-per-pair ``float4_e2m1fn_x2`` tensor's physical shape/strides to logical E2M1 nibbles.
+
+    Each 1-byte element packs 2 logical E2M1 elements along the contiguous axis (``stride == 1``):
+    - the contiguous axis extent is multiplied by ``2``;
+    - every non-contiguous axis stride is multiplied by ``2`` (leaving the contiguous axis stride ``1``).
+    """
+    raw_shape = tuple(int(x) for x in t.shape)
+    raw_stride = tuple(int(x) for x in t.stride())
+    pfx = f"{name}: " if name else ""
+    if not raw_shape:
+        raise ExtentError(f"{pfx}packed float4_e2m1fn_x2 tensor must have at least 1 dimension")
+    if lead is not None and 0 <= lead < len(raw_shape) and raw_stride[lead] == 1:
+        pack_axis = lead
+    else:
+        ones_gt1 = [i for i, (sh, st) in enumerate(zip(raw_shape, raw_stride, strict=True)) if st == 1 and sh > 1]
+        ones_all = [i for i, st in enumerate(raw_stride) if st == 1]
+        if len(ones_gt1) == 1:
+            pack_axis = ones_gt1[0]
+        elif len(ones_all) == 1:
+            pack_axis = ones_all[0]
+        elif len(ones_all) > 1:
+            pack_axis = ones_all[-1]
+        else:
+            raise ExtentError(
+                f"{pfx}packed float4_e2m1fn_x2 tensor must have a contiguous axis with stride 1; "
+                f"got shape {raw_shape}, strides {raw_stride}"
+            )
+    logical_shape = tuple(sh * 2 if i == pack_axis else sh for i, sh in enumerate(raw_shape))
+    logical_stride = tuple(1 if i == pack_axis else st * 2 for i, st in enumerate(raw_stride))
+    return logical_shape, logical_stride
 
 
 MANIFEST_SCHEMAS = (8,)  # single canonical manifest schema (docs/dsl/MANIFEST.md)
@@ -276,8 +354,12 @@ def check_arguments(manifest, tensors):
                                     f"got {got_dt} with {t.numel()} elements")
             continue
         if not _dtype_ok(a["dtype"], t):
-            raise ArgumentError(f"{n}: dtype {_dtype_name(t)}; the object takes {a['dtype']}"
-                                + (" (or uint8 bytes)" if a["dtype"] in _CODE_BYTES else ""))
+            extra_dt = (
+                " (or float4_e2m1fn_x2 / uint8 bytes)"
+                if a["dtype"] == "float4_e2m1fn"
+                else (" (or uint8 bytes)" if a["dtype"] in _CODE_BYTES else "")
+            )
+            raise ArgumentError(f"{n}: dtype {_dtype_name(t)}; the object takes {a['dtype']}{extra_dt}")
         if a["kind"] == "scales":
             if a.get("layout") == "flat_2d":
                 if t.dim() not in (1, 2):
@@ -291,6 +373,24 @@ def check_arguments(manifest, tensors):
                 raise ArgumentError(f"{n}: {a['shape']} as (rows, cols) or (rows, cols, 1); got shape {shape}")
             continue
         shape = tuple(int(x) for x in t.shape)
+        if _dtype_name(t) == "float4_e2m1fn_x2":
+            contig = a.get("contiguous")
+            want_rank_ok = (
+                len(shape) == (3 if manifest.get("family", "gemm") == "gemm" else 1 + len(a["dims"]))
+                if a.get("batch")
+                else len(shape) == len(a["dims"]) or (len(a["dims"]) == 2 and len(shape) == 3 and shape[2] == 1)
+            )
+            if want_rank_ok:
+                if a.get("batch"):
+                    if contig is None:
+                        pre_lead = len(shape) - 1
+                    elif contig == a["batch"]:
+                        pre_lead = 0
+                    else:
+                        pre_lead = a["dims"].index(contig) + 1
+                else:
+                    pre_lead = (len(a["dims"]) - 1) if contig is None else a["dims"].index(contig)
+                shape, _ = _packed_fp4_logical_layout(t, pre_lead, name=n)
         if a.get("batch"):                                   # (L, rows, cols), the batch slowest
             if len(shape) != (3 if manifest.get("family", "gemm") == "gemm" else 1 + len(a["dims"])):
                 raise ArgumentError(f"{n}: dims [{a['batch']}, {', '.join(a['dims'])}] as a "
@@ -396,10 +496,13 @@ def check_arguments(manifest, tensors):
             lead = 0 if contig == a["batch"] else a["dims"].index(contig) + 1
         else:
             lead = a["dims"].index(contig)
-        st = tuple(int(x) for x in t.stride())
+        if _dtype_name(t) == "float4_e2m1fn_x2":
+            shape, st = _packed_fp4_logical_layout(t, lead, name=n)
+        else:
+            st = tuple(int(x) for x in t.stride())
         if lead is not None and shape[lead] > 1 and st[lead] != 1:
             raise ArgumentError(f"{n}: contiguous along {contig if contig is not None else lead} (stride 1 there); got strides {st}")
-        per = a.get("element_bits", 8 * _dtype_itemsize(t)) / 8          # bytes per element in the kernel's view (FP4: 0.5)
+        per = a.get("element_bits", 4 if _dtype_name(t) == "float4_e2m1fn_x2" else 8 * _dtype_itemsize(t)) / 8          # bytes per element in the kernel's view (FP4: 0.5)
         need = 16 if gemm else int(a.get("stride_bytes", 0))     # a family's, as its compile declared
         names3 = ([a["batch"]] + list(a["dims"])) if a.get("batch") and not gemm else list(a["dims"]) + ([a["batch"]] if a.get("batch") else [])
         for i in range(len(names3) if need else 0):
@@ -421,11 +524,19 @@ class Launch:
     as they were at prepare time (same memory, shapes and strides); the object keeps them alive, unless `hold_weakly()`
     says otherwise."""
     __slots__ = ("kernel", "_keep", "_entry", "_addr", "_n", "_stream", "_ret", "_taps", "_native_call", "launches",
-                 "_weak", "_has_foreign", "__weakref__")
+                 "_weak", "_has_foreign", "_has_torch", "_torch_tensors", "_torch_weak", "_torch_device",
+                 "_base_ptrs", "_tls", "_release_state", "__weakref__")
 
     def __init__(self, kernel, plan, extra):
         self.kernel, self.launches, self._weak = kernel, 0, ()
+        self._release_state = None
         self._has_foreign = any(_is_foreign_cuda_tensor(t) for _, k, t, _ in plan if k != "number")
+        self._torch_tensors = tuple(
+            t for _, k, t, _ in plan if k != "number" and _is_torch_tensor(t) and getattr(t, "is_cuda", True)
+        )
+        self._torch_weak = False
+        self._has_torch = bool(self._torch_tensors)
+        self._torch_device = getattr(self._torch_tensors[0], "device", None) if self._torch_tensors else None
         obj, keep, ptrs, taps = kernel._obj, [], [], []
         _num_ct = {"float32": ctypes.c_float, "int32": ctypes.c_int32, "uint32": ctypes.c_uint32, "int64": ctypes.c_int64}
         by_name = {x[0]: x for x in plan}
@@ -450,16 +561,21 @@ class Launch:
             s = _struct_type(obj.structs[tname])()
             s.data = t.data_ptr()
             fields = {f[1] for f in obj.structs[tname]}
+            if kind == "data" and _dtype_name(t) == "float4_e2m1fn_x2":
+                t_shape, t_stride = _packed_fp4_logical_layout(t, lead, name=name)
+            else:
+                t_shape = tuple(int(x) for x in t.shape)
+                t_stride = tuple(int(x) for x in t.stride())
             if "dynamic_shapes" in fields:
-                shp = [int(x) for x in t.shape] + [1] * (3 - t.dim()) if kind == "data" else [t.numel()]
+                shp = list(t_shape) + [1] * max(0, 3 - len(t_shape)) if kind == "data" else [t.numel()]
                 for i in range(len(s.dynamic_shapes)):
                     s.dynamic_shapes[i] = shp[i]
             if "dynamic_strides" in fields:
-                st = [int(x) for x in t.stride()]
+                st = list(t_stride)
                 if kind == "data" and len(st) == 1 and len(s.dynamic_strides) == 1:     # schema 6: a GEMM's vector, (n, 1)
-                    st.append(int(t.shape[0]))
+                    st.append(int(t_shape[0]))
                 elif kind == "data" and len(st) == 2:
-                    st.append(int(t.shape[0]) * int(t.shape[1]))
+                    st.append(int(t_shape[0]) * int(t_shape[1]))
                 dyn = [x for i, x in enumerate(st) if i != lead]
                 for i in range(len(s.dynamic_strides)):
                     s.dynamic_strides[i] = dyn[i]
@@ -473,6 +589,8 @@ class Launch:
             v = ctypes.c_int32(x)
             keep.append(v)
             ptrs.append(ctypes.addressof(v))
+        self._base_ptrs = tuple(ptrs)
+        self._tls = threading.local()
         self._stream, self._ret = ctypes.c_void_p(0), ctypes.c_int32(0)
         keep += [self._stream, self._ret]
         ptrs += [ctypes.addressof(self._stream), ctypes.addressof(self._ret)]
@@ -492,20 +610,74 @@ class Launch:
         launch while the memory lives); when any allocation is freed, `on_release()` runs once, at once (before the address can be
         reused). A launch whose memory is gone raises instead of launching. A launch inside a graph capture keeps its allocations
         alive with the graph, as a strongly held launch does. Returns self."""
-        fired = []
+        state = getattr(self, "_release_state", None)
+        if state is None:
+            state = [False, []]
+            self._release_state = state
 
-        def gone(_ref):
-            if not fired:
-                fired.append(True)
-                if on_release is not None:
-                    on_release()
-        keep, weak = [], []
+        def gone(_ref, _st=state):
+            if not _st[0]:
+                _st[0] = True
+                cbs = list(_st[1])
+                _st[1].clear()
+                first_exc: BaseException | None = None
+                for cb in cbs:
+                    try:
+                        cb()
+                    except Exception as exc:
+                        if first_exc is None:
+                            first_exc = exc
+                if first_exc is not None:
+                    raise first_exc
+
+        if on_release is not None:
+            if state[0] or (self._weak and not self.alive):
+                state[0] = True
+                on_release()
+            elif on_release not in state[1]:
+                state[1].append(on_release)
+
+        weak = list(self._weak)
+        seen_ids = {id(obj) for r in weak for obj in (r(),) if obj is not None}
+        keep = []
         for x in self._keep:
-            b = getattr(x, "_base", None) if hasattr(x, "data_ptr") else None
-            if b is not None:
-                weak.append(weakref.ref(b, gone))
-            else:
-                keep.append(x)
+            if hasattr(x, "data_ptr"):
+                b = getattr(x, "_base", None)
+                if b is not None:
+                    if id(b) in seen_ids:
+                        continue
+                    try:
+                        r = weakref.ref(b, gone)
+                    except TypeError:
+                        pass
+                    else:
+                        seen_ids.add(id(b))
+                        weak.append(r)
+                        continue
+                if _is_torch_tensor(x):
+                    if id(x) in seen_ids:
+                        continue
+                    try:
+                        r = weakref.ref(x, gone)
+                    except TypeError:
+                        pass
+                    else:
+                        seen_ids.add(id(x))
+                        weak.append(r)
+                        continue
+            keep.append(x)
+        raw_torch = getattr(self, "_torch_tensors", ())
+        if raw_torch and not getattr(self, "_torch_weak", False):
+            weak_torch = []
+            for t in raw_torch:
+                b = getattr(t, "_base", None)
+                anchor = b if (b is not None and _is_torch_tensor(b)) else t
+                try:
+                    weak_torch.append(weakref.ref(anchor, gone))
+                except TypeError:
+                    weak_torch.append(anchor)
+            self._torch_tensors = tuple(weak_torch)
+            self._torch_weak = True
         self._keep, self._weak = keep, tuple(weak)
         return self
 
@@ -514,32 +686,71 @@ class Launch:
         """False when the memory of a weakly held tensor has been freed (`hold_weakly`)."""
         return all(r() is not None for r in self._weak)
 
-    def launch(self, stream=None):
+    def launch(self, stream: int | Any | None = None):
         if self._weak and not self.alive:
             raise RuntimeError(f"sleek.hosted: {self.kernel.name}: a tensor of this launch has been freed (hold_weakly): "
                                "prepare it again")
         self.launches += 1
-        if _capture.depth:
+        capturing = bool(_capture.depth)
+        if capturing:
             _capture.keep(self, *(r() for r in self._weak))     # the graph replays these addresses: it keeps the memory
         nc = self._native_call
-        has_foreign = getattr(self, "_has_foreign", False)
-        if nc is not None and stream is None and not has_foreign:
+        raw_torch = getattr(self, "_torch_tensors", ())
+        if raw_torch and getattr(self, "_torch_weak", False):
+            torch_tensors = tuple(
+                t
+                for x in raw_torch
+                for t in (x() if isinstance(x, weakref.ReferenceType) else x,)
+                if t is not None
+            )
+        else:
+            torch_tensors = raw_torch
+        has_torch = bool(torch_tensors) or getattr(self, "_has_torch", False)
+        if stream is None and nc is not None and not has_torch:
             r = nc()
         else:
-            st_handle = _stream_handle_or_none(stream) if stream is not None else (
-                _torch_current_stream_handle() if has_foreign else None
-            )
-            if st_handle is None:
-                st_handle = _native.current_stream_handle()
-            for p in self._taps:
-                if has_foreign and st_handle:
-                    # Zero tap on the foreign CUDA stream via libcuda to preserve stream/graph ordering.
-                    _get_cu_memset_d32_async()(int(p), 0, 1, ctypes.c_void_p(st_handle))
+            sleek_h = int(_native.current_stream_handle())
+            if stream is None and nc is not None and (capturing or sleek_h != 0):
+                r = nc()
+                exec_h = sleek_h
+            else:
+                if stream is not None:
+                    st_handle = _stream_handle_or_none(stream)
+                elif has_torch and not capturing and sleek_h == 0:
+                    torch_h = _torch_current_stream_handle(getattr(self, "_torch_device", None))
+                    st_handle = 0 if torch_h is None else int(torch_h)
                 else:
-                    _native.memset(p, 0, 4, 1)
-            self._stream.value = st_handle
-            self._entry(self._addr, self._n)
-            r = self._ret.value
+                    st_handle = sleek_h
+                for p in self._taps:
+                    _native.memset(int(p), 0, 4, 1, int(st_handle))
+                tls = getattr(self, "_tls", None)
+                base_ptrs = getattr(self, "_base_ptrs", None)
+                if tls is not None and base_ptrs is not None:
+                    slot = getattr(tls, "slot", None)
+                    if slot is None:
+                        s_slot = ctypes.c_void_p(0)
+                        r_slot = ctypes.c_int32(0)
+                        p_arr = (ctypes.c_void_p * self._n)(
+                            *base_ptrs, ctypes.addressof(s_slot), ctypes.addressof(r_slot)
+                        )
+                        slot = (s_slot, r_slot, p_arr, ctypes.addressof(p_arr))
+                        tls.slot = slot
+                    s_slot, r_slot, _p_arr, p_addr = slot
+                    s_slot.value = st_handle
+                    r_slot.value = 0
+                    self._entry(p_addr, self._n)
+                    r = r_slot.value
+                else:
+                    self._stream.value = st_handle
+                    self._ret.value = 0
+                    self._entry(self._addr, self._n)
+                    r = self._ret.value
+                exec_h = int(st_handle)
+            if r:
+                raise RuntimeError(f"sleek.hosted: {self.kernel.name}: the launch returned {r}")
+            if torch_tensors:
+                _record_torch_tensors_stream(torch_tensors, exec_h, getattr(self, "_torch_device", None))
+            return
         if r:
             raise RuntimeError(f"sleek.hosted: {self.kernel.name}: the launch returned {r}")
 
@@ -624,7 +835,7 @@ class Kernel:
         extra = ([_launch_mac(self.manifest)] if self._mac else []) + ([1 if raster == "M" else 0] if self._raster else [])
         return Launch(self, plan, extra)
 
-    def __call__(self, raster="N", *, stream: int | None = None, **tensors):
+    def __call__(self, raster="N", *, stream: int | Any | None = None, **tensors):
         self.prepare(raster, **tensors)(stream=stream)
 
     def __repr__(self):

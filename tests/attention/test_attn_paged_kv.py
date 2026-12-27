@@ -10,8 +10,9 @@ import pytest
 from _helpers import bf16_cuda_to_f32, bf16_u16_to_f32, f32_to_bf16_u16, has_cuda, to_bf16_cuda
 
 import sleek
-from sleek.paged_kv import PagedKVCache, paged_kv_decode_ptx, paged_kv_write_ptx
-from sleek.ptx import compile_ptx_to_cubin
+from sleek._aot import dsl_ptx_for
+from sleek.paged_kv import PAGED_KV_AOT_TARGETS, PagedKVCache, precompile_paged_kv_kernels
+from sleek_ptx import lint_text, pdl_lint_text
 
 
 def _ref_paged_decode_f64(
@@ -73,18 +74,20 @@ def _ref_paged_decode_f64(
 
 
 @pytest.mark.compile
-@pytest.mark.parametrize("target", ["sm_120a", "sm_100f", "sm_103f"])
+@pytest.mark.parametrize("target", PAGED_KV_AOT_TARGETS)
 def test_r87_paged_kv_ptx_zero_spills_all_blackwell_targets(target):
-    for head_dim in (64, 128):
-        for bs in (16, 32, 64):
-            w_ptx = paged_kv_write_ptx(target, head_dim=head_dim, block_size=bs)
-            _, w_stats = compile_ptx_to_cubin(w_ptx, target=target, allow_spill=False)
-            assert w_stats["stack_bytes"] == 0, (target, head_dim, bs, w_stats)
-            for has_sc in (False, True):
-                d_ptx = paged_kv_decode_ptx(target, head_dim=head_dim, block_size=bs, has_softcap=has_sc)
-                _, d_stats = compile_ptx_to_cubin(d_ptx, target=target, allow_spill=False)
-                assert d_stats["stack_bytes"] == 0, (target, head_dim, bs, has_sc, d_stats)
-                assert d_stats["regs"] <= 64, (target, head_dim, bs, has_sc, d_stats)
+    arts = precompile_paged_kv_kernels(target, pdl=True)
+    assert len(arts) == 10
+    for art in arts:
+        assert art.stack_bytes == 0, (target, art.name, art.stack_bytes)
+        assert art.regs is not None and art.regs <= 64, (target, art.name, art.regs)
+        assert "cutlass" not in art.name.lower(), art.name
+        ptx = dsl_ptx_for(art)
+        pdl_rep = pdl_lint_text(ptx)
+        assert pdl_rep.get("verdict") == "pass", (target, art.name, pdl_rep)
+        assert pdl_rep.get("entry_wait_ok") is True, (target, art.name, pdl_rep)
+        for rep in lint_text(ptx):
+            assert rep.get("verdict") != "fail", (target, art.name, rep)
 
 
 # ---------------------------------------------------------------------------

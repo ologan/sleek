@@ -1,48 +1,190 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Device-side dynamic CSR ``BlockMask`` workspace and pure-PTX 4-kernel launcher.
+"""Device-side dynamic CSR ``BlockMask`` workspace and CuTe DSL 4-kernel AOT launcher.
 
-Standard-library only at import time (CUDA / PTX helpers are loaded lazily inside
+Standard-library only at import time (CUDA / CuTe AOT helpers are loaded lazily inside
 constructors and launchers so ``sleek.dsl`` / ``sleek.dsl.block_mask`` stay pure-stdlib).
-Pure-PTX emitters and NumPy CPU references live in :mod:`sleek.dsl._oracle.block_mask_gpu`.
+NumPy CPU references live in :mod:`sleek.dsl._oracle.block_mask_gpu`.
 """
 from __future__ import annotations
 
+import ctypes
+import functools
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
 from .._oracle.block_mask import BlockMask
 from .._oracle.block_mask_gpu import (
     _make_doc_mask_mod,
-    _normalize_target,
     _to_host_numpy,
-    emit_doc_block_csr_bwd_pack_ptx,
-    emit_doc_block_csr_bwd_rank_ptx,
-    emit_doc_block_csr_fwd_ptx,
-    emit_doc_block_state_ptx,
+)
+
+DOC_BLOCK_MASK_KERNELS: tuple[str, ...] = (
+    "doc_block_state",
+    "doc_block_csr_fwd",
+    "doc_block_csr_bwd_rank",
+    "doc_block_csr_bwd_pack",
+)
+
+_DOC_BLOCK_MASK_SPECS: tuple[tuple[str, str, tuple[type, ...]], ...] = (
+    (
+        "doc_block_state",
+        "make_doc_block_state_kernel",
+        (
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ),
+    ),
+    (
+        "doc_block_csr_fwd",
+        "make_doc_block_csr_fwd_kernel",
+        (
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ),
+    ),
+    (
+        "doc_block_csr_bwd_rank",
+        "make_doc_block_csr_bwd_rank_kernel",
+        (
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ),
+    ),
+    (
+        "doc_block_csr_bwd_pack",
+        "make_doc_block_csr_bwd_pack_kernel",
+        (
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ),
+    ),
 )
 
 
-def _get_doc_block_mask_kernels(target: str | None) -> tuple[Any, Any, Any, Any]:
-    """Compile (once, cached) and load the 4 pure-PTX kernels for ``target``."""
-    from ...ptx import compile_ptx_to_cubin, get_native_kernel, resolve_target
+class _BlockMaskLauncher:
+    """Thread-safe zero-allocation C-ABI scalar caller for an exported CuTe AOT ``_CObject``."""
+
+    __slots__ = ("_arg_types", "_cobj", "_entry", "_n_args", "_name", "_tls")
+
+    def __init__(self, cobj: Any, arg_types: tuple[type, ...], *, name: str) -> None:
+        self._cobj = cobj
+        self._entry = cobj.entry
+        self._arg_types = arg_types
+        self._n_args = len(arg_types) + 2
+        self._name = name
+        self._tls = threading.local()
+
+    def launch(self, stream_handle: int, *values: Any) -> None:
+        tls = self._tls
+        st = getattr(tls, "state", None)
+        if st is None:
+            slots = [ct(0) for ct in self._arg_types]
+            stream_slot = ctypes.c_void_p(0)
+            ret_slot = ctypes.c_int32(0)
+            ptrs = [ctypes.addressof(s) for s in slots]
+            ptrs.append(ctypes.addressof(stream_slot))
+            ptrs.append(ctypes.addressof(ret_slot))
+            arr = (ctypes.c_void_p * len(ptrs))(*ptrs)
+            st = (slots, stream_slot, ret_slot, arr, ctypes.addressof(arr))
+            tls.state = st
+        slots, stream_slot, ret_slot, _arr, arr_addr = st
+        for slot, val in zip(slots, values, strict=True):
+            slot.value = val
+        stream_slot.value = int(stream_handle) if stream_handle else 0
+        ret_slot.value = 0
+        self._entry(arr_addr, self._n_args)
+        rc = int(ret_slot.value)
+        if rc:
+            raise RuntimeError(f"{self._name}: CuTe AOT launch failed (cudaError {rc})")
+
+
+def _normalize_target(target: str) -> str:
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError(f"target must be a non-empty SM architecture string, got {target!r}")
+    return target.strip()
+
+
+def precompile_document_block_mask_gpu(
+    target: str | None = None,
+    *,
+    max_workers: int | None = None,
+):
+    """CPU-AOT precompile the 4 dynamic CuTe DSL kernels for ``build_document_block_mask_gpu``."""
+    from ..._aot import precompile_cute_factories
+    from ...ptx import resolve_target
 
     eff_target = _normalize_target(str(resolve_target(target, fallback="sm_100f")))
-    specs = (
-        ("doc_block_state", emit_doc_block_state_ptx),
-        ("doc_block_csr_fwd", emit_doc_block_csr_fwd_ptx),
-        ("doc_block_csr_bwd_rank", emit_doc_block_csr_bwd_rank_ptx),
-        ("doc_block_csr_bwd_pack", emit_doc_block_csr_bwd_pack_ptx),
-    )
-    loaded = []
-    for entry, emitter in specs:
+    specs = [
+        {
+            "mod_name": "sleek.dsl._device._block_mask_cute",
+            "qualname": qualname,
+            "factory_kwargs": {},
+            "target": eff_target,
+            "name": entry,
+        }
+        for entry, qualname, _arg_types in _DOC_BLOCK_MASK_SPECS
+    ]
+    return precompile_cute_factories(specs, max_workers=max_workers)
 
-        def _build(_emitter=emitter, _tgt=eff_target):
-            cubin, _stats = compile_ptx_to_cubin(_emitter(_tgt), _tgt, allow_spill=False, lint=True)
-            return cubin
 
-        loaded.append(get_native_kernel("block_mask_gpu", (entry, eff_target), entry, _build))
-    return loaded[0], loaded[1], loaded[2], loaded[3]
+@functools.lru_cache(maxsize=None)
+def _get_doc_block_mask_launchers(eff_target: str) -> tuple[_BlockMaskLauncher, ...]:
+    """Compile (once, cached) and load the 4 CuTe DSL AOT launchers for ``eff_target``."""
+    from ... import _capture, _errors
+    from ..._aot import compile_cute_factory_aot, load_aot_cobject
+
+    if _capture.depth > 0:
+        raise _errors.CaptureError(
+            f"build_document_block_mask_gpu: kernels for target={eff_target!r} were not warmed "
+            "before CUDA Graph capture; warm up outside sleek.cuda.graph(...) first."
+        )
+    loaded: list[_BlockMaskLauncher] = []
+    for entry, qualname, arg_types in _DOC_BLOCK_MASK_SPECS:
+        art = compile_cute_factory_aot(
+            "sleek.dsl._device._block_mask_cute",
+            qualname,
+            target=eff_target,
+            name=entry,
+        )
+        loaded.append(_BlockMaskLauncher(load_aot_cobject(art), arg_types, name=entry))
+    return tuple(loaded)
+
+
+def _resolve_stream_handle(ref: Any, stream: Any) -> int:
+    from ... import _native
+    from ...ptx import resolve_stream
+
+    eff = resolve_stream(ref=ref, stream=stream)
+    if eff is None:
+        return int(_native.current_stream_handle())
+    cs = getattr(eff, "cuda_stream", None)
+    if cs is not None:
+        return int(cs)
+    h = getattr(eff, "handle", None)
+    return 0 if h is None else int(h)
 
 
 @dataclass
@@ -175,6 +317,41 @@ class GpuDocumentBlockMask:
         return self.explain()
 
 
+_MAX_GRID_YZ = 65535
+_MAX_INT32 = 0x7FFFFFFF
+
+
+def _validate_block_mask_bounds(
+    B: int,
+    L: int,
+    qb: int,
+    kb: int,
+    win: int,
+    fn: str,
+) -> tuple[int, int]:
+    if B <= 0 or L <= 0:
+        raise ValueError(f"{fn}: batch_size and seq_len must be > 0, got ({B}, {L})")
+    if qb <= 0 or kb <= 0:
+        raise ValueError(f"{fn}: q_block_size and kv_block_size must be > 0, got ({qb}, {kb})")
+    if win < 0:
+        raise ValueError(f"{fn}: window must be >= 0, got {win}")
+    if B > _MAX_GRID_YZ:
+        raise ValueError(f"{fn}: batch_size={B} exceeds CUDA 3D grid limit ({_MAX_GRID_YZ})")
+    if L > _MAX_INT32:
+        raise ValueError(f"{fn}: seq_len={L} exceeds Int32 limit ({_MAX_INT32})")
+    if qb > _MAX_INT32 or kb > _MAX_INT32:
+        raise ValueError(f"{fn}: block sizes ({qb}, {kb}) exceed Int32 limit ({_MAX_INT32})")
+    if win > _MAX_INT32:
+        raise ValueError(f"{fn}: window={win} exceeds Int32 limit ({_MAX_INT32})")
+    nq = (L + qb - 1) // qb
+    nkv = (L + kb - 1) // kb
+    if nq > _MAX_GRID_YZ:
+        raise ValueError(f"{fn}: n_q_blocks={nq} exceeds CUDA 3D grid.y limit ({_MAX_GRID_YZ})")
+    if nkv > _MAX_INT32:
+        raise ValueError(f"{fn}: n_kv_blocks={nkv} exceeds CUDA grid.x / Int32 limit ({_MAX_INT32})")
+    return nq, nkv
+
+
 def allocate_document_block_mask_gpu(
     batch_size: int,
     seq_len: int,
@@ -185,24 +362,23 @@ def allocate_document_block_mask_gpu(
     window: int = 0,
     device: str = "cuda",
     ref: Any = None,
+    stream: Any = None,
 ) -> GpuDocumentBlockMask:
     """Pre-allocate static device buffers for GPU-side dynamic CSR ``BlockMask`` construction."""
+    from ... import _capture, _errors, _tensor_checks
+    from ...ptx import resolve_stream
+
+    if _capture.depth > 0:
+        raise _errors.CaptureError(
+            "allocate_document_block_mask_gpu: cannot allocate GpuDocumentBlockMask workspace during "
+            "CUDA Graph capture; pre-allocate outside sleek.cuda.graph(...)."
+        )
     B = int(batch_size)
     L = int(seq_len)
     qb = int(q_block_size)
     kb = int(kv_block_size)
     win = int(window)
-    if B <= 0 or L <= 0:
-        raise ValueError(f"allocate_document_block_mask_gpu: batch_size and seq_len must be > 0, got ({B}, {L})")
-    if qb <= 0 or kb <= 0:
-        raise ValueError(
-            f"allocate_document_block_mask_gpu: q_block_size and kv_block_size must be > 0, got ({qb}, {kb})"
-        )
-    if win < 0:
-        raise ValueError(f"allocate_document_block_mask_gpu: window must be >= 0, got {win}")
-
-    nq = (L + qb - 1) // qb
-    nkv = (L + kb - 1) // kb
+    nq, nkv = _validate_block_mask_bounds(B, L, qb, kb, win, "allocate_document_block_mask_gpu")
 
     if ref is not None:
         from ...ptx import alloc_like
@@ -215,6 +391,18 @@ def allocate_document_block_mask_gpu(
         def _alloc(shape: tuple[int, ...], dt_name: str):
             return alloc_empty(shape, dt_name, device=device)
 
+    eff_stream = resolve_stream(ref=ref, stream=stream)
+    with _tensor_checks._allocation_stream(ref, eff_stream) as foreign_ext:
+        kv_num_blocks = _alloc((B, 1, nq), "int32")
+        kv_indices = _alloc((B, 1, nq, nkv), "int32")
+        q_num_blocks = _alloc((B, 1, nkv), "int32")
+        q_indices = _alloc((B, 1, nkv, nq), "int32")
+        q_sem_ranks = _alloc((B, 1, nkv, nq), "int32")
+        block_state = _alloc((B, 1, nq, nkv), "int8")
+        rank_grid = _alloc((B, 1, nq, nkv), "int32")
+        for buf in (kv_num_blocks, kv_indices, q_num_blocks, q_indices, q_sem_ranks, block_state, rank_grid):
+            _tensor_checks._record_foreign_stream(buf, foreign_ext)
+
     return GpuDocumentBlockMask(
         batch_size=B,
         num_heads=1,
@@ -222,13 +410,13 @@ def allocate_document_block_mask_gpu(
         kv_len=L,
         q_block_size=qb,
         kv_block_size=kb,
-        kv_num_blocks=_alloc((B, 1, nq), "int32"),
-        kv_indices=_alloc((B, 1, nq, nkv), "int32"),
-        q_num_blocks=_alloc((B, 1, nkv), "int32"),
-        q_indices=_alloc((B, 1, nkv, nq), "int32"),
-        q_sem_ranks=_alloc((B, 1, nkv, nq), "int32"),
-        block_state=_alloc((B, 1, nq, nkv), "int8"),
-        rank_grid=_alloc((B, 1, nq, nkv), "int32"),
+        kv_num_blocks=kv_num_blocks,
+        kv_indices=kv_indices,
+        q_num_blocks=q_num_blocks,
+        q_indices=q_indices,
+        q_sem_ranks=q_sem_ranks,
+        block_state=block_state,
+        rank_grid=rank_grid,
         mask_mod=_make_doc_mask_mod(bool(causal), win),
         doc_id=None,
         doc_causal=bool(causal),
@@ -243,38 +431,60 @@ def _validate_workspace_for_build(
     L: int,
     qb: int,
     kb: int,
+    doc_id: Any = None,
 ) -> None:
+    from ... import _tensor_checks
+    from ...ptx import dtype_name
+
+    fn = "build_document_block_mask_gpu"
     nq = (L + qb - 1) // qb
     nkv = (L + kb - 1) // kb
     if ws.batch_size != B or ws.q_len != L or ws.kv_len != L:
         raise ValueError(
-            f"build_document_block_mask_gpu: workspace geometry (B={ws.batch_size}, Q={ws.q_len}, KV={ws.kv_len}) "
+            f"{fn}: workspace geometry (B={ws.batch_size}, Q={ws.q_len}, KV={ws.kv_len}) "
             f"does not match doc_id shape ({B}, {L})"
         )
     if ws.q_block_size != qb or ws.kv_block_size != kb:
         raise ValueError(
-            f"build_document_block_mask_gpu: workspace tile ({ws.q_block_size}, {ws.kv_block_size}) "
+            f"{fn}: workspace tile ({ws.q_block_size}, {ws.kv_block_size}) "
             f"does not match requested ({qb}, {kb})"
         )
-    expected_shapes = (
-        ("kv_num_blocks", ws.kv_num_blocks, (B, 1, nq)),
-        ("kv_indices", ws.kv_indices, (B, 1, nq, nkv)),
-        ("q_num_blocks", ws.q_num_blocks, (B, 1, nkv)),
-        ("q_indices", ws.q_indices, (B, 1, nkv, nq)),
-        ("q_sem_ranks", ws.q_sem_ranks, (B, 1, nkv, nq)),
-        ("block_state", ws.block_state, (B, 1, nq, nkv)),
-        ("rank_grid", ws.rank_grid, (B, 1, nq, nkv)),
+    expected_specs = (
+        ("kv_num_blocks", ws.kv_num_blocks, (B, 1, nq), "int32"),
+        ("kv_indices", ws.kv_indices, (B, 1, nq, nkv), "int32"),
+        ("q_num_blocks", ws.q_num_blocks, (B, 1, nkv), "int32"),
+        ("q_indices", ws.q_indices, (B, 1, nkv, nq), "int32"),
+        ("q_sem_ranks", ws.q_sem_ranks, (B, 1, nkv, nq), "int32"),
+        ("block_state", ws.block_state, (B, 1, nq, nkv), "int8"),
+        ("rank_grid", ws.rank_grid, (B, 1, nq, nkv), "int32"),
     )
-    for name, buf, want in expected_shapes:
+    dev_items: list[tuple[str, Any]] = []
+    if doc_id is not None:
+        dev_items.append(("doc_id", doc_id))
+    checked_bufs: list[tuple[str, Any]] = []
+    for name, buf, want_shape, want_dt in expected_specs:
         got = tuple(int(x) for x in buf.shape)
-        if got != want:
+        if got != want_shape:
             raise ValueError(
-                f"build_document_block_mask_gpu: workspace.{name} shape {got} != expected {want}"
+                f"{fn}: workspace.{name} shape {got} != expected {want_shape}"
             )
         if not getattr(buf, "is_cuda", False):
-            raise TypeError(f"build_document_block_mask_gpu: workspace.{name} must be a CUDA tensor")
+            raise TypeError(f"{fn}: workspace.{name} must be a CUDA tensor")
+        got_dt = dtype_name(buf)
+        if got_dt != want_dt:
+            raise TypeError(f"{fn}: workspace.{name} must have dtype {want_dt}, got {got_dt!r}")
         if hasattr(buf, "is_contiguous") and callable(buf.is_contiguous) and not buf.is_contiguous():
-            raise ValueError(f"build_document_block_mask_gpu: workspace.{name} must be contiguous")
+            raise ValueError(f"{fn}: workspace.{name} must be contiguous")
+        _tensor_checks._check_writable(f"workspace.{name}", buf, fn)
+        if doc_id is not None and _tensor_checks._ranges_overlap(doc_id, buf):
+            raise ValueError(f"{fn}: workspace.{name} must not overlap doc_id")
+        for prev_name, prev_buf in checked_bufs:
+            if _tensor_checks._ranges_overlap(prev_buf, buf):
+                raise ValueError(f"{fn}: workspace.{name} must not overlap workspace.{prev_name}")
+        checked_bufs.append((name, buf))
+        dev_items.append((f"workspace.{name}", buf))
+    dev_idx = _tensor_checks._check_same_cuda_device(dev_items, fn)
+    _tensor_checks._check_primary_cuda_device(dev_idx, fn)
 
 
 def build_document_block_mask_gpu(
@@ -294,17 +504,19 @@ def build_document_block_mask_gpu(
     performs zero allocations and zero host-device synchronization, making the entire 4-kernel
     pipeline directly capturable inside ``sleek.cuda.CUDAGraph``.
     """
-    from ...ptx import dtype_name
+    from ... import _capture, _errors, _tensor_checks
+    from ...ptx import dtype_name, resolve_stream, resolve_target
 
+    fn = "build_document_block_mask_gpu"
     if not getattr(doc_id, "is_cuda", False):
         raise TypeError(
-            f"build_document_block_mask_gpu: doc_id must be a CUDA tensor, got {type(doc_id).__name__}"
+            f"{fn}: doc_id must be a CUDA tensor, got {type(doc_id).__name__}"
         )
     dt = dtype_name(doc_id)
     if dt != "int32":
-        raise TypeError(f"build_document_block_mask_gpu: doc_id must have dtype int32, got {dt!r}")
+        raise TypeError(f"{fn}: doc_id must have dtype int32, got {dt!r}")
     if hasattr(doc_id, "is_contiguous") and callable(doc_id.is_contiguous) and not doc_id.is_contiguous():
-        raise ValueError("build_document_block_mask_gpu: doc_id must be contiguous")
+        raise ValueError(f"{fn}: doc_id must be contiguous")
 
     shp = tuple(int(x) for x in doc_id.shape)
     if len(shp) == 1:
@@ -312,19 +524,22 @@ def build_document_block_mask_gpu(
     elif len(shp) == 2:
         B, L = shp[0], shp[1]
     else:
-        raise ValueError(f"build_document_block_mask_gpu: doc_id must be 1-D (L,) or 2-D (B, L), got shape {shp}")
-    if B <= 0 or L <= 0:
-        raise ValueError(f"build_document_block_mask_gpu: batch_size and seq_len must be > 0, got shape {shp}")
-
+        raise ValueError(f"{fn}: doc_id must be 1-D (L,) or 2-D (B, L), got shape {shp}")
     qb = int(q_block_size)
     kb = int(kv_block_size)
     win = int(window)
-    if qb <= 0 or kb <= 0:
-        raise ValueError(f"build_document_block_mask_gpu: q_block_size and kv_block_size must be > 0, got ({qb}, {kb})")
-    if win < 0:
-        raise ValueError(f"build_document_block_mask_gpu: window must be >= 0, got {win}")
+    nq, nkv = _validate_block_mask_bounds(B, L, qb, kb, win, fn)
 
     if workspace is None:
+        dev_idx = _tensor_checks._check_same_cuda_device([("doc_id", doc_id)], fn)
+        _tensor_checks._check_primary_cuda_device(dev_idx, fn)
+        if _capture.depth > 0:
+            raise _errors.CaptureError(
+                "build_document_block_mask_gpu: cannot allocate GpuDocumentBlockMask workspace during "
+                "CUDA Graph capture; pre-allocate via allocate_document_block_mask_gpu(...) outside "
+                "sleek.cuda.graph(...)."
+            )
+        eff_stream = resolve_stream(ref=doc_id, stream=stream)
         ws = allocate_document_block_mask_gpu(
             B,
             L,
@@ -333,82 +548,84 @@ def build_document_block_mask_gpu(
             causal=bool(causal),
             window=win,
             ref=doc_id,
+            stream=eff_stream,
         )
+        stream_ref = doc_id
     else:
         if not isinstance(workspace, GpuDocumentBlockMask):
             raise TypeError(
-                f"build_document_block_mask_gpu: workspace must be a GpuDocumentBlockMask, got {type(workspace).__name__}"
+                f"{fn}: workspace must be a GpuDocumentBlockMask, got {type(workspace).__name__}"
             )
-        _validate_workspace_for_build(workspace, B=B, L=L, qb=qb, kb=kb)
+        _validate_workspace_for_build(workspace, B=B, L=L, qb=qb, kb=kb, doc_id=doc_id)
         ws = workspace
+        stream_ref = _tensor_checks._pick_stream_ref(
+            [
+                ("doc_id", doc_id),
+                ("kv_num_blocks", ws.kv_num_blocks),
+                ("kv_indices", ws.kv_indices),
+                ("q_num_blocks", ws.q_num_blocks),
+                ("q_indices", ws.q_indices),
+                ("q_sem_ranks", ws.q_sem_ranks),
+                ("block_state", ws.block_state),
+                ("rank_grid", ws.rank_grid),
+            ]
+        )
+        eff_stream = resolve_stream(ref=stream_ref, stream=stream)
 
-    nq = (L + qb - 1) // qb
-    nkv = (L + kb - 1) // kb
-    k_state, k_fwd, k_rank, k_bwd = _get_doc_block_mask_kernels(target)
+    eff_target = _normalize_target(str(resolve_target(target, fallback="sm_100f")))
+    k_state, k_fwd, k_rank, k_bwd = _get_doc_block_mask_launchers(eff_target)
 
-    # Kernel 1: tile classification (128-thread CTA per (b, qb, kb))
-    k_state.launch(
-        (nkv, nq, B),
-        (128, 1, 1),
-        [
+    out_bufs = (
+        ws.block_state,
+        ws.kv_num_blocks,
+        ws.kv_indices,
+        ws.rank_grid,
+        ws.q_num_blocks,
+        ws.q_indices,
+        ws.q_sem_ranks,
+    )
+    if _capture.depth:
+        _capture.keep(
+            k_state._cobj,
+            k_fwd._cobj,
+            k_rank._cobj,
+            k_bwd._cobj,
             doc_id,
-            ws.block_state,
-            ("i32", L),
-            ("i32", qb),
-            ("i32", kb),
-            ("i32", nq),
-            ("i32", nkv),
-            ("i32", 1 if causal else 0),
-            ("i32", win),
-        ],
-        stream=stream,
-    )
+            *out_bufs,
+        )
 
-    grid_nq = ((nq + 127) // 128, B, 1)
-    grid_nkv = ((nkv + 127) // 128, B, 1)
+    doc_ptr = int(doc_id.data_ptr())
+    st_ptr = int(ws.block_state.data_ptr())
+    rk_ptr = int(ws.rank_grid.data_ptr())
 
-    # Kernel 2: forward CSR (kv_num_blocks, kv_indices)
-    k_fwd.launch(
-        grid_nq,
-        (128, 1, 1),
-        [
-            ws.block_state,
-            ws.kv_num_blocks,
-            ws.kv_indices,
-            ("i32", nq),
-            ("i32", nkv),
-        ],
-        stream=stream,
-    )
+    with _tensor_checks._allocation_stream(stream_ref, eff_stream) as foreign_ext:
+        sh = _resolve_stream_handle(None, eff_stream)
+        # Kernel 1: tile classification (128-thread CTA per (b, qb, kb))
+        k_state.launch(sh, doc_ptr, st_ptr, L, qb, kb, nq, nkv, 1 if causal else 0, win, B)
 
-    # Kernel 3: backward exclusive prefix rank grid
-    k_rank.launch(
-        grid_nq,
-        (128, 1, 1),
-        [
-            ws.block_state,
-            ws.rank_grid,
-            ("i32", nq),
-            ("i32", nkv),
-        ],
-        stream=stream,
-    )
+        # Kernel 2: forward CSR (kv_num_blocks, kv_indices)
+        k_fwd.launch(sh, st_ptr, int(ws.kv_num_blocks.data_ptr()), int(ws.kv_indices.data_ptr()), nq, nkv, B)
 
-    # Kernel 4: backward CSR + deterministic semaphore ranks (q_num_blocks, q_indices, q_sem_ranks)
-    k_bwd.launch(
-        grid_nkv,
-        (128, 1, 1),
-        [
-            ws.block_state,
-            ws.rank_grid,
-            ws.q_num_blocks,
-            ws.q_indices,
-            ws.q_sem_ranks,
-            ("i32", nq),
-            ("i32", nkv),
-        ],
-        stream=stream,
-    )
+        # Kernel 3: backward exclusive prefix rank grid
+        k_rank.launch(sh, st_ptr, rk_ptr, nq, nkv, B)
+
+        # Kernel 4: backward CSR + deterministic semaphore ranks (q_num_blocks, q_indices, q_sem_ranks)
+        k_bwd.launch(
+            sh,
+            st_ptr,
+            rk_ptr,
+            int(ws.q_num_blocks.data_ptr()),
+            int(ws.q_indices.data_ptr()),
+            int(ws.q_sem_ranks.data_ptr()),
+            nq,
+            nkv,
+            B,
+        )
+
+        _tensor_checks._record_foreign_stream(doc_id, foreign_ext)
+        for buf in out_bufs:
+            _tensor_checks._bump_version(buf)
+            _tensor_checks._record_foreign_stream(buf, foreign_ext)
 
     ws.doc_id = doc_id
     ws.doc_causal = bool(causal)
@@ -419,7 +636,9 @@ def build_document_block_mask_gpu(
 
 
 __all__ = [
+    "DOC_BLOCK_MASK_KERNELS",
     "GpuDocumentBlockMask",
     "allocate_document_block_mask_gpu",
     "build_document_block_mask_gpu",
+    "precompile_document_block_mask_gpu",
 ]

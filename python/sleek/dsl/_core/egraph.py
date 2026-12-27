@@ -5,8 +5,8 @@
 Pure Python standard library (zero external deps, deterministic, < 1 ms saturation).
 Designed for Sleek Tier-1 supercompilation over:
   - ``ScoreExpr`` & symbolic ``diff_score()`` inside ``FlexAttention`` inner loops,
-  - ``StepGraph`` static autograd operator fusion (``add_rms_norm``, ``swiglu``,
-    ``linear_cross_entropy``, ``scale``/``neg`` folding).
+  - ``StepGraph`` static autograd operator fusion (``add_rms_norm``, ``add_layer_norm``,
+    ``swiglu``, ``linear_cross_entropy``, ``scale``/``neg`` folding).
 
 Key invariants:
   - Explicit rewrite contract separation:
@@ -264,6 +264,8 @@ BLACKWELL_OP_COSTS: dict[str, float] = {
     "silu": 10.0,
     "rms_norm": 12.0,
     "add_rms_norm": 13.0,          # fused: saves 1 HBM round-trip vs tensor_add(10) + rms_norm(12)
+    "layer_norm": 13.0,            # 2-pass mean + variance reduction + optional affine bias
+    "add_layer_norm": 14.0,        # fused: saves 1 HBM round-trip vs tensor_add(10) + layer_norm(13)
     "swiglu": 11.0,                # fused: eliminates silu materialization vs silu(10) + mul(10)
     "linear": 18.0,
     "cross_entropy": 14.0,
@@ -1258,6 +1260,22 @@ def build_stepgraph_rules() -> list[RewriteRule]:
                 )
         return out
 
+    def r_fuse_add_layer_norm(eg: EGraph, cid: int, n: ENode) -> list[tuple[int, str]]:
+        if n.op != "layer_norm" or len(n.args) not in (2, 3):
+            return []
+        x_id = n.args[0]
+        rest = n.args[1:]
+        out: list[tuple[int, str]] = []
+        for xn in list(eg.eclass(x_id).nodes):
+            if xn.op == "tensor_add":
+                out.append(
+                    (
+                        eg.add(ENode("add_layer_norm", (xn.args[0], xn.args[1], *rest), n.val)),
+                        "layer_norm(x + r, w[, b]) -> add_layer_norm(x, r, w[, b]) [saves 1 HBM trip]",
+                    )
+                )
+        return out
+
     def r_fuse_swiglu(eg: EGraph, cid: int, n: ENode) -> list[tuple[int, str]]:
         if n.op != "mul_tensor":
             return []
@@ -1314,6 +1332,7 @@ def build_stepgraph_rules() -> list[RewriteRule]:
 
     return [
         RewriteRule("fuse_add_rms_norm", CONTRACT_EXACT, "Fuse residual add + RMSNorm", r_fuse_add_rms_norm),
+        RewriteRule("fuse_add_layer_norm", CONTRACT_EXACT, "Fuse residual add + LayerNorm", r_fuse_add_layer_norm),
         RewriteRule("fuse_swiglu", CONTRACT_EXACT, "Fuse silu(g) * u into SwiGLU", r_fuse_swiglu),
         RewriteRule("fuse_linear_cross_entropy", CONTRACT_EXACT, "Fuse linear + cross_entropy", r_fuse_linear_xent),
         RewriteRule("fold_scale_scale", CONTRACT_EXACT, "Fold consecutive scale/neg chains", r_fold_scale_scale),

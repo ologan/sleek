@@ -56,7 +56,7 @@ def _make_gemm_host_and_dev_cpu(prog, ext, seed, *, with_dev_specs=False):
     import math
     import numpy as np
     from .._core.base import dt
-    from .._core.graph.nodes import ProductOp
+    from .._core.graph.nodes import ProductOp, QuantiseOp
     from .._device.manifest import program_abi
     from .._oracle import formats as F
     from .._oracle.interp import fmt_of
@@ -66,16 +66,26 @@ def _make_gemm_host_and_dev_cpu(prog, ext, seed, *, with_dev_specs=False):
     gr = prog.graph
     core = {td.name: td for td in gr.decls}
     pop = next((op for op in gr.ops if isinstance(op, ProductOp)), None)
+    norm_const_names = {op.norm_const for op in gr.ops if isinstance(op, QuantiseOp) and op.norm_const}
     dnames = dict(gr.dim_names)
     host = {}
     dev_specs = {} if with_dev_specs else None
     for g in program_abi(prog).args:
         if g.role == "scalar_in":
             td = core[g.name]
-            v_s = int(rng.integers(1, 5)) if td.dtype.is_int else float(np.float32(rng.uniform(-2.0, 2.0)))
-            host[g.name] = v_s
-            if dev_specs is not None:
-                dev_specs[g.name] = ("scalar", v_s, None, False)
+            if g.name in norm_const_names:
+                v_s = float(np.float32(rng.uniform(0.25, 4.0)))
+            else:
+                v_s = int(rng.integers(1, 5)) if td.dtype.is_int else float(np.float32(rng.uniform(-2.0, 2.0)))
+            if g.kind == "dscalar":
+                arr = np.array([v_s], dtype=np.int32 if td.dtype.is_int else np.float32)
+                host[g.name] = arr
+                if dev_specs is not None:
+                    dev_specs[g.name] = ("plain", arr, td.dtype.name, False)
+            else:
+                host[g.name] = v_s
+                if dev_specs is not None:
+                    dev_specs[g.name] = ("scalar", v_s, None, False)
             continue
         if g.role != "input" or g.kind == "scale":
             continue
@@ -386,7 +396,7 @@ def check_in_place(prog, name, out, ts):
         def stride(self):
             return self.t.stride()
     why = alias_refusal(json.load(open(os.path.join(out, name + ".manifest.json"))),
-                        {g.name: _T(ts.t[g.name]) for g in program_abi(prog).args if g.role != "scalar_in"})
+                        {g.name: _T(ts.t[g.name]) for g in program_abi(prog).args if g.role != "scalar_in" or g.kind == "dscalar"})
     if why:
         raise ValueError(why)
 

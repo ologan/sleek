@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Zero-PyTorch static-slab DDP gradient bucketing, pure-PTX 8.8 pack/unpack kernels, and simulation helpers.
+"""Zero-PyTorch static-slab DDP gradient bucketing, CuTe-DSL (Layer-2 AOT) pack/unpack kernels, and simulation helpers.
 
 Supports:
   - ``sleek.dist.ProcessGroup`` (dynamic ``dlopen(libnccl)``),
@@ -11,7 +11,6 @@ Supports:
 """
 from __future__ import annotations
 
-import functools
 import inspect
 import threading
 from collections.abc import Iterator, Sequence
@@ -23,13 +22,16 @@ from .. import _capture
 from .._dtype import bf16_u16_to_f32, f32_to_bf16_u16
 from ..arena import Arena, Layout
 from ..ptx import (
-    compile_ptx_to_cubin,
     dtype_name,
-    emit_ld_elem,
-    emit_st_elem,
-    get_native_kernel,
     resolve_target,
 )
+from ._cute_w1a_rt import (
+    _CuteAotKernel,
+    compile_cute_w1a_cubin,
+    generate_cute_w1a_ptx,
+    load_cute_w1a_kernel,
+)
+from ._ptx._common import cached_cubin
 
 _DDP_BLOCK_THREADS = 256
 _DT_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2}
@@ -132,7 +134,7 @@ def estimate_ddp_bucket_bytes(
     return int(build_ddp_layout(items).total) * 4
 
 
-# ------------------------------------------------------------------------------ Pure-PTX 8.8 Pack / Unpack+Scale
+# ------------------------------------------------------------------------------ CuTe-DSL Layer-2 AOT Pack / Unpack+Scale
 
 
 def _norm_grad_dtype(dt_grad: str) -> str:
@@ -142,131 +144,93 @@ def _norm_grad_dtype(dt_grad: str) -> str:
     return norm
 
 
+def _ddp_grid_x(src_ptr: int, dst_ptr: int, numel: int, dt_grad: str, *, is_pack: bool) -> int:
+    if dt_grad == "float32":
+        aligned = ((src_ptr & 15) == 0) and ((dst_ptr & 15) == 0)
+    elif is_pack:
+        aligned = ((src_ptr & 7) == 0) and ((dst_ptr & 15) == 0)
+    else:
+        aligned = ((src_ptr & 15) == 0) and ((dst_ptr & 7) == 0)
+    work = ((numel + 3) // 4) if aligned else numel
+    return max(1, min((work + _DDP_BLOCK_THREADS - 1) // _DDP_BLOCK_THREADS, 65535))
+
+
 def generate_pack_grad_to_f32_ptx(target: str, dt_grad: str) -> tuple[str, str]:
-    """Generate clean-room PTX 8.8 copying ``src[i]`` (``dt_grad``) into FP32 ``dst[i]`` (0 B spills)."""
+    """Generate CuTe-DSL-compiled PTX copying ``src[i]`` (``dt_grad``) into FP32 ``dst[i]`` (0 B spills)."""
     norm = _norm_grad_dtype(dt_grad)
-    elem_bytes = _DT_BYTES[norm]
-    kname = f"sleek_ddp_pack_{norm}_to_f32"
-    lines: list[str] = [
-        ".version 8.8",
-        f".target {target}",
-        ".address_size 64",
-        "",
-        f".visible .entry {kname}(",
-        "    .param .u64 p_src,",
-        "    .param .u64 p_dst,",
-        "    .param .u32 p_numel",
-        ") {",
-        "    .reg .pred %p_ok;",
-    ]
-    if norm != "float32":
-        lines.append("    .reg .b16 %h0;")
-    lines.extend(
-        [
-            "    .reg .u32 %r_tid, %r_ctaid, %r_ntid, %idx, %numel;",
-            "    .reg .u64 %rd_src, %rd_dst, %off_src, %off_dst;",
-            "    .reg .f32 %val;",
-            "",
-            "    mov.u32 %r_tid, %tid.x;",
-            "    mov.u32 %r_ctaid, %ctaid.x;",
-            "    mov.u32 %r_ntid, %ntid.x;",
-            "    mad.lo.u32 %idx, %r_ctaid, %r_ntid, %r_tid;",
-            "    ld.param.u32 %numel, [p_numel];",
-            "    setp.lt.u32 %p_ok, %idx, %numel;",
-            "    @!%p_ok bra EXIT;",
-            "",
-            "    ld.param.u64 %rd_src, [p_src];",
-            "    ld.param.u64 %rd_dst, [p_dst];",
-            f"    mul.wide.u32 %off_src, %idx, {elem_bytes};",
-            "    add.u64 %rd_src, %rd_src, %off_src;",
-            *emit_ld_elem(norm, "%val", "%rd_src", "%h0"),
-            "    mul.wide.u32 %off_dst, %idx, 4;",
-            "    add.u64 %rd_dst, %rd_dst, %off_dst;",
-            "    st.global.f32 [%rd_dst], %val;",
-            "EXIT:",
-            "    ret;",
-            "}",
-            "",
-        ]
+    return generate_cute_w1a_ptx(
+        "make_ddp_pack_grad_to_f32",
+        factory_kwargs={"dt_grad": norm},
+        target=str(target),
+        name=f"w1a_ddp_pack_{norm}_to_f32",
     )
-    return kname, "\n".join(lines)
 
 
 def generate_unpack_f32_scale_to_grad_ptx(target: str, dt_grad: str) -> tuple[str, str]:
-    """Generate clean-room PTX 8.8 scaling FP32 ``src[i] * scale`` and storing to ``dst[i]`` (0 B spills)."""
+    """Generate CuTe-DSL-compiled PTX scaling FP32 ``src[i] * scale`` into ``dst[i]`` (0 B spills)."""
     norm = _norm_grad_dtype(dt_grad)
-    elem_bytes = _DT_BYTES[norm]
-    kname = f"sleek_ddp_unpack_f32_scale_to_{norm}"
-    lines: list[str] = [
-        ".version 8.8",
-        f".target {target}",
-        ".address_size 64",
-        "",
-        f".visible .entry {kname}(",
-        "    .param .u64 p_src,",
-        "    .param .u64 p_dst,",
-        "    .param .u32 p_numel,",
-        "    .param .f32 p_scale",
-        ") {",
-        "    .reg .pred %p_ok;",
-    ]
-    if norm != "float32":
-        lines.append("    .reg .b16 %h0;")
-    lines.extend(
-        [
-            "    .reg .u32 %r_tid, %r_ctaid, %r_ntid, %idx, %numel;",
-            "    .reg .u64 %rd_src, %rd_dst, %off_src, %off_dst;",
-            "    .reg .f32 %val, %sc;",
-            "",
-            "    mov.u32 %r_tid, %tid.x;",
-            "    mov.u32 %r_ctaid, %ctaid.x;",
-            "    mov.u32 %r_ntid, %ntid.x;",
-            "    mad.lo.u32 %idx, %r_ctaid, %r_ntid, %r_tid;",
-            "    ld.param.u32 %numel, [p_numel];",
-            "    setp.lt.u32 %p_ok, %idx, %numel;",
-            "    @!%p_ok bra EXIT;",
-            "",
-            "    ld.param.u64 %rd_src, [p_src];",
-            "    ld.param.u64 %rd_dst, [p_dst];",
-            "    ld.param.f32 %sc, [p_scale];",
-            "    mul.wide.u32 %off_src, %idx, 4;",
-            "    add.u64 %rd_src, %rd_src, %off_src;",
-            "    ld.global.f32 %val, [%rd_src];",
-            "    mul.f32 %val, %val, %sc;",
-            f"    mul.wide.u32 %off_dst, %idx, {elem_bytes};",
-            "    add.u64 %rd_dst, %rd_dst, %off_dst;",
-            *emit_st_elem(norm, "%val", "%rd_dst", "%h0"),
-            "EXIT:",
-            "    ret;",
-            "}",
-            "",
-        ]
+    return generate_cute_w1a_ptx(
+        "make_ddp_unpack_f32_scale_to_grad",
+        factory_kwargs={"dt_grad": norm},
+        target=str(target),
+        name=f"w1a_ddp_unpack_f32_scale_to_{norm}",
     )
-    return kname, "\n".join(lines)
 
 
-@functools.lru_cache(maxsize=32)
+@cached_cubin(maxsize=32)
 def compile_pack_grad_to_f32_cubin(
     target: str,
     dt_grad: str,
     allow_spill: bool = False,
 ) -> tuple[str, bytes, dict[str, int], str]:
-    """Pure-CPU compile & 0-B spill-check the ``pack_grad_to_f32`` PTX kernel."""
-    kname, ptx = generate_pack_grad_to_f32_ptx(target, dt_grad)
-    cubin, stats = compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill)
-    return kname, cubin, stats, ptx
+    """Pure-CPU compile & 0-B spill-check the CuTe-DSL ``pack_grad_to_f32`` kernel."""
+    norm = _norm_grad_dtype(dt_grad)
+    return compile_cute_w1a_cubin(
+        "make_ddp_pack_grad_to_f32",
+        factory_kwargs={"dt_grad": norm},
+        target=str(target),
+        name=f"w1a_ddp_pack_{norm}_to_f32",
+        allow_spill=bool(allow_spill),
+    )
 
 
-@functools.lru_cache(maxsize=32)
+@cached_cubin(maxsize=32)
 def compile_unpack_f32_scale_to_grad_cubin(
     target: str,
     dt_grad: str,
     allow_spill: bool = False,
 ) -> tuple[str, bytes, dict[str, int], str]:
-    """Pure-CPU compile & 0-B spill-check the ``unpack_f32_scale_to_grad`` PTX kernel."""
-    kname, ptx = generate_unpack_f32_scale_to_grad_ptx(target, dt_grad)
-    cubin, stats = compile_ptx_to_cubin(ptx, target=target, allow_spill=allow_spill)
-    return kname, cubin, stats, ptx
+    """Pure-CPU compile & 0-B spill-check the CuTe-DSL ``unpack_f32_scale_to_grad`` kernel."""
+    norm = _norm_grad_dtype(dt_grad)
+    return compile_cute_w1a_cubin(
+        "make_ddp_unpack_f32_scale_to_grad",
+        factory_kwargs={"dt_grad": norm},
+        target=str(target),
+        name=f"w1a_ddp_unpack_f32_scale_to_{norm}",
+        allow_spill=bool(allow_spill),
+    )
+
+
+@cached_cubin(maxsize=32)
+def _get_pack_grad_kernel(target: str, dt_grad: str, allow_spill: bool) -> _CuteAotKernel:
+    return load_cute_w1a_kernel(
+        "make_ddp_pack_grad_to_f32",
+        factory_kwargs={"dt_grad": dt_grad},
+        target=target,
+        name=f"w1a_ddp_pack_{dt_grad}_to_f32",
+        allow_spill=allow_spill,
+    )
+
+
+@cached_cubin(maxsize=32)
+def _get_unpack_grad_kernel(target: str, dt_grad: str, allow_spill: bool) -> _CuteAotKernel:
+    return load_cute_w1a_kernel(
+        "make_ddp_unpack_f32_scale_to_grad",
+        factory_kwargs={"dt_grad": dt_grad},
+        target=target,
+        name=f"w1a_ddp_unpack_f32_scale_to_{dt_grad}",
+        allow_spill=allow_spill,
+    )
 
 
 def pack_grad_to_f32(
@@ -278,8 +242,6 @@ def pack_grad_to_f32(
     allow_spill: bool = False,
 ) -> None:
     """Launch ``pack_grad_to_f32`` copying contiguous GPU ``src`` (FP32/BF16/FP16) into FP32 ``dst``."""
-    import sleek
-
     dt_src = _norm_grad_dtype(dtype_name(src))
     dt_dst = dtype_name(dst)
     if dt_dst != "float32":
@@ -292,11 +254,10 @@ def pack_grad_to_f32(
     if numel == 0:
         return
     eff_target = str(resolve_target(target))
-    dev = int(sleek.cuda.current_device())
-    kname, cubin, _stats, _ptx = compile_pack_grad_to_f32_cubin(eff_target, dt_src, allow_spill=allow_spill)
-    nk = get_native_kernel("sleek.autograd.ddp", (eff_target, kname, dev), kname, cubin)
-    grid_x = (numel + _DDP_BLOCK_THREADS - 1) // _DDP_BLOCK_THREADS
-    nk.launch((grid_x, 1, 1), (_DDP_BLOCK_THREADS, 1, 1), [src, dst, ("u32", numel)], stream=stream)
+    kern = _get_pack_grad_kernel(eff_target, dt_src, bool(allow_spill))
+    src_ptr, dst_ptr = int(src.data_ptr()), int(dst.data_ptr())
+    grid_x = _ddp_grid_x(src_ptr, dst_ptr, numel, dt_src, is_pack=True)
+    kern.call(src_ptr, dst_ptr, numel, grid_x, stream=stream, ref=src, keep_tensors=(src, dst))
 
 
 def unpack_f32_scale_to_grad(
@@ -309,8 +270,6 @@ def unpack_f32_scale_to_grad(
     allow_spill: bool = False,
 ) -> None:
     """Launch ``unpack_f32_scale_to_grad`` scaling FP32 ``src * scale`` into contiguous GPU ``dst``."""
-    import sleek
-
     dt_src = dtype_name(src)
     dt_dst = _norm_grad_dtype(dtype_name(dst))
     if dt_src != "float32":
@@ -323,16 +282,10 @@ def unpack_f32_scale_to_grad(
     if numel == 0:
         return
     eff_target = str(resolve_target(target))
-    dev = int(sleek.cuda.current_device())
-    kname, cubin, _stats, _ptx = compile_unpack_f32_scale_to_grad_cubin(eff_target, dt_dst, allow_spill=allow_spill)
-    nk = get_native_kernel("sleek.autograd.ddp", (eff_target, kname, dev), kname, cubin)
-    grid_x = (numel + _DDP_BLOCK_THREADS - 1) // _DDP_BLOCK_THREADS
-    nk.launch(
-        (grid_x, 1, 1),
-        (_DDP_BLOCK_THREADS, 1, 1),
-        [src, dst, ("u32", numel), ("f32", float(scale))],
-        stream=stream,
-    )
+    kern = _get_unpack_grad_kernel(eff_target, dt_dst, bool(allow_spill))
+    src_ptr, dst_ptr = int(src.data_ptr()), int(dst.data_ptr())
+    grid_x = _ddp_grid_x(src_ptr, dst_ptr, numel, dt_dst, is_pack=False)
+    kern.call(src_ptr, dst_ptr, numel, float(scale), grid_x, stream=stream, ref=dst, keep_tensors=(src, dst))
 
 
 # ------------------------------------------------------------------------------ StaticDDPBucket (GPU)
@@ -394,9 +347,8 @@ class StaticDDPBucket:
             self.views = dict(self.arena.views("ddp"))
 
         self.target = str(resolve_target(target))
-        dev = int(sleek.cuda.current_device())
-        self._pack_ops: list[tuple[Any, int, list[Any]]] = []
-        self._unpack_ops: list[tuple[Any, int, list[Any]]] = []
+        self._pack_ops: list[tuple[_CuteAotKernel, int, int, int, int, Any]] = []
+        self._unpack_ops: list[tuple[_CuteAotKernel, int, int, int, float, int, Any]] = []
         for wn in self.wrt_names:
             g = grads[wn]
             v = self.views[wn]
@@ -406,24 +358,21 @@ class StaticDDPBucket:
             if numel == 0:
                 continue
             dt_g = _norm_grad_dtype(dtype_name(g))
-            grid_x = (numel + _DDP_BLOCK_THREADS - 1) // _DDP_BLOCK_THREADS
-            kp_name, kp_cubin, _sp, _pp = compile_pack_grad_to_f32_cubin(
-                self.target, dt_g, allow_spill=allow_spill
-            )
-            ku_name, ku_cubin, _su, _pu = compile_unpack_f32_scale_to_grad_cubin(
-                self.target, dt_g, allow_spill=allow_spill
-            )
-            nk_pack = get_native_kernel("sleek.autograd.ddp", (self.target, kp_name, dev), kp_name, kp_cubin)
-            nk_unpack = get_native_kernel("sleek.autograd.ddp", (self.target, ku_name, dev), ku_name, ku_cubin)
-            self._pack_ops.append((nk_pack, grid_x, [g, v, ("u32", numel)]))
-            self._unpack_ops.append((nk_unpack, grid_x, [v, g, ("u32", numel), ("f32", self.scale)]))
+            g_ptr = int(g.data_ptr())
+            v_ptr = int(v.data_ptr())
+            gx_pack = _ddp_grid_x(g_ptr, v_ptr, numel, dt_g, is_pack=True)
+            gx_unpack = _ddp_grid_x(v_ptr, g_ptr, numel, dt_g, is_pack=False)
+            k_pack = _get_pack_grad_kernel(self.target, dt_g, bool(allow_spill))
+            k_unpack = _get_unpack_grad_kernel(self.target, dt_g, bool(allow_spill))
+            self._pack_ops.append((k_pack, g_ptr, v_ptr, numel, gx_pack, g))
+            self._unpack_ops.append((k_unpack, v_ptr, g_ptr, numel, float(self.scale), gx_unpack, g))
 
     def run_pack(self, *, stream: Any = None) -> None:
         """Pack every parameter gradient into its 16-byte-aligned FP32 bucket slice (0 allocations)."""
         if _capture.depth:
             _capture.keep(self, self.bucket)
-        for nk, grid_x, args in self._pack_ops:
-            nk.launch((grid_x, 1, 1), (_DDP_BLOCK_THREADS, 1, 1), args, stream=stream)
+        for kern, src_ptr, dst_ptr, numel, grid_x, ref in self._pack_ops:
+            kern.call(src_ptr, dst_ptr, numel, grid_x, stream=stream, ref=ref, keep_tensors=(ref, self.bucket))
 
     def enqueue_all_reduce(self, *, stream: Any = None) -> None:
         """Enqueue the FP32 bucket sum AllReduce across ranks (0 allocations, ``CUDAGraph``-capturable)."""
@@ -448,8 +397,8 @@ class StaticDDPBucket:
         """Unpack and scale ``bucket * scale`` back into each parameter's gradient tensor (0 allocations)."""
         if _capture.depth:
             _capture.keep(self, self.bucket)
-        for nk, grid_x, args in self._unpack_ops:
-            nk.launch((grid_x, 1, 1), (_DDP_BLOCK_THREADS, 1, 1), args, stream=stream)
+        for kern, src_ptr, dst_ptr, numel, scale, grid_x, ref in self._unpack_ops:
+            kern.call(src_ptr, dst_ptr, numel, scale, grid_x, stream=stream, ref=ref, keep_tensors=(self.bucket, ref))
 
 
 # ------------------------------------------------------------------------------ Single-GPU NoOp & Multi-Thread Sim

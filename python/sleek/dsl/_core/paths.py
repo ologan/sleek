@@ -5,6 +5,8 @@
 Set ``SLEEK_HOME`` to relocate all Sleek caches (build artefacts, AOT ``.so`` bundles, and remote spend ledgers).
 ``SLEEK_DSL_BUILD`` overrides the DSL build directory directly when set.  Pure Python.
 """
+import functools
+import hashlib
 import os
 
 
@@ -77,13 +79,41 @@ def pins_of(catalog):
     return getattr(catalog, "PINS", None) or PINS
 
 
-def source_hash():
-    """The content hash of the generator's source (sleek/dsl/**/*.py): a build or a baseline records it, and
-    a later check recomputes it to say whether that record was made from the source it runs."""
-    import glob
-    import hashlib
+_SOURCE_HASH_EXCLUDED_DIRS = frozenset({"_verify", "_oracle", "__pycache__"})
+
+
+@functools.lru_cache(maxsize=1)
+def _compute_source_hash() -> str:
     pkg = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     h = hashlib.sha256()
-    for f in sorted(glob.glob(os.path.join(pkg, "**", "*.py"), recursive=True)):
-        h.update(os.path.relpath(f, pkg).encode() + b"\0" + open(f, "rb").read() + b"\0")
+    py_files: list[tuple[str, str]] = []
+    for root, dirs, files in os.walk(pkg):
+        dirs[:] = sorted(d for d in dirs if d not in _SOURCE_HASH_EXCLUDED_DIRS)
+        for fname in sorted(files):
+            if fname.endswith(".py"):
+                fpath = os.path.join(root, fname)
+                py_files.append((os.path.relpath(fpath, pkg), fpath))
+    py_files.sort(key=lambda item: item[0])
+    for rel, fpath in py_files:
+        with open(fpath, "rb") as fh:
+            h.update(rel.encode("utf-8") + b"\0" + fh.read() + b"\0")
     return h.hexdigest()[:16]
+
+
+def clear_source_hash_cache() -> None:
+    """Clear the per-process memoized ``source_hash()`` value."""
+    _compute_source_hash.cache_clear()
+
+
+def source_hash() -> str:
+    """The content hash of the generator's source (``sleek/dsl/**/*.py``, excluding ``_verify/`` and ``_oracle/``).
+
+    Memoized per process via ``functools.lru_cache(maxsize=1)``. Set ``SLEEK_NO_SOURCE_HASH_CACHE=1``
+    or call ``clear_source_hash_cache()`` when mutating generator files mid-process.
+    """
+    if os.environ.get("SLEEK_NO_SOURCE_HASH_CACHE", "").strip().lower() in ("1", "true", "yes"):
+        _compute_source_hash.cache_clear()
+        val = _compute_source_hash()
+        _compute_source_hash.cache_clear()
+        return val
+    return _compute_source_hash()

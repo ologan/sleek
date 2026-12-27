@@ -89,6 +89,8 @@ from ._tcgen05 import (
     lint_tcgen05,
 )
 
+block_successors = _succs
+
 BULK_WAIT_RESTRICT = re.compile(r"^cp\.async\.bulk\.wait_group(?:\.sync_restrict::proxy::async)?\b")
 FENCE_ALIAS = re.compile(r"^fence\.alias(?:\.sync_restrict::[a-z_]+)?\b")
 PTX95_LOCALITY_SREG = re.compile(r"%(locality_domain_id|locality_domain_supplemental_sm)\b")
@@ -141,6 +143,7 @@ __all__ = [
     "TRYWAIT",
     "WARPSYNC",
     "async_free",
+    "block_successors",
     "blocks_of",
     "build_defs",
     "diagnostics",

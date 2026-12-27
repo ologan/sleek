@@ -554,17 +554,25 @@ class PairQuantL(SinkL):
         from ._quant import QFmt
         self.q, self.epi, self.vals = q, epi, vals
         self.c, self.s = q.out_codes, q.out_scales
-        self.fmt = QFmt(codes_gv, scales_gv)
+        self.fmt = QFmt(codes_gv, scales_gv, rule=q.rule, norm_const=q.norm_const)
         self.pair_mode = q.pair_mode
         self.atom = tuple(plan["atom_layout"])
         self.tile_n = int(plan["tile_mnk"][1])
         self.row_major = (codes_gv.vtype.major == codes_gv.vtype.shape[1])
+        if q.pair_mode != "compact" or self.fmt.bits != 8 or not self.fmt.row or not self.row_major:
+            raise EmitError(
+                "E-QUANT-VIA",
+                f"PairQuantL {self.c}: requires pair_mode='compact', 8-bit row-major codes, and row-blocked scales, "
+                f"got pair_mode={q.pair_mode!r}, bits={self.fmt.bits}, row={self.fmt.row}, row_major={self.row_major}",
+                where,
+                "use MX8.compact_pairs or MX8_E5M2.compact_pairs (row-major, blocked along columns)",
+            )
         self.fast_shuffle = (
             self.atom in ((2, 2, 1), (4, 2, 1))
             and self.tile_n == 128
             and self.fmt.vec == 32
             and self.fmt.bits == 8
-            and self.fmt.nan
+            and (self.fmt.nan or self.fmt.is_e5m2)
         )
         self.where = where
         self.body = f"PairQuant{self.c.upper()}Body"

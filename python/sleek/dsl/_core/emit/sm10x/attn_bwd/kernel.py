@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 
+from ....base import CARDS, TARGETS, default_card_for
 from ...sm12x.gemm import _W
 from ....ws import Tcgen05Spec
 from ....ws.tcgen05_attn_bwd import (
@@ -28,6 +29,27 @@ from .roles import (
 )
 
 LOG2_E_F32 = 1.4426950408889634
+
+
+def _resolve_bwd_num_sms(tc_spec: Tcgen05Spec, num_sms: int | None = None) -> int:
+    """Resolve target/card SM count for persistent backward cluster capping (default 148 on sm_100*)."""
+    if num_sms is not None:
+        if isinstance(num_sms, bool) or not isinstance(num_sms, int) or num_sms <= 0:
+            raise ValueError(f"emit_bwd_kernel: num_sms must be a positive int or None, got {num_sms!r}")
+        return int(num_sms)
+    meta = dict(getattr(tc_spec, "meta", ()) or ())
+    for key in ("max_active_clusters", "num_sms"):
+        val = meta.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return int(val)
+    tgt_key = str(getattr(tc_spec, "target", "") or "")
+    tgt = TARGETS.get(tgt_key)
+    if tgt is not None and int(tgt.num_sms) > 0:
+        return int(tgt.num_sms)
+    card_key = default_card_for(tgt_key)
+    if card_key in CARDS and int(CARDS[card_key].num_sms) > 0:
+        return int(CARDS[card_key].num_sms)
+    return 148
 
 
 def emit_bwd_kernel(
@@ -61,8 +83,15 @@ def emit_bwd_kernel(
     persistent: bool = True,
     dq_chunk_cols: int = 16,
     nondet_grid_mode: str = "auto",
+    use_pdl: bool = False,
+    num_sms: int | None = None,
+    qkv_dtype: str = "bfloat16",
 ) -> Tcgen05Spec:
     """Emit the 16-warp ``setmaxnreg`` Stage A (1-CTA) / Stage B (2-CTA) v2.6 backward module."""
+    if qkv_dtype not in ("bfloat16", "float16"):
+        raise ValueError(f"emit_bwd_kernel: qkv_dtype must be 'bfloat16' or 'float16', got {qkv_dtype!r}")
+    is_f16 = qkv_dtype == "float16"
+    qkv_ct = "Float16" if is_f16 else "BFloat16"
     bm_cl, bn_q, bd = attn_bwd_tile_shape(head_dim, cta_group=cta_group)
     is_2cta = (cta_group == 2)
     split_p_ds = (not is_2cta and bd == 64)
@@ -81,7 +110,7 @@ def emit_bwd_kernel(
         or (mask_mod is not None) or bool(key_mask) or bool(head_bias) or has_sb
     )
     regs_dq, regs_c0, regs_c1, regs_wg3 = attn_bwd_reg_budget(
-        head_dim=bd, cta_group=cta_group, nondet_dq=nondet_dq, has_score_mod=has_sm, has_score_bias=has_sb,
+        head_dim=bd, cta_group=cta_group, nondet_dq=nondet_dq, has_score_mod=has_sm, has_score_bias=has_sb, persistent=persistent,
     )
     rmap = tc_spec.res_map()
     q_desc_stride = (bn_q * bd * 2) >> 4
@@ -205,8 +234,10 @@ def emit_bwd_kernel(
         kern_params.extend([
             "h_grid_in: Int32",
             "bh_grid_in: Int32",
-            "h_shift_in: Int32",
-            "bh_shift_in: Int32",
+            "h_mul_in: Uint32",
+            "h_rshift_in: Int32",
+            "bh_mul_in: Uint32",
+            "bh_rshift_in: Int32",
             "step_wn_in: Int32",
             "step_rem_in: Int32",
         ])
@@ -247,7 +278,7 @@ def emit_bwd_kernel(
     if score_bias:
         kern_args.extend(["sb_b_div", "sb_b_stride", "sb_h_stride", "sb_q_stride"])
     if persistent:
-        kern_args.extend(["h_grid", "bh_grid", "h_shift", "bh_shift", "step_wn", "step_rem"])
+        kern_args.extend(["h_grid", "bh_grid", "h_mul", "h_rshift", "bh_mul", "bh_rshift", "step_wn", "step_rem"])
 
     w("import cutlass.pipeline as pipeline")
     w("import cutlass.utils as utils")
@@ -278,6 +309,8 @@ def emit_bwd_kernel(
     w(f"CAUSAL = {bool(causal)!r}")
     w(f"DQ_FP16 = {bool(dq_fp16)!r}")
     w(f"FIXED_SHIFT_BWD = {bool(fixed_shift_bwd)!r}")
+    if use_pdl:
+        w("USE_PDL = True")
     w("")
     sm_ops: frozenset[str] = frozenset()
     sm_vars: frozenset[str] = frozenset()
@@ -303,8 +336,10 @@ def emit_bwd_kernel(
         emit_lg2=("log2" in sm_ops),
         emit_score_bias=bool(score_bias),
         emit_score_bias_grad=bool(score_bias_grad),
+        emit_fast_div=bool(persistent),
+        qkv_dtype=qkv_dtype,
     )
-    emit_bwd_mma_ptx_helpers(w, bm_cl=bm_cl, bn_q=bn_q, bd=bd, is_2cta=is_2cta)
+    emit_bwd_mma_ptx_helpers(w, bm_cl=bm_cl, bn_q=bn_q, bd=bd, is_2cta=is_2cta, qkv_dtype=qkv_dtype)
 
     w("def make_kernel(*, info=None, allow_racy=False):")
     with w.block():
@@ -337,22 +372,22 @@ def emit_bwd_kernel(
             w("@cute.struct")
             w("class SharedStorage:")
             with w.block():
-                w("sK: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_kv_a.outer)], 128]")
-                w("sV: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_kv_a.outer)], 128]")
+                w(f"sK: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_kv_a.outer)], 128]")
+                w(f"sV: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_kv_a.outer)], 128]")
                 if is_2cta:
-                    w("sKt: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_kt_b.outer)], 128]")
-                w("sQ: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_q_bk.outer)], 128]")
+                    w(f"sKt: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_kt_b.outer)], 128]")
+                w(f"sQ: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_q_bk.outer)], 128]")
                 if is_2cta:
-                    w("sQt: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_qt_b.outer)], 128]")
-                w("sDO: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_do_bk.outer)], 128]")
+                    w(f"sQt: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_qt_b.outer)], 128]")
+                w(f"sDO: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_do_bk.outer)], 128]")
                 if is_2cta:
-                    w("sDOt: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_qt_b.outer)], 128]")
-                w("sDS: cute.struct.Align[cute.struct.MemRange[BFloat16, cute.cosize(lay_ds_mn.outer)], 128]")
+                    w(f"sDOt: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_qt_b.outer)], 128]")
+                w(f"sDS: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, cute.cosize(lay_ds_mn.outer)], 128]")
                 if is_2cta:
-                    # 16 KiB peer exchange staging buffer (128 KV x 64 Q BF16)
-                    w("sdS_xchg: cute.struct.Align[cute.struct.MemRange[BFloat16, 8192], 128]")
+                    # 16 KiB peer exchange staging buffer (128 KV x 64 Q BF16/FP16)
+                    w(f"sdS_xchg: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, 8192], 128]")
                 if upper_pad_bytes > 0:
-                    w(f"upper_pad: cute.struct.Align[cute.struct.MemRange[BFloat16, {upper_pad_bytes // 2}], 128]")
+                    w(f"upper_pad: cute.struct.Align[cute.struct.MemRange[{qkv_ct}, {upper_pad_bytes // 2}], 128]")
                 # Upper 128 KiB SMEM half (> 130,048 B): sLSE, sdPsum, sdQaccum
                 if fixed_shift_bwd:
                     w("tmem_buf: cute.struct.MemRange[Int32, 1]")
@@ -394,11 +429,11 @@ def emit_bwd_kernel(
             if is_2cta:
                 w("cta_layout = cute.tiled_divide(cute.make_layout((2, 1, 1)), (mma_ss.thr_id.shape,))")
                 w("cta_layout_1 = cute.make_layout((1, 1, 1, 1))")
-                w("tx_kv = cute.size_in_bytes(BFloat16, cute.slice_(lay_kv_a, (None, None, None, 0))) * 2")
-                w("tx_kt = cute.size_in_bytes(BFloat16, cute.slice_(lay_kt_b, (None, None, None, 0))) * 2")
-                w("tx_q = cute.size_in_bytes(BFloat16, cute.slice_(lay_q_bk, (None, None, None, 0))) * 2")
-                w("tx_do = cute.size_in_bytes(BFloat16, cute.slice_(lay_do_bk, (None, None, None, 0))) * 2")
-                w("tx_qt = cute.size_in_bytes(BFloat16, cute.slice_(lay_qt_b, (None, None, None, 0))) * 2")
+                w(f"tx_kv = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_kv_a, (None, None, None, 0))) * 2")
+                w(f"tx_kt = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_kt_b, (None, None, None, 0))) * 2")
+                w(f"tx_q = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_q_bk, (None, None, None, 0))) * 2")
+                w(f"tx_do = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_do_bk, (None, None, None, 0))) * 2")
+                w(f"tx_qt = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_qt_b, (None, None, None, 0))) * 2")
                 w("tx_do_both = tx_do + tx_qt")
                 # v2.4: 1 elected thread per warp -> 32x less mbarrier contention!
                 comp_thr = 16    # 8 compute warps/CTA x 2 CTAs
@@ -406,9 +441,9 @@ def emit_bwd_kernel(
             else:
                 w("cta_layout = cute.make_layout((1, 1, 1, 1))")
                 w("cta_layout_1 = cta_layout")
-                w("tx_kv = cute.size_in_bytes(BFloat16, cute.slice_(lay_kv_a, (None, None, None, 0)))")
-                w("tx_q = cute.size_in_bytes(BFloat16, cute.slice_(lay_q_bk, (None, None, None, 0)))")
-                w("tx_do = cute.size_in_bytes(BFloat16, cute.slice_(lay_do_bk, (None, None, None, 0)))")
+                w(f"tx_kv = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_kv_a, (None, None, None, 0)))")
+                w(f"tx_q = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_q_bk, (None, None, None, 0)))")
+                w(f"tx_do = cute.size_in_bytes({qkv_ct}, cute.slice_(lay_do_bk, (None, None, None, 0)))")
                 comp_thr = 8     # 8 compute warps
                 dq_thr = 4       # 4 dq_reduce warps
 
@@ -506,6 +541,8 @@ def emit_bwd_kernel(
             w("tmem.allocate(TMEM_COLS)")
             w("tmem.relinquish_alloc_permit()")
             w("tmem.wait_for_alloc()")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             w("")
             cyclic_qb = bool((not causal) and nondet_dq and (not block_mask))
 
@@ -520,21 +557,12 @@ def emit_bwd_kernel(
                     w("h_q_pairs = h_q >> Int32(1)")
                     w("gqa_pairs = gqa_group >> Int32(1)")
                 if persistent:
-                    # Zero-division incremental (work_n_ord, rem_bh): heads vary fastest -> 8x less L2 dQ contention,
-                    # zero wave quantization, zero MUFU.RCP division, and strictly monotone work_n_ord -> deadlock-free det!
+                    # O(1) Granlund-Montgomery exact integer division (mul.hi.u32 + shr.u32, zero MUFU.RCP,
+                    # zero serial while loop for arbitrary non-pow2 H >= 1 / B >= 1): heads vary fastest ->
+                    # 8x less L2 dQ contention, zero wave quantization, and strictly monotone work_n_ord -> deadlock-free det!
                     if need_bh:
-                        w("batch = Int32(0)")
-                        w("h_linear = rem_bh")
-                        w("if h_shift_in >= Int32(0):")
-                        with w.block():
-                            w("batch = rem_bh >> h_shift_in")
-                            w("h_linear = rem_bh & ((Int32(1) << h_shift_in) - Int32(1))")
-                        w("else:")
-                        with w.block():
-                            w("while h_linear >= h_grid_in:")
-                            with w.block():
-                                w("h_linear = h_linear - h_grid_in")
-                                w("batch = batch + Int32(1)")
+                        w("batch = cutlass.select_(h_mul_in == Uint32(0), rem_bh, Int32(_mulhi_u32(Uint32(rem_bh), h_mul_in) >> Uint32(h_rshift_in)))")
+                        w("h_linear = rem_bh - batch * h_grid_in")
                     w("work_n_desc = work_n_ord")
                 else:
                     if use_head_major:
@@ -1193,8 +1221,8 @@ def emit_bwd_kernel(
                 if is_2cta:
                     w("wg_id_tmp = Int32(0) if warp_id < 8 else Int32(1)")
                     w("sDS_dst_u32 = (Uint32(storage.sDS.data_ptr().toint()) + Uint32(cta_rank * Int32(16384))) if (wg_id_tmp == cta_rank) else Uint32(storage.sdS_xchg.data_ptr().toint())")
-                    w("sDS_dst_ptr = cute.make_ptr(BFloat16, sDS_dst_u32, cute.AddressSpace.smem, assumed_align=128)")
-                    w("sDS_dst_2cta = cute.make_tensor(cute.recast_ptr(sDS_dst_ptr, ds_half_lay.inner, dtype=BFloat16), ds_half_lay.outer)")
+                    w(f"sDS_dst_ptr = cute.make_ptr({qkv_ct}, sDS_dst_u32, cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sDS_dst_2cta = cute.make_tensor(cute.recast_ptr(sDS_dst_ptr, ds_half_lay.inner, dtype={qkv_ct}), ds_half_lay.outer)")
                 emit_compute_wg(
                     w,
                     bd=bd,
@@ -1220,6 +1248,7 @@ def emit_bwd_kernel(
                     score_bias_grad=score_bias_grad,
                     persistent=persistent,
                     emit_tile_coords=_emit_tile_coords_v2 if persistent else None,
+                    qkv_dtype=qkv_dtype,
                 )
 
             # ==================================================================
@@ -1277,6 +1306,9 @@ def emit_bwd_kernel(
                 w("if warp_id == 12:")
                 with w.block():
                     w("tmem.free(tmem.retrieve_ptr(Float32))")
+            if use_pdl:
+                w("cute.arch.cp_async_bulk_wait_group(0, read=False)")
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
 
         # ---- Flat C-ABI Host launcher
@@ -1285,39 +1317,39 @@ def emit_bwd_kernel(
         with w.block():
             cg_enum = "tcgen05.CtaGroup.TWO" if is_2cta else "tcgen05.CtaGroup.ONE"
             w("mma_ss = bh.make_trivial_tiled_mma(")
-            w("    BFloat16, BFloat16,")
+            w(f"    {qkv_ct}, {qkv_ct},")
             w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.K,")
             w(f"    Float32, {cg_enum}, (BM_KV_CL, BN_Q),")
             w(")")
             w("mma_ts = bh.make_trivial_tiled_mma(")
-            w("    BFloat16, BFloat16,")
+            w(f"    {qkv_ct}, {qkv_ct},")
             w("    cute.nvgpu.OperandMajorMode.K, cute.nvgpu.OperandMajorMode.MN,")
             w(f"    Float32, {cg_enum}, (BM_KV_CL, BD),")
             w("    a_source=tcgen05.OperandSource.TMEM,")
             w(")")
             w("mma_dq = bh.make_trivial_tiled_mma(")
-            w("    BFloat16, BFloat16,")
+            w(f"    {qkv_ct}, {qkv_ct},")
             w("    cute.nvgpu.OperandMajorMode.MN, cute.nvgpu.OperandMajorMode.MN,")
             w(f"    Float32, {cg_enum}, (BN_Q, BD),")
             w(")")
-            w("lay_kv_a = bh.make_smem_layout_a(mma_ss, (BM_KV_CL, BN_Q, BD), BFloat16, 1)")
-            w("lay_q_bk = bh.make_smem_layout_b(mma_ss, (BM_KV_CL, BN_Q, BD), BFloat16, Q_STAGES)")
-            w("lay_do_bk = bh.make_smem_layout_b(mma_ss, (BM_KV_CL, BN_Q, BD), BFloat16, DO_STAGES)")
-            w("lay_ds_mn = bh.make_smem_layout_a(mma_dq, (BN_Q, BD, BM_KV_CL), BFloat16, 1)")
+            w(f"lay_kv_a = bh.make_smem_layout_a(mma_ss, (BM_KV_CL, BN_Q, BD), {qkv_ct}, 1)")
+            w(f"lay_q_bk = bh.make_smem_layout_b(mma_ss, (BM_KV_CL, BN_Q, BD), {qkv_ct}, Q_STAGES)")
+            w(f"lay_do_bk = bh.make_smem_layout_b(mma_ss, (BM_KV_CL, BN_Q, BD), {qkv_ct}, DO_STAGES)")
+            w(f"lay_ds_mn = bh.make_smem_layout_a(mma_dq, (BN_Q, BD, BM_KV_CL), {qkv_ct}, 1)")
             if pack_factor == 0:
-                w("atom_dkv_epi = cute.nvgpu.warpgroup.make_smem_layout_atom(cute.nvgpu.warpgroup.SmemLayoutAtomKind.K_SW128, BFloat16)")
+                w(f"atom_dkv_epi = cute.nvgpu.warpgroup.make_smem_layout_atom(cute.nvgpu.warpgroup.SmemLayoutAtomKind.K_SW128, {qkv_ct})")
                 w("lay_dkv_epi = cute.tile_to_shape(atom_dkv_epi, (128, 64), (0, 1))")
             else:
                 w("atom_dkv_epi = cute.nvgpu.warpgroup.make_smem_layout_atom(cute.nvgpu.warpgroup.SmemLayoutAtomKind.K_SW128, Float32)")
                 w("lay_dkv_epi = cute.tile_to_shape(atom_dkv_epi, (128, 32), (0, 1))")
             if is_2cta:
-                w("lay_kt_b = bh.make_smem_layout_b(mma_dq, (BN_Q, BD, BM_KV_CL), BFloat16, 1)")
-                w("lay_qt_b = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), BFloat16, 1)")
+                w(f"lay_kt_b = bh.make_smem_layout_b(mma_dq, (BN_Q, BD, BM_KV_CL), {qkv_ct}, 1)")
+                w(f"lay_qt_b = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), {qkv_ct}, 1)")
                 w("cta_vmnk = cute.tiled_divide(cute.make_layout((2, 1, 1)), (mma_ss.thr_id.shape,))")
             else:
-                w("lay_k_mn = bh.make_smem_layout_b(mma_dq, (BN_Q, BD, BM_KV_CL), BFloat16, 1)")
-                w("lay_q_bmn = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), BFloat16, Q_STAGES)")
-                w("lay_do_bmn = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), BFloat16, DO_STAGES)")
+                w(f"lay_k_mn = bh.make_smem_layout_b(mma_dq, (BN_Q, BD, BM_KV_CL), {qkv_ct}, 1)")
+                w(f"lay_q_bmn = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), {qkv_ct}, Q_STAGES)")
+                w(f"lay_do_bmn = bh.make_smem_layout_b(mma_ts, (BM_KV_CL, BD, BN_Q), {qkv_ct}, DO_STAGES)")
             w("n_kv_tiles = cute.ceil_div(t_len, BM_KV_CL)")
             w("gqa_group = h_q // h_kv")
             if pack_gqa_5d:
@@ -1346,13 +1378,15 @@ def emit_bwd_kernel(
             # Power-of-two shift for n_packs (eliminates device-side MUFU.RCP integer division!)
             w("np_shift = Int32(0) if n_packs == Int32(1) else (Int32(1) if n_packs == Int32(2) else (Int32(2) if n_packs == Int32(4) else (Int32(3) if n_packs == Int32(8) else (Int32(4) if n_packs == Int32(16) else Int32(-1)))))")
             if persistent:
+                eff_num_sms = _resolve_bwd_num_sms(tc_spec, num_sms)
+                max_clusters = max(1, eff_num_sms // (2 if is_2cta else 1))
                 w("bh_grid = batch_size * h_grid")
                 w("total_tiles = n_kv_tiles * bh_grid")
-                w(f"grid_clusters = cutlass.min(total_tiles, Int32({74 if is_2cta else 148}))")
+                w(f"grid_clusters = cutlass.min(total_tiles, Int32({max_clusters}))")
                 w("step_wn = grid_clusters // bh_grid")
                 w("step_rem = grid_clusters - step_wn * bh_grid")
-                w("h_shift = Int32(0) if h_grid == Int32(1) else (Int32(1) if h_grid == Int32(2) else (Int32(2) if h_grid == Int32(4) else (Int32(3) if h_grid == Int32(8) else (Int32(4) if h_grid == Int32(16) else (Int32(5) if h_grid == Int32(32) else (Int32(6) if h_grid == Int32(64) else Int32(-1)))))))")
-                w("bh_shift = Int32(0) if bh_grid == Int32(1) else (Int32(1) if bh_grid == Int32(2) else (Int32(2) if bh_grid == Int32(4) else (Int32(3) if bh_grid == Int32(8) else (Int32(4) if bh_grid == Int32(16) else (Int32(5) if bh_grid == Int32(32) else (Int32(6) if bh_grid == Int32(64) else Int32(-1)))))))")
+                w("h_mul, h_rshift = _fast_div_params(h_grid)")
+                w("bh_mul, bh_rshift = _fast_div_params(bh_grid)")
             # L2 head-swizzle: det uses 4-head swizzle; nondet supports auto (causal=head_major, dense=kv_fastest) or explicit swz2/4/8
             if nondet_dq and eff_nondet_grid in ("head_major", "kv_fastest"):
                 w("swz_heads = Int32(1)")
@@ -1380,15 +1414,21 @@ def emit_bwd_kernel(
                 w("do_st = cute.assume(do.stride[2], divby=8)")
                 w("do_sh = cute.assume(do.stride[1], divby=8)")
                 w("do_sb = cute.assume(do.stride[0], divby=8)")
-                w("mK_4d = cute.make_tensor(k.iterator, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(k_st, 1, k_sh, k_sb)))")
-                w("mV_4d = cute.make_tensor(v.iterator, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(v_st, 1, v_sh, v_sb)))")
+                k_it = "cute.recast_ptr(k.iterator, dtype=Float16)" if is_f16 else "k.iterator"
+                v_it = "cute.recast_ptr(v.iterator, dtype=Float16)" if is_f16 else "v.iterator"
+                q_it = "cute.recast_ptr(q.iterator, dtype=Float16)" if is_f16 else "q.iterator"
+                do_it = "cute.recast_ptr(do.iterator, dtype=Float16)" if is_f16 else "do.iterator"
+                dk_it = "cute.recast_ptr(dk.iterator, dtype=Float16)" if is_f16 else "dk.iterator"
+                dv_it = "cute.recast_ptr(dv.iterator, dtype=Float16)" if is_f16 else "dv.iterator"
+                w(f"mK_4d = cute.make_tensor({k_it}, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(k_st, 1, k_sh, k_sb)))")
+                w(f"mV_4d = cute.make_tensor({v_it}, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(v_st, 1, v_sh, v_sb)))")
                 if pack_gqa_5d:
                     # True 5D PACK_GQA: fold (2 adjacent Q heads, t_len) into mode 0 -> hardware UTMALDG.5D!
-                    w("mQ_4d = cute.make_tensor(q.iterator, cute.make_layout(((2, t_len), BD, h_q_pairs, batch_size), stride=((q_sh, q_st), 1, q_sh * Int64(2), q_sb)))")
-                    w("mDO_4d = cute.make_tensor(do.iterator, cute.make_layout(((2, t_len), BD, h_q_pairs, batch_size), stride=((do_sh, do_st), 1, do_sh * Int64(2), do_sb)))")
+                    w(f"mQ_4d = cute.make_tensor({q_it}, cute.make_layout(((2, t_len), BD, h_q_pairs, batch_size), stride=((q_sh, q_st), 1, q_sh * Int64(2), q_sb)))")
+                    w(f"mDO_4d = cute.make_tensor({do_it}, cute.make_layout(((2, t_len), BD, h_q_pairs, batch_size), stride=((do_sh, do_st), 1, do_sh * Int64(2), do_sb)))")
                 else:
-                    w("mQ_4d = cute.make_tensor(q.iterator, cute.make_layout((t_len, BD, h_q, batch_size), stride=(q_st, 1, q_sh, q_sb)))")
-                    w("mDO_4d = cute.make_tensor(do.iterator, cute.make_layout((t_len, BD, h_q, batch_size), stride=(do_st, 1, do_sh, do_sb)))")
+                    w(f"mQ_4d = cute.make_tensor({q_it}, cute.make_layout((t_len, BD, h_q, batch_size), stride=(q_st, 1, q_sh, q_sb)))")
+                    w(f"mDO_4d = cute.make_tensor({do_it}, cute.make_layout((t_len, BD, h_q, batch_size), stride=(do_st, 1, do_sh, do_sb)))")
                 # 4D TMA descriptors for dK / dV epilogue (UTMASTG.4D or UTMAREDG.4D.ADD)
                 if pack_factor == 0:
                     w("dk_st = cute.assume(dk.stride[2], divby=8)")
@@ -1397,8 +1437,8 @@ def emit_bwd_kernel(
                     w("dv_st = cute.assume(dv.stride[2], divby=8)")
                     w("dv_sh = cute.assume(dv.stride[1], divby=8)")
                     w("dv_sb = cute.assume(dv.stride[0], divby=8)")
-                    w("mDK_4d = cute.make_tensor(dk.iterator, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(dk_st, 1, dk_sh, dk_sb)))")
-                    w("mDV_4d = cute.make_tensor(dv.iterator, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(dv_st, 1, dv_sh, dv_sb)))")
+                    w(f"mDK_4d = cute.make_tensor({dk_it}, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(dk_st, 1, dk_sh, dk_sb)))")
+                    w(f"mDV_4d = cute.make_tensor({dv_it}, cute.make_layout((t_len, BD, h_kv, batch_size), stride=(dv_st, 1, dv_sh, dv_sb)))")
                     w("tma_dk, gDK = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mDK_4d, lay_dkv_epi, (128, 64))")
                     w("tma_dv, gDV = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mDV_4d, lay_dkv_epi, (128, 64))")
                 else:
@@ -1415,13 +1455,13 @@ def emit_bwd_kernel(
                     w(f"tma_dk, gDK = cpasync.make_tiled_tma_atom({dkv_op}, mDK_4d, lay_dkv_epi, (128, 32))")
                     w(f"tma_dv, gDV = cpasync.make_tiled_tma_atom({dkv_op}, mDV_4d, lay_dkv_epi, (128, 32))")
                 if is_2cta:
-                    w("mKt_4d = cute.make_tensor(k.iterator, cute.make_layout((BD, t_len, h_kv, batch_size), stride=(1, k_st, k_sh, k_sb)))")
+                    w(f"mKt_4d = cute.make_tensor({k_it}, cute.make_layout((BD, t_len, h_kv, batch_size), stride=(1, k_st, k_sh, k_sb)))")
                     if pack_gqa_5d:
-                        w("mQt_4d = cute.make_tensor(q.iterator, cute.make_layout((BD, (2, t_len), h_q_pairs, batch_size), stride=(1, (q_sh, q_st), q_sh * Int64(2), q_sb)))")
-                        w("mDOt_4d = cute.make_tensor(do.iterator, cute.make_layout((BD, (2, t_len), h_q_pairs, batch_size), stride=(1, (do_sh, do_st), do_sh * Int64(2), do_sb)))")
+                        w(f"mQt_4d = cute.make_tensor({q_it}, cute.make_layout((BD, (2, t_len), h_q_pairs, batch_size), stride=(1, (q_sh, q_st), q_sh * Int64(2), q_sb)))")
+                        w(f"mDOt_4d = cute.make_tensor({do_it}, cute.make_layout((BD, (2, t_len), h_q_pairs, batch_size), stride=(1, (do_sh, do_st), do_sh * Int64(2), do_sb)))")
                     else:
-                        w("mQt_4d = cute.make_tensor(q.iterator, cute.make_layout((BD, t_len, h_q, batch_size), stride=(1, q_st, q_sh, q_sb)))")
-                        w("mDOt_4d = cute.make_tensor(do.iterator, cute.make_layout((BD, t_len, h_q, batch_size), stride=(1, do_st, do_sh, do_sb)))")
+                        w(f"mQt_4d = cute.make_tensor({q_it}, cute.make_layout((BD, t_len, h_q, batch_size), stride=(1, q_st, q_sh, q_sb)))")
+                        w(f"mDOt_4d = cute.make_tensor({do_it}, cute.make_layout((BD, t_len, h_q, batch_size), stride=(1, do_st, do_sh, do_sb)))")
                     w("op_a_ss = bh.cluster_shape_to_tma_atom_A((2, 1, 1), mma_ss.thr_id)")
                     w("op_b_ss = bh.cluster_shape_to_tma_atom_B((2, 1, 1), mma_ss.thr_id)")
                     w("op_b_ts = bh.cluster_shape_to_tma_atom_B((2, 1, 1), mma_ts.thr_id)")
@@ -1433,11 +1473,13 @@ def emit_bwd_kernel(
                     w("tma_kt, gKt = cute.nvgpu.make_tiled_tma_atom_B(op_b_dq, mKt_4d, cute.slice_(lay_kt_b, (None, None, None, 0)), (BN_Q, BD, BM_KV_CL), mma_dq, cta_vmnk.shape)")
                     w("tma_qt, gQt = cute.nvgpu.make_tiled_tma_atom_B(op_b_ts, mQt_4d, cute.slice_(lay_qt_b, (None, None, None, 0)), (BM_KV_CL, BD, BN_Q), mma_ts, cta_vmnk.shape)")
                     w("tma_dot, gDOt = cute.nvgpu.make_tiled_tma_atom_B(op_b_ts, mDOt_4d, cute.slice_(lay_qt_b, (None, None, None, 0)), (BM_KV_CL, BD, BN_Q), mma_ts, cta_vmnk.shape)")
+                    pdl_kw = ", use_pdl=True" if use_pdl else ""
                     w(f"kernel({', '.join(kern_args)}).launch(")
                     w("    grid=[grid_clusters * Int32(2), 1, 1]," if persistent else ("    grid=[h_grid * Int32(2), n_kv_tiles, batch_size]," if use_head_major else "    grid=[n_kv_tiles * swz_heads * Int32(2), h_grid // swz_heads, batch_size],"))
-                    w("    block=[TC_THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                    w(f"    block=[TC_THREADS, 1, 1], cluster=(2, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                     w(")")
                 else:
+                    pdl_kw = ", use_pdl=True" if use_pdl else ""
                     w("cl_1 = cute.make_layout((1, 1, 1))")
                     w("tma_k, gK = cute.nvgpu.make_tiled_tma_atom_A(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), mK_4d, cute.slice_(lay_kv_a, (None, None, None, 0)), (BM_KV_CL, BN_Q, BD), mma_ss, cl_1)")
                     w("tma_v, gV = cute.nvgpu.make_tiled_tma_atom_A(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), mV_4d, cute.slice_(lay_kv_a, (None, None, None, 0)), (BM_KV_CL, BN_Q, BD), mma_ss, cl_1)")
@@ -1445,7 +1487,7 @@ def emit_bwd_kernel(
                     w("tma_do, gDO = cute.nvgpu.make_tiled_tma_atom_B(cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE), mDO_4d, cute.slice_(lay_do_bk, (None, None, None, 0)), (BM_KV_CL, BN_Q, BD), mma_ss, cl_1)")
                     w(f"kernel({', '.join(kern_args)}).launch(")
                     w("    grid=[grid_clusters, 1, 1]," if persistent else ("    grid=[h_grid, n_kv_tiles, batch_size]," if use_head_major else "    grid=[n_kv_tiles * swz_heads, h_grid // swz_heads, batch_size],"))
-                    w("    block=[TC_THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream,")
+                    w(f"    block=[TC_THREADS, 1, 1], cluster=(1, 1, 1), min_blocks_per_mp=1, stream=stream{pdl_kw},")
                     w(")")
         w("")
         w("return host")

@@ -1,76 +1,413 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""``sleek.models.attention``: Causal GQA prefill and split-KV CUDA-Graph decode attention."""
+"""``sleek.models.attention``: Unified 4-target Blackwell causal GQA prefill, KV write, and decode attention."""
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass
+from typing import Any
 
 import sleek
 import sleek.hosted as hosted
+from .. import _capture
+from .._errors import CaptureError
+from .._tensor_checks import (
+    _allocation_stream,
+    _bump_version,
+    _pick_stream_ref,
+    _record_foreign_stream,
+)
+from ..ptx import alloc_like, resolve_stream
+from ._attn_cute import (
+    ATTENTION_AOT_TARGETS,
+    gqa_decode_fused,
+    gqa_decode_split_merge,
+    gqa_prefill_launch,
+    kv_write as _kv_write_cute,
+    list_attention_aot_specs,
+    precompile_attention_kernels,
+)
+
+__all__ = [
+    "ATTENTION_AOT_TARGETS",
+    "KVCache",
+    "decode",
+    "decode_fused",
+    "hosted_lowp_attention_kernel",
+    "kv_write",
+    "list_attention_aot_specs",
+    "precompile_attention_kernels",
+    "prefill",
+]
+
+_HOSTED_KERNEL_LOCK = threading.RLock()
+_HOSTED_KERNEL_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def _validate_locality_domain(locality_domain: int | None) -> int | None:
+    if locality_domain is None:
+        return None
+    if isinstance(locality_domain, bool) or not isinstance(locality_domain, int) or not (0 <= locality_domain <= 255):
+        raise ValueError(f"locality_domain must be an int in 0..255 or None, got {locality_domain!r}")
+    return int(locality_domain)
+
+
+def _try_hosted_kernel(name: str, htgt: str) -> Any | None:
+    """Resolve a verified ``sleek.hosted`` kernel cleanly, returning ``None`` if unavailable or uncached during capture."""
+    ckey = (name, htgt)
+    with _HOSTED_KERNEL_LOCK:
+        if ckey in _HOSTED_KERNEL_CACHE:
+            return _HOSTED_KERNEL_CACHE[ckey]
+    if _capture.depth > 0:
+        kern = hosted.is_cached(name, target=htgt)
+        if kern is not None and not isinstance(kern, bool):
+            with _HOSTED_KERNEL_LOCK:
+                _HOSTED_KERNEL_CACHE[ckey] = kern
+            return kern
+        return None
+    try:
+        kern = hosted.kernel(name, target=htgt)
+    except (SystemExit, FileNotFoundError, OSError, RuntimeError, LookupError, ImportError):
+        with _HOSTED_KERNEL_LOCK:
+            _HOSTED_KERNEL_CACHE[ckey] = None
+        return None
+    with _HOSTED_KERNEL_LOCK:
+        _HOSTED_KERNEL_CACHE[ckey] = kern
+    return kern
 
 
 @dataclass
 class KVCache:
-    """Explicit, pre-allocated KV cache for ``num_layers`` transformer blocks (zero dynamic allocation)."""
+    """Explicit, pre-allocated KV cache for ``num_layers`` transformer blocks (zero dynamic allocation).
+
+    - Legacy ``batch_size=None``: allocates 2D ``(max_seq, num_kv_heads * head_dim)`` per layer
+      (``layout="2d"``).
+    - Batched ``batch_size >= 1``: allocates 4D ``(batch_size, num_kv_heads, max_seq, head_dim)``
+      (``layout="bhsd"``, default — contiguous 256 B token rows) or
+      ``(batch_size, max_seq, num_kv_heads, head_dim)`` (``layout="bshd"``).
+    """
+
     k: tuple[sleek.Tensor, ...]
     v: tuple[sleek.Tensor, ...]
     max_seq: int
     num_kv_heads: int
     head_dim: int
+    batch_size: int | None = None
+    layout: str = "2d"
+    locality_domain: int | None = None
 
     @classmethod
-    def allocate(cls, num_layers: int, max_seq: int, num_kv_heads: int, head_dim: int,
-                 *, device: str = "cuda") -> "KVCache":
-        kv_dim = num_kv_heads * head_dim
-        ks = tuple(sleek.zeros((max_seq, kv_dim), dtype=sleek.bfloat16, device=device) for _ in range(num_layers))
-        vs = tuple(sleek.zeros((max_seq, kv_dim), dtype=sleek.bfloat16, device=device) for _ in range(num_layers))
-        return cls(k=ks, v=vs, max_seq=max_seq, num_kv_heads=num_kv_heads, head_dim=head_dim)
+    def allocate(
+        cls,
+        num_layers: int,
+        max_seq: int,
+        num_kv_heads: int,
+        head_dim: int,
+        *,
+        batch_size: int | None = None,
+        layout: str = "bhsd",
+        device: str = "cuda",
+        locality_domain: int | None = None,
+    ) -> "KVCache":
+        if isinstance(num_layers, bool) or not isinstance(num_layers, int) or num_layers < 0:
+            raise ValueError(f"KVCache.allocate: num_layers must be >= 0, got {num_layers!r}")
+        if isinstance(max_seq, bool) or not isinstance(max_seq, int) or max_seq < 1:
+            raise ValueError(f"KVCache.allocate: max_seq must be >= 1, got {max_seq!r}")
+        if isinstance(num_kv_heads, bool) or not isinstance(num_kv_heads, int) or num_kv_heads < 1:
+            raise ValueError(f"KVCache.allocate: num_kv_heads must be >= 1, got {num_kv_heads!r}")
+        if isinstance(head_dim, bool) or not isinstance(head_dim, int) or head_dim < 1:
+            raise ValueError(f"KVCache.allocate: head_dim must be >= 1, got {head_dim!r}")
+        eff_dom = _validate_locality_domain(locality_domain)
+
+        if batch_size is None:
+            shape: tuple[int, ...] = (max_seq, num_kv_heads * head_dim)
+            stored_batch: int | None = None
+            stored_layout = "2d"
+        else:
+            if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+                raise ValueError(f"KVCache.allocate: batch_size must be >= 1 or None, got {batch_size!r}")
+            norm_layout = str(layout).strip().lower()
+            if norm_layout not in ("bhsd", "bshd"):
+                raise ValueError(f"KVCache.allocate: layout must be 'bhsd' or 'bshd', got {layout!r}")
+            stored_batch = int(batch_size)
+            stored_layout = norm_layout
+            if norm_layout == "bhsd":
+                shape = (stored_batch, num_kv_heads, max_seq, head_dim)
+            else:
+                shape = (stored_batch, max_seq, num_kv_heads, head_dim)
+
+        ks = tuple(
+            sleek.zeros(shape, dtype=sleek.bfloat16, device=device, locality_domain=eff_dom)
+            for _ in range(num_layers)
+        )
+        vs = tuple(
+            sleek.zeros(shape, dtype=sleek.bfloat16, device=device, locality_domain=eff_dom)
+            for _ in range(num_layers)
+        )
+        return cls(
+            k=ks,
+            v=vs,
+            max_seq=max_seq,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            batch_size=stored_batch,
+            layout=stored_layout,
+            locality_domain=eff_dom,
+        )
 
 
-def prefill(q: sleek.Tensor, k: sleek.Tensor, v: sleek.Tensor, out: sleek.Tensor, *,
-            num_heads: int, num_kv_heads: int, head_dim: int,
-            q_offset: int = 0, window: int = 0, scale: float | None = None,
-            lse: sleek.Tensor | None = None, use_tc: bool = True) -> sleek.Tensor:
-    """Causal GQA prefill attention: ``q[T, H_q*D], k[TKV, H_kv*D], v[TKV, H_kv*D] -> out[T, H_q*D]``.
+def kv_write(
+    k_in: sleek.Tensor,
+    v_in: sleek.Tensor,
+    pos_dev: sleek.Tensor,
+    k_cache: sleek.Tensor,
+    v_cache: sleek.Tensor,
+    *,
+    pos_offset: int = 0,
+    kv_layout: str = "bhsd",
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> None:
+    """Write ``k_in``/``v_in`` into ``k_cache``/``v_cache`` at ``pos_dev[b or 0] + pos_offset``.
 
-    When ``use_tc=True`` (default) and ``head_dim in (64, 128)``, dispatches the Tensor-Core
-    warp-MMA FlashAttention kernel (``attn_prefill_tc_gqa_d64`` / ``d128``) with online softmax,
-    LSE output, and optional sliding window (``window`` keys including query's own position,
-    FlashAttention ``left = window - 1``; ``window == 0`` means full causal).
-    Set ``use_tc=False`` to switch back to the scalar warp-per-(row, head) kernel (``window == 0`` only).
+    Supports 2D/3D ``B == 1`` caches (including multi-token ``T >= 1`` verify writes) and 4D
+    batched ``B >= 1`` caches (``kv_layout="bhsd"`` or ``"bshd"``), lockstep ``pos_dev[1]`` or
+    per-sequence ``pos_dev[B]``, with zero dummy ``cos_sin`` table for NoPE models.
+    """
+    _kv_write_cute(
+        k_in,
+        v_in,
+        pos_dev,
+        k_cache,
+        v_cache,
+        pos_offset=pos_offset,
+        kv_layout=kv_layout,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
+
+
+def prefill(
+    q: sleek.Tensor,
+    k: sleek.Tensor,
+    v: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    q_offset: int = 0,
+    window: int = 0,
+    scale: float | None = None,
+    lse: sleek.Tensor | None = None,
+    use_tc: bool = True,
+    pos_dev: sleek.Tensor | None = None,
+    use_hosted_tc: bool | None = None,
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> sleek.Tensor:
+    """Causal GQA prefill / multi-token verify attention: ``q[T, H_q*D], k[TKV, H_kv*D], v[TKV, H_kv*D] -> out[T, H_q*D]``.
+
+    - When ``pos_dev is None``, ``use_hosted_tc`` (defaulting to ``use_tc``) is True, and
+      ``head_dim in (64, 128)`` with ``T >= 16`` (or explicit ``lse`` / ``window != 0``),
+      dispatches the verified Tensor-Core FlashAttention kernel (``attn_prefill_tc_gqa_d64`` /
+      ``d128``) with automatic ``sm_100a -> sm_100f`` baseline normalization and capture-safe
+      fallback to the portable pure-PTX kernel when ``window == 0``.
+    - When ``pos_dev is not None`` (100% ``CUDAGraph``-safe verify), ``T < 16`` (without
+      ``lse``/``window``), ``head_dim not in (64, 128)``, or ``use_tc=False``, dispatches directly
+      to the portable 4-target pure-PTX kernel (``window == 0`` only).
     """
     t_len = int(q.shape[0])
-    tkv = int(k.shape[0])
     sc = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
-    if use_tc and head_dim in (64, 128):
-        if lse is None:
-            lse = sleek.empty((t_len, num_heads), dtype=sleek.float32, device=q.device)
+    eff_use_tc = bool(use_tc) if use_hosted_tc is None else bool(use_hosted_tc)
+
+    if pos_dev is not None and window != 0:
+        raise ValueError(f"prefill with pos_dev does not support sliding window={window}")
+    if pos_dev is None and (isinstance(q_offset, bool) or not isinstance(q_offset, int) or q_offset < 0):
+        raise ValueError(f"prefill: q_offset must be a non-negative int, got {q_offset!r}")
+
+    want_hosted_tc = (
+        pos_dev is None
+        and eff_use_tc
+        and t_len > 0
+        and head_dim in (64, 128)
+        and q.ndim == 2
+        and k.ndim == 2
+        and v.ndim == 2
+        and out.ndim == 2
+        and (t_len >= 16 or window != 0 or lse is not None)
+    )
+    if want_hosted_tc:
+        htgt = hosted.resolve_target(target)
+        hosted_lookup_tgt = "sm_100f" if htgt == "sm_100a" else htgt
         kname = "attn_prefill_tc_gqa_d64" if head_dim == 64 else "attn_prefill_tc_gqa_d128"
-        kern = hosted.kernel(kname)
-        kern(q=q, k=k, v=v, o=out, lse=lse, t_len=t_len, tkv=tkv, h_q=num_heads, h_kv=num_kv_heads,
-             q_offset=int(q_offset), window=int(window), scale=sc)
-        return out
+        hk = _try_hosted_kernel(kname, hosted_lookup_tgt) if hosted_lookup_tgt in ("sm_120a", "sm_100f") else None
+        if hk is None and _capture.depth > 0 and (window != 0 or lse is not None):
+            raise CaptureError(
+                "sleek.models.attention.prefill: hosted TC FlashAttention kernel must be warmed outside "
+                "CUDA Graph capture when window != 0 or lse is provided"
+            )
+        if hk is not None:
+            if lse is None and _capture.depth > 0:
+                if window != 0:
+                    raise CaptureError(
+                        "sleek.models.attention.prefill: 'lse' must be pre-allocated during CUDA Graph capture "
+                        "when sliding window != 0"
+                    )
+                hk = None
+        if hk is not None:
+            k_rows = int(k.shape[0])
+            tkv = min(k_rows, int(q_offset) + t_len)
+            k_in = k[:tkv] if k_rows > tkv else k
+            v_in = v[:tkv] if int(v.shape[0]) > tkv else v
+            stream_ref = _pick_stream_ref([("q", q), ("k", k), ("v", v), ("out", out), ("lse", lse)])
+            eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+            with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+                if lse is None:
+                    lse_in = alloc_like(stream_ref, (t_len, num_heads), dtype="float32")
+                else:
+                    lse_in = lse[:t_len] if int(lse.shape[0]) > t_len else lse
+                hk(
+                    q=q,
+                    k=k_in,
+                    v=v_in,
+                    o=out,
+                    lse=lse_in,
+                    t_len=t_len,
+                    tkv=tkv,
+                    h_q=int(num_heads),
+                    h_kv=int(num_kv_heads),
+                    q_offset=int(q_offset),
+                    window=int(window),
+                    scale=sc,
+                    stream=eff_stream,
+                )
+                _bump_version(out)
+                if lse is not None:
+                    _bump_version(lse)
+                if foreign_ext is not None:
+                    seen_ids: set[int] = set()
+                    for t in (q, k_in, v_in, out, lse_in, k, v, lse):
+                        if t is not None and id(t) not in seen_ids:
+                            seen_ids.add(id(t))
+                            _record_foreign_stream(t, foreign_ext)
+            return out
+
     if window != 0:
-        raise ValueError(f"scalar prefill switch-back does not support sliding window={window}; use use_tc=True with head_dim in (64, 128)")
-    kern = hosted.kernel("attn_prefill_gqa")
-    kern(q=q, k=k, v=v, o=out, t_len=t_len, tkv=tkv, h_q=num_heads, h_kv=num_kv_heads,
-         head_dim=head_dim, q_offset=int(q_offset), scale=sc)
-    return out
+        raise ValueError(
+            f"portable CuTe DSL prefill does not support sliding window={window}; "
+            "use use_tc=True with head_dim in (64, 128) on a target with hosted TC FlashAttention"
+        )
+    if lse is not None:
+        raise ValueError(
+            "portable CuTe DSL prefill does not write 'lse'; "
+            "use use_tc=True with head_dim in (64, 128) on a target with hosted TC FlashAttention"
+        )
+    return gqa_prefill_launch(
+        q,
+        k,
+        v,
+        out,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        q_offset=q_offset,
+        pos_dev=pos_dev,
+        scale=sc,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
 
 
-def decode(q: sleek.Tensor, k_cache: sleek.Tensor, v_cache: sleek.Tensor, pos_dev: sleek.Tensor,
-           part_o: sleek.Tensor, part_ml: sleek.Tensor, out: sleek.Tensor, *,
-           num_heads: int, num_kv_heads: int, head_dim: int,
-           n_splits: int = 8, scale: float | None = None) -> sleek.Tensor:
-    """Split-KV GQA decode attention (100% CUDA-Graph capturable; reads live ``pos_dev[0]`` on device)."""
-    sc = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
-    k_split = hosted.kernel("attn_decode_gqa_split")
-    k_merge = hosted.kernel("attn_decode_gqa_merge")
-    k_split(q=q, k_cache=k_cache, v_cache=v_cache, pos_dev=pos_dev, part_o=part_o, part_ml=part_ml,
-            h_q=num_heads, h_kv=num_kv_heads, head_dim=head_dim, n_splits=int(n_splits), scale=sc)
-    k_merge(part_o=part_o, part_ml=part_ml, o=out, h_q=num_heads, head_dim=head_dim, n_splits=int(n_splits))
-    return out
+def decode_fused(
+    q: sleek.Tensor,
+    k_cur: sleek.Tensor,
+    v_cur: sleek.Tensor,
+    k_cache: sleek.Tensor,
+    v_cache: sleek.Tensor,
+    pos_dev: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    scale: float | None = None,
+    kv_layout: str = "bhsd",
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> sleek.Tensor:
+    """Single-launch batched (``B >= 1``) fused KV-write + 1-pass 16-subwarp GQA decode (``head_dim in {64, 128}``).
+
+    100% ``CUDAGraph``-capturable with zero global scratch buffers; supports 2D/3D ``B == 1``
+    and 4D ``"bhsd"``/``"bshd"`` caches, plus lockstep ``pos_dev[1]`` and per-sequence ``pos_dev[B]``.
+    """
+    return gqa_decode_fused(
+        q,
+        k_cur,
+        v_cur,
+        k_cache,
+        v_cache,
+        pos_dev,
+        out,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        scale=scale,
+        kv_layout=kv_layout,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
+
+
+def decode(
+    q: sleek.Tensor,
+    k_cache: sleek.Tensor,
+    v_cache: sleek.Tensor,
+    pos_dev: sleek.Tensor,
+    part_o: sleek.Tensor,
+    part_ml: sleek.Tensor,
+    out: sleek.Tensor,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    n_splits: int = 8,
+    scale: float | None = None,
+    kv_layout: str = "bhsd",
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> sleek.Tensor:
+    """Portable 4-target split-KV GQA decode attention (100% ``CUDAGraph``-capturable).
+
+    Supports legacy 2D/3D ``B == 1`` caches and 4D batched ``B >= 1`` caches (``"bhsd"``/``"bshd"``),
+    lockstep ``pos_dev[1]`` and per-sequence ``pos_dev[B]``, and arbitrary ``head_dim <= 128``.
+    """
+    return gqa_decode_split_merge(
+        q,
+        k_cache,
+        v_cache,
+        pos_dev,
+        part_o,
+        part_ml,
+        out,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        n_splits=n_splits,
+        scale=scale,
+        kv_layout=kv_layout,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
 
 
 _LOWP_DYN_CAT_TEMPLATE = '''from sleek.dsl import lowp_attention_program
@@ -91,8 +428,6 @@ def hosted_lowp_attention_kernel(op_name: str):
     """
     import hashlib
     import os
-    import threading
-    from sleek import _capture
 
     digest = hashlib.sha256((_LOWP_DYN_CAT_TEMPLATE + "\0" + op_name).encode("utf-8")).hexdigest()[:16]
     prog_name = f"attn_lowp_dyn_{digest}"
@@ -118,4 +453,3 @@ def hosted_lowp_attention_kernel(op_name: str):
     return hosted.verify_local_kernel(
         prog_name, str(cat_path), check_summary=f"dynamic lowp attention oracle ({op_name})"
     )
-

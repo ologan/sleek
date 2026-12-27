@@ -10,7 +10,7 @@
   "releases": 0
  },
  "norm": "74f2b35183cba6c5",
- "plan": "3604ef66f3f5f9fc",
+ "plan": "b12268ce2cb09470",
  "program": "rms_gemv_bf16",
  "schema": 2,
  "target": "sm_100a",

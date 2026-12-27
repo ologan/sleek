@@ -79,6 +79,8 @@ def _gtensor_to_gv(g, *, in_ir_inputs: bool) -> GraphValue:
     )
 def _spec_to_decl(name: str, role: str, sp) -> TensorDecl:
     bs = sp.bs
+    if sp.kind == "block" and bs is not None:
+        bs.realisable(sp.where, "output" if role == "output" else "input")
     return TensorDecl(
         name=name,
         role=role,
@@ -171,7 +173,7 @@ def _select_product_mma_op(
             "target sm_100f / sm_103a (tcgen05.MmaMXF8F6F4Op) or use matching FP8 dtypes / an F8 x E2M1 pair on sm_120a",
         )
     if decl_a.dtype in (dt.bf16, dt.f16):
-        if tgt is not None and tgt.has("tcgen05") and not tgt.has("warp_mma_f16bf16"):
+        if tgt is not None and tgt.has("tcgen05"):
             return "tcgen05.MmaF16BF16Op"
         return "MmaF16BF16Op"
     raise EmitError(
@@ -455,8 +457,9 @@ class ProgramGraph:
         dnames = dict(self.dim_names)
         if self.has_product:
             pop = next(op for op in self.ops if isinstance(op, ProductOp))
-            free = ([dnames["L"]] if pop.batched else []) + [dnames["M"], dnames["N"]]
-            lines.append(f"acc[{', '.join(free)}] = matmul({pop.a}, {pop.b}) over {dnames['K']}")
+            free = ([dnames["L"]] if (pop.batched or pop.split_k) else []) + [dnames["M"], dnames["N"]]
+            sk_s = f" split_k {dnames['L']}" if pop.split_k else ""
+            lines.append(f"acc[{', '.join(free)}] = matmul({pop.a}, {pop.b}) over {dnames['K']}{sk_s}")
             if pop.chain_v is not None and pop.chain_mid is not None:
                 lines.append(
                     f"acc2[{dnames['M']}, {dnames['K']}] = "
@@ -479,6 +482,8 @@ class ProgramGraph:
                     val_bodies[op.val_name] = free_bodies[op.source]
                 elif isinstance(op, ReduceOp) and op.kind == "col":
                     val_bodies[op.source] = op.body
+                elif isinstance(op, ReduceOp) and op.kind == "col_block":
+                    val_bodies[op.part or op.source] = op.body
 
         order = self.value_order if self.value_order else tuple(val_bodies.keys())
         vn = {k: (f"v{i}" if canonical else k) for i, k in enumerate(order)}
@@ -496,7 +501,8 @@ class ProgramGraph:
                         continue
                     lines.append(f"store {vn[op.source]} -> {op.dest}")
                 elif isinstance(op, QuantiseOp) and op.is_gemm_sink:
-                    lines.append(f"store {vn[op.source]} -> {op.out_codes}")
+                    nc_s = f" norm_const={op.norm_const}" if op.norm_const else ""
+                    lines.append(f"store {vn[op.source]} -> {op.out_codes}{nc_s}")
             for op in self.ops:
                 if isinstance(op, TapOp):
                     lines.append(f"tap {op.kind} {vn[op.source]} -> {op.dest}")
@@ -516,6 +522,8 @@ class ProgramGraph:
             for op in self.ops:
                 if isinstance(op, ReduceOp) and op.kind == "col":
                     lines.append(f"{op.reduce_op} {vn[op.source]} -> {op.out}")
+                elif isinstance(op, ReduceOp) and op.kind == "col_block":
+                    lines.append(f"col_blocks {op.reduce_op} {vn[op.part or op.source]} -> {op.out}")
 
         for o, i in self.inplace:
             lines.append(f"inplace {o} over {i}")
@@ -747,10 +755,11 @@ class ProgramGraph:
             lines.append("  pick_nodes: " + "; ".join(_expr.canonical(n) if isinstance(n, _expr.Node) else repr(n) for n in self.pick_nodes))
         for td in self.decls:
             pm_s = f" pair_mode={td.pair_mode!r}" if td.pair_mode else ""
+            rule_s = f",rule={td.bs_rule!r}" if td.bs_rule not in ("", "mx", "nv") else ""
             lines.append(
                 f"  decl {td.role} {td.name}: kind={td.kind} dtype={td.dtype.name} dims={td.dims!r} "
                 f"cont={td.contiguous!r} along={td.along!r} per={td.per} dev={td.device} "
-                f"bs=({td.bs_name!r},{td.bs_layout!r},{td.bs_block}) seg={td.seg!r} "
+                f"bs=({td.bs_name!r},{td.bs_layout!r},{td.bs_block}{rule_s}) seg={td.seg!r} "
                 f"gather={td.gather!r} batch={td.batch!r}{pm_s}"
             )
         for key, gv in self.values.items():
@@ -766,6 +775,8 @@ class ProgramGraph:
             if isinstance(op, ProductOp):
                 gqa_s = f" gqa={op.gqa!r}" if op.gqa else ""
                 con_s = f" contract={op.contract!r}" if op.contract else ""
+                sk_s = f" split_k={op.split_k}" if op.split_k else ""
+                acc_s = f" acc_dtype={op.acc_dtype!r}" if op.acc_dtype != "f32" else ""
                 lines.append(
                     f"  {op.op_id}: product({op.a}, {op.b}) -> {op.out} "
                     f"scales={op.scales!r} batched={op.batched} sym={op.symmetric} "
@@ -774,7 +785,7 @@ class ProgramGraph:
                     f"prod={op.channel_producer!r} cons={op.channel_consumer!r} "
                     f"stages={op.channel_stages!r} space={op.channel_space!r} "
                     f"acc_layout={op.acc_layout!r} acc_owner={op.acc_owner!r} "
-                    f"chain_v={op.chain_v!r} chain_mid=[{_fmt_expr_opt(op.chain_mid)}]{gqa_s}{con_s}"
+                    f"chain_v={op.chain_v!r} chain_mid=[{_fmt_expr_opt(op.chain_mid)}]{gqa_s}{con_s}{sk_s}{acc_s}"
                 )
             elif isinstance(op, MapOp):
                 btxt = "; ".join(f"{k}={_expr.canonical(n)}" for k, n in sorted(op.bodies.items()))
@@ -809,9 +820,11 @@ class ProgramGraph:
             elif isinstance(op, QuantiseOp):
                 rto = op.round_to.name if isinstance(op.round_to, DType) else repr(op.round_to)
                 pm_s = f" pair_mode={op.pair_mode!r}" if op.pair_mode else ""
+                rule_s = f" rule={op.rule!r}" if op.rule not in ("", "mx", "nv") else ""
+                nc_s = f" norm_const={op.norm_const}" if op.norm_const else ""
                 lines.append(
                     f"  {op.op_id}: quantise.{op.axis}(vec={op.vec}, {op.source}) -> ({op.out_codes}, {op.out_scales}) "
-                    f"via={op.via!r} round_to={rto} role={op.role!r} gemm_sink={op.is_gemm_sink}{pm_s}"
+                    f"via={op.via!r} round_to={rto} role={op.role!r} gemm_sink={op.is_gemm_sink}{pm_s}{rule_s}{nc_s}"
                 )
             elif isinstance(op, StoreOp):
                 pm_s = f", pair_mode={op.pair_mode!r}" if op.pair_mode else ""

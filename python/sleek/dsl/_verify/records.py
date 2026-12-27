@@ -124,8 +124,21 @@ def result_ran_and_passed(entry: dict[str, Any] | None) -> bool:
     return entry.get("pass") is True
 
 _CACHE_LOCK = threading.Lock()
-# Maps (dir_path_str, target) -> (dir_mtime_ns, file_count, {(norm, bag, target): (path_str, record_dict)})
-_DIR_INDEX_CACHE: dict[tuple[str, str], tuple[int, int, dict[tuple[str, str, str], tuple[str, dict[str, Any]]]]] = {}
+_DirSig = tuple[int, tuple[tuple[str, int, int, int, int], ...]]
+# Maps (dir_path_str, target) -> (sig, {(norm, bag, target, contracts, numeric_hash): (path_str, record_dict)})
+_DIR_INDEX_CACHE: dict[
+    tuple[str, str],
+    tuple[
+        _DirSig,
+        dict[tuple[str, str, str, frozenset[str], str | None], tuple[str, dict[str, Any]]],
+    ],
+] = {}
+# Maps (dir_path_str, target) -> (sig, {program_name: [(path_str, record_dict), ...]})
+_DIR_BY_PROGRAM_CACHE: dict[
+    tuple[str, str],
+    tuple[_DirSig, dict[str, list[tuple[str, dict[str, Any]]]]],
+] = {}
+_COMPILER_TOOLCHAIN_CACHE: dict[str, str] | None = None
 _DET_BY_NAME_CACHE: dict[str, bool] = {}
 
 
@@ -282,6 +295,55 @@ def collect_toolchain(extra: dict[str, Any] | None = None) -> dict[str, str]:
     return info
 
 
+def active_compiler_toolchain(*, refresh: bool = False) -> dict[str, str]:
+    """Return cached active compiler versions (``ptxas`` and ``cutlass_dsl``) without invoking ``nvidia-smi``."""
+    global _COMPILER_TOOLCHAIN_CACHE
+    with _CACHE_LOCK:
+        if not refresh and _COMPILER_TOOLCHAIN_CACHE is not None:
+            return dict(_COMPILER_TOOLCHAIN_CACHE)
+    import importlib.metadata
+
+    info: dict[str, str] = {}
+    for pkg in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl", "cutlass"):
+        try:
+            ver = importlib.metadata.version(pkg)
+            if ver:
+                info["cutlass_dsl"] = str(ver)
+            break
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    try:
+        from ...ptx import parse_ptxas_version
+
+        pv = parse_ptxas_version()
+        if pv.get("found") and pv.get("short") and pv["short"] != "unknown":
+            info["ptxas"] = str(pv["short"])
+    except Exception:
+        pass
+    with _CACHE_LOCK:
+        _COMPILER_TOOLCHAIN_CACHE = dict(info)
+    return dict(info)
+
+
+def extract_compiler_toolchain(rec: dict[str, Any]) -> dict[str, str]:
+    """Extract normalized ``ptxas`` and ``cutlass_dsl`` strings from a verification record."""
+    tc = rec.get("toolchain")
+    if not isinstance(tc, dict) or not tc:
+        ver = rec.get("verified")
+        tc = ver.get("toolchain") if isinstance(ver, dict) else None
+    if not isinstance(tc, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in ("ptxas", "cutlass_dsl"):
+        val = tc.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    return out
+
+
+_extract_compiler_toolchain = extract_compiler_toolchain
+
+
 def parse_arch_cc(arch: str) -> tuple[int, int, str]:
     """Parse ``sm_120a`` / ``sm_100f`` / ``sm_103a`` into ``(major, minor, suffix)``."""
     m = re.fullmatch(r"sm_(\d+)(\d)([af]?)", str(arch or "").strip())
@@ -390,9 +452,14 @@ def is_valid_record(
         return False
     if numeric_hash is not None and rec.get("numeric_hash") != numeric_hash:
         return False
+    # Reject malformed or empty explicit verified_on lists (fail-closed card guard)
+    if "verified_on" in rec and rec["verified_on"] is not None:
+        v_on = rec["verified_on"]
+        if not (isinstance(v_on, list) and len(v_on) > 0 and all(isinstance(c, str) and c.strip() for c in v_on)):
+            return False
     # Reject non-launchable classes (e.g. CPU-only fingerprint pins in pins/<target>/)
     rec_class = rec.get("class")
-    if rec_class is not None and rec_class not in VALID_RECORD_CLASSES:
+    if rec_class is not None and (not isinstance(rec_class, str) or rec_class not in VALID_RECORD_CLASSES):
         return False
     # strict validation for "contract" records (non-empty contracts, domain, both statements, all 3 probe classes)
     if rec_class == "contract":
@@ -425,65 +492,340 @@ def is_valid_record(
     return bool(str(rec.get("oracle", "")).strip())
 
 
+def _materialize_alternate_view(
+    parent: dict[str, Any],
+    alt: Any,
+    *,
+    target: str | None = None,
+) -> dict[str, Any] | None:
+    """Validate and materialize one ``alternates`` entry into a standalone Schema-3 record view.
+
+    Every alternate must carry its own ``(norm, bag)`` fingerprint and its own passing oracle
+    ``verified`` block (never inherited from ``parent``), stay on the same ``(program, target,
+    plan, numeric_hash, deterministic, contracts, domain)``, enforce non-empty ``verified_on``
+    when present, and never use a non-launchable class.
+    """
+    if not isinstance(parent, dict) or not isinstance(alt, dict):
+        return None
+    parent_target = parent.get("target")
+    if not (isinstance(parent_target, str) and parent_target):
+        return None
+    alt_target = alt.get("target")
+    if alt_target is not None and str(alt_target) != parent_target:
+        return None
+    if target is not None and parent_target != target:
+        return None
+    alt_norm = alt.get("norm")
+    alt_bag = alt.get("bag")
+    if not (isinstance(alt_norm, str) and alt_norm and isinstance(alt_bag, str) and alt_bag):
+        return None
+    alt_ver = alt.get("verified")
+    if not isinstance(alt_ver, dict):
+        return None
+    if alt_ver.get("pass") is not True or not str(alt_ver.get("oracle") or alt_ver.get("check") or "").strip():
+        return None
+
+    parent_prog = str(parent.get("program") or "")
+    alt_prog = alt.get("program")
+    if alt_prog is not None and str(alt_prog) != parent_prog:
+        return None
+
+    parent_plan = str(parent.get("plan") or "")
+    alt_plan = alt.get("plan")
+    if alt_plan is not None and str(alt_plan) != parent_plan:
+        return None
+
+    parent_nh = str(parent.get("numeric_hash") or "")
+    alt_nh = alt.get("numeric_hash")
+    if alt_nh is not None and str(alt_nh) != parent_nh:
+        return None
+
+    parent_det = bool(parent.get("deterministic", True))
+    if "deterministic" in alt:
+        if not isinstance(alt["deterministic"], bool) or alt["deterministic"] != parent_det:
+            return None
+
+    parent_is_contract = parent.get("class") == "contract"
+    alt_cls = alt.get("class")
+    if alt_cls is not None and (not isinstance(alt_cls, str) or alt_cls not in VALID_RECORD_CLASSES):
+        return None
+    eff_contracts: list[str] = []
+    parent_dom: dict[str, Any] = {}
+    if parent_is_contract:
+        if alt_cls != "contract":
+            return None
+        raw_parent_c = parent.get("contracts")
+        if not (isinstance(raw_parent_c, list) and raw_parent_c and all(isinstance(c, str) and c for c in raw_parent_c)):
+            return None
+        raw_parent_dom = parent.get("domain")
+        if not (isinstance(raw_parent_dom, dict) and raw_parent_dom):
+            return None
+        parent_dom = dict(raw_parent_dom)
+        parent_contracts = frozenset(raw_parent_c)
+        if "contracts" in alt and alt["contracts"] is not None:
+            raw_c = alt["contracts"]
+            if not (isinstance(raw_c, list) and raw_c and all(isinstance(c, str) and c for c in raw_c)):
+                return None
+            eff_contracts = list(raw_c)
+        else:
+            eff_contracts = list(raw_parent_c)
+        if frozenset(eff_contracts) != parent_contracts:
+            return None
+        if "domain" in alt and alt["domain"] is not None:
+            if not isinstance(alt["domain"], dict) or alt["domain"] != parent_dom:
+                return None
+    else:
+        if (
+            alt_cls == "contract"
+            or ("contracts" in alt and alt["contracts"] is not None)
+            or ("domain" in alt and alt["domain"] is not None)
+        ):
+            return None
+
+    raw_probes = alt.get("probes")
+    if raw_probes is not None and not isinstance(raw_probes, list):
+        return None
+    raw_same = alt.get("same_digest_as")
+    if raw_same is not None and not isinstance(raw_same, list):
+        return None
+    raw_lint = alt.get("lint")
+    if raw_lint is not None and not isinstance(raw_lint, dict):
+        return None
+    raw_tc = alt.get("toolchain")
+    if raw_tc is not None and not isinstance(raw_tc, dict):
+        return None
+    alt_tc = raw_tc if isinstance(raw_tc, dict) else (
+        alt_ver.get("toolchain") if isinstance(alt_ver.get("toolchain"), dict) else {}
+    )
+
+    view: dict[str, Any] = {
+        "schema": parent.get("schema", RECORD_SCHEMA),
+        "program": parent_prog,
+        "target": parent_target,
+        "norm": alt_norm,
+        "bag": alt_bag,
+        "plan": parent_plan,
+        "numeric_hash": parent_nh,
+        "class": (
+            str(alt_cls)
+            if alt_cls is not None
+            else infer_record_class(alt_ver.get("oracle") or alt_ver.get("check") or "", detail=alt_ver.get("detail"))
+        ),
+        "deterministic": parent_det,
+        "probes": list(raw_probes) if raw_probes is not None else [],
+        "same_digest_as": list(raw_same) if raw_same is not None else [],
+        "lint": dict(raw_lint) if raw_lint is not None else {},
+        "toolchain": dict(alt_tc),
+        "verified": dict(alt_ver),
+    }
+    if alt.get("why"):
+        view["why"] = str(alt["why"])
+    if parent_is_contract:
+        view["contracts"] = eff_contracts
+        view["domain"] = parent_dom
+        view["verified_statements"] = alt.get("verified_statements")
+        view["probe_classes"] = alt.get("probe_classes")
+    parent_has_von = "verified_on" in parent and parent["verified_on"] is not None
+    if parent_has_von:
+        p_von = parent["verified_on"]
+        if not (isinstance(p_von, list) and len(p_von) > 0 and all(isinstance(c, str) and c.strip() for c in p_von)):
+            return None
+    if "verified_on" in alt and alt["verified_on"] is not None:
+        alt_v_on = alt["verified_on"]
+        if not (
+            isinstance(alt_v_on, list)
+            and len(alt_v_on) > 0
+            and all(isinstance(c, str) and c.strip() for c in alt_v_on)
+        ):
+            return None
+        view["verified_on"] = [c.strip() for c in alt_v_on]
+    elif parent_has_von:
+        view["verified_on"] = [c.strip() for c in parent["verified_on"]]
+
+    if not is_valid_record(view, target=parent_target):
+        return None
+    return view
+
+
+def iter_valid_record_views(rec: Any, *, target: str | None = None) -> list[dict[str, Any]]:
+    """Return ``[rec, *valid_alternates]`` for a valid Schema-3 record, or ``[]`` if ``rec`` is invalid."""
+    if not is_valid_record(rec, target=target):
+        return []
+    views = [rec]
+    alts = rec.get("alternates")
+    if isinstance(alts, list):
+        for alt in alts:
+            view = _materialize_alternate_view(rec, alt, target=target)
+            if view is not None:
+                views.append(view)
+    return views
+
+
+def add_verified_alternate(primary: dict[str, Any], alternate: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``primary`` preserving ``alternate`` (and its valid alternates) under ``alternates``.
+
+    Enforces identical ``(program, target, plan, numeric_hash, contracts)`` and full oracle validity on
+    every alternate entry; skips entries whose ``(norm, bag)`` already equals ``primary`` or an existing
+    alternate. Never mutates ``primary`` or ``alternate`` in place.
+    """
+    if not is_valid_record(primary):
+        raise ValueError(f"primary record for {primary.get('program')!r} is not a valid verification record")
+    if not is_valid_record(alternate):
+        raise ValueError(f"alternate record for {alternate.get('program')!r} is not a valid verification record")
+    for field in ("program", "target", "plan", "numeric_hash"):
+        pv = str(primary.get(field) or "")
+        av = str(alternate.get(field) or "")
+        if pv != av:
+            raise ValueError(
+                f"cannot attach alternate for {primary.get('program')!r}: {field} mismatch ({av!r} != {pv!r})"
+            )
+    if bool(primary.get("deterministic", True)) != bool(alternate.get("deterministic", True)):
+        raise ValueError(
+            f"cannot attach alternate for {primary.get('program')!r}: deterministic mismatch "
+            f"({alternate.get('deterministic')!r} != {primary.get('deterministic')!r})"
+        )
+    p_is_c = primary.get("class") == "contract"
+    a_is_c = alternate.get("class") == "contract"
+    p_c = frozenset(primary.get("contracts") or ()) if p_is_c else frozenset()
+    a_c = frozenset(alternate.get("contracts") or ()) if a_is_c else frozenset()
+    if p_is_c != a_is_c or p_c != a_c:
+        raise ValueError(
+            f"cannot attach alternate for {primary.get('program')!r}: contract metadata mismatch"
+        )
+    if p_is_c and primary.get("domain") != alternate.get("domain"):
+        raise ValueError(
+            f"cannot attach alternate for {primary.get('program')!r}: contract domain mismatch"
+        )
+
+    out = dict(primary)
+    seen: set[tuple[str, str]] = {(str(primary["norm"]), str(primary["bag"]))}
+    merged: list[dict[str, Any]] = []
+
+    def _strip_alt(entry: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in entry.items() if k not in ("alternates", "history")}
+
+    candidates: list[dict[str, Any]] = []
+    if isinstance(primary.get("alternates"), list):
+        candidates.extend(a for a in primary["alternates"] if isinstance(a, dict))
+    candidates.append(alternate)
+    if isinstance(alternate.get("alternates"), list):
+        candidates.extend(a for a in alternate["alternates"] if isinstance(a, dict))
+
+    for cand in candidates:
+        view = _materialize_alternate_view(primary, cand, target=str(primary["target"]))
+        if view is None:
+            continue
+        fp = (str(view["norm"]), str(view["bag"]))
+        if fp in seen:
+            continue
+        seen.add(fp)
+        merged.append(_strip_alt(view))
+
+    if merged:
+        out["alternates"] = merged
+    else:
+        out.pop("alternates", None)
+    return out
+
+
 def record_path(base_dir: str | Path, name: str, target: str) -> Path:
     """Canonical committed record path: ``<base_dir>/<target>/<name>.json``."""
     t = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(target))
     return Path(base_dir) / t / f"{name}.json"
 
 
-def _scan_dir_for_target(base_dir: Path, target: str) -> dict[tuple[str, str, str], tuple[str, dict[str, Any]]]:
-    """Build or fetch mtime-validated content index ``(norm, bag, target) -> (path, record)``."""
+def _scan_dir_indices(
+    base_dir: Path,
+    target: str,
+) -> tuple[
+    dict[tuple[str, str, str, frozenset[str], str | None], tuple[str, dict[str, Any]]],
+    dict[str, list[tuple[str, dict[str, Any]]]],
+]:
+    """Build or fetch mtime-validated content index and program index for ``(base_dir, target)``."""
     t_clean = re.sub(r"[^a-zA-Z0-9_.-]+", "_", str(target))
     tdir = base_dir / t_clean
     scan_dir = tdir if tdir.is_dir() else (base_dir if base_dir.is_dir() else None)
     if scan_dir is None:
-        return {}
+        return {}, {}
     try:
         st = scan_dir.stat()
-        entries = sorted(
-            (e for e in os.scandir(scan_dir) if e.is_file() and e.name.endswith(".json")),
-            key=lambda e: e.name,
-        )
-        max_mtime = max((e.stat().st_mtime_ns for e in entries), default=0)
-        sig = (st.st_mtime_ns, len(entries), max_mtime)
+        scanned: list[tuple[os.DirEntry[str], tuple[str, int, int, int, int]]] = []
+        with os.scandir(scan_dir) as it:
+            for e in it:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    if not e.is_file():
+                        continue
+                    s = e.stat()
+                except OSError:
+                    continue
+                scanned.append((e, (e.name, s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino)))
     except OSError:
-        return {}
+        return {}, {}
+    scanned.sort(key=lambda item: item[1][0])
+    entries = [item[0] for item in scanned]
+    entry_sig = tuple(item[1] for item in scanned)
+    sig = (st.st_mtime_ns, entry_sig)
     cache_key = (str(scan_dir), target)
     with _CACHE_LOCK:
-        cached = _DIR_INDEX_CACHE.get(cache_key)
-        if cached is not None and cached[0] == sig:
-            return cached[1]
+        cached_idx = _DIR_INDEX_CACHE.get(cache_key)
+        cached_prog = _DIR_BY_PROGRAM_CACHE.get(cache_key)
+        if cached_idx is not None and cached_prog is not None and cached_idx[0] == sig and cached_prog[0] == sig:
+            return cached_idx[1], cached_prog[1]
 
     idx: dict[tuple[str, str, str, frozenset[str], str | None], tuple[str, dict[str, Any]]] = {}
+    by_prog: dict[str, list[tuple[str, dict[str, Any]]]] = {}
     for ent in entries:
         try:
             with open(ent.path, encoding="utf-8") as fh:
                 rec = json.load(fh)
-        except (OSError, ValueError):
+            views = iter_valid_record_views(rec, target=target)
+        except (OSError, ValueError, TypeError):
             continue
-        if not is_valid_record(rec, target=target):
+        if not views:
             continue
-        rec_contracts = frozenset(rec.get("contracts") or ()) if rec.get("class") == "contract" else frozenset()
-        rec_nh = rec.get("numeric_hash")
-        rec_nh_key = str(rec_nh) if isinstance(rec_nh, str) and rec_nh else None
-        keys_to_index = [(rec["norm"], rec["bag"], rec["target"], rec_contracts, None)]
-        if rec_nh_key is not None:
-            keys_to_index.append((rec["norm"], rec["bag"], rec["target"], rec_contracts, rec_nh_key))
-        cur_rank = CLASS_STRENGTH_RANK.get(str(rec.get("class", "bound")), 0)
-        for k in keys_to_index:
-            prev = idx.get(k)
-            if prev is None or cur_rank < CLASS_STRENGTH_RANK.get(str(prev[1].get("class", "bound")), 0):
-                idx[k] = (ent.path, rec)
+        prog_name = rec.get("program")
+        if isinstance(prog_name, str) and prog_name:
+            by_prog.setdefault(prog_name, []).append((ent.path, rec))
+        for view in views:
+            rec_contracts = frozenset(view.get("contracts") or ()) if view.get("class") == "contract" else frozenset()
+            rec_nh = view.get("numeric_hash")
+            rec_nh_key = str(rec_nh) if isinstance(rec_nh, str) and rec_nh else None
+            keys_to_index = [(view["norm"], view["bag"], view["target"], rec_contracts, None)]
+            if rec_nh_key is not None:
+                keys_to_index.append((view["norm"], view["bag"], view["target"], rec_contracts, rec_nh_key))
+            cur_rank = CLASS_STRENGTH_RANK.get(str(view.get("class", "bound")), 0)
+            for k in keys_to_index:
+                prev = idx.get(k)
+                if prev is None or cur_rank < CLASS_STRENGTH_RANK.get(str(prev[1].get("class", "bound")), 0):
+                    idx[k] = (ent.path, view)
 
     with _CACHE_LOCK:
         _DIR_INDEX_CACHE[cache_key] = (sig, idx)
-    return idx
+        _DIR_BY_PROGRAM_CACHE[cache_key] = (sig, by_prog)
+    return idx, by_prog
+
+
+def _scan_dir_for_target(
+    base_dir: Path, target: str
+) -> dict[tuple[str, str, str, frozenset[str], str | None], tuple[str, dict[str, Any]]]:
+    """Build or fetch mtime-validated content index ``(norm, bag, target, contracts, numeric_hash) -> (path, record)``."""
+    return _scan_dir_indices(base_dir, target)[0]
+
+
+def _scan_dir_by_program(base_dir: Path, target: str) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+    """Build or fetch mtime-validated program index ``program -> [(path, record), ...]`` for diagnostics only."""
+    return _scan_dir_indices(base_dir, target)[1]
 
 
 def invalidate_cache() -> None:
-    """Clear the in-memory content index cache (for tests or after writing records)."""
+    """Clear the in-memory content index and compiler-toolchain caches (for tests or after writing records)."""
+    global _COMPILER_TOOLCHAIN_CACHE
     with _CACHE_LOCK:
         _DIR_INDEX_CACHE.clear()
+        _DIR_BY_PROGRAM_CACHE.clear()
+        _COMPILER_TOOLCHAIN_CACHE = None
 
 
 def find_verified(
@@ -498,6 +840,7 @@ def find_verified(
     """Strictly content-keyed lookup by ``(norm, bag, target, required_contracts[, numeric_hash])``.
 
     Guaranteed lookup isolation:
+      - Matches exact primary records or validated oracle-backed ``alternates`` entries only.
       - Contract-free lookups (``required_contracts=()``) NEVER return a ``class='contract'`` record.
       - Contract lookups ONLY match a ``class='contract'`` record with the exact same contract set.
       - When ``numeric_hash`` is provided, only records matching that exact ``numeric_hash`` are returned
@@ -516,6 +859,97 @@ def find_verified(
         hit = idx.get(key)
         if hit is not None:
             return hit
+    return None
+
+
+def diagnose_toolchain_drift(
+    program: str,
+    target: str,
+    search_dirs: list[str | Path] | tuple[str | Path, ...],
+    *,
+    norm: str,
+    bag: str,
+    plan_hash: str | None = None,
+    numeric_hash: str | None = None,
+    required_contracts: tuple[str, ...] | list[str] | frozenset[str] = (),
+    active_toolchain: dict[str, str] | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    """Diagnose fail-closed PTX mismatch caused by a ``ptxas`` or ``cutlass_dsl`` toolchain upgrade.
+
+    Diagnostic-only: NEVER authorizes a launch. Called only after strict content-keyed
+    ``find_verified()`` returns ``None``. Returns ``(message, record)`` when a valid committed record
+    for ``(program, target)`` matches the manifest's contracts/plan/numeric hash yet was verified on a
+    different compiler toolchain (and no primary or alternate view covers the active toolchain).
+    """
+    if not program or not target:
+        return None
+    cur_tc = dict(active_toolchain) if active_toolchain is not None else active_compiler_toolchain()
+    cur_ptxas = str(cur_tc.get("ptxas") or "").strip()
+    cur_cutlass = str(cur_tc.get("cutlass_dsl") or "").strip()
+    if not cur_ptxas and not cur_cutlass:
+        return None
+    req = frozenset(str(c) for c in required_contracts if c)
+    want_plan = str(plan_hash) if plan_hash else None
+    want_nh = str(numeric_hash) if numeric_hash else None
+
+    for d in search_dirs:
+        if not d:
+            continue
+        by_prog = _scan_dir_by_program(Path(d), str(target))
+        for _path, rec in by_prog.get(str(program), ()):
+            rec_contracts = frozenset(rec.get("contracts") or ()) if rec.get("class") == "contract" else frozenset()
+            if rec_contracts != req:
+                continue
+            if want_nh and str(rec.get("numeric_hash") or "") != want_nh:
+                continue
+            if want_plan and str(rec.get("plan") or "") != want_plan:
+                continue
+            views = iter_valid_record_views(rec, target=str(target))
+            if not views:
+                continue
+            if any(v["norm"] == norm and v["bag"] == bag for v in views):
+                continue
+
+            ptxas_seen: list[str] = []
+            cutlass_seen: list[str] = []
+            active_covered = False
+            for view in views:
+                vtc = extract_compiler_toolchain(view)
+                vp = vtc.get("ptxas", "")
+                vc = vtc.get("cutlass_dsl", "")
+                if vp and vp not in ptxas_seen:
+                    ptxas_seen.append(vp)
+                if vc and vc not in cutlass_seen:
+                    cutlass_seen.append(vc)
+                has_any_tc = bool(vp or vc)
+                ptxas_ok = (not cur_ptxas) or (not vp) or (vp == cur_ptxas)
+                cutlass_ok = (not cur_cutlass) or (not vc) or (vc == cur_cutlass)
+                if has_any_tc and ptxas_ok and cutlass_ok:
+                    active_covered = True
+            if active_covered:
+                continue
+
+            ptxas_drifted = bool(cur_ptxas and ptxas_seen and cur_ptxas not in ptxas_seen)
+            cutlass_drifted = bool(cur_cutlass and cutlass_seen and cur_cutlass not in cutlass_seen)
+            if ptxas_drifted:
+                rec_p = ", ".join(ptxas_seen)
+                extra_c = f" (cutlass_dsl {', '.join(cutlass_seen)} -> {cur_cutlass})" if cutlass_drifted else ""
+                msg = (
+                    f"ptxas toolchain drift: committed baseline was verified on ptxas {rec_p}, "
+                    f"current is {cur_ptxas}{extra_c} "
+                    f"(got norm={norm} bag={bag}, baseline norm={rec['norm']} bag={rec['bag']}); "
+                    "run verify_local_kernel() or refresh baselines"
+                )
+                return msg, rec
+            if cutlass_drifted:
+                rec_c = ", ".join(cutlass_seen)
+                msg = (
+                    f"cutlass_dsl toolchain drift: committed baseline was verified on cutlass_dsl {rec_c}, "
+                    f"current is {cur_cutlass} "
+                    f"(got norm={norm} bag={bag}, baseline norm={rec['norm']} bag={rec['bag']}); "
+                    "run verify_local_kernel() or refresh baselines"
+                )
+                return msg, rec
     return None
 
 
@@ -681,6 +1115,21 @@ def write_record(path: str | Path, rec: dict[str, Any]) -> Path:
     ver = rec.get("verified")
     if isinstance(ver, dict) and "matched_nonfinite_by_output" in ver:
         _validate_matched_nonfinite_for_write(ver["matched_nonfinite_by_output"], str(rec.get("program", "")))
+    if "alternates" in rec:
+        alts = rec["alternates"]
+        if not isinstance(alts, list):
+            raise ValueError(f"refusing to write record with non-list alternates for {rec.get('program')!r}")
+        for idx_alt, alt in enumerate(alts):
+            view = _materialize_alternate_view(rec, alt, target=str(rec.get("target") or ""))
+            if view is None:
+                raise ValueError(
+                    f"refusing to write record with invalid alternate[{idx_alt}] for {rec.get('program')!r}"
+                )
+            aver = view.get("verified")
+            if isinstance(aver, dict) and "matched_nonfinite_by_output" in aver:
+                _validate_matched_nonfinite_for_write(
+                    aver["matched_nonfinite_by_output"], f"{rec.get('program', '')}.alternates[{idx_alt}]"
+                )
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")

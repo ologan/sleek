@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Tests: 2-CTA tcgen05 var_m_nn (dgrad) plan, uncapped Peled POR BFS, manifest & AOT preflight."""
+"""Verification tests: 2-CTA tcgen05 var_m_nn (dgrad) plan, uncapped Peled POR BFS, manifest & AOT preflight."""
 import json
 
 import pytest
@@ -48,14 +48,13 @@ def test_2cta_dgrad_plan_por_and_manifest_cpu():
 
 
 @pytest.mark.compile
-def test_2cta_dgrad_cpu_aot_0b_stack_fence_lint_and_sass(tmp_path):
+def test_2cta_dgrad_cpu_aot_0b_stack_fence_lint_and_sass():
     from sleek.remote.aot_cache import compile_program_aot
 
     art = compile_program_aot(
         "grouped_bf16_dgrad",
         target="sm_100f",
         pins={"grouped_gemm.cta_group": 2},
-        cache_dir=tmp_path,
     )
     assert art.so_path.is_file()
     assert int(art.stack_bytes or 0) == 0, f"expected 0 B stack, got {art.stack_bytes}"

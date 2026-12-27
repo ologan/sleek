@@ -26,6 +26,19 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
         return slots.get(canon, canon)
     q_n, k_n, v_n, o_n, lse_n = _s("q"), _s("k"), _s("v"), _s("o"), _s("lse")
     qo_n, win_n, sc_n = _s("q_offset"), _s("window"), _s("scale")
+    g_ir = getattr(prog, "graph", prog)
+    dom_map = dict(getattr(g_ir, "domains", ()) or ())
+    q_decl_f16 = any(
+        getattr(d, "name", None) == q_n and str(getattr(d, "dtype", "")) in ("f16", "float16")
+        for d in (getattr(g_ir, "decls", ()) or ())
+    )
+    is_f16 = (
+        dom_map.get("attn.qkv_dtype") == "float16"
+        or str(plan.get("attn.precision", "") or "") == "f16"
+        or q_decl_f16
+    )
+    qkv_ct = "cutlass.Float16" if is_f16 else "cutlass.BFloat16"
+    qkv_alias = "F16" if is_f16 else "BF16"
     if op == "prefill_tc":
         order = SoftmaxOrder.from_dict(plan["attn.softmax_order"])
         D = int(plan["attn.head_dim"])
@@ -55,7 +68,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                 getattr(prog, "where", None),
                 "use at least 2 KV stages",
             )
-        use_f16_p = order.p_round == "f16"
+        use_f16_p = (order.p_round == "f16") and (not is_f16)
         use_fma_denom = "denom_update" in order.fma_sites
         causal = bool(plan.get("attn.causal", True))
         softcap = float(plan.get("attn.softcap", 0.0) or 0.0)
@@ -102,7 +115,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
         _mma.emit_smem_swizzle_layout(w, fn_name="_shared_layout", dynamic_width=False)
         _mma.emit_acc_rowcol_view(w, fn_name="_mn_view")
         _mma.emit_smem_transpose_view(w, fn_name="_transposed")
-        _mma.emit_acc_to_a_frag(w, fn_name="_as_a_p", dst_dtype="cutlass.Float16" if use_f16_p else "cutlass.BFloat16")
+        _mma.emit_acc_to_a_frag(w, fn_name="_as_a_p", dst_dtype="cutlass.Float16" if (is_f16 or use_f16_p) else "cutlass.BFloat16")
         w("@cute.jit")
         w("def _quad_sum_rn(x: cutlass.Float32) -> cutlass.Float32:")
         with w.block():
@@ -149,14 +162,14 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                     w("if row_idx < row_limit:")
                     with w.block():
                         if batched_4d:
-                            w(f"g_p = cute.make_ptr(cutlass.BFloat16, src_base + (head_off + I64(row_idx) * I64({D}) + cc) * I64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                            w(f"g_p = cute.make_ptr({qkv_ct}, src_base + (head_off + I64(row_idx) * I64({D}) + cc) * I64(2), cute.AddressSpace.gmem, assumed_align=16)")
                         else:
-                            w("g_p = cute.make_ptr(cutlass.BFloat16, src_base + (I64(row_idx) * row_stride + col_off + cc) * I64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                            w(f"g_p = cute.make_ptr({qkv_ct}, src_base + (I64(row_idx) * row_stride + col_off + cc) * I64(2), cute.AddressSpace.gmem, assumed_align=16)")
                         w("g_v = cute.make_tensor(g_p, cute.make_layout((8,)))")
                         w("cute.copy(atom_g2s, g_v, s_v)")
                     w("else:")
                     with w.block():
-                        w("s_v.fill(cutlass.BFloat16(0.0))")
+                        w(f"s_v.fill({qkv_ct}(0.0))")
             w("")
 
         _emit_loader("_load_q_tile", Br, n_it_q)
@@ -194,7 +207,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             w("th = tiled_mma.get_slice(tid)")
             w("ra = th.make_fragment_A(th.partition_A(a))")
             w("copy_a = cute.make_tiled_copy_A(")
-            w("    cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16),")
+            w(f"    cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), {qkv_ct}),")
             w("    tiled_mma,")
             w(")")
             w("ta = copy_a.get_slice(tid)")
@@ -202,7 +215,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             w("return ra")
         w("")
         w("@cute.jit")
-        w("def _mma_rs(ra: cute.Tensor, b: cute.Tensor, acc: cute.Tensor, tiled_mma: cute.TiledMma, b_transpose: cutlass.Constexpr = False, b_dtype: cutlass.Constexpr = cutlass.BFloat16):")
+        w(f"def _mma_rs(ra: cute.Tensor, b: cute.Tensor, acc: cute.Tensor, tiled_mma: cute.TiledMma, b_transpose: cutlass.Constexpr = False, b_dtype: cutlass.Constexpr = {qkv_ct}):")
         with w.block():
             w("tid, _, _ = cute.arch.thread_idx()")
             w("th = tiled_mma.get_slice(tid)")
@@ -229,15 +242,18 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
             w(f"def kernel({_params(tensors, scalars)}, mma32: cute.TiledMma{extra_mma_param}):")
             with w.block():
                 w("F32 = cutlass.Float32")
-                w("BF16 = cutlass.BFloat16")
-                if use_f16_p:
+                if is_f16:
                     w("F16 = cutlass.Float16")
+                else:
+                    w("BF16 = cutlass.BFloat16")
+                    if use_f16_p:
+                        w("F16 = cutlass.Float16")
                 w("I32 = cutlass.Int32")
                 if key_mask:
                     w("U8 = cutlass.Uint8")
                 w("tid, _, _ = cute.arch.thread_idx()")
                 w("bx, h, _ = cute.arch.block_idx()")
-                w("atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), BF16, num_bits_per_copy=128)")
+                w(f"atom_g2s = cute.make_copy_atom(cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL), {qkv_alias}, num_bits_per_copy=128)")
                 w("n_q_tiles = (t_len + I32(63)) // I32(64)")
                 w("owned = n_q_tiles - I32(1) - bx")
                 if batched_4d:
@@ -247,12 +263,12 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                 else:
                     w("kv_h = h // (h_q // h_kv)")
                 w("allocator = cutlass.utils.SmemAllocator()")
-                v_smem_dt = "F16" if use_f16_p else "BF16"
+                v_smem_dt = "F16" if (is_f16 or use_f16_p) else "BF16"
                 for st in range(kv_stages):
-                    w(f"sK{st} = allocator.allocate_tensor(BF16, _shared_layout({Bc}, {D}), byte_alignment=128)")
+                    w(f"sK{st} = allocator.allocate_tensor({qkv_alias}, _shared_layout({Bc}, {D}), byte_alignment=128)")
                     w(f"sV{st} = allocator.allocate_tensor({v_smem_dt}, _shared_layout({Bc}, {D}), byte_alignment=128)")
                 if Bc < 64:
-                    w(f"sQ = allocator.allocate_tensor(BF16, _shared_layout(64, {D}), byte_alignment=128)")
+                    w(f"sQ = allocator.allocate_tensor({qkv_alias}, _shared_layout(64, {D}), byte_alignment=128)")
                 if doc_mask:
                     w(f"sDocK = allocator.allocate_tensor(I32, cute.make_layout(({Bc},)), byte_alignment=16)")
                 if key_mask:
@@ -393,7 +409,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                             w(f"cute.arch.cp_async_wait_group({kv_stages - 1})")
                             w("cute.arch.barrier()")
                             w("scores.fill(F32(0.0))")
-                            w(f"_mma_rs(rq, {sk_cur}, scores, mma32, False, BF16)")
+                            w(f"_mma_rs(rq, {sk_cur}, scores, mma32, False, {qkv_alias})")
                             if key_mask:
                                 w("edge = True")
                             elif block_mask:
@@ -577,7 +593,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                                         with w.block():
                                             w("ao[r, oc] = _mul_rn(ao[r, oc], rho)")
                             pv_mma = "mma32_pv" if use_f16_p else "mma32"
-                            pv_dt = "F16" if use_f16_p else "BF16"
+                            pv_dt = "F16" if (is_f16 or use_f16_p) else "BF16"
                             w(f"_mma_rs(_as_a_p(scores), _transposed({sv_cur}), acc, {pv_mma}, True, {pv_dt})")
                             w("if cutlass.const_expr(not allow_racy):")
                             with w.block():
@@ -626,16 +642,19 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                         with w.block():
                             lse_ix = "h, qi" if batched_4d else "qi, h"
                             w(f"{lse_n}[{lse_ix}] = -F32.inf")
+                if is_f16:
+                    w(f"_o_out = cute.make_tensor(cute.recast_ptr({o_n}.iterator, dtype=F16), {o_n}.layout)")
                 w("for i in cutlass.range_constexpr(cute.size(acc)):")
                 with w.block():
                     w("rr, dd = o_coord[i]")
                     w("qi = owned * I32(64) + rr")
                     w("if qi < t_len:")
                     with w.block():
+                        o_dst = "_o_out" if is_f16 else o_n
                         if batched_4d:
-                            w(f"{o_n}[h * t_len + qi, dd] = BF16(acc[i])")
+                            w(f"{o_dst}[h * t_len + qi, dd] = {qkv_alias}(acc[i])")
                         else:
-                            w(f"{o_n}[qi, h * I32({D}) + dd] = BF16(acc[i])")
+                            w(f"{o_dst}[qi, h * I32({D}) + dd] = {qkv_alias}(acc[i])")
             w("")
             w("@cute.jit")
             w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")
@@ -644,7 +663,7 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                 if key_mask:
                     w("U8 = cutlass.Uint8")
                 w("mma32 = cute.make_tiled_mma(")
-                w("    warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),")
+                w(f"    warp.MmaF16BF16Op({qkv_ct}, cutlass.Float32, (16, 8, 16)),")
                 w(f"    ({warps}, 1, 1),")
                 w(f"    permutation_mnk=({Br}, 16, 16),")
                 w(")")
@@ -674,21 +693,30 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
         w(f"def kernel({_params(tensors, scalars)}):")
         with w.block():
             w("F32 = cutlass.Float32")
-            w("BF16 = cutlass.BFloat16")
+            w("F16 = cutlass.Float16" if is_f16 else "BF16 = cutlass.BFloat16")
             w("I32 = cutlass.Int32")
             w("lane, _, _ = cute.arch.thread_idx()")
             w("bx, by, _ = cute.arch.block_idx()")
             if op == "prefill_gqa":
+                if is_f16:
+                    w(f"_q_in = cute.make_tensor(cute.recast_ptr({q_n}.iterator, dtype=F16), {q_n}.layout)")
+                    w(f"_k_in = cute.make_tensor(cute.recast_ptr({k_n}.iterator, dtype=F16), {k_n}.layout)")
+                    w(f"_v_in = cute.make_tensor(cute.recast_ptr({v_n}.iterator, dtype=F16), {v_n}.layout)")
+                    w(f"_o_out = cute.make_tensor(cute.recast_ptr({o_n}.iterator, dtype=F16), {o_n}.layout)")
+                q_s = "_q_in" if is_f16 else q_n
+                k_s = "_k_in" if is_f16 else k_n
+                v_s = "_v_in" if is_f16 else v_n
+                o_s = "_o_out" if is_f16 else o_n
                 w("row, h = bx, by")
                 w("if row < t_len and h < h_q:")
                 with w.block():
                     w("kv_h = h // (h_q // h_kv)")
                     w("q_base, kv_base = h * head_dim, kv_h * head_dim")
                     w("d0, d1, d2, d3 = lane, lane + I32(32), lane + I32(64), lane + I32(96)")
-                    w(f"q0 = F32({q_n}[row, q_base + d0]) if d0 < head_dim else F32(0.0)")
-                    w(f"q1 = F32({q_n}[row, q_base + d1]) if d1 < head_dim else F32(0.0)")
-                    w(f"q2 = F32({q_n}[row, q_base + d2]) if d2 < head_dim else F32(0.0)")
-                    w(f"q3 = F32({q_n}[row, q_base + d3]) if d3 < head_dim else F32(0.0)")
+                    w(f"q0 = F32({q_s}[row, q_base + d0]) if d0 < head_dim else F32(0.0)")
+                    w(f"q1 = F32({q_s}[row, q_base + d1]) if d1 < head_dim else F32(0.0)")
+                    w(f"q2 = F32({q_s}[row, q_base + d2]) if d2 < head_dim else F32(0.0)")
+                    w(f"q3 = F32({q_s}[row, q_base + d3]) if d3 < head_dim else F32(0.0)")
                     w("o0, o1, o2, o3 = F32(0.0), F32(0.0), F32(0.0), F32(0.0)")
                     w("m_i, l_i = F32(-1e30), F32(0.0)")
                     w(f"limit = {qo_n} + row + I32(1)")
@@ -697,10 +725,10 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                         w("limit = tkv")
                     w("for kv in range(limit):")
                     with w.block():
-                        w(f"k0 = F32({k_n}[kv, kv_base + d0]) if d0 < head_dim else F32(0.0)")
-                        w(f"k1 = F32({k_n}[kv, kv_base + d1]) if d1 < head_dim else F32(0.0)")
-                        w(f"k2 = F32({k_n}[kv, kv_base + d2]) if d2 < head_dim else F32(0.0)")
-                        w(f"k3 = F32({k_n}[kv, kv_base + d3]) if d3 < head_dim else F32(0.0)")
+                        w(f"k0 = F32({k_s}[kv, kv_base + d0]) if d0 < head_dim else F32(0.0)")
+                        w(f"k1 = F32({k_s}[kv, kv_base + d1]) if d1 < head_dim else F32(0.0)")
+                        w(f"k2 = F32({k_s}[kv, kv_base + d2]) if d2 < head_dim else F32(0.0)")
+                        w(f"k3 = F32({k_s}[kv, kv_base + d3]) if d3 < head_dim else F32(0.0)")
                         w("dot = q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3")
                         w("dot = dot + cute.arch.shuffle_sync_bfly(dot, offset=16)")
                         w("dot = dot + cute.arch.shuffle_sync_bfly(dot, offset=8)")
@@ -713,10 +741,10 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                         w("p = cute.math.exp(sc - m_new)")
                         w("l_i = l_i * alpha + p")
                         w("m_i = m_new")
-                        w(f"v0 = F32({v_n}[kv, kv_base + d0]) if d0 < head_dim else F32(0.0)")
-                        w(f"v1 = F32({v_n}[kv, kv_base + d1]) if d1 < head_dim else F32(0.0)")
-                        w(f"v2 = F32({v_n}[kv, kv_base + d2]) if d2 < head_dim else F32(0.0)")
-                        w(f"v3 = F32({v_n}[kv, kv_base + d3]) if d3 < head_dim else F32(0.0)")
+                        w(f"v0 = F32({v_s}[kv, kv_base + d0]) if d0 < head_dim else F32(0.0)")
+                        w(f"v1 = F32({v_s}[kv, kv_base + d1]) if d1 < head_dim else F32(0.0)")
+                        w(f"v2 = F32({v_s}[kv, kv_base + d2]) if d2 < head_dim else F32(0.0)")
+                        w(f"v3 = F32({v_s}[kv, kv_base + d3]) if d3 < head_dim else F32(0.0)")
                         w("o0 = o0 * alpha + p * v0")
                         w("o1 = o1 * alpha + p * v1")
                         w("o2 = o2 * alpha + p * v2")
@@ -724,16 +752,16 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                     w("inv_l = F32(1.0) / l_i if l_i > F32(0.0) else F32(0.0)")
                     w("if d0 < head_dim:")
                     with w.block():
-                        w(f"{o_n}[row, q_base + d0] = BF16(o0 * inv_l)")
+                        w(f"{o_s}[row, q_base + d0] = {qkv_alias}(o0 * inv_l)")
                     w("if d1 < head_dim:")
                     with w.block():
-                        w(f"{o_n}[row, q_base + d1] = BF16(o1 * inv_l)")
+                        w(f"{o_s}[row, q_base + d1] = {qkv_alias}(o1 * inv_l)")
                     w("if d2 < head_dim:")
                     with w.block():
-                        w(f"{o_n}[row, q_base + d2] = BF16(o2 * inv_l)")
+                        w(f"{o_s}[row, q_base + d2] = {qkv_alias}(o2 * inv_l)")
                     w("if d3 < head_dim:")
                     with w.block():
-                        w(f"{o_n}[row, q_base + d3] = BF16(o3 * inv_l)")
+                        w(f"{o_s}[row, q_base + d3] = {qkv_alias}(o3 * inv_l)")
             elif op == "decode_gqa_split":
                 w("LOG2E = F32(1.4426950408889634)")
                 w("LN2 = F32(0.6931471805599453)")
@@ -863,18 +891,21 @@ def emit_sm12x_attn(w, prog, plan, op: str, tensors, scalars, slots: dict[str, s
                     w("q_base = h * head_dim")
                     if use_pdl:
                         w("cute.arch.griddepcontrol_launch_dependents()")
+                    if is_f16:
+                        w("_o_m = cute.make_tensor(cute.recast_ptr(o.iterator, dtype=F16), o.layout)")
+                    o_m = "_o_m" if is_f16 else "o"
                     w("if d0 < head_dim:")
                     with w.block():
-                        w("o[I32(0), q_base + d0] = BF16(o0 * inv_l)")
+                        w(f"{o_m}[I32(0), q_base + d0] = {qkv_alias}(o0 * inv_l)")
                     w("if d1 < head_dim:")
                     with w.block():
-                        w("o[I32(0), q_base + d1] = BF16(o1 * inv_l)")
+                        w(f"{o_m}[I32(0), q_base + d1] = {qkv_alias}(o1 * inv_l)")
                     w("if d2 < head_dim:")
                     with w.block():
-                        w("o[I32(0), q_base + d2] = BF16(o2 * inv_l)")
+                        w(f"{o_m}[I32(0), q_base + d2] = {qkv_alias}(o2 * inv_l)")
                     w("if d3 < head_dim:")
                     with w.block():
-                        w("o[I32(0), q_base + d3] = BF16(o3 * inv_l)")
+                        w(f"{o_m}[I32(0), q_base + d3] = {qkv_alias}(o3 * inv_l)")
         w("")
         w("@cute.jit")
         w(f"def host({_params(tensors, scalars)}, stream: cuda.CUstream):")

@@ -48,7 +48,7 @@ def _scalar_div(x, y):
 
 def _scalar_unary(op, x):
     try:
-        if op == "log" and x == 0:
+        if op in ("log", "log2", "lg2_approx") and x == 0:
             return -math.inf
         if op == "rsqrt":
             return math.inf if x == 0 else 1.0 / math.sqrt(x)
@@ -58,6 +58,14 @@ def _scalar_unary(op, x):
             c0, c1, c2, c3 = 1.0, 0.695424378, 0.226307675, 0.0782679692
             poly = ((c3 * f + c2) * f + c1) * f + c0
             return math.ldexp(poly, int(k))
+        if op == "ex2_approx_ftz":
+            xf = _f32(float(x))
+            if math.isfinite(xf) and abs(xf) < 2.0 ** -126:
+                xf = math.copysign(0.0, xf)
+            rv = _f32(2.0 ** xf)
+            if math.isfinite(rv) and abs(rv) < 2.0 ** -126:
+                return math.copysign(0.0, rv)
+            return rv
         if op == "rcp_approx":
             xf = _f32(float(x))
             if not math.isfinite(xf):
@@ -69,8 +77,9 @@ def _scalar_unary(op, x):
                 return math.copysign(0.0, rv)
             return rv
         return {"erf": math.erf, "exp": math.exp, "log": math.log, "log1p": math.log1p, "expm1": math.expm1,
-                "sqrt": math.sqrt, "tanh": math.tanh,
-                "sin_approx": math.sin, "cos_approx": math.cos, "exp2": lambda v: 2.0 ** v, "log2": math.log2}[op](x)
+                "sqrt": math.sqrt, "tanh": math.tanh, "tanh_approx": math.tanh,
+                "sin_approx": math.sin, "cos_approx": math.cos, "exp2": lambda v: 2.0 ** v,
+                "log2": math.log2, "lg2_approx": math.log2}[op](x)
     except OverflowError:
         return math.inf
     except ValueError:
@@ -135,7 +144,7 @@ def scalar_value(node, env, memo):
         v = abs(a[0])
     elif op == "neg":
         v = -a[0]
-    elif op in ("erf", "exp", "log", "log1p", "expm1", "sqrt", "tanh", "rsqrt", "sin_approx", "cos_approx", "exp2", "log2", "exp2_poly", "rcp_approx"):
+    elif op in ("erf", "exp", "log", "log1p", "expm1", "sqrt", "tanh", "tanh_approx", "rsqrt", "sin_approx", "cos_approx", "exp2", "ex2_approx_ftz", "log2", "lg2_approx", "exp2_poly", "rcp_approx"):
         v = _scalar_unary(op, a[0])
     elif op == "fma":
         v = _scalar_fma(*a)
@@ -171,8 +180,14 @@ _CALL = {"erf": "cute.math.erf({})", "abs": "cute.math.absf({})", "exp": "cute.m
          "sin_approx": "cute.math.sin({}, fastmath=True)", "cos_approx": "cute.math.cos({}, fastmath=True)",
          "exp2": "cute.math.exp2({}, fastmath=True)", "log2": "cute.math.log2({}, fastmath=True)"}
 _CALL2 = {"min": "cute.math.min({}, {})", "max": "cute.math.max({}, {})"}
-_EMITS = ("add/sub/mul/div/min/max/comparisons/where/erf/abs/exp/log/sqrt/rsqrt/tanh/neg/cast/round_to/fma/sin_approx/"
-          "cos_approx/pairs/interleave")
+_APPROX_INLINE_PTX = {
+    "rcp_approx": "rcp.approx.ftz.f32 {$w0}, {$r0};",
+    "tanh_approx": "tanh.approx.f32 {$w0}, {$r0};",
+    "ex2_approx_ftz": "ex2.approx.ftz.f32 {$w0}, {$r0};",
+    "lg2_approx": "lg2.approx.f32 {$w0}, {$r0};",
+}
+_EMITS = ("add/sub/mul/div/min/max/comparisons/where/erf/abs/exp/log/sqrt/rsqrt/tanh/tanh_approx/neg/cast/round_to/"
+          "fma/sin_approx/cos_approx/ex2_approx_ftz/lg2_approx/pairs/interleave")
 
 
 def _emit_lit(v):
@@ -224,6 +239,15 @@ def emit_tensorssa(root, names):
             return s if top else f"({s})"
         if n.op in _CALL:
             return _CALL[n.op].format(go(n.args[0], True))
+        if n.op in _APPROX_INLINE_PTX:
+            ptx_inst = _APPROX_INLINE_PTX[n.op]
+            arg_txt = go(n.args[0], True)
+            if n.args[0].op == "lit":
+                arg_txt = f"cutlass.Float32({arg_txt})"
+            return (
+                f"cute.arch.inline_ptx({ptx_inst!r}, "
+                f"write_only_types=[cutlass.Float32], read_only_args=[{arg_txt}], has_side_effects=False)"
+            )
         if n.op in _CALL2:
             other = next(go(a, True) for a in n.args if a.op != "lit")
             m = _CALL2[n.op].format(*_emit_args(n.args, lambda a: go(a, True), other))
@@ -436,15 +460,16 @@ def emit_tensorssa_lines(root, names, memo=None, prefix="t", contract=None, pair
             lines.append(f"{nm_p} = {nm_p}_p * cute.math.exp2({nm_p}_k, fastmath=True)")
             memo[id(n)] = nm_p
             return nm_p
-        elif n.op == "rcp_approx":
-            # OPT_CONTRACT('fast_rcp'): inline PTX rcp.approx.ftz.f32 (0 div.rn.f32 calls, 0 B stack)
+        elif n.op in _APPROX_INLINE_PTX:
+            # Pure inline PTX fast-approx unary ops (has_side_effects=False, 0 B stack)
+            ptx_inst = _APPROX_INLINE_PTX[n.op]
             xv = ref(n.args[0])
             is_sc = _scalar_node(n.args[0], scalar_rows) or (pair is not None) or scalar_all
             nm_r = f"{prefix}{len(memo)}"
             if is_sc:
                 x_arg = f"cutlass.Float32({xv})" if n.args[0].op == "lit" else xv
                 lines.append(
-                    f"{nm_r} = cute.arch.inline_ptx('rcp.approx.ftz.f32 {{$w0}}, {{$r0}};', "
+                    f"{nm_r} = cute.arch.inline_ptx({ptx_inst!r}, "
                     f"write_only_types=[cutlass.Float32], read_only_args=[{x_arg}], has_side_effects=False)"
                 )
             else:
@@ -452,7 +477,7 @@ def emit_tensorssa_lines(root, names, memo=None, prefix="t", contract=None, pair
                 lines.append(f"{nm_r}_r.store({xv})")
                 lines.append(f"for _ri in cutlass.range_constexpr(cute.size({nm_r}_r)):")
                 lines.append(
-                    f"    {nm_r}_r[_ri] = cute.arch.inline_ptx('rcp.approx.ftz.f32 {{$w0}}, {{$r0}};', "
+                    f"    {nm_r}_r[_ri] = cute.arch.inline_ptx({ptx_inst!r}, "
                     f"write_only_types=[cutlass.Float32], read_only_args=[{nm_r}_r[_ri]], has_side_effects=False)"
                 )
                 lines.append(f"{nm_r} = {nm_r}_r.load()")
@@ -631,7 +656,7 @@ def infix(root, scalars=None):
             return f"ex.batched_dual_quantize({go(n.args[0])})[0]"
         if n.op == "bcast":
             return go(n.args[0], parent, right)
-        if n.op in ("exp", "log", "log1p", "expm1", "sqrt", "rsqrt", "tanh", "sin_approx", "cos_approx", "exp2", "log2", "exp2_poly", "rcp_approx"):
+        if n.op in ("exp", "log", "log1p", "expm1", "sqrt", "rsqrt", "tanh", "tanh_approx", "sin_approx", "cos_approx", "exp2", "ex2_approx_ftz", "log2", "lg2_approx", "exp2_poly", "rcp_approx"):
             return f"ex.{n.op}({go(n.args[0])})"
         if n.op == "mul_rn":
             return f"ex.mul_rn({go(n.args[0])}, {go(n.args[1])})"

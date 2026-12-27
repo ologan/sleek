@@ -12,10 +12,86 @@ Design rules:
 """
 from __future__ import annotations
 
-from typing import Callable
+from typing import Any, Callable
 
 import sleek
 import sleek.hosted as hosted
+
+from ._adapter_cute import (
+    ADAPTER_AOT_TARGETS,
+    ADAPTER_FORMATS,
+    fused_res_adaln_adapter,
+    list_adapter_aot_specs,
+    precompile_adapter_kernels,
+)
+from ._dsl_ops import (
+    BF16_GEMV_EPILOGUES,
+    adaln_rmsnorm_bf16,
+    bf16_gemv_dsl,
+    clear_dsl_op_cache,
+    copy_col_slice_bf16,
+    embed_gather_bf16 as _dsl_embed_gather_bf16,
+    gated_rmsnorm_bf16,
+    linear_bf16,
+    list_model_dsl_programs,
+    loop_state_update_bf16,
+    precompile_model_dsl_ops,
+    relu2_bf16,
+    res_add_adaln_rmsnorm_bf16,
+    res_add_rmsnorm_bf16,
+    residual_gate_add_bf16,
+    rms_norm_bf16,
+    row_bias_add_bf16 as _dsl_row_bias_add_bf16,
+    row_mul_bf16,
+    select_bf16_gemv_schedule,
+    silu_bf16,
+)
+
+__all__ = [
+    "ADAPTER_AOT_TARGETS",
+    "ADAPTER_FORMATS",
+    "BF16_GEMV_EPILOGUES",
+    "RMS_NORM_TRAIN_WIDTHS",
+    "adaln_rmsnorm_bf16",
+    "argmax_step_bf16",
+    "bf16_gemv_dsl",
+    "clear_dsl_op_cache",
+    "copy_col_slice_bf16",
+    "embed_gather_bf16",
+    "embedding_publish_bf16",
+    "embedding_train_backward_ordered",
+    "embedding_train_backward_publish",
+    "embedding_train_forward",
+    "fused_res_adaln_adapter",
+    "gated_rmsnorm_bf16",
+    "hosted_row_bias_add_kernel",
+    "linear_bf16",
+    "linear_gemm_bf16",
+    "linear_gemv_bf16",
+    "linear_gemv_residual_bf16",
+    "list_adapter_aot_specs",
+    "list_model_dsl_programs",
+    "loop_state_update_bf16",
+    "precompile_adapter_kernels",
+    "precompile_model_dsl_ops",
+    "relu2_bf16",
+    "res_add_adaln_rmsnorm_bf16",
+    "res_add_rmsnorm_bf16",
+    "residual_add_bf16",
+    "residual_gate_add_bf16",
+    "rms_linear_gemv_bf16",
+    "rms_norm_bf16",
+    "rms_norm_infer",
+    "rms_norm_train",
+    "rms_norm_train_site",
+    "rms_swiglu_gemv_bf16",
+    "rope_kv_write_bf16",
+    "row_bias_add_bf16",
+    "row_mul_bf16",
+    "select_bf16_gemv_schedule",
+    "silu_bf16",
+    "swiglu_bf16",
+]
 
 RMS_NORM_TRAIN_WIDTHS = (256, 320, 384, 512, 1024, 1536, 2048)
 
@@ -38,26 +114,34 @@ def _run(
 def embed_gather_bf16(
     tokens: sleek.Tensor,
     table: sleek.Tensor,
-    out: sleek.Tensor,
+    out: sleek.Tensor | None = None,
     *,
     t_len: int | None = None,
     cols: int | None = None,
     kernel_fn: Callable[[str], hosted.Kernel] = hosted.kernel,
     cache: hosted.LaunchCache | None = None,
     tag: tuple | None = None,
-) -> None:
-    """Gather BF16 embedding rows by int32 token IDs (inference)."""
-    _run(
-        "embed_gather_bf16",
-        dict(
-            tokens=tokens,
-            table=table,
-            out=out,
-            t_len=int(tokens.shape[0] if t_len is None else t_len),
-            cols=int(table.shape[1] if cols is None else cols),
-        ),
-        kernel_fn=kernel_fn, cache=cache, tag=tag,
-    )
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> Any:
+    """Gather BF16 embedding rows by int32 token IDs (OOB-clamped DSL kernel or legacy hosted cache)."""
+    if cache is not None or kernel_fn is not hosted.kernel or t_len is not None or cols is not None:
+        if out is None:
+            raise ValueError("embed_gather_bf16: 'out' is required when using hosted cache/kernel_fn/t_len/cols")
+        _run(
+            "embed_gather_bf16",
+            dict(
+                tokens=tokens,
+                table=table,
+                out=out,
+                t_len=int(tokens.shape[0] if t_len is None else t_len),
+                cols=int(table.shape[1] if cols is None else cols),
+            ),
+            kernel_fn=kernel_fn, cache=cache, tag=tag,
+        )
+        return out
+    return _dsl_embed_gather_bf16(tokens, table, out, target=target, stream=stream, pdl=pdl)
 
 
 def rms_norm_infer(
@@ -354,17 +438,22 @@ def hosted_row_bias_add_kernel() -> hosted.Kernel:
 def row_bias_add_bf16(
     x: sleek.Tensor,
     bias: sleek.Tensor,
-    out: sleek.Tensor,
+    out: sleek.Tensor | None = None,
     *,
     cache: hosted.LaunchCache | None = None,
     tag: tuple | None = None,
-) -> None:
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> Any:
     """Broadcast 1-D bias add ``out[r, c] = BF16(F32(x[r, c]) + F32(bias[c]))`` (CUDAGraph-safe)."""
-    kern = hosted_row_bias_add_kernel()
     if cache is not None and tag is not None:
+        if out is None:
+            raise ValueError("row_bias_add_bf16: 'out' is required when using hosted LaunchCache")
+        kern = hosted_row_bias_add_kernel()
         cache.run(tag, lambda: kern.prepare(x=x, bias=bias, y=out))
-    else:
-        kern(x=x, bias=bias, y=out)
+        return out
+    return _dsl_row_bias_add_bf16(x, bias, out, target=target, stream=stream, pdl=pdl)
 
 
 def argmax_step_bf16(

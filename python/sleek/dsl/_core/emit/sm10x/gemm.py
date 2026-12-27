@@ -20,7 +20,7 @@ from __future__ import annotations
 from typing import Any
 
 from ... import expr as _expr
-from ...base import EmitError
+from ...base import CARDS, TARGETS, EmitError, default_card_for
 from ..sm12x.gemm import _W as W
 from .epilogue import (
     _EpiNode as _EpiNode,
@@ -55,6 +55,28 @@ from ...ws.base import Tcgen05Spec, build_tcgen05_gemm_spec
 GEN = "sleek.dsl.tcgen05 v2"
 
 
+def _resolve_gemm_max_active_clusters(plan: Any, spec: Tcgen05Spec) -> int:
+    """Resolve default ``MAX_ACTIVE_CLUSTERS`` from pinned plan value, card table, or target SM count."""
+    mac = plan.get("max_active_clusters", "launch")
+    if isinstance(mac, int) and not isinstance(mac, bool) and mac > 0:
+        return int(mac)
+    card_val = plan.get("card")
+    if isinstance(card_val, str) and card_val:
+        if card_val in CARDS and int(CARDS[card_val].num_sms) > 0:
+            return int(CARDS[card_val].num_sms)
+        for card in CARDS.values():
+            if card.name == card_val and int(card.num_sms) > 0:
+                return int(card.num_sms)
+    tgt_key = str(plan.get("target") or getattr(spec, "target", "") or "")
+    tgt = TARGETS.get(tgt_key)
+    if tgt is not None and int(tgt.num_sms) > 0:
+        return int(tgt.num_sms)
+    card_key = default_card_for(tgt_key)
+    if card_key in CARDS and int(CARDS[card_key].num_sms) > 0:
+        return int(CARDS[card_key].num_sms)
+    return 148
+
+
 def _as_graph(prog) -> ProgramGraph:
     from ...graph.program import as_program_graph
     return as_program_graph(prog)
@@ -76,7 +98,7 @@ def _tcgen05_wrapper_params(prog) -> tuple[list[str], list[str]]:
     inputs = [g.values[nm] for nm in g.ir_input_order]
     order = [v for v in inputs if v.role != "scalar_in"] + [v for v in inputs if v.role == "scalar_in"]
     for v in order:
-        if v.role == "scalar_in":
+        if v.role == "scalar_in" and v.kind != "dscalar":
             params.append(f"{v.vid}: cutlass.{v.vtype.dtype.cutlass}")
         else:
             params.append(f"{v.vid}: cute.Tensor")
@@ -168,6 +190,24 @@ def emit_tcgen05_from_spec(
     normal_stores = [op for op in main_stores if not op.pair_mode]
     pair_stores = [op for op in main_stores if op.pair_mode]
     quants = [op for op in g.ops if isinstance(op, QuantiseOp) and op.is_gemm_sink]
+    for q in quants:
+        cgv_q, sgv_q = g.values[q.out_codes], g.values[q.out_scales]
+        if q.pair_mode not in ("", "compact") or (
+            q.pair_mode == "compact"
+            and (
+                cgv_q.vtype.dtype.width != 8
+                or sgv_q.along != cgv_q.vtype.shape[1]
+                or cgv_q.vtype.major != cgv_q.vtype.shape[1]
+            )
+        ):
+            raise EmitError(
+                "E-QUANT-VIA",
+                f"tcgen05 quantiser {q.out_codes}: unsupported pair_mode={q.pair_mode!r} "
+                f"(bits={cgv_q.vtype.dtype.width}, major={cgv_q.vtype.major!r}, along={sgv_q.along!r})",
+                g.where,
+                "use MX8.compact_pairs / MX8_E5M2.compact_pairs (row-major, blocked along columns), "
+                "or omit .paired/.compact_pairs",
+            )
     normal_quants = [q for q in quants if not q.pair_mode]
     compact_quants = [q for q in quants if q.pair_mode == "compact"]
     all_blockreds = [op for op in g.ops if isinstance(op, ReduceOp) and op.kind == "block"]
@@ -252,6 +292,11 @@ def emit_tcgen05_from_spec(
     l2_group_size = 0 if l2_group_auto else int(l2_group_raw)
     l2_bytes = int(plan.get("tcgen05.l2_bytes", 126 << 20))
     ctas_per_sm = int(plan.get("tcgen05.ctas_per_sm", 1) or 1)
+    is_split_k = bool(pop.split_k)
+    sk_plan = plan.get("split_k")
+    split_k_static = (
+        int(sk_plan) if (is_split_k and isinstance(sk_plan, int) and not isinstance(sk_plan, bool)) else None
+    )
 
     epi_role = rmap["epilogue"]
     mma_role = rmap["mma"]
@@ -329,6 +374,10 @@ def emit_tcgen05_from_spec(
                 if name not in seen_et2:
                     seen_et2.add(name)
                     epi_2d_tensors.append((name, gv))
+    for q in quants:
+        if q.norm_const and q.norm_const not in seen_es:
+            seen_es.add(q.norm_const)
+            epi_scalars.append((q.norm_const, g.values[q.norm_const]))
     epi_1d_row_tensors = [(en, eg) for en, eg in epi_1d_tensors if eg.vtype.shape[0] == "M"]
     epi_1d_col_tensors = [(en, eg) for en, eg in epi_1d_tensors if eg.vtype.shape[0] != "M"]
     _col_smem_cands = [
@@ -354,7 +403,40 @@ def emit_tcgen05_from_spec(
     }
     tma_epi_tensors = [(en, eg) for en, eg in epi_2d_tensors if en in tma_epi_names]
     scalar_epi_tensors = [(en, eg) for en, eg in epi_2d_tensors if en not in tma_epi_names]
-    quant_specs = [(q, g.values[q.out_codes], g.values[q.out_scales], QFmt(g.values[q.out_codes], g.values[q.out_scales])) for q in normal_quants]
+    # Allocate collision-free local names for hoisted device/host scalars (default s_dv_*/s_sc_*
+    # unless colliding with any bare kernel parameter or previously allocated local).
+    _reserved_locals = (
+        {vid for vid, gv in g.values.items() if gv.role != "value"}
+        | {nm for nm, _ in scalar_epi_tensors + epi_1d_tensors + epi_scalars + epi_paired_inputs}
+        | set(pick_extra_indices)
+        | {t.dest for t, _ in taps}
+        | {"a", "b", "c", "d"}
+    )
+    dscalar_vars: dict[str, str] = {}
+    host_scalar_vars: dict[str, str] = {}
+    for nm, gv in epi_scalars:
+        if gv.kind == "dscalar":
+            cand = f"s_dv_{nm}"
+            if cand in _reserved_locals:
+                cand = f"_slk_dv_{nm}"
+                while cand in _reserved_locals:
+                    cand += "_"
+            _reserved_locals.add(cand)
+            dscalar_vars[nm] = cand
+        else:
+            cand = f"s_sc_{nm}"
+            if cand in _reserved_locals:
+                cand = f"_slk_sc_{nm}"
+                while cand in _reserved_locals:
+                    cand += "_"
+            _reserved_locals.add(cand)
+            host_scalar_vars[nm] = cand
+    quant_specs = [
+        (q, g.values[q.out_codes], g.values[q.out_scales],
+         QFmt(g.values[q.out_codes], g.values[q.out_scales], rule=q.rule, norm_const=q.norm_const,
+              norm_const_var=dscalar_vars.get(q.norm_const, "")))
+        for q in normal_quants
+    ]
     quant_tma_store = bool(plan.get("tcgen05.quant_tma_store", False))
     tma_quant_specs = (
         [
@@ -375,7 +457,12 @@ def emit_tcgen05_from_spec(
         )
         and (spec.smem_bytes + 8192 <= spec.smem_cap)
     )
-    compact_quant_specs = [(q, g.values[q.out_codes], g.values[q.out_scales], QFmt(g.values[q.out_codes], g.values[q.out_scales])) for q in compact_quants]
+    compact_quant_specs = [
+        (q, g.values[q.out_codes], g.values[q.out_scales],
+         QFmt(g.values[q.out_codes], g.values[q.out_scales], rule=q.rule, norm_const=q.norm_const,
+              norm_const_var=dscalar_vars.get(q.norm_const, "")))
+        for q in compact_quants
+    ]
     extra_tma_stores = [
         (es, g.values[es.dest]) for es in extra_stores
         if use_tma_store and g.values[es.dest].vtype.dtype == c_t.vtype.dtype and g.values[es.dest].vtype.major == c_t.vtype.major
@@ -523,12 +610,14 @@ def emit_tcgen05_from_spec(
         w("PARTIAL_TILES = True")
     if spec.use_pdl:
         w("USE_PDL = True")
+    if is_split_k:
+        w(f"SPLIT_K = {split_k_static!r}" if split_k_static is not None else "SPLIT_K = 'dynamic'")
     if ctas_per_sm > 1:
         w(f"CTAS_PER_SM = {ctas_per_sm}")
-    w("MAX_ACTIVE_CLUSTERS = cutlass.Int32(148)")
+    w(f"MAX_ACTIVE_CLUSTERS = cutlass.Int32({_resolve_gemm_max_active_clusters(plan, spec)})")
     w("")
 
-    slot_names = [nm for nm in g.ir_input_order if g.values[nm].role == "scalar_in"]
+    slot_names = g.scalar_epi_input_names()
     epi_ls: dict[str, EpiL] = {}
     for vid in needed_vids:
         e_idx = epi_index_by_vid[vid]
@@ -589,6 +678,12 @@ def emit_tcgen05_from_spec(
         fuse_tma_q_with_c=fuse_tma_q_with_c,
         hoist_row_quant=hoist_row_quant,
         is_multicast=is_multicast,
+        is_split_k=is_split_k,
+        split_k_static=split_k_static,
+        dscalar_names=tuple(nm for nm, gv in epi_scalars if gv.kind == "dscalar"),
+        host_scalar_names=tuple(nm for nm, gv in epi_scalars if gv.kind != "dscalar"),
+        dscalar_vars=dscalar_vars,
+        host_scalar_vars=host_scalar_vars,
     )
 
     w("class _SleekTcgen05Gemm:")
@@ -867,8 +962,9 @@ def emit_tcgen05_from_spec(
                 + sched_call_args
                 + extra_call_args
             )
+            pdl_kw = ", use_pdl=True" if spec.use_pdl else ""
             w(f"self.kernel({', '.join(k_call)}).launch(")
-            w("    grid=grid_xyz, block=[THREADS_PER_CTA, 1, 1], cluster=CLUSTER_MNK, smem=smem_bytes, stream=stream,")
+            w(f"    grid=grid_xyz, block=[THREADS_PER_CTA, 1, 1], cluster=CLUSTER_MNK, smem=smem_bytes, stream=stream{pdl_kw},")
             w(")")
         w("")
 
@@ -881,7 +977,10 @@ def emit_tcgen05_from_spec(
                 [x for nm, _ in epi_paired_inputs for x in (f"tma_atom_ep_in_{nm}: cute.CopyAtom", f"tma_tensor_ep_in_{nm}: cute.Tensor", f"ep_in_smem_staged_{nm}: cute.ComposedLayout", f"tx_bytes_ep_in_{nm}: cutlass.Constexpr")]
                 if use_expand_pair_tma else [f"{nm}: cute.Tensor" for nm, _ in epi_paired_inputs]
             )
-            + [f"{nm}: cutlass.{gv.vtype.dtype.cutlass}" for nm, gv in epi_scalars]
+            + [
+                f"{nm}: cute.Tensor" if gv.kind == "dscalar" else f"{nm}: cutlass.{gv.vtype.dtype.cutlass}"
+                for nm, gv in epi_scalars
+            ]
             + [f"{t.dest}: cute.Tensor" for t, _ in taps]
             + (
                 [x for cq, _cgv, _sgv, _qfmt in compact_quant_specs for x in (f"tma_atom_cq_{cq.out_codes}: cute.CopyAtom", f"tma_tensor_cq_{cq.out_codes}: cute.Tensor", f"cq_smem_staged_{cq.out_codes}: cute.ComposedLayout", f"mSFD_{cq.out_scales}: cute.Tensor")]
@@ -1236,6 +1335,8 @@ def emit_tcgen05_from_spec(
                 w("tCtSFA_s2t = thr_s2t_sfa.partition_D(cute.filter_zeros(tCtSFA))")
                 w("tCsSFB_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_s2t_sfb, thr_s2t_sfb.partition_S(cute.filter_zeros(sSFB)))")
                 w("tCtSFB_s2t = thr_s2t_sfb.partition_D(cute.filter_zeros(tCtSFB))")
+            if spec.use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             w("")
 
             # ---- Model-printed role bodies: every role printed directly from spec.schedules
@@ -1332,6 +1433,14 @@ def emit_tcgen05_from_spec(
                         w("m_cl = rem // n_tiles")
                         w("n_t = rem - m_cl * n_tiles")
 
+            def _emit_split_k_bounds(w: W, *, need_start: bool) -> None:
+                sk_n = "SPLIT_K" if split_k_static is not None else "l_dim"
+                w(f"sk_base = k_tiles // {sk_n}")
+                w(f"sk_rem = k_tiles - sk_base * {sk_n}")
+                if need_start:
+                    w("k_start = l_t * sk_base + cutlass.min(l_t, sk_rem)")
+                w("k_len = sk_base + cutlass.select_(l_t < sk_rem, cutlass.Int32(1), cutlass.Int32(0))")
+
             def _emit_tile_loop_advance(w: W) -> None:
                 if use_clc:
                     w("clc_pipe.consumer_wait(clc_cons)")
@@ -1379,7 +1488,7 @@ def emit_tcgen05_from_spec(
                                 else:
                                     _print_extra_step(w, st)
                         for st in rs.tail:
-                            if st.op in ("named_barrier", "cluster_sync") and st.target in ("init", "exit", "done"):
+                            if (st.op in ("named_barrier", "cluster_sync") and st.target in ("init", "exit", "done")) or st.op == "pdl_launch":
                                 continue
                             _print_extra_step(w, st)
                         w("clc_pipe.producer_tail(clc_prod)")
@@ -1409,16 +1518,23 @@ def emit_tcgen05_from_spec(
                                 if st.op in ("wait", "clc_wait_decode"):
                                     continue
                                 _print_extra_step(w, st)
+                            l_in_expr = "cutlass.Int32(0)" if is_split_k else "l_t"
                             if any(st.op == "issue_tma" and st.operand == "a" for st in rs.per_k):
-                                w("tAgA = tAgA_all[(None, m_cl, None, l_t)]")
+                                w(f"tAgA = tAgA_all[(None, m_cl, None, {l_in_expr})]")
                             if any(st.op == "issue_tma" and st.operand == "b" for st in rs.per_k):
-                                w("tBgB = tBgB_all[(None, n_t, None, l_t)]")
+                                w(f"tBgB = tBgB_all[(None, n_t, None, {l_in_expr})]")
                             if any(st.op == "issue_tma" and st.operand == "a_sf" for st in rs.per_k):
-                                w("tAgSFA = tAgSFA_all[(None, m_cl, None, l_t)]")
+                                w(f"tAgSFA = tAgSFA_all[(None, m_cl, None, {l_in_expr})]")
                             if any(st.op == "issue_tma" and st.operand == "b_sf" for st in rs.per_k):
-                                w("tBgSFB = tBgSFB_all[(None, n_t, None, l_t)]")
-                            w("for k_idx in range(k_tiles):")
+                                w(f"tBgSFB = tBgSFB_all[(None, n_t, None, {l_in_expr})]")
+                            if is_split_k:
+                                _emit_split_k_bounds(w, need_start=True)
+                                w("for k_off in range(k_len):")
+                            else:
+                                w("for k_idx in range(k_tiles):")
                             with w.block():
+                                if is_split_k:
+                                    w("k_idx = k_start + k_off")
                                 for st in rs.per_k:
                                     if st.op == "acquire":
                                         w(f"{st.target}_pipe.producer_acquire({prod_var})")
@@ -1451,7 +1567,7 @@ def emit_tcgen05_from_spec(
                         for st in rs.tail:
                             if st.op == "tail_drain":
                                 w(f"{st.target}_pipe.producer_tail({prod_var})")
-                            elif st.op in ("named_barrier", "cluster_sync") and st.target in ("init", "exit", "done"):
+                            elif (st.op in ("named_barrier", "cluster_sync") and st.target in ("init", "exit", "done")) or st.op == "pdl_launch":
                                 continue
                             else:
                                 _print_extra_step(w, st)
@@ -1480,7 +1596,19 @@ def emit_tcgen05_from_spec(
                                     continue
                                 else:
                                     _print_extra_step(w, st)
-                            w("for k_idx in range(k_tiles):")
+                            if is_split_k:
+                                if use_clc:
+                                    w("l_t = work_tile.coord[2]")
+                                elif is_multicast:
+                                    w("m_cl_groups = (m_clusters + MCAST_M - 1) // MCAST_M")
+                                    w("n_cl_groups = (n_tiles + MCAST_N - 1) // MCAST_N")
+                                    w("l_t = cid // (m_cl_groups * n_cl_groups)")
+                                else:
+                                    w("l_t = cid // (m_clusters * n_tiles)")
+                                _emit_split_k_bounds(w, need_start=False)
+                                w("for k_idx in range(k_len):")
+                            else:
+                                w("for k_idx in range(k_tiles):")
                             with w.block():
                                 released_k: list[str] = []
                                 for st in rs.per_k:
@@ -1522,7 +1650,7 @@ def emit_tcgen05_from_spec(
                         for st in rs.tail:
                             if st.op == "tail_drain":
                                 w(f"{st.target}_pipe.producer_tail({st.target}_prod)")
-                            elif st.op in ("named_barrier", "cluster_sync", "tmem_dealloc") and st.target in ("init", "exit", "done", "tAcc"):
+                            elif (st.op in ("named_barrier", "cluster_sync", "tmem_dealloc") and st.target in ("init", "exit", "done", "tAcc")) or st.op == "pdl_launch":
                                 continue
                             else:
                                 _print_extra_step(w, st)
@@ -1567,6 +1695,8 @@ def emit_tcgen05_from_spec(
             with w.block():
                 w("cute.arch.cluster_arrive_relaxed()")
                 w("cute.arch.cluster_wait()")
+            if spec.use_pdl:
+                w("cute.arch.griddepcontrol_launch_dependents()")
     w("")
     w("def make_kernel(allow_racy=False):")
     with w.block():

@@ -133,7 +133,7 @@ class _Tcgen05Verifier:
                 tmem_chunks = tmem_alloc_chunks(self.tmem_cols, max_cols=tmem_max)
             except EmitError as exc:
                 raise EmitError(
-                    exc.code,
+                    "E-WS",
                     f"{self.name}: {exc.message} ({self.target})",
                     exc.where,
                     exc.fix,
@@ -640,7 +640,11 @@ class _Tcgen05Verifier:
                 None, "assign clc_try_cancel to a single leader scheduler role",
             )
         req_role = rmap[requesters[0]]
-        if req_role.cta_scope != "leader" or req_role.warps != 1:
+        req_steps = [st for st in smap[req_role.name].all_steps() if st.op == "clc_try_cancel"]
+        leader_gated = (req_role.cta_scope == "leader") or (
+            bool(req_steps) and all(st.scope == "leader" for st in req_steps)
+        )
+        if not leader_gated or req_role.warps != 1:
             raise EmitError(
                 "E-WS",
                 f"{self.name}: CLC requester role {req_role.name!r} must have cta_scope='leader' and warps=1",

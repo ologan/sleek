@@ -49,8 +49,8 @@ NO_DERIVATIVE = {
        for op in ("sin_approx", "cos_approx")},
     **{op: "a GEMM epilogue's column pairs, not a value of a traced function" for op in ("even", "odd", "interleave", "pack_pairs")},
     # W2
-    **{op: "a fast approximation (ex2.approx / lg2.approx): its derivative is not the exact function's (a backward writes "
-           "its own)" for op in ("exp2", "log2")},
+    **{op: "a fast approximation (ex2.approx / lg2.approx / tanh.approx): its derivative is not the exact function's (a backward writes "
+           "its own)" for op in ("exp2", "ex2_approx_ftz", "log2", "lg2_approx", "tanh_approx")},
     **{op: f"ex.{op} derivative is not built (fixed cross-entropy writes its own backward)"
        for op in ("log1p", "expm1", "mul_rn")},
     **{op: "an index read or a segment sum of a program without a product (W2), not a value of a traced function"

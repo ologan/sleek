@@ -10,7 +10,7 @@
   "releases": 0
  },
  "norm": "5a6808ba393b7d59",
- "plan": "0f130e950c128b1a",
+ "plan": "a5e4ff6321ea80d9",
  "program": "embed_gather_bf16",
  "schema": 2,
  "target": "sm_100a",

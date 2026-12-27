@@ -195,40 +195,107 @@ def main(argv):
     fresh = "--fresh" in args
     args = [a for a in args if a != "--fresh"]
     if cmd == "verify-fast":
+        import concurrent.futures
+        import importlib.util
         import shutil
         import subprocess
         import time
         from ._core.paths import ROOT
-        import importlib.util
+        from ._verify import baseline
+
         t0 = time.monotonic()
+        eff_jobs = baseline.cap_jobs_to_env(jobs)
+        has_xdist = importlib.util.find_spec("xdist") is not None
+        cargo = shutil.which("cargo")
+        if cargo is None and os.environ.get("CARGO_HOME"):
+            cand = os.path.join(os.environ["CARGO_HOME"], "bin", "cargo")
+            if os.path.exists(cand):
+                cargo = cand
+        has_cargo = bool(cargo and os.path.exists(os.path.join(ROOT, "Cargo.toml")))
+
+        if eff_jobs <= 1:
+            dsl_jobs, pytest_jobs, cargo_jobs = 1, 1, 1
+        else:
+            cargo_jobs = 1 if (not has_cargo or eff_jobs <= 4) else min(2, max(1, eff_jobs // 4))
+            rem = max(2, eff_jobs - (cargo_jobs if has_cargo and eff_jobs >= 4 else 0))
+            if fresh:
+                dsl_jobs = max(1, (rem + 1) // 2)
+                pytest_jobs = max(1, rem - dsl_jobs)
+            else:
+                dsl_jobs = max(1, rem // 2)
+                pytest_jobs = max(1, rem - dsl_jobs)
+
         pytest_cmd = [
             sys.executable, "-m", "pytest",
             os.path.join(ROOT, "tests", "dsl"),
             os.path.join(ROOT, "tests", "test_package_layers.py"),
             "-m", "not gpu", "-q",
         ]
-        if jobs > 1 and importlib.util.find_spec("xdist") is not None:
-            pytest_cmd.extend(["-n", str(jobs)])
-        stages = [
-            ("dsl check", [sys.executable, "-m", "sleek.dsl", "check", "--jobs", str(jobs)] + (["--fresh"] if fresh else [])),
-            ("tests/dsl + layers", pytest_cmd),
-            ("evidence --check", [sys.executable, "-m", "sleek.dsl", "evidence", "--check"]),
+        if pytest_jobs > 1 and has_xdist:
+            pytest_cmd.extend(["-n", str(pytest_jobs)])
+
+        stages: list[tuple[str, list[str], int]] = [
+            (
+                "dsl check",
+                [sys.executable, "-m", "sleek.dsl", "check", "--jobs", str(dsl_jobs)]
+                + (["--fresh"] if fresh else []),
+                dsl_jobs,
+            ),
+            ("tests/dsl + layers", pytest_cmd, pytest_jobs),
+            ("evidence --check", [sys.executable, "-m", "sleek.dsl", "evidence", "--check"], 1),
         ]
-        cargo = shutil.which("cargo")
-        if cargo is None and os.environ.get("CARGO_HOME"):
-            cand = os.path.join(os.environ["CARGO_HOME"], "bin", "cargo")
-            if os.path.exists(cand):
-                cargo = cand
-        if cargo and os.path.exists(os.path.join(ROOT, "Cargo.toml")):
-            stages.append(("cargo sleek-host-verify", [cargo, "test", "-p", "sleek-host-verify", "--quiet"]))
-        for label, scmd in stages:
-            ts = time.monotonic()
+        if has_cargo:
+            stages.append((
+                "cargo sleek-host-verify",
+                [cargo, "test", "-p", "sleek-host-verify", "--jobs", str(cargo_jobs), "--quiet"],
+                cargo_jobs,
+            ))
+
+        def _stage_env(stage_jobs: int) -> dict[str, str]:
             env = dict(os.environ, CUDA_VISIBLE_DEVICES="")
-            r = subprocess.run(scmd, cwd=ROOT, env=env)
-            dt = time.monotonic() - ts
-            print(f"[verify-fast] {label}: {'PASS' if r.returncode == 0 else 'FAIL'} ({dt:.1f}s)", flush=True)
-            if r.returncode != 0:
-                return r.returncode
+            for cap_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+                env.setdefault(cap_var, "1")
+            if eff_jobs > 1 or env.get("SLEEK_CPU_LIMIT", "").strip().isdigit():
+                env["SLEEK_CPU_LIMIT"] = str(max(1, stage_jobs))
+            return env
+
+        if eff_jobs <= 1:
+            for label, scmd, sjobs in stages:
+                ts = time.monotonic()
+                r = subprocess.run(scmd, cwd=ROOT, env=_stage_env(sjobs))
+                dt = time.monotonic() - ts
+                print(f"[verify-fast] {label}: {'PASS' if r.returncode == 0 else 'FAIL'} ({dt:.1f}s)", flush=True)
+                if r.returncode != 0:
+                    return r.returncode
+            print(f"[verify-fast] ALL PASS ({time.monotonic() - t0:.1f}s)", flush=True)
+            return 0
+
+        def _run_stage(label: str, scmd: list[str], sjobs: int) -> tuple[str, int, float, str, str]:
+            ts = time.monotonic()
+            proc = subprocess.run(scmd, cwd=ROOT, env=_stage_env(sjobs), capture_output=True, text=True)
+            return label, proc.returncode, time.monotonic() - ts, proc.stdout, proc.stderr
+
+        first_fail = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(stages)) as ex:
+            futs = [ex.submit(_run_stage, label, scmd, sjobs) for label, scmd, sjobs in stages]
+            for ft in futs:
+                label, rc, dt, out_s, err_s = ft.result()
+                if out_s:
+                    sys.stdout.write(out_s)
+                    if not out_s.endswith("\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                if err_s:
+                    sys.stderr.write(err_s)
+                    if not err_s.endswith("\n"):
+                        sys.stderr.write("\n")
+                    sys.stderr.flush()
+                print(f"[verify-fast] {label}: {'PASS' if rc == 0 else 'FAIL'} ({dt:.1f}s)", flush=True)
+                if rc != 0 and first_fail == 0:
+                    first_fail = rc
+        if first_fail != 0:
+            print(f"[verify-fast] FAILED ({time.monotonic() - t0:.1f}s)", flush=True)
+            return first_fail
         print(f"[verify-fast] ALL PASS ({time.monotonic() - t0:.1f}s)", flush=True)
         return 0
     if cmd in ("check", "build", "update", "rebind"):

@@ -27,12 +27,12 @@ def _ensure_fused_custom_ops() -> None:
             return
 
         from ..autograd._fast_norms import (
-            FAST_NORM_MAX_CTAS,
+            fast_norm_max_ctas,
             get_fast_rmsnorm_bwd_kernels,
             get_fast_xent_bwd_vec4_kernel,
             launch_fast_rmsnorm_bwd,
             launch_fast_xent_bwd_vec4,
-            norm_bwd_v4_chunks,
+            rmsnorm_bwd_mode,
         )
         from ..autograd._gpu_kernels import (
             _make_add_rmsnorm_bwd_fused,
@@ -86,17 +86,17 @@ def _ensure_fused_custom_ops() -> None:
             if (
                 need_dx
                 and need_dw
-                and d <= 4096
+                and 4 <= d <= 4096
                 and (d % 4) == 0
                 and dt_x == "bfloat16"
                 and dt_w in ("bfloat16", "float32")
                 and dt_dy == "bfloat16"
             ):
-                gx = min(m, FAST_NORM_MAX_CTAS)
+                gx = fast_norm_max_ctas(m, target=(target or None))
                 dw_part = torch.empty((gx, d), dtype=torch.float32, device=x.device)
                 dw = torch.empty((d,), dtype=weight.dtype, device=x.device)
                 nk_bwd, nk_red = get_fast_rmsnorm_bwd_kernels(
-                    target or None, False, dt_w, False, norm_bwd_v4_chunks(d), False
+                    target or None, False, dt_w, False, rmsnorm_bwd_mode(d), False
                 )
                 launch_fast_rmsnorm_bwd(
                     nk_bwd,
@@ -215,19 +215,19 @@ def _ensure_fused_custom_ops() -> None:
             m, d = int(h.shape[0]), int(h.shape[1])
             dt_h, dt_w = _torch_dt_name(h.dtype), _torch_dt_name(weight.dtype)
             need_any_dx = need_dx or need_dres
-            if dy is not None and need_any_dx and need_dw and d <= 4096 and (d % 4) == 0:
+            if dy is not None and need_any_dx and need_dw and 4 <= d <= 4096 and (d % 4) == 0:
                 dt_dy = _torch_dt_name(dy.dtype)
                 dt_dhi = _torch_dt_name(dh_in.dtype) if dh_in is not None else "bfloat16"
                 if dt_h == "bfloat16" and dt_w in ("bfloat16", "float32") and dt_dy == "bfloat16" and dt_dhi == "bfloat16":
                     has_dhi = dh_in is not None
                     both_out = bool(need_dx and need_dres)
-                    gx = min(m, FAST_NORM_MAX_CTAS)
+                    gx = fast_norm_max_ctas(m, target=(target or None))
                     dx = torch.empty_like(h)
                     dres = torch.empty_like(h) if both_out else None
                     dw_part = torch.empty((gx, d), dtype=torch.float32, device=h.device)
                     dw = torch.empty((d,), dtype=weight.dtype, device=h.device)
                     nk_bwd, nk_red = get_fast_rmsnorm_bwd_kernels(
-                        target or None, has_dhi, dt_w, both_out, norm_bwd_v4_chunks(d), False
+                        target or None, has_dhi, dt_w, both_out, rmsnorm_bwd_mode(d), False
                     )
                     launch_fast_rmsnorm_bwd(
                         nk_bwd,
@@ -473,18 +473,24 @@ def _ensure_fused_custom_ops() -> None:
             label_smoothing: float,
             z_loss: float,
             softcap: float,
+            valid_vocab: int,
+            recompute_logits: bool,
+            pdl: bool,
             target: str,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             m, d = int(hidden.shape[0]), int(hidden.shape[1])
             v = int(weight.shape[0])
+            vv = int(valid_vocab)
+            recomp = bool(recompute_logits)
+            use_pdl = bool(pdl)
             bc = min(m, int(chunk_size))
             spans = chunk_spans(m, bc)
             dt_t = _torch_dt_name(targets.dtype)
             kc = _get_kcache(target or None)
-            k_fwd = _make_bf16_gemm(kc, "lce_fwd", "bfloat16", "K", "K", bc, v, d)
+            k_fwd = _make_bf16_gemm(kc, "lce_fwd", "bfloat16", "K", "K", bc, v, d, pdl=use_pdl)
             nk_fwd, nk_red, _ = get_chunk_xent_kernels(target or None, dt_t, False)
 
-            buf = torch.empty((bc, v), dtype=torch.bfloat16, device=hidden.device)
+            buf = torch.empty((bc if recomp else m, v), dtype=torch.bfloat16, device=hidden.device)
             rl = torch.empty((m,), dtype=torch.float32, device=hidden.device)
             val = torch.empty((m,), dtype=torch.float32, device=hidden.device)
             lse = torch.empty((m,), dtype=torch.float32, device=hidden.device)
@@ -506,13 +512,17 @@ def _ensure_fused_custom_ops() -> None:
                 nk_red=nk_red,
                 spans=spans,
                 vocab_size=v,
+                valid_vocab=vv,
                 ignore_index=int(ignore_index),
                 label_smoothing=float(label_smoothing),
                 z_loss=float(z_loss),
                 softcap=float(softcap),
+                recompute_logits=recomp,
                 stream=_resolve_torch_stream(hidden),
+                pdl=use_pdl,
             )
-            return loss_out.reshape(()), lse, inv_val
+            saved_logits = hidden.new_empty((0, 0), dtype=torch.bfloat16) if recomp else buf
+            return loss_out.reshape(()), lse, inv_val, saved_logits
 
         @_lce_fwd.register_fake
         def _lce_fwd_fake(
@@ -524,48 +534,68 @@ def _ensure_fused_custom_ops() -> None:
             label_smoothing: float,
             z_loss: float,
             softcap: float,
+            valid_vocab: int,
+            recompute_logits: bool,
+            pdl: bool,
             target: str,
-        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            saved_logits = (
+                hidden.new_empty((0, 0), dtype=torch.bfloat16)
+                if recompute_logits
+                else hidden.new_empty((hidden.shape[0], weight.shape[0]), dtype=torch.bfloat16)
+            )
             return (
                 hidden.new_empty((), dtype=torch.float32),
                 hidden.new_empty((hidden.shape[0],), dtype=torch.float32),
                 hidden.new_empty((1,), dtype=torch.float32),
+                saved_logits,
             )
 
-        @torch.library.custom_op("sleek::linear_xent_bwd", mutates_args=())
+        @torch.library.custom_op("sleek::linear_xent_bwd", mutates_args=("saved_logits",))
         def _lce_bwd(
             hidden: torch.Tensor,
             weight: torch.Tensor,
             targets: torch.Tensor,
             lse: torch.Tensor,
             inv_valid: torch.Tensor,
+            saved_logits: torch.Tensor,
             d_loss: torch.Tensor,
             chunk_size: int,
             ignore_index: int,
             label_smoothing: float,
             z_loss: float,
             softcap: float,
+            valid_vocab: int,
+            recompute_logits: bool,
+            pdl: bool,
             need_dh: bool,
             need_dw: bool,
             target: str,
         ) -> tuple[torch.Tensor, torch.Tensor]:
             m, d = int(hidden.shape[0]), int(hidden.shape[1])
             v = int(weight.shape[0])
+            vv = int(valid_vocab)
+            recomp = bool(recompute_logits)
+            use_pdl = bool(pdl)
             bc = min(m, int(chunk_size))
             spans = chunk_spans(m, bc)
             dt_t = _torch_dt_name(targets.dtype)
             kc = _get_kcache(target or None)
-            k_fwd = _make_bf16_gemm(kc, "lce_fwd", "bfloat16", "K", "K", bc, v, d)
-            k_dh = _make_bf16_gemm(kc, "lce_dh", "bfloat16", "K", "N", bc, d, v) if need_dh else None
-            k_dw = _make_bf16_gemm(kc, "lce_dw", "bfloat16", "M", "N", v, d, bc, accum=False) if need_dw else None
+            k_fwd = _make_bf16_gemm(kc, "lce_fwd", "bfloat16", "K", "K", bc, v, d, pdl=use_pdl) if recomp else None
+            k_dh = _make_bf16_gemm(kc, "lce_dh", "bfloat16", "K", "N", bc, d, v, pdl=use_pdl) if need_dh else None
+            k_dw = (
+                _make_bf16_gemm(kc, "lce_dw", "bfloat16", "M", "N", v, d, bc, accum=False, pdl=use_pdl)
+                if need_dw
+                else None
+            )
             k_dw_acc = (
-                _make_bf16_gemm(kc, "lce_dw", "bfloat16", "M", "N", v, d, bc, accum=True)
+                _make_bf16_gemm(kc, "lce_dw", "bfloat16", "M", "N", v, d, bc, accum=True, pdl=use_pdl)
                 if (need_dw and len(spans) > 1)
                 else None
             )
             _, _, nk_bwd = get_chunk_xent_kernels(target or None, dt_t, False)
 
-            buf = torch.empty((bc, v), dtype=torch.bfloat16, device=hidden.device)
+            buf = torch.empty((bc, v), dtype=torch.bfloat16, device=hidden.device) if recomp else saved_logits
             dh = torch.empty_like(hidden) if need_dh else hidden.new_empty((0,))
             dw = torch.empty_like(weight) if need_dw else weight.new_empty((0,))
             dl1 = d_loss.reshape(1).to(torch.float32).contiguous()
@@ -587,11 +617,14 @@ def _ensure_fused_custom_ops() -> None:
                 k_dw_acc=k_dw_acc,
                 spans=spans,
                 vocab_size=v,
+                valid_vocab=vv,
                 ignore_index=int(ignore_index),
                 label_smoothing=float(label_smoothing),
                 z_loss=float(z_loss),
                 softcap=float(softcap),
+                recompute_logits=recomp,
                 stream=_resolve_torch_stream(hidden),
+                pdl=use_pdl,
             )
             return dh, dw
 
@@ -602,12 +635,16 @@ def _ensure_fused_custom_ops() -> None:
             targets: torch.Tensor,
             lse: torch.Tensor,
             inv_valid: torch.Tensor,
+            saved_logits: torch.Tensor,
             d_loss: torch.Tensor,
             chunk_size: int,
             ignore_index: int,
             label_smoothing: float,
             z_loss: float,
             softcap: float,
+            valid_vocab: int,
+            recompute_logits: bool,
+            pdl: bool,
             need_dh: bool,
             need_dw: bool,
             target: str,
@@ -617,23 +654,50 @@ def _ensure_fused_custom_ops() -> None:
                 torch.empty_like(weight) if need_dw else weight.new_empty((0,)),
             )
 
-        def _lce_setup(ctx: Any, inputs: tuple[Any, ...], output: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> None:
-            hidden, weight, targets, bc, ign, ls, zl, sc, target = inputs
-            _loss, lse, inv_val = output
-            ctx.save_for_backward(hidden, weight, targets, lse, inv_val)
-            ctx.meta = (int(bc), int(ign), float(ls), float(zl), float(sc), str(target))
+        def _lce_setup(
+            ctx: Any,
+            inputs: tuple[Any, ...],
+            output: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ) -> None:
+            hidden, weight, targets, bc, ign, ls, zl, sc, vv, recomp, use_pdl, target = inputs
+            _loss, lse, inv_val, saved_logits = output
+            ctx.save_for_backward(hidden, weight, targets, lse, inv_val, saved_logits)
+            ctx.meta = (int(bc), int(ign), float(ls), float(zl), float(sc), int(vv), bool(recomp), bool(use_pdl), str(target))
 
-        def _lce_backward(ctx: Any, grad_loss: torch.Tensor, _g_lse: torch.Tensor | None, _g_iv: torch.Tensor | None):
-            hidden, weight, targets, lse, inv_val = ctx.saved_tensors
+        def _lce_backward(
+            ctx: Any,
+            grad_loss: torch.Tensor,
+            _g_lse: torch.Tensor | None,
+            _g_iv: torch.Tensor | None,
+            _g_logits: torch.Tensor | None,
+        ):
+            hidden, weight, targets, lse, inv_val, saved_logits = ctx.saved_tensors
             need_dh = bool(ctx.needs_input_grad[0])
             need_dw = bool(ctx.needs_input_grad[1])
             if not (need_dh or need_dw):
-                return (None,) * 9
-            bc, ign, ls, zl, sc, tgt = ctx.meta
+                return (None,) * 12
+            bc, ign, ls, zl, sc, vv, recomp, use_pdl, tgt = ctx.meta
             dh, dw = torch.ops.sleek.linear_xent_bwd(
-                hidden, weight, targets, lse, inv_val, grad_loss, bc, ign, ls, zl, sc, need_dh, need_dw, tgt
+                hidden,
+                weight,
+                targets,
+                lse,
+                inv_val,
+                saved_logits,
+                grad_loss,
+                bc,
+                ign,
+                ls,
+                zl,
+                sc,
+                vv,
+                recomp,
+                use_pdl,
+                need_dh,
+                need_dw,
+                tgt,
             )
-            return (dh if need_dh else None, dw if need_dw else None, None, None, None, None, None, None, None)
+            return (dh if need_dh else None, dw if need_dw else None, None, None, None, None, None, None, None, None, None, None)
 
         _lce_fwd.register_autograd(_lce_backward, setup_context=_lce_setup)
         _FUSED_OPS_READY = True
@@ -740,12 +804,17 @@ def linear_cross_entropy(
     label_smoothing: float = 0.0,
     z_loss: float = 0.0,
     softcap: float = 0.0,
+    valid_vocab: int | None = None,
+    recompute_logits: bool = True,
+    pdl: bool = False,
     target: str | None = None,
 ) -> torch.Tensor:
     """Fused chunked Linear + Cross-Entropy without materializing ``[M, V]`` logits or ``d_logits``.
 
     Supports ``loss.backward()`` and ``torch.compile(fullgraph=True)`` on BF16 CUDA tensors,
-    including ``ignore_index``, ``label_smoothing``, PaLM ``z_loss``, and Gemma/Grok ``softcap``.
+    including ``ignore_index``, ``label_smoothing``, PaLM ``z_loss``, Gemma/Grok ``softcap``,
+    padded vocabularies (``valid_vocab``), saved-logits backward (``recompute_logits=False``),
+    and Blackwell PDL (``pdl=True``).
     """
     from ..autograd._linear_xent import choose_chunk_size
 
@@ -763,9 +832,22 @@ def linear_cross_entropy(
         raise TypeError(
             f"sleek.torch.linear_cross_entropy expects bfloat16 hidden/weight, got {hidden.dtype}, {weight.dtype}"
         )
-    bc = choose_chunk_size(int(hidden.shape[0]), int(weight.shape[0]), chunk_size)
+    v = int(weight.shape[0])
+    if valid_vocab is not None:
+        if isinstance(valid_vocab, bool) or not isinstance(valid_vocab, int):
+            raise TypeError(
+                f"sleek.torch.linear_cross_entropy: valid_vocab must be an int or None, got {type(valid_vocab).__name__}"
+            )
+        vv = int(valid_vocab)
+        if vv <= 0 or vv > v:
+            raise ValueError(f"sleek.torch.linear_cross_entropy: valid_vocab ({vv}) must be in [1, {v}]")
+    else:
+        vv = v
+    need_bwd = torch.is_grad_enabled() and (bool(hidden.requires_grad) or bool(weight.requires_grad))
+    eff_recomp = True if not need_bwd else bool(recompute_logits)
+    bc = choose_chunk_size(int(hidden.shape[0]), v, chunk_size)
     _ensure_fused_custom_ops()
-    loss, _, _ = torch.ops.sleek.linear_xent_fwd(
+    loss, _, _, _ = torch.ops.sleek.linear_xent_fwd(
         hidden.contiguous(),
         weight.contiguous(),
         targets.contiguous(),
@@ -774,6 +856,9 @@ def linear_cross_entropy(
         float(label_smoothing),
         float(z_loss),
         float(softcap),
+        int(vv),
+        eff_recomp,
+        bool(pdl),
         str(target or ""),
     )
     return loss

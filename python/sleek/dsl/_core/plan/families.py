@@ -270,6 +270,113 @@ def _map_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
             legal_hint=f"one of {_expr.CONTRACT}, each also as 'left+sub' / 'right+sub' (a subtraction of a product too)",
             rules=(DefaultRule("map_contract", lambda _f: True, None, "derived", ""),),
         ),
+        PlanField(
+            "map.tail",
+            legal=Unbounded("bool"),
+            omit_when_unpinned=True,
+            extra_check=lambda v, _f, _r: None if isinstance(v, bool) else f"map.tail = {v!r}: True or False",
+            legal_hint="map.tail True (predicated tail + strided-view alignment fallback)",
+            rules=(DefaultRule("map_tail", lambda _f: True, False, "derived", ""),),
+        ),
+        PlanField(
+            "map.clamp_index",
+            legal=Unbounded("bool"),
+            omit_when_unpinned=True,
+            extra_check=lambda v, _f, _r: None if isinstance(v, bool) else f"map.clamp_index = {v!r}: True or False",
+            legal_hint="map.clamp_index True (clamp gather indices into [0, V))",
+            rules=(DefaultRule("map_clamp_index", lambda _f: True, False, "derived", ""),),
+        ),
+    )
+
+
+def _gemv_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
+    """Declarative PlanField schema for the first-class CuTe BF16 ``gemv`` family."""
+    return (
+        PlanField(
+            "schedule",
+            legal=ChoiceSet(("gemv",)),
+            omit_when_unpinned=True,
+            rules=(DefaultRule("gemv_schedule_default", lambda _f: True, "gemv", "derived", ""),),
+        ),
+        PlanField(
+            "gemv.b_tile",
+            legal=ChoiceSet((1, 4, 8)),
+            legal_hint="gemv.b_tile in {1, 4, 8}",
+            rules=(DefaultRule(
+                "gemv_b_tile_default", lambda _f: True, 1, "derived",
+                "tokens per row-group tile (1 for single-token decode; 4 or 8 for multi-token weight reuse)",
+            ),),
+        ),
+        PlanField(
+            "gemv.warps_per_row",
+            legal=ChoiceSet((1, 2, 4)),
+            legal_hint="gemv.warps_per_row in {1, 2, 4}",
+            rules=(DefaultRule(
+                "gemv_wpr_default", lambda _f: True, 1, "derived",
+                "warps collaborating on one output row within a 128-thread CTA (deterministic SMEM warp-order merge when > 1)",
+            ),),
+        ),
+        PlanField(
+            "gemv.lanes_per_row",
+            inputs=("gemv.warps_per_row",),
+            legal=ChoiceSet((8, 16, 32)),
+            extra_check=lambda v, _f, r: (
+                None if (v == 32 or r["gemv.warps_per_row"] == 1)
+                else f"gemv.lanes_per_row = {v!r} requires gemv.warps_per_row == 1 (got {r['gemv.warps_per_row']})"
+            ),
+            legal_hint="gemv.lanes_per_row in {8, 16, 32} (sub-warp < 32 requires warps_per_row == 1)",
+            rules=(DefaultRule(
+                "gemv_lpr_default", lambda _f: True, 32, "derived",
+                "lanes per output row (32 full-warp or 8/16 sub-warp butterfly for small-K rows)",
+            ),),
+        ),
+        PlanField(
+            "gemv.v8_256b",
+            inputs=("gemv.b_tile", "gemv.warps_per_row", "gemv.lanes_per_row"),
+            legal=BoolDomain(),
+            extra_check=lambda v, f, r: (
+                None if (not v or (f.tgt.is_sm10x and r["gemv.b_tile"] == 1 and r["gemv.warps_per_row"] == 1 and r["gemv.lanes_per_row"] == 32))
+                else "gemv.v8_256b=True requires an SM10x target with b_tile=1, warps_per_row=1, lanes_per_row=32"
+            ),
+            legal_hint="gemv.v8_256b True on SM10x with b_tile=1, warps_per_row=1, lanes_per_row=32",
+            rules=(DefaultRule(
+                "gemv_v8_256b_default",
+                lambda _f: True,
+                lambda f, r: bool(
+                    f.tgt.is_sm10x
+                    and r["gemv.b_tile"] == 1
+                    and r["gemv.warps_per_row"] == 1
+                    and r["gemv.lanes_per_row"] == 32
+                ),
+                "derived",
+                "SM10x 256-bit ld.global.nc.L2::256B.v8.b32 fast path when K % 16 == 0 and 32B-aligned",
+            ),),
+        ),
+        PlanField(
+            "gemv.pdl",
+            legal=BoolDomain(),
+            rules=(DefaultRule(
+                "gemv_pdl_default", lambda _f: True, lambda f, _r: bool(f.tgt.has("pdl")), "derived",
+                "Programmatic Dependent Launch (unconditional entry griddepcontrol.wait + post-store launch_dependents)",
+            ),),
+        ),
+        PlanField(
+            "threads",
+            legal=ChoiceSet((128,)),
+            pinnable=False,
+            rules=(DefaultRule("gemv_threads_derived", lambda _f: True, 128, "derived", "4 warps (128 threads) per CTA"),),
+        ),
+        PlanField(
+            "grid",
+            inputs=("gemv.b_tile", "gemv.warps_per_row", "gemv.lanes_per_row"),
+            legal=Unbounded("str"),
+            pinnable=False,
+            rules=(DefaultRule(
+                "gemv_grid_derived", lambda _f: True,
+                lambda _f, r: f"(ceil(N / {128 // (r['gemv.warps_per_row'] * r['gemv.lanes_per_row'])}), ceil(M / {r['gemv.b_tile']}), 1)",
+                "derived", "output-row blocks along X, token-tile blocks along Y",
+            ),),
+        ),
     )
 
 
@@ -280,8 +387,11 @@ def _row_or_reduction_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
             PlanField(
                 "row.threads",
                 legal=IntRange(64, 1024, step=32),
-                legal_hint="row.threads 128",
-                rules=(DefaultRule("row_threads_default", lambda _f: True, 128, "derived", ""),),
+                legal_hint="row.threads 256",
+                rules=(
+                    DefaultRule("row_threads_grouped", lambda f: len(f.prog.shape_dims) == 3, 256, "derived", "256 threads per CTA for grouped 3-D row norm"),
+                    DefaultRule("row_threads_default", lambda _f: True, 128, "derived", ""),
+                ),
             ),
             PlanField("rows_per_cta", legal=ChoiceSet((1,)), rules=(DefaultRule(
                 "row_rpc_cta", lambda _f: True, 1, "derived", "one CTA per row",
@@ -405,7 +515,7 @@ def _row_or_reduction_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
             PlanField("colred.merge_cols", legal=Unbounded("pos_int"), rules=(
                 DefaultRule(
                     "colred_merge_cols_sm100f",
-                    lambda f: f.tgt.arch == "sm_100f" and not f.is_dyn_colcols,
+                    lambda f: f.tgt.is_sm10x and not f.is_dyn_colcols,
                     8, "arbitrary",
                     "the second launch on sm_100f: 8 columns per CTA (4x grid width across 148 SMs; 0 bit diffs)",
                 ),
@@ -422,7 +532,7 @@ def _row_or_reduction_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
                 "colred.col_tile",
                 inputs=("colred.partial", "row.cols", "threads"),
                 legal=Unbounded("int"),
-                omit_when_unpinned=not (facts.tgt.arch == "sm_100f" and facts.is_dyn_colcols),
+                omit_when_unpinned=not (facts.tgt.is_sm10x and facts.is_dyn_colcols),
                 extra_check=lambda v, _f, r: (
                     None if isinstance(v, int) and not isinstance(v, bool) and (
                         v == 0
@@ -434,7 +544,7 @@ def _row_or_reduction_fields(facts: FamilyFacts) -> tuple[PlanField, ...]:
                 rules=(
                     DefaultRule(
                         "colred_col_tile_sm100f",
-                        lambda f: f.tgt.arch == "sm_100f",
+                        lambda f: f.tgt.is_sm10x,
                         lambda _f, r: (
                             ((128 + r["threads"] - 1) // r["threads"]) * r["threads"]
                             if (r.get("colred.partial") == "cols" and r.get("row.cols") is None)
@@ -742,9 +852,11 @@ def plan_family_schema(prog, core, overrides=None, *, plan_schema: str | None = 
     fam = (
         "model_ops"
         if schema_key == "model_ops"
+        else "gemv"
+        if schema_key == "gemv"
         else (g.family if g.family is not None else (g.effective_family(tgt.arch) or schema_key))
     )
-    spec = _family_plans.get(schema_key) if schema_key not in ("map", "row_reduce", "row", "reduction") else None
+    spec = _family_plans.get(schema_key) if schema_key not in ("map", "row_reduce", "row", "reduction", "gemv") else None
     core_hash = hashlib.sha256(core.core_text(canonical=True).encode()).hexdigest()[:16] if core is not None else None
     mx = any(isinstance(op, StoreOp) and op.scale_dest is not None for op in g.ops)
     has_cta = any(isinstance(op, StoreOp) and op.dest_cta for op in g.ops)
@@ -762,7 +874,7 @@ def plan_family_schema(prog, core, overrides=None, *, plan_schema: str | None = 
         widest=_widest(g) if schema_key == "map" else 16,
         has_colreds=has_colreds,
         has_cta_store=has_cta and ("reduce.tile" in ov),
-        has_row_threads=("row.threads" in ov),
+        has_row_threads=("row.threads" in ov) or (len(g.shape_dims) == 3),
         spec=spec,
         binding=binding,
         is_dyn_colcols=is_dyn_colcols,
@@ -784,6 +896,8 @@ def plan_family_schema(prog, core, overrides=None, *, plan_schema: str | None = 
 
     if schema_key == "map":
         fields.extend(_map_fields(facts))
+    elif schema_key == "gemv":
+        fields.extend(_gemv_fields(facts))
     elif schema_key in ("row_reduce", "row", "reduction"):
         fields.extend(_row_or_reduction_fields(facts))
     elif spec is not None:
@@ -807,6 +921,20 @@ def plan_family_schema(prog, core, overrides=None, *, plan_schema: str | None = 
         PlanField("compile.fmad", legal=BoolDomain(), omit_when_unpinned=True, rules=(DefaultRule(
             "fam_compile_fmad", lambda _f: True, True, "derived", "",
         ),)),
+        PlanField(
+            "compile.max_regs",
+            legal=AnyOf((ChoiceSet((None,)), IntRange(16, 255))),
+            omit_when_unpinned=True,
+            legal_hint="compile.max_regs None or int in [16, 255]",
+            rules=(DefaultRule("fam_compile_max_regs", lambda _f: True, None, "derived", ""),),
+        ),
+        PlanField(
+            "compile.min_blocks_per_mp",
+            legal=AnyOf((ChoiceSet((None,)), IntRange(1, 32))),
+            omit_when_unpinned=True,
+            legal_hint="compile.min_blocks_per_mp None or int in [1, 32]",
+            rules=(DefaultRule("fam_compile_min_blocks_per_mp", lambda _f: True, None, "derived", ""),),
+        ),
     ])
     if not any(f.name == "pdl" for f in fields):
         fields.append(PlanField(
@@ -876,7 +1004,11 @@ def fields_cols(F):
 def row_stride_bytes(fields):
     """The alignment (bytes) the compile declares for a 2-D tensor's row stride, and the manifest's ``stride_bytes``."""
     from . import family_plans as _family_plans
-    if fields.get("reduce.tile"):
+    if fields.get("reduce.tile") or fields.get("family") == "gemv":
+        return 0
+    if fields.get("row.threads") and fields.get("row.cols") is None and not fields.get("row.stream"):
+        return 0
+    if fields.get("family") == "map" and fields.get("map.tail"):
         return 0
     spec = _family_plans.get(fields.get("family"))
     if spec is not None and spec.row_stride_bytes is not None:
@@ -891,6 +1023,19 @@ def extent_rules(prog, fields):
     from ..graph.program import ProgramGraph
 
     g = prog if isinstance(prog, ProgramGraph) else prog.core
+    if fields["family"] == "gemv":
+        m_name, n_name, k_name = g.dim_name("M"), g.dim_name("N"), g.dim_name("K")
+        dim_typ = g.dim_typ_map()
+        m_rule = (
+            ("M", m_name, 1, "single-token decode GEMV (M fixed to 1)", 1)
+            if dim_typ.get(m_name) == 1
+            else ("M", m_name, 1, "any small batch M (multi-token b_tile with bounds guard)")
+        )
+        return (
+            m_rule,
+            ("N", n_name, 1, "any number of output rows N (per-row bounds guard)"),
+            ("K", k_name, 1, "any inner K (vectorized v4/v8 fast path with alignment-checked scalar fallback)"),
+        )
     rows, cols = g.dim_name("R"), g.dim_name("C")
     out = [("R", rows, 1, "any number of rows: a thread or warp past the last row does nothing")]
     if fields.get("reduce.tile"):
@@ -918,6 +1063,8 @@ def extent_rules(prog, fields):
         mc = fields.get("map.cols")
         if mc is not None:
             out.append(("C", cols, mc, f"map.cols: the row length is compiled in ({mc}): equal to it", mc))
+        elif fields.get("map.tail"):
+            out.append(("C", cols, 1, "any row length (128-bit vectorized full groups with predicated scalar tail and strided-view fallback)"))
         else:
             out.append(("C", cols, e, "the MX8 block: each thread quantises one 32-element block of a row" if mx else
                         f"each thread reads and writes {e} contiguous elements of one row (16-byte accesses)"))
@@ -938,10 +1085,14 @@ def extent_rules(prog, fields):
             n = fields["colred.rows_per_warp"] if warp or fields.get("colred.partial") == "cols" else fields["rows_per_cta"] * fields["colred.rows_per_warp"]
             out.append(("G", "G", 1, f"the column sum's partials: one row per {'warp' if warp else 'CTA'} of {n} rows: "
                         f"ceil({rows} / {n})", None, {"ceil_of": rows, "by": n}))
+        if len(g.shape_dims) == 3:
+            out.append(("G", g.dim_name("G"), 1, "any number of groups G (1 CTA per (group, row))"))
         if fixed is not None:
             out.append(("C", cols, fixed, f"row.cols: the row length is compiled in ({fixed}): equal to it", fixed))
         elif fields.get("reduce.tile"):
             out.append(("C", cols, 1, "any length: whole tiles are read by vectors, the tail one element at a time"))
+        elif fields.get("row.threads") and not fields.get("row.stream"):
+            out.append(("C", cols, 1, "any row length (1-pass register-cached fast path with alignment-checked scalar fallback)"))
         else:
             out.append(("C", cols, vec, f"lane l reads the row's {vec}-element chunks l, l + 32, ..." if vec > 1 else
                         "any row length: lane l reads elements l, l + 32, ..."))

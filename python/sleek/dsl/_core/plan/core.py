@@ -1039,6 +1039,7 @@ def _product_check_view(g, tgt):
             kind=gv.kind,
             vec=gv.vtype.vec,
             along=gv.along,
+            sf_layout=gv.sf_layout,
             batch=gv.batch,
             of=None,
         )
@@ -1090,7 +1091,7 @@ def _product_check_view(g, tgt):
         elif isinstance(op, QuantiseOp) and op.is_gemm_sink:
             q = SimpleNamespace(
                 kind="quantize", codes=tv[op.out_codes], scales=tv[op.out_scales],
-                via=op.via, round_to=op.round_to, role=op.role,
+                via=op.via, round_to=op.round_to, role=op.role, pair_mode=op.pair_mode,
                 where=g.node_where.get(f"op:{op.op_id}", g.where),
             )
             quants.append(q)
@@ -1327,9 +1328,18 @@ def extent_rules(g, tile, fields):
         binding = [w for r, w in rules[d] if r == mult] or [w for r, w in rules[d] if r > 1]
         why = "; ".join(dict.fromkeys(binding)) if mult > 1 else "any extent"
         out.append((d, names[d], mult, why))
-    if g.batch:         # independent products; any count
-        out.append(("L", g.dim_name("L"), 1,
-                    "any extent: independent products; every tensor's stride along it is a 16-byte multiple (TMA)"))
+    if g.batch:         # independent products or split-K partial slices
+        if pop.split_k:
+            sk_val = fields.get("split_k", "dynamic")
+            if isinstance(sk_val, int) and not isinstance(sk_val, bool):
+                out.append(("L", g.dim_name("L"), 1,
+                            f"pinned split_k={sk_val}: K-split partial output slices", sk_val))
+            else:
+                out.append(("L", g.dim_name("L"), 1,
+                            "any extent >= 1: dynamic split-K partial output slices (S = c.shape[0])"))
+        else:
+            out.append(("L", g.dim_name("L"), 1,
+                        "any extent: independent products; every tensor's stride along it is a 16-byte multiple (TMA)"))
     return tuple(out)
 
 
@@ -1359,15 +1369,7 @@ def _tile_extent(block, tile):
     return tuple(names[b] for b in block)
 
 
-def require_target_form(tgt, form_key: str, where=None) -> None:
-    """Refuse any plan requiring a probed instruction form that does not assemble on ``tgt``."""
-    if not tgt.has(form_key):
-        raise EmitError(
-            "E-ARCH",
-            f"instruction form {form_key!r} does not assemble on target {tgt.arch}",
-            where,
-            f"choose an architecture that supports {form_key!r} (see sleek.dsl._core.target_caps)",
-        )
+from ..target_rules import require_target_form  # noqa: E402,F401 (canonical home: target_rules.py)
 
 
 def l2_group_auto_expr(

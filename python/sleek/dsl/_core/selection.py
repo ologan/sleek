@@ -86,9 +86,12 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
     if len(core_tensor_ins) != 3:
         return None, f"decls: expected 3 tensor inputs (Q, K, V), got {[d.name for d in core_tensor_ins]}"
     dq, dk, dv = core_tensor_ins
+    qkv_dt = dq.dtype
+    if qkv_dt not in (dt.bf16, dt.f16):
+        return None, f"decl {dq.name!r} (Q): expected dtype bfloat16 or float16, got {dq.dtype.name}"
     for role_lbl, td in (("Q", dq), ("K", dk), ("V", dv)):
-        if td.dtype != dt.bf16:
-            return None, f"decl {td.name!r} ({role_lbl}): expected dtype bfloat16, got {td.dtype.name}"
+        if td.dtype != qkv_dt:
+            return None, f"decl {td.name!r} ({role_lbl}): expected dtype {qkv_dt.name}, got {td.dtype.name}"
         if len(td.dims) != 3:
             return None, f"decl {td.name!r} ({role_lbl}): expected 3-D tensor, got dims={td.dims!r}"
     t_dim, hq_dim, d_dim = dq.dims
@@ -128,8 +131,8 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
         if len(outs) != 2:
             return None, f"decls: TC prefill requires 2 outputs (o, lse), got {[o.name for o in outs]}"
         do, dlse = outs
-        if do.dtype != dt.bf16 or do.dims != (t_dim, hq_dim, d_dim):
-            return None, f"decl {do.name!r}: expected BF16[{(t_dim, hq_dim, d_dim)}], got {do.dtype.name}{do.dims}"
+        if do.dtype != qkv_dt or do.dims != (t_dim, hq_dim, d_dim):
+            return None, f"decl {do.name!r}: expected {qkv_dt.name}[{(t_dim, hq_dim, d_dim)}], got {do.dtype.name}{do.dims}"
         if dlse.dtype != dt.f32 or dlse.dims != (t_dim, hq_dim):
             return None, f"decl {dlse.name!r}: expected F32[{(t_dim, hq_dim)}], got {dlse.dtype.name}{dlse.dims}"
     else:
@@ -137,8 +140,8 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
             return None, f"decls: scalar prefill requires 1 output (o), got {[o.name for o in outs]}"
         do = outs[0]
         dlse = None
-        if do.dtype != dt.bf16 or do.dims != (t_dim, hq_dim, d_dim):
-            return None, f"decl {do.name!r}: expected BF16[{(t_dim, hq_dim, d_dim)}], got {do.dtype.name}{do.dims}"
+        if do.dtype != qkv_dt or do.dims != (t_dim, hq_dim, d_dim):
+            return None, f"decl {do.name!r}: expected {qkv_dt.name}[{(t_dim, hq_dim, d_dim)}], got {do.dtype.name}{do.dims}"
 
     # 4. Validate ProductOp 1 (Q @ K.T)
     if p1.a != dq.name or p1.b != dk.name:
@@ -198,12 +201,12 @@ def _match_prefill_attention_detailed(g: ProgramGraph) -> tuple[PrefillAttnMatch
         rbody = rmap.bodies[p2.a]
         if (
             rbody.op != "round"
-            or rbody.dtype != dt.bf16
+            or rbody.dtype != qkv_dt
             or len(rbody.args) != 1
             or rbody.args[0].op != "in"
             or rbody.args[0].attr != (0, red.out)
         ):
-            return None, f"{rmap.op_id}: expected exact round_to({red.out}, dt.bf16), got {rbody.op}({rbody.dtype})"
+            return None, f"{rmap.op_id}: expected exact round_to({red.out}, {qkv_dt}), got {rbody.op}({rbody.dtype})"
         p_round_bf16 = True
     else:
         if red.softmax_order is not None or red.lse_out is not None:
@@ -366,6 +369,13 @@ def match_model_op_dataflow(g: ProgramGraph) -> ModelOpBinding | None:
     from .graph.nodes import GatherOp, QuantiseOp, TapOp
 
     if g.contracts or g.symmetric or g.batch or g.inplace or g.domains:
+        return None
+    if any(
+        k == "schedule"
+        or k.startswith(("gemv.", "row.", "reduce.", "map."))
+        or k in ("elems_per_thread", "rows_per_cta", "pdl")
+        for k in g.pins
+    ):
         return None
     if any(isinstance(op, (AttentionOp, ModelMacroOp, ScanOp, FamilyOp, TapOp, QuantiseOp)) for op in g.ops):
         return None
@@ -600,6 +610,244 @@ def match_model_op_dataflow(g: ProgramGraph) -> ModelOpBinding | None:
     return None
 
 
+@dataclass(frozen=True)
+class GemvBinding:
+    """Data-flow match binding for declarative small-batch BF16 GEMV + epilogue programs."""
+
+    x: str
+    w: str
+    y: str
+    bias: str | None = None
+    epilogue: str = "none"      # "none" | "relu2" | "row_mul" | "res_add"
+    evec: str | None = None     # col vector (row_mul) or 2-D tensor (res_add)
+
+
+def _unwrap_f32_cast(nd) -> tuple[Any, bool]:
+    """Strip an optional widening ``cast(f32, x)`` around a BF16 leaf."""
+    if nd.op == "cast" and len(nd.args) == 1 and nd.dtype == dt.f32:
+        return nd.args[0], True
+    return nd, False
+
+
+def _is_gemv_acc(nd) -> bool:
+    return nd.op == "in" and nd.attr == (0, "acc")
+
+
+def _leaf_col_name(nd, col_names: set[str]) -> str | None:
+    inner, _ = _unwrap_f32_cast(nd)
+    if inner.op == "col" and isinstance(inner.attr, tuple) and len(inner.attr) == 2 and inner.attr[1] in col_names:
+        return inner.attr[1]
+    return None
+
+
+def _leaf_full_name(nd, full_names: set[str]) -> str | None:
+    inner, _ = _unwrap_f32_cast(nd)
+    if inner.op == "in" and isinstance(inner.attr, tuple) and len(inner.attr) == 2 and inner.attr[1] in full_names:
+        return inner.attr[1]
+    return None
+
+
+def _is_zero_lit(nd) -> bool:
+    return nd.op == "lit" and nd.attr == 0.0
+
+
+def _match_acc_plus_opt_bias(nd, col_names: set[str]) -> tuple[bool, str | None]:
+    """Match ``acc`` or ``acc + f32(bias)`` (either operand order)."""
+    if _is_gemv_acc(nd):
+        return True, None
+    if nd.op == "add" and len(nd.args) == 2:
+        a0, a1 = nd.args
+        if _is_gemv_acc(a0):
+            bn = _leaf_col_name(a1, col_names)
+            if bn is not None:
+                return True, bn
+        if _is_gemv_acc(a1):
+            bn = _leaf_col_name(a0, col_names)
+            if bn is not None:
+                return True, bn
+    return False, None
+
+
+def _nodes_struct_eq(a, b) -> bool:
+    if a is b:
+        return True
+    if a.op != b.op or a.dtype != b.dtype or a.kind != b.kind or a.attr != b.attr or len(a.args) != len(b.args):
+        return False
+    return all(_nodes_struct_eq(x, y) for x, y in zip(a.args, b.args))
+
+
+def _match_relu2_base(nd):
+    """Match ``stdlib.relu2(base)`` (``(0.5 * (base + abs(base))) * base``) or ``max(base, 0)^2``."""
+    if nd.op != "mul" or len(nd.args) != 2:
+        return None
+    a0, a1 = nd.args
+    # Form A: max(base, 0) * max(base, 0) or max(base, 0) * base
+    def _max_zero_base(m):
+        if m.op == "max" and len(m.args) == 2:
+            if _is_zero_lit(m.args[1]):
+                return m.args[0]
+            if _is_zero_lit(m.args[0]):
+                return m.args[1]
+        return None
+
+    # Form B: stdlib.relu(base) = 0.5 * (base + abs(base))
+    def _stdlib_relu_base(r):
+        if r.op != "mul" or len(r.args) != 2:
+            return None
+        c0, c1 = r.args
+        s = c1 if (c0.op == "lit" and c0.attr == 0.5) else (c0 if (c1.op == "lit" and c1.attr == 0.5) else None)
+        if s is None or s.op != "add" or len(s.args) != 2:
+            return None
+        s0, s1 = s.args
+        if s1.op == "abs" and len(s1.args) == 1 and _nodes_struct_eq(s0, s1.args[0]):
+            return s0
+        if s0.op == "abs" and len(s0.args) == 1 and _nodes_struct_eq(s1, s0.args[0]):
+            return s1
+        return None
+
+    m0, m1 = _max_zero_base(a0), _max_zero_base(a1)
+    if m0 is not None and m1 is not None and _nodes_struct_eq(m0, m1):
+        return m0
+    if m0 is not None and _nodes_struct_eq(m0, a1):
+        return m0
+    if m1 is not None and _nodes_struct_eq(m1, a0):
+        return m1
+    r0, r1 = _stdlib_relu_base(a0), _stdlib_relu_base(a1)
+    if r0 is not None and _nodes_struct_eq(r0, a1):
+        return r0
+    if r1 is not None and _nodes_struct_eq(r1, a0):
+        return r1
+    if r0 is not None and r1 is not None and _nodes_struct_eq(r0, r1):
+        return r0
+    return None
+
+
+def match_gemv_dataflow(g: ProgramGraph) -> GemvBinding | None:
+    """Match declarative BF16 small-batch GEMV ``Y[M, N] = epilogue(X[M, K] @ W[N, K].T [+ bias])``.
+
+    Matches when pinned with ``schedule="gemv"`` or any ``gemv.*`` pin (for dynamic ``M`` or ``R1=1``),
+    or when unpinned with ``M`` typical extent ``1`` and not claimed by ``match_model_op_dataflow``.
+    """
+    if g.contracts or g.symmetric or g.batch or g.domains or not g.has_product:
+        return None
+    if _is_pre_mapped_product(g) or _has_chain(g):
+        return None
+    from .graph.nodes import QuantiseOp, TapOp
+    if any(isinstance(op, (AttentionOp, ModelMacroOp, ScanOp, FamilyOp, TapOp, QuantiseOp)) for op in g.ops):
+        return None
+
+    prods = [op for op in g.ops if isinstance(op, ProductOp)]
+    maps = [op for op in g.ops if isinstance(op, MapOp) and op.is_epilogue]
+    stores = [op for op in g.ops if isinstance(op, StoreOp)]
+    if len(prods) != 1 or len(maps) != 1 or len(stores) != 1 or len(prods) + len(maps) + len(stores) != len(g.ops):
+        return None
+    prod, epi_map, st = prods[0], maps[0], stores[0]
+    if prod.batched or prod.symmetric or prod.scales or prod.chain_v is not None or prod.gqa:
+        return None
+    if st.scale_dest is not None:
+        return None
+
+    decls = list(g.decls)
+    outs = [d for d in decls if d.role == "output"]
+    ins = [d for d in decls if d.role in ("input", "scalar_in")]
+    if len(outs) != 1 or any(d.kind != "data" for d in ins) or outs[0].kind != "data":
+        return None
+    out_d = outs[0]
+    if out_d.dtype != dt.bf16 or len(out_d.dims) != 2 or st.dest != out_d.name:
+        return None
+    decl_by_name = {d.name: d for d in decls}
+    dx, dw = decl_by_name.get(prod.a), decl_by_name.get(prod.b)
+    if dx is None or dw is None or dx.dtype != dt.bf16 or dw.dtype != dt.bf16:
+        return None
+    if len(dx.dims) != 2 or len(dw.dims) != 2:
+        return None
+    m_dim, k_dim = dx.dims
+    n_dim, k_dim2 = dw.dims
+    if k_dim != k_dim2 or out_d.dims != (m_dim, n_dim):
+        return None
+    if (dx.contiguous and dx.contiguous != k_dim) or (dw.contiguous and dw.contiguous != k_dim):
+        return None
+
+    has_gemv_pin = (g.pins.get("schedule") == "gemv") or any(k.startswith("gemv.") for k in g.pins)
+    dim_typ = g.dim_typ_map()
+    if not has_gemv_pin:
+        if dim_typ.get(m_dim) != 1 or match_model_op_dataflow(g) is not None:
+            return None
+
+    extra_ins = [d for d in ins if d.name not in (dx.name, dw.name)]
+    col_names: set[str] = set()
+    full_names: set[str] = set()
+    for d in extra_ins:
+        if d.dtype != dt.bf16:
+            return None
+        if d.dims == (n_dim,):
+            col_names.add(d.name)
+        elif d.dims == (m_dim, n_dim):
+            full_names.add(d.name)
+        else:
+            return None
+
+    epi_nd = epi_map.bodies[st.source]
+    bias_name: str | None = None
+    epi_kind = "none"
+    evec_name: str | None = None
+
+    # 1. relu2: stdlib.relu2(base) or max(base, 0)^2
+    r2_base = _match_relu2_base(epi_nd)
+    if r2_base is not None:
+        ok, bn = _match_acc_plus_opt_bias(r2_base, col_names)
+        if ok:
+            epi_kind, bias_name = "relu2", bn
+    # 2. row_mul: mul(base, f32(scale)) or mul(f32(scale), base)
+    if epi_kind == "none" and epi_nd.op == "mul" and len(epi_nd.args) == 2:
+        a0, a1 = epi_nd.args
+        s1 = _leaf_col_name(a1, col_names)
+        s0 = _leaf_col_name(a0, col_names)
+        if s1 is not None:
+            ok, bn = _match_acc_plus_opt_bias(a0, col_names - {s1})
+            if ok:
+                epi_kind, bias_name, evec_name = "row_mul", bn, s1
+        if epi_kind == "none" and s0 is not None:
+            ok, bn = _match_acc_plus_opt_bias(a1, col_names - {s0})
+            if ok:
+                epi_kind, bias_name, evec_name = "row_mul", bn, s0
+    # 3. res_add: add(base, f32(res)) or add(f32(res), base), also allowing ((acc + res) + bias)
+    if epi_kind == "none" and epi_nd.op == "add" and len(epi_nd.args) == 2:
+        a0, a1 = epi_nd.args
+        r1 = _leaf_full_name(a1, full_names)
+        r0 = _leaf_full_name(a0, full_names)
+        if r1 is not None:
+            ok, bn = _match_acc_plus_opt_bias(a0, col_names)
+            if ok:
+                epi_kind, bias_name, evec_name = "res_add", bn, r1
+        elif r0 is not None:
+            ok, bn = _match_acc_plus_opt_bias(a1, col_names)
+            if ok:
+                epi_kind, bias_name, evec_name = "res_add", bn, r0
+        else:
+            b1 = _leaf_col_name(a1, col_names)
+            b0 = _leaf_col_name(a0, col_names)
+            inner = a0 if b1 is not None else (a1 if b0 is not None else None)
+            bn = b1 if b1 is not None else b0
+            if inner is not None and inner.op == "add" and len(inner.args) == 2:
+                ia0, ia1 = inner.args
+                if _is_gemv_acc(ia0) and (rn := _leaf_full_name(ia1, full_names)) is not None:
+                    epi_kind, bias_name, evec_name = "res_add", bn, rn
+                elif _is_gemv_acc(ia1) and (rn := _leaf_full_name(ia0, full_names)) is not None:
+                    epi_kind, bias_name, evec_name = "res_add", bn, rn
+    # 4. plain or bias-only
+    if epi_kind == "none":
+        ok, bn = _match_acc_plus_opt_bias(epi_nd, col_names)
+        if not ok:
+            return None
+        bias_name = bn
+
+    used_extras = {n for n in (bias_name, evec_name) if n is not None}
+    if used_extras != {d.name for d in extra_ins}:
+        return None
+    return GemvBinding(x=dx.name, w=dw.name, y=out_d.name, bias=bias_name, epilogue=epi_kind, evec=evec_name)
+
+
 def _is_pre_mapped_product(g: ProgramGraph) -> bool:
     return any(
         isinstance(op, ProductOp)
@@ -618,13 +866,16 @@ def _is_tcgen05_target(t: Target) -> bool:
 
 
 def _uses_tcgen05_product(g: ProgramGraph, t: Target) -> bool:
-    """True when ``(g, t)`` lowers its product to tcgen05 UMMA rather than warp MMA (matches ``pgraph.py``)."""
+    """True when ``(g, t)`` lowers its product to tcgen05 UMMA rather than warp MMA."""
     if not t.has("tcgen05"):
+        return False
+    pinned_mma = g.active_pins_for(t.arch).get("mma_op")
+    if isinstance(pinned_mma, str) and pinned_mma and not pinned_mma.startswith("tcgen05"):
         return False
     prod = next((op for op in g.ops if isinstance(op, ProductOp)), None)
     if prod is not None and prod.scales:
         return not t.has("warp_mma_blockscaled")
-    return not t.has("warp_mma_f16bf16")
+    return True
 
 
 def _has_special_op(g: ProgramGraph) -> bool:
@@ -653,13 +904,33 @@ def _is_dual_mx(g: ProgramGraph) -> bool:
     d1 = g.values[mx_stores[1].dest].vtype.dtype
     if d0 != d1 or d0 not in (dt.e4m3, dt.e5m2):
         return False
-    if plain_stores and g.values[plain_stores[0].dest].vtype.dtype != dt.bf16:
-        return False
     nodes = [free_map.bodies[op.source] for op in mx_stores] + [free_map.bodies[op.source] for op in plain_stores]
-    if any(n.dtype != dt.bf16 or n.kind != "full" for n in nodes):
+    if any(n.dtype not in (dt.bf16, dt.f16) or n.kind != "full" for n in nodes):
+        return False
+    in_dt = nodes[0].dtype
+    if any(n.dtype != in_dt for n in nodes[1:]):
+        return False
+    if plain_stores and g.values[plain_stores[0].dest].vtype.dtype != in_dt:
         return False
     c0 = _expr.canonical(nodes[0])
-    return all(_expr.canonical(n) == c0 for n in nodes[1:])
+    if not all(_expr.canonical(n) == c0 for n in nodes[1:]):
+        return False
+    col_blocks = [op for op in g.ops if isinstance(op, ReduceOp) and op.kind == "col_block"]
+    if len(col_blocks) > 1:
+        return False
+    if col_blocks:
+        cb = col_blocks[0]
+        if cb.reduce_op != "colsum" or cb.out not in g.values:
+            return False
+        gv_cb = g.values[cb.out]
+        if gv_cb.kind != "col_blocks" or int(gv_cb.vtype.vec) != 32 or cb.source not in free_map.bodies:
+            return False
+        cb_nd = free_map.bodies[cb.source]
+        if cb_nd.op == "cast" and cb_nd.dtype == dt.f32 and len(cb_nd.args) == 1:
+            cb_nd = cb_nd.args[0]
+        if _expr.canonical(cb_nd) != c0:
+            return False
+    return True
 
 
 def _is_colimg(g: ProgramGraph) -> bool:
@@ -672,7 +943,15 @@ def _is_colimg(g: ProgramGraph) -> bool:
 
 
 def _has_reduce_or_colred(g: ProgramGraph) -> bool:
-    return any(isinstance(op, ReduceOp) for op in g.ops)
+    return any(isinstance(op, ReduceOp) and op.kind != "col_block" for op in g.ops)
+
+
+def _has_col_block(g: ProgramGraph) -> bool:
+    return any(isinstance(op, ReduceOp) and op.kind == "col_block" for op in g.ops)
+
+
+def _is_grouped_3d(g: ProgramGraph) -> bool:
+    return len(g.shape_dims) == 3
 
 
 def _pin_true(g: ProgramGraph, key: str) -> bool:
@@ -716,10 +995,17 @@ def _build_kernel_rules() -> tuple[KernelRule, ...]:
             doc="Stateless two-product chained tcgen05 (Q@K.T -> mid -> @V) on SM100/SM103",
         ),
         KernelRule(
+            name="bf16_gemv",
+            skeleton="gemv",
+            plan_schema="family:gemv",
+            match=lambda g, _t: match_gemv_dataflow(g) is not None,
+            doc="Small-batch BF16 GEMV + fused FP32 epilogue (b_tile 1/4/8, multi-warp, sub-warp, SM10x v8_256b, PDL)",
+        ),
+        KernelRule(
             name="tcgen05_gemm",
             skeleton="tcgen05_gemm",
             plan_schema="tcgen05_gemm",
-            match=lambda g, t: g.has_product and (not _is_pre_mapped_product(g)) and (not _has_chain(g)) and _uses_tcgen05_product(g, t) and match_model_op_dataflow(g) is None,
+            match=lambda g, t: g.has_product and (not _is_pre_mapped_product(g)) and (not _has_chain(g)) and _uses_tcgen05_product(g, t) and match_model_op_dataflow(g) is None and match_gemv_dataflow(g) is None,
             required_features=("tcgen05",),
             doc="Blackwell datacenter tcgen05 UMMA GEMM (dense BF16 & MX8/MXFP4/NVFP4)",
         ),
@@ -727,7 +1013,7 @@ def _build_kernel_rules() -> tuple[KernelRule, ...]:
             name="sm120_gemm",
             skeleton="sm120_gemm",
             plan_schema="sm120_gemm",
-            match=lambda g, t: g.has_product and (not _is_pre_mapped_product(g)) and (not _uses_tcgen05_product(g, t)) and match_model_op_dataflow(g) is None,
+            match=lambda g, t: g.has_product and (not _is_pre_mapped_product(g)) and (not _uses_tcgen05_product(g, t)) and match_model_op_dataflow(g) is None and match_gemv_dataflow(g) is None,
             required_features=("warp_mma_f16bf16",),
             doc="Warp-MMA GEMM (SM120/SM121 pingpong & cooperative schedules)",
         ),
@@ -743,14 +1029,14 @@ def _build_kernel_rules() -> tuple[KernelRule, ...]:
             name="map_colimg",
             skeleton="map_cols",
             plan_schema="family:map",
-            match=lambda g, _t: (not _has_special_op(g)) and (not _has_reduce_or_colred(g)) and _is_colimg(g) and (not _is_dual_mx(g)),
+            match=lambda g, _t: (not _has_special_op(g)) and (not _has_reduce_or_colred(g)) and (not _has_col_block(g)) and _is_colimg(g) and (not _is_dual_mx(g)),
             doc="Column-image MX8 map (4 lanes x 8 columns per 32-row scale block)",
         ),
         KernelRule(
             name="map_plain",
             skeleton="map",
             plan_schema="family:map",
-            match=lambda g, _t: (not _has_special_op(g)) and (not _has_reduce_or_colred(g)) and (not _is_colimg(g)) and (not _is_dual_mx(g)),
+            match=lambda g, _t: (not _has_special_op(g)) and (not _has_reduce_or_colred(g)) and (not _has_col_block(g)) and (not _is_colimg(g)) and (not _is_dual_mx(g)),
             doc="Elementwise / row-image MX8 1-D vector map kernel",
         ),
         # ---- Row / Reduction rules (mutually exclusive by CTA tile / stream / rows / warp)
@@ -772,14 +1058,14 @@ def _build_kernel_rules() -> tuple[KernelRule, ...]:
             name="row_cta_rows",
             skeleton="cta_rows",
             plan_schema="family:row_reduce",
-            match=lambda g, _t: (not _has_special_op(g)) and _has_reduce_or_colred(g) and (not _pin_present(g, "reduce.tile")) and (not _pin_true(g, "row.stream")) and _pin_present(g, "row.threads"),
-            doc="CTA-per-row shared-memory warp-order reduction",
+            match=lambda g, _t: (not _has_special_op(g)) and _has_reduce_or_colred(g) and (not _pin_present(g, "reduce.tile")) and (not _pin_true(g, "row.stream")) and (_pin_present(g, "row.threads") or _is_grouped_3d(g)),
+            doc="CTA-per-row shared-memory warp-order reduction (fixed-D, dynamic-D 1-pass reg-cached, or grouped 3-D)",
         ),
         KernelRule(
             name="row_warp",
             skeleton="rows",
             plan_schema="family:row_reduce",
-            match=lambda g, _t: (not _has_special_op(g)) and _has_reduce_or_colred(g) and (not _pin_present(g, "reduce.tile")) and (not _pin_true(g, "row.stream")) and (not _pin_present(g, "row.threads")),
+            match=lambda g, _t: (not _has_special_op(g)) and _has_reduce_or_colred(g) and (not _pin_present(g, "reduce.tile")) and (not _pin_true(g, "row.stream")) and (not _pin_present(g, "row.threads")) and (not _is_grouped_3d(g)),
             families=("row", "reduction"),
             doc="Warp-per-row reduction / row-map / column-sum kernel (serves both 'row' and 'reduction' families)",
         ),

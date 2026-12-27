@@ -28,6 +28,7 @@ from ._cli import (
     cmd_verify,
     cmd_verify_port,
 )
+from ._cli.numa import add_numa_subparser, cmd_numa
 
 
 def _add_backend_args(p: argparse.ArgumentParser) -> None:
@@ -268,6 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_serve_subparser(sub)
     add_verify_port_subparser(sub)
+    add_numa_subparser(sub)
 
     return ap
 
@@ -295,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
         "synthesize": cmd_synthesize,
         "serve": cmd_serve,
         "verify-port": cmd_verify_port,
+        "numa": cmd_numa,
     }
     fn = dispatch.get(args.cmd)
     if fn is None:

@@ -53,7 +53,7 @@ import threading
 
 from .base import DType, EmitError, Where, dt
 
-UNARY = ("neg", "abs", "exp", "log", "log1p", "expm1", "sqrt", "rsqrt", "tanh", "erf", "sin_approx", "cos_approx", "exp2", "log2", "exp2_poly", "rcp_approx")
+UNARY = ("neg", "abs", "exp", "log", "log1p", "expm1", "sqrt", "rsqrt", "tanh", "tanh_approx", "erf", "sin_approx", "cos_approx", "exp2", "ex2_approx_ftz", "log2", "lg2_approx", "exp2_poly", "rcp_approx")
 BINARY = ("add", "sub", "mul", "mul_rn", "div", "min", "max")
 COMPARE = ("lt", "le", "eq", "ne")                  # a > b and a >= b trace as b < a and b <= a
 ROWRED = ("rsum", "rmax", "rmin", "rmean")
@@ -454,9 +454,19 @@ class ex:
         return _unary("exp2", x)
 
     @staticmethod
+    def ex2_approx_ftz(x):
+        """Fast inline PTX ``ex2.approx.ftz.f32`` base-2 exponential approximation."""
+        return _unary("ex2_approx_ftz", x)
+
+    @staticmethod
     def log2(x):
         """W2: log2(x) on the device's fast path (``lg2.approx``: ``cute.math.log2(x, fastmath=True)``)."""
         return _unary("log2", x)
+
+    @staticmethod
+    def lg2_approx(x):
+        """Fast inline PTX ``lg2.approx.f32`` base-2 logarithm approximation."""
+        return _unary("lg2_approx", x)
 
     @staticmethod
     def column():
@@ -502,6 +512,11 @@ class ex:
     @staticmethod
     def tanh(x):
         return _unary("tanh", x)
+
+    @staticmethod
+    def tanh_approx(x):
+        """Fast inline PTX ``tanh.approx.f32`` hyperbolic tangent approximation."""
+        return _unary("tanh_approx", x)
 
     @staticmethod
     def min(a, b=None, *, axis=-1, keepdims=False):

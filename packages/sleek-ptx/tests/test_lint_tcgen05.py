@@ -160,6 +160,40 @@ def test_tcgen05_store_wait_rule_pass_and_fail():
     assert "tcgen05.wait::st between tcgen05.st and mbarrier.arrive" in " | ".join(w for _, _, w in fl.reasons(reps_order))
 
 
+def test_tcgen05_1cta_named_active_exit_barrier_and_fault_controls():
+    """Early-exit 1-CTA kernels using matching NamedBarrier(N) for TMEM retrieve and dealloc exit pass;
+    smaller partial barriers or missing exit barriers still fail SLK-TCGEN05-009."""
+    named_ok = (
+        _CLEAN_1CTA_PTX.replace(
+            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 128;",
+            "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r2], 128;\n        barrier.sync 2, 448;",
+        ).replace(
+            "bar.sync 0;",
+            "bar.sync 4, 448;",
+        )
+    )
+    reps_ok = fl.lint_text(named_ok)
+    assert fl.verdict(reps_ok) == "pass", fl.reasons(reps_ok)
+
+    # Fault control 1: smaller partial warpgroup barrier (256 < 448) MUST still fail SLK-TCGEN05-009
+    bad_partial = named_ok.replace("bar.sync 4, 448;", "bar.sync 4, 256;")
+    reps_partial = fl.lint_text(bad_partial)
+    assert fl.verdict(reps_partial) == "fail"
+    assert any(d["rule_id"] == "SLK-TCGEN05-009" for d in fl.diagnostics(reps_partial))
+
+    # Fault control 2: removing exit barrier completely MUST fail SLK-TCGEN05-009
+    bad_missing = named_ok.replace("bar.sync 4, 448;\n", "")
+    reps_missing = fl.lint_text(bad_missing)
+    assert fl.verdict(reps_missing) == "fail"
+    assert any(d["rule_id"] == "SLK-TCGEN05-009" for d in fl.diagnostics(reps_missing))
+
+    # Fault control 3: kernel without named TMEM retrieval barrier MUST reject bar.sync 4, 448
+    bad_no_ret = _CLEAN_1CTA_PTX.replace("bar.sync 0;", "bar.sync 4, 448;")
+    reps_no_ret = fl.lint_text(bad_no_ret)
+    assert fl.verdict(reps_no_ret) == "fail"
+    assert any(d["rule_id"] == "SLK-TCGEN05-009" for d in fl.diagnostics(reps_no_ret))
+
+
 def _reference_ptx():
     if REFERENCE_DIR is None:
         return []

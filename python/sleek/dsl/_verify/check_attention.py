@@ -54,70 +54,30 @@ def compare_prefill_attention(got_o, got_lse, ref_d, *, is_tc: bool) -> dict[str
     return diff
 
 
-_APPROX_PTX = b"""
-.version 8.0
-.target sm_80
-.address_size 64
-.visible .entry _sleek_approx_ex2_lg2(
-    .param .u64 x_ptr,
-    .param .u64 ex2_ptr,
-    .param .u64 lg2_ptr,
-    .param .u32 n
-) {
-    .reg .pred %p<2>;
-    .reg .b32 %r<5>;
-    .reg .f32 %f<4>;
-    .reg .b64 %rd<9>;
-    mov.u32 %r0, %ctaid.x;
-    mov.u32 %r1, %ntid.x;
-    mov.u32 %r2, %tid.x;
-    mad.lo.s32 %r3, %r0, %r1, %r2;
-    ld.param.u32 %r4, [n];
-    setp.ge.u32 %p1, %r3, %r4;
-    @%p1 bra DONE;
-    mul.wide.u32 %rd0, %r3, 4;
-    ld.param.u64 %rd1, [x_ptr];
-    ld.param.u64 %rd2, [ex2_ptr];
-    ld.param.u64 %rd3, [lg2_ptr];
-    add.s64 %rd4, %rd1, %rd0;
-    add.s64 %rd5, %rd2, %rd0;
-    add.s64 %rd6, %rd3, %rd0;
-    ld.global.f32 %f1, [%rd4];
-    ex2.approx.ftz.f32 %f2, %f1;
-    lg2.approx.ftz.f32 %f3, %f1;
-    st.global.f32 [%rd5], %f2;
-    st.global.f32 [%rd6], %f3;
-DONE:
-    ret;
-}
-"""
-_APPROX_MOD_CACHE: dict[int, tuple] = {}
+_APPROX_PTX: bytes | None = None
+_APPROX_MOD_CACHE: dict[str, object] = {}
 
 
 class _LocalDeviceApproxOps:
-    """Pure CUDA-driver hardware ``ex2.approx.ftz.f32`` / ``lg2.approx.ftz.f32`` evaluator (layer-clean)."""
+    """CuTe DSL AOT hardware ``ex2.approx.ftz.f32`` / ``lg2.approx.ftz.f32`` evaluator (layer-clean)."""
 
     def __init__(self, cuda_mod):
-        import cuda.bindings.driver as cu
-        self._cu = cu
+        from ...ptx import resolve_target
+        from .._device._sfu_probe_cute import get_approx_ex2_lg2_launcher
+
         self._cuda = cuda_mod
-        err, ctx = cu.cuCtxGetCurrent()
-        assert err == cu.CUresult.CUDA_SUCCESS and ctx is not None, f"no active CUDA context: {err}"
-        key = int(ctx)
-        if key not in _APPROX_MOD_CACHE:
-            err, mod = cu.cuModuleLoadData(_APPROX_PTX)
-            assert err == cu.CUresult.CUDA_SUCCESS, f"cuModuleLoadData failed: {err}"
-            err, fn = cu.cuModuleGetFunction(mod, b"_sleek_approx_ex2_lg2")
-            assert err == cu.CUresult.CUDA_SUCCESS, f"cuModuleGetFunction failed: {err}"
-            _APPROX_MOD_CACHE[key] = (mod, fn)
-        self._mod, self._fn = _APPROX_MOD_CACHE[key]
+        tgt = str(resolve_target(None, fallback="sm_120a"))
+        launcher = _APPROX_MOD_CACHE.get(tgt)
+        if launcher is None:
+            launcher = get_approx_ex2_lg2_launcher(tgt)
+            _APPROX_MOD_CACHE[tgt] = launcher
+        self._launcher = launcher
         self._cache_ex2: dict[int, int] = {}
         self._cache_lg2: dict[int, int] = {}
 
     def _run_both(self, arr_f32):
-        import ctypes
         import numpy as np
-        cu = self._cu
+
         x = np.ascontiguousarray(arr_f32, dtype=np.float32).reshape(-1)
         n = int(x.size)
         if n == 0:
@@ -126,16 +86,7 @@ class _LocalDeviceApproxOps:
         xd = self._cuda.from_np(x)
         e_d = self._cuda.empty((n,), "float32")
         l_d = self._cuda.empty((n,), "float32")
-        p_x = ctypes.c_uint64(int(xd.data_ptr()))
-        p_e = ctypes.c_uint64(int(e_d.data_ptr()))
-        p_l = ctypes.c_uint64(int(l_d.data_ptr()))
-        p_n = ctypes.c_uint32(n)
-        args = (ctypes.c_void_p * 4)(
-            ctypes.addressof(p_x), ctypes.addressof(p_e), ctypes.addressof(p_l), ctypes.addressof(p_n)
-        )
-        grid = (n + 127) // 128
-        (err,) = cu.cuLaunchKernel(self._fn, grid, 1, 1, 128, 1, 1, 0, 0, args, 0)
-        assert err == cu.CUresult.CUDA_SUCCESS, f"cuLaunchKernel failed: {err}"
+        self._launcher.launch(int(xd.data_ptr()), int(e_d.data_ptr()), int(l_d.data_ptr()), n, 0)
         self._cuda.synchronize()
         return self._cuda.to_np(e_d).reshape(-1), self._cuda.to_np(l_d).reshape(-1)
 

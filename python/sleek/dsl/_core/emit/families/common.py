@@ -498,6 +498,9 @@ def _emit_example_args(w, prog, plan):
         extra = sorted({d for g in inputs for d in g.dims} - {"R", "C", "G"}) if any(g.gather or g.seg for g in inputs) else []
         if extra:                                  # W2: a table's rows V, a segmented source's rows S, the segments + 1
             w("ext.update({" + ", ".join(f'"{d}": ' + ("rows + 1" if d == "R1" else "rows") for d in extra) + "})")
+        if any(g.kind == "col_blocks" for g in inputs):
+            cb_exts = ", ".join(f'"R_blk{g.vec}": rows // {g.vec}' for g in inputs if g.kind == "col_blocks")
+            w(f"ext.update({{{cb_exts}}})")
         w("")
         w("def data(dims, dtype, cute_dtype=None, align=16):")
         w("    x = torch.zeros(*[ext[d] for d in dims], dtype=dtype)")
@@ -519,6 +522,8 @@ def _emit_example_args(w, prog, plan):
                     w(f"data(('R',), {tdt})[:1],  # {g.name}: a device scalar (one {lbl} element)")
                 elif g.role == "scalar_in":
                     w(f"{0 if g.dtype.is_int else 0.0},  # {g.name}: a run-time scalar")
+                elif g.kind == "col_blocks":
+                    w(f"data(('R_blk{g.vec}', 'C'), torch.float32),  # {g.name}: {g.vec}-row partial column sums")
                 elif g.kind == "scale":
                     rd = g.of.dims[0] if g.along == g.of.dims[1] else g.of.dims[1]    # the dim the blocks do not run along
                     w(f'blocked("{rd}", "{g.along}", {g.vec}),  # {g.name}: scales of {g.of.name}')
@@ -586,9 +591,11 @@ def explain_sections(p, plan, prog, pins, plan_lines):
     if spec is not None:
         flow.append(spec.explain_flow_fn(plan))
     elif fam == "map" and plan.get("dual.tile_r"):
+        has_cb = any(g.kind == "col_blocks" for g in inputs)
+        cb_note = " + fused 32-row FP32 partial column sums (STG.128, zero extra global reads)" if has_cb else ""
         flow.append(f"each 128-thread CTA owns a {plan['dual.tile_r']}x{plan['dual.tile_c']} DualTile: loads BF16 once, "
                     "emits row MX8 codes/scales, transposes BF16 through 8 KiB smem + 2 KiB warp-max smem, and emits "
-                    "column MX8 codes/scales")
+                    f"column MX8 codes/scales{cb_note}")
     elif fam == "map":
         e = plan["elems_per_thread"]
         flow.append(f"each thread owns {e} contiguous elements of one row: it loads them from global memory into "
@@ -647,7 +654,10 @@ def explain_sections(p, plan, prog, pins, plan_lines):
                "elements per thread")]
     for r in plan["extents"]:
         launch.append(f"{r[1]}: a multiple of {r[2]}" + (f", at most {r[4]}" if len(r) > 4 and r[4] is not None else "") + f" -- {r[3]}")
-    smem = ["10 KiB: 8 KiB BF16 transpose tile (32x128) + 2 KiB FP32 warp-max tile (4x128)"
+    has_dual_cb = bool(plan.get("dual.tile_r")) and any(g.kind == "col_blocks" for g in inputs)
+    smem = ["12 KiB: 8 KiB BF16 transpose tile (32x128) + 2 KiB warp-max tile + 2 KiB FP32 partial colsum tile (4x128)"
+            if has_dual_cb else
+            "10 KiB: 8 KiB BF16 transpose tile (32x128) + 2 KiB FP32 warp-max tile (4x128)"
             if plan.get("dual.tile_r") else "none: no shared memory, no TMA, no barriers (a warp's shuffles only)"]
     return {"core": core, "data flow": flow, "roundings": rnd, "memory traffic": tr,
             "shared memory": smem,

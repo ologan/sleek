@@ -92,6 +92,17 @@ def _normalize_dtype(dtype: Any) -> str:
     return str(dtype)
 
 
+def _promote_dtype(d1: str, d2: str) -> str:
+    """Promote two Sleek autograd dtype names to their common compute/output dtype."""
+    if d1 == d2:
+        return d1
+    if "float64" in (d1, d2):
+        return "float64"
+    if "float32" in (d1, d2) or {d1, d2} == {"float16", "bfloat16"}:
+        return "float32"
+    return d1
+
+
 def _broadcast_shape(s1: tuple[int, ...], s2: tuple[int, ...]) -> tuple[int, ...]:
     n1, n2 = len(s1), len(s2)
     n = max(n1, n2)
@@ -224,6 +235,11 @@ class Var:
 
         return mean_all(self)
 
+    def cast(self, dtype: Any) -> "Var":
+        from ._ops import cast
+
+        return cast(self, dtype)
+
 
 class _TraceBuilder:
     """Records a pure-functional forward DAG of ``_OpNode``s on CPU."""
@@ -353,6 +369,8 @@ def custom_vjp(
     saved_output_indices: tuple[int, ...] = (),
     attrs: dict[str, Any] | None = None,
     deterministic: bool = True,
+    supports_bf16_act_grads: bool = False,
+    supports_lowp_act_grads: bool = False,
 ) -> tuple[Var, ...]:
     """Register any custom differentiable kernel inside a traced ``sleek.autograd`` function.
 
@@ -362,6 +380,11 @@ def custom_vjp(
     Pass ``deterministic=False`` for non-deterministic ops (e.g., stochastic routing / unseeded
     sampling); Sleek will then refuse to place the op inside a ``recompute=True`` checkpoint
     region at CPU trace time so forward and backward replay can never silently diverge.
+    Pass ``supports_lowp_act_grads=True`` (or legacy ``supports_bf16_act_grads=True`` for
+    ``bfloat16``) to opt in to receiving/emitting low-precision (``bfloat16`` / ``float16``)
+    gradients on matching non-parameter activation inputs/outputs when ``act_grad_dtype`` is
+    ``"bfloat16"`` or ``"float16"`` (all ``wrt`` parameter gradients and ``float32``
+    inputs/outputs remain strictly ``float32``).
     """
     builder = _active_trace()
     if not deterministic and builder.in_recompute_region():
@@ -392,6 +415,8 @@ def custom_vjp(
 
     op_attrs = dict(attrs or {})
     op_attrs["deterministic"] = bool(deterministic)
+    op_attrs["supports_bf16_act_grads"] = bool(supports_bf16_act_grads)
+    op_attrs["supports_lowp_act_grads"] = bool(supports_lowp_act_grads)
     if fwd_gpu is not None:
         op_attrs["_fwd_gpu"] = fwd_gpu
     if bwd_gpu is not None:
@@ -485,7 +510,7 @@ def _effective_saved(op: _OpNode, dins: tuple[str | None, ...]) -> tuple[str, ..
     """Prune saved inputs provably unread by backward (e.g. rope x when cos/sin are fixed)."""
     if op.kind == "rope" and len(dins) >= 3 and dins[1] is None and dins[2] is None:
         return tuple(s for s in op.saved if s != op.inputs[0])
-    if op.kind in ("linear", "matmul", "mul") and len(dins) >= 2:
+    if op.kind in ("linear", "mxfp8_linear", "nvfp4_linear", "matmul", "mul") and len(dins) >= 2:
         drop: set[str] = set()
         if dins[0] is None:
             drop.add(op.inputs[1])
@@ -515,6 +540,218 @@ def _wrap_remapped_fn(
     return _wrapped
 
 
+def _wrap_view_alias_fn(
+    fn: Callable[[dict[str, Any]], None],
+    alias_bindings: tuple[tuple[str, str, tuple[int, ...]], ...],
+    *,
+    backend: str,
+) -> Callable[[dict[str, Any]], None]:
+    """Bind aliased tensor names as zero-copy views of their canonical root buffer."""
+    if backend == "gpu":
+
+        def _wrapped_gpu(ctx: dict[str, Any]) -> None:
+            sub = dict(ctx)
+            for orig, root, shape in alias_bindings:
+                t = ctx[root]
+                sub[orig] = t if tuple(t.shape) == shape else t.view(*shape)
+            fn(sub)
+
+        return _wrapped_gpu
+
+    def _wrapped_np(ctx: dict[str, Any]) -> None:
+        sub = dict(ctx)
+        for orig, root, shape in alias_bindings:
+            arr = ctx[root]
+            sub[orig] = arr if tuple(arr.shape) == shape else arr.reshape(shape)
+        fn(sub)
+
+    return _wrapped_np
+
+
+def apply_reshape_view_aliases(
+    sg: StepGraph,
+    *,
+    backend: str = "numpy",
+    extra_bwd_init_writes: tuple[str, ...] = (),
+) -> tuple[dict[str, str], int]:
+    """Eliminate redundant same-dtype ``reshape`` and ``stop_gradient`` copies via zero-copy view aliasing.
+
+    Rewrites ``sg.blocks`` in place BEFORE ``sg.plan_slabs()`` so:
+      1. Eliminated forward, recompute, and backward ``reshape`` ops and forward/recompute
+         ``stop_gradient`` ops emit ZERO kernels / ZERO DtoD memcpys.
+      2. Eliminated transient tensors take ZERO bytes in ``SlabPlan`` (never placed in the byte slab).
+      3. The canonical root buffer's ``[birth, death]`` liveness interval automatically covers every
+         transitive consumer of every alias (100% verified by ``SlabPlan.verify_no_overlap()`` and safe
+         under ``poison_freed=True`` and ``strict_ctx=True``).
+      4. Persistent inputs/outputs/aux/param-grads and in-place ``grad_accum`` accumulators are never corrupted.
+    """
+    schedule = sg.compile_schedule()
+    if not schedule:
+        return {}, 0
+
+    n_fwd = sum(1 for op in schedule if op.phase == "fwd")
+    bwd_shift = 1 if extra_bwd_init_writes else 0
+    last_t = len(schedule) + bwd_shift
+
+    logical_t: list[int] = []
+    writers: dict[str, set[int]] = {t: set() for t in sg.specs}
+    readers: dict[str, set[int]] = {t: set() for t in sg.specs}
+
+    for w in extra_bwd_init_writes:
+        if w in writers:
+            writers[w].add(n_fwd)
+
+    for op in schedule:
+        t = op.index if op.phase == "fwd" else (op.index + bwd_shift)
+        logical_t.append(t)
+        for w in op.writes:
+            writers[w].add(t)
+        for r in op.reads:
+            readers[r].add(t)
+        if op.phase == "bwd" and op.block.bwd_side_reads:
+            for sr in op.block.bwd_side_reads:
+                readers[sr].add(last_t)
+
+    pinned_roots: set[str] = set(extra_bwd_init_writes)
+    root_of: dict[str, str] = {t: t for t in sg.specs}
+    members_of: dict[str, set[str]] = {t: {t} for t in sg.specs}
+    elim_ops: set[tuple[str, str]] = set()
+
+    for op, k in zip(schedule, logical_t, strict=True):
+        blk = op.block
+        if blk.kind not in ("reshape", "stop_gradient", "cast"):
+            continue
+        is_fwd_like = (op.phase == "fwd") or bool(blk.is_recompute)
+        if blk.kind == "stop_gradient" and not is_fwd_like:
+            continue
+        if op.phase == "fwd":
+            if blk.forward_fn is None or len(blk.inputs) != 1 or len(blk.outputs) != 1:
+                continue
+            src, dst = blk.inputs[0], blk.outputs[0]
+        else:
+            if blk.backward_fn is None or len(blk.bwd_inputs) != 1 or len(blk.bwd_outputs) != 1:
+                continue
+            src, dst = blk.bwd_inputs[0], blk.bwd_outputs[0]
+
+        if src == dst:
+            continue
+        sp_src = sg.specs[src]
+        sp_dst = sg.specs[dst]
+        if sp_src.dtype != sp_dst.dtype or sp_src.numel != sp_dst.numel or sp_src.pool != sp_dst.pool:
+            continue
+
+        r_src = root_of[src]
+        r_dst = root_of[dst]
+        if r_src == r_dst:
+            continue
+
+        # Rule 1 (forward-direction alias): pure single-write transient `dst` becomes a view of immutable `r_src`.
+        if (
+            (not sp_dst.persistent)
+            and dst not in pinned_roots
+            and members_of[r_dst] == {dst}
+            and writers[dst] == {k}
+            and all(w < k for m in members_of[r_src] for w in writers[m])
+        ):
+            elim_ops.add((blk.name, op.phase))
+            readers[src].discard(k)
+            writers[dst].discard(k)
+            root_of[dst] = r_src
+            members_of[r_src].add(dst)
+            del members_of[r_dst]
+            continue
+
+        # Rule 2 (backward-only reverse alias): upstream transient `r_src` writes directly into `r_dst`
+        # (e.g. persistent `d_<param>` or a `grad_accum` target that is completely untouched before `k`).
+        if (
+            (not is_fwd_like)
+            and k in writers[dst]
+            and all((not sg.specs[m].persistent) and (m not in pinned_roots) for m in members_of[r_src])
+            and any(writers[m] for m in members_of[r_src])
+            and all(w < k for m in members_of[r_src] for w in writers[m])
+            and all(r <= k for m in members_of[r_src] for r in readers[m])
+            and all(w >= k for m in members_of[r_dst] for w in writers[m])
+            and all(r > k for m in members_of[r_dst] for r in readers[m])
+        ):
+            elim_ops.add((blk.name, op.phase))
+            readers[src].discard(k)
+            writers[dst].discard(k)
+            for m in list(members_of[r_src]):
+                root_of[m] = r_dst
+                members_of[r_dst].add(m)
+            del members_of[r_src]
+
+    alias_root = {t: r for t, r in root_of.items() if t != r}
+    if not elim_ops:
+        return {}, 0
+
+    for idx, blk in enumerate(sg.blocks):
+        fwd_elim = (blk.name, "fwd") in elim_ops
+        bwd_elim = (blk.name, "bwd") in elim_ops
+
+        if fwd_elim:
+            new_inputs: tuple[str, ...] = ()
+            new_outputs: tuple[str, ...] = ()
+            new_fwd = None
+        else:
+            fwd_aliases = tuple(
+                (t, alias_root[t], sg.specs[t].shape)
+                for t in dict.fromkeys((*blk.inputs, *blk.outputs))
+                if t in alias_root
+            )
+            new_inputs = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.inputs))
+            new_outputs = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.outputs))
+            new_fwd = (
+                _wrap_view_alias_fn(blk.forward_fn, fwd_aliases, backend=backend)
+                if (blk.forward_fn is not None and fwd_aliases)
+                else blk.forward_fn
+            )
+
+        if bwd_elim:
+            new_saved: tuple[str, ...] = ()
+            new_bwd_inputs: tuple[str, ...] = ()
+            new_bwd_outputs: tuple[str, ...] = ()
+            new_bwd_side_reads: tuple[str, ...] = ()
+            new_bwd = None
+        else:
+            bwd_all = (*blk.saved, *blk.bwd_inputs, *blk.bwd_outputs, *blk.bwd_side_reads)
+            bwd_aliases = tuple(
+                (t, alias_root[t], sg.specs[t].shape)
+                for t in dict.fromkeys(bwd_all)
+                if t in alias_root
+            )
+            new_saved = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.saved))
+            new_bwd_inputs = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.bwd_inputs))
+            new_bwd_outputs = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.bwd_outputs))
+            new_bwd_side_reads = tuple(dict.fromkeys(alias_root.get(t, t) for t in blk.bwd_side_reads))
+            new_bwd = (
+                _wrap_view_alias_fn(blk.backward_fn, bwd_aliases, backend=backend)
+                if (blk.backward_fn is not None and bwd_aliases)
+                else blk.backward_fn
+            )
+
+        sg.blocks[idx] = Block(
+            name=blk.name,
+            inputs=new_inputs,
+            outputs=new_outputs,
+            saved=new_saved,
+            bwd_inputs=new_bwd_inputs,
+            bwd_outputs=new_bwd_outputs,
+            bwd_side_reads=new_bwd_side_reads,
+            bwd_side_release_after=blk.bwd_side_release_after,
+            forward_fn=new_fwd,
+            backward_fn=new_bwd,
+            kind=blk.kind,
+            contracts=blk.contracts,
+            comm_collective=blk.comm_collective,
+            dtype=blk.dtype,
+            region=blk.region,
+            is_recompute=blk.is_recompute,
+        )
+
+    return alias_root, len(elim_ops)
+
+
 def build_autograd_step(
     fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
     *,
@@ -522,10 +759,17 @@ def build_autograd_step(
     argnums: tuple[int, ...] | list[int] | None = None,
     name: str = "autograd_step",
     optimize: bool = True,
+    act_grad_dtype: str | None = "float32",
 ):
     """Trace ``fn`` purely on CPU and lower forward + reverse-mode backward into a ``StepGraph`` + ``SlabPlan``."""
     from ._compiled import AutogradStep
     from ._opt import optimize_traced_ops
+
+    eff_act_grad_dt = "float32" if act_grad_dtype is None else _normalize_dtype(act_grad_dtype)
+    if eff_act_grad_dt not in ("float32", "bfloat16", "float16"):
+        raise ValueError(
+            f"sleek.autograd: act_grad_dtype must be 'float32', 'bfloat16', or 'float16', got {act_grad_dtype!r}"
+        )
 
     if isinstance(specs, dict):
         spec_list = [(k, tuple(int(d) for d in v[0]), _normalize_dtype(v[1])) for k, v in specs.items()]
@@ -611,26 +855,59 @@ def build_autograd_step(
     )
 
     # 1. Forward dependency analysis: which tensors depend on at least one wrt input?
-    active: set[str] = set(wrt_set)
+    #    Exclude non-differentiable integer/index dtypes (e.g. int32 routing indices/offsets;
+    #    note uint16 is preserved for CPU NumPy BF16 arrays) and explicitly marked
+    #    non-differentiable inputs/outputs so StepGraph never declares integer grads or
+    #    fan-out grad_accum blocks on routing metadata.
+    _non_diff_dts = (
+        "int32",
+        "int64",
+        "uint32",
+        "uint64",
+        "int16",
+        "int8",
+        "uint8",
+        "bool",
+        "float4_e2m1fn_x2",
+    )
+    active: set[str] = {w for w in wrt_set if builder.specs[w][1] not in _non_diff_dts}
     for op in builder.ops:
-        if op.bwd_numpy is not None and any(inp in active for inp in op.inputs):
-            active.update(op.outputs)
+        if op.bwd_numpy is None:
+            continue
+        nd_in = op.attrs.get("_non_diff_inputs", ())
+        nd_out = op.attrs.get("_non_diff_outputs", ())
+        if any(
+            inp in active
+            for i, inp in enumerate(op.inputs)
+            if i not in nd_in and builder.specs[inp][1] not in _non_diff_dts
+        ):
+            for j, out in enumerate(op.outputs):
+                if j not in nd_out and builder.specs[out][1] not in _non_diff_dts:
+                    active.add(out)
 
     # 2. Backward reachability: which tensors actually contribute to out_var?
     needed: set[str] = {out_var.name} if out_var.name in active else set()
     for op in reversed(builder.ops):
-        if op.bwd_numpy is not None and any(o in needed for o in op.outputs):
-            for inp in op.inputs:
-                if inp in active:
+        if op.bwd_numpy is None:
+            continue
+        nd_in = op.attrs.get("_non_diff_inputs", ())
+        nd_out = op.attrs.get("_non_diff_outputs", ())
+        if any(o in needed for j, o in enumerate(op.outputs) if j not in nd_out):
+            for i, inp in enumerate(op.inputs):
+                if i not in nd_in and inp in active and builder.specs[inp][1] not in _non_diff_dts:
                     needed.add(inp)
 
     # 3. Count how many backward consumers write a gradient for each needed tensor (fan-out)
     grad_writers: dict[str, int] = {}
     for op in reversed(builder.ops):
-        if op.bwd_numpy is None or not any(o in needed for o in op.outputs):
+        if op.bwd_numpy is None:
             continue
-        for inp in op.inputs:
-            if inp in needed:
+        nd_in = op.attrs.get("_non_diff_inputs", ())
+        nd_out = op.attrs.get("_non_diff_outputs", ())
+        if not any(o in needed for j, o in enumerate(op.outputs) if j not in nd_out):
+            continue
+        for i, inp in enumerate(op.inputs):
+            if i not in nd_in and inp in needed:
                 grad_writers[inp] = grad_writers.get(inp, 0) + 1
 
     # 4. Build StepGraph: declare all persistent inputs, loss output, aux outputs, and transient tensors
@@ -645,12 +922,81 @@ def build_autograd_step(
     loss_sh, loss_dt = builder.specs[loss_name]
     sg.declare(seed_grad_name, loss_sh, "float32", persistent=False)
 
-    # Declare final gradient tensors d_<t> (in-place running accumulation avoids O(K) live partials)
+    # Declare final gradient tensors d_<t> (in-place running accumulation avoids O(K) live partials).
+    # Parameter gradients (t in wrt_set), FP32 activations, 1-D colsum/head reduction targets, and custom_vjp
+    # boundaries always remain float32; when act_grad_dtype is "bfloat16" or "float16", transient matching
+    # low-precision activation grads stay in that dtype to halve backward HBM traffic and eliminate casts.
+    force_f32_grads: set[str] = set(wrt_set)
+    force_f32_grads.add(loss_name)
+    if eff_act_grad_dt in ("bfloat16", "float16"):
+        for op in builder.ops:
+            if op.bwd_numpy is None:
+                continue
+            if op.kind.startswith("custom:"):
+                opt_in = bool(op.attrs.get("supports_lowp_act_grads", False)) or (
+                    eff_act_grad_dt == "bfloat16" and bool(op.attrs.get("supports_bf16_act_grads", False))
+                )
+                if not opt_in:
+                    force_f32_grads.update(op.inputs)
+                    force_f32_grads.update(op.outputs)
+            elif op.kind == "rms_norm" and len(op.inputs) > 1:
+                force_f32_grads.add(op.inputs[1])
+            elif op.kind == "add_rms_norm" and len(op.inputs) > 2:
+                force_f32_grads.add(op.inputs[2])
+            elif op.kind == "layer_norm":
+                if len(op.inputs) > 1:
+                    force_f32_grads.add(op.inputs[1])
+                if len(op.inputs) > 2:
+                    force_f32_grads.add(op.inputs[2])
+            elif op.kind == "add_layer_norm":
+                if len(op.inputs) > 2:
+                    force_f32_grads.add(op.inputs[2])
+                if len(op.inputs) > 3:
+                    force_f32_grads.add(op.inputs[3])
+            elif op.kind == "linear" and op.attrs.get("has_bias") and len(op.inputs) > 2:
+                force_f32_grads.add(op.inputs[2])
+            elif op.kind in ("mxfp8_linear", "nvfp4_linear"):
+                if len(op.inputs) > 1:
+                    force_f32_grads.add(op.inputs[1])
+                if op.attrs.get("has_bias") and len(op.inputs) > 2:
+                    force_f32_grads.add(op.inputs[2])
+            elif op.kind == "embedding" and len(op.inputs) > 0:
+                force_f32_grads.add(op.inputs[0])
+            elif op.kind == "mamba2_ssd_chunk_scan":
+                if len(op.inputs) > 2:
+                    force_f32_grads.add(op.inputs[2])
+                for ak in ("idx_D", "idx_dt_bias", "idx_init"):
+                    ai = op.attrs.get(ak)
+                    if ai is not None and ai < len(op.inputs):
+                        force_f32_grads.add(op.inputs[ai])
+            elif op.kind == "causal_conv1d":
+                if len(op.inputs) > 1:
+                    force_f32_grads.add(op.inputs[1])
+                idx_b = op.attrs.get("idx_bias")
+                if idx_b is not None and idx_b < len(op.inputs):
+                    force_f32_grads.add(op.inputs[idx_b])
+            elif op.kind in ("gated_ema_scan", "gated_deltanet_chunk_scan"):
+                idx_init = op.attrs.get("idx_init")
+                if idx_init is not None and idx_init < len(op.inputs):
+                    force_f32_grads.add(op.inputs[idx_init])
+            elif op.kind == "grouped_linear" and len(op.inputs) > 1:
+                force_f32_grads.add(op.inputs[1])
+            elif op.kind == "rms_norm_gated" and len(op.inputs) > 2:
+                force_f32_grads.add(op.inputs[2])
+            elif op.kind == "qk_norm_rope":
+                for ak in ("idx_qw", "idx_kw"):
+                    ai = op.attrs.get(ak)
+                    if ai is not None and ai < len(op.inputs):
+                        force_f32_grads.add(op.inputs[ai])
+
     grad_dtype_of: dict[str, str] = {loss_name: "float32"}
     for tname in grad_writers:
         sh, dt = builder.specs[tname]
-        # Accumulate gradients in float32 for precision on BF16/F16 weights & activations
-        gdt = "float32" if dt in ("bfloat16", "float16", "float32") else dt
+        if eff_act_grad_dt in ("bfloat16", "float16") and dt == eff_act_grad_dt and tname not in force_f32_grads:
+            gdt = eff_act_grad_dt
+        else:
+            # Accumulate gradients in float32 for precision on BF16/F16 weights & FP32/default activations
+            gdt = "float32" if dt in ("bfloat16", "float16", "float32") else dt
         grad_dtype_of[tname] = gdt
         sg.declare(f"d_{tname}", sh, gdt, persistent=(tname in wrt_set))
 
@@ -677,13 +1023,15 @@ def build_autograd_step(
     op_bwd_targets: dict[int, tuple[str | None, ...]] = {}
     for idx in range(len(builder.ops) - 1, -1, -1):
         op = builder.ops[idx]
-        if op.bwd_numpy is None or not any(o in needed for o in op.outputs):
+        nd_in = op.attrs.get("_non_diff_inputs", ())
+        nd_out = op.attrs.get("_non_diff_outputs", ())
+        if op.bwd_numpy is None or not any(o in needed for j, o in enumerate(op.outputs) if j not in nd_out):
             op_bwd_targets[idx] = tuple(None for _ in op.inputs)
             continue
         targets: list[str | None] = []
         op_extras: dict[str, list[str]] = {}
-        for inp in op.inputs:
-            if inp not in needed:
+        for i, inp in enumerate(op.inputs):
+            if i in nd_in or inp not in needed:
                 targets.append(None)
             elif inp not in initialized_grad:
                 initialized_grad.add(inp)
@@ -1089,6 +1437,11 @@ def build_autograd_step(
         }
     )
 
+    reshape_aliases, elim_reshape_copies = apply_reshape_view_aliases(sg, backend="numpy")
+    sg._reshape_aliases = reshape_aliases
+    sg._eliminated_reshape_copies = elim_reshape_copies
+    sg._act_grad_dtype = eff_act_grad_dt
+
     slab_plan = sg.plan_slabs()
 
     # Compile-time footgun diagnostics (e.g. unfused large-vocab materialized logits)
@@ -1100,7 +1453,7 @@ def build_autograd_step(
             lsp = sg.specs.get(logits_nm)
             if lsp is not None and len(lsp.shape) >= 2 and int(lsp.shape[-1]) >= 16384:
                 mib = float(lsp.nbytes) / float(1 << 20)
-                if prod_kind.get(logits_nm) in ("matmul", "linear") and not optimize:
+                if prod_kind.get(logits_nm) in ("matmul", "linear", "mxfp8_linear") and not optimize:
                     step_warnings.append(
                         f"Materialized cross-entropy logits {logits_nm}:{list(lsp.shape)}[{lsp.dtype}] "
                         f"({mib:.1f} MiB) with optimize=False — large-vocab logits dominate activation VRAM. "

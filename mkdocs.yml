@@ -21,6 +21,7 @@ nav:
       - First verified kernel: guides/first-kernel.md
       - Compiler architecture: guides/architecture.md
       - Static autograd & training: guides/autograd.md
+      - PCIe NUMA locality: guides/numa.md
       - Parameterized CUDA graphs: guides/parameterized-graphs.md
       - CUDA 13.5 locality & PTX 9.5: dsl/CUDA_135_LOCALITY_AND_PTX95.md
       - Custom attention research: guides/custom-attention.md

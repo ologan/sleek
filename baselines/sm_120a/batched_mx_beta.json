@@ -1,5 +1,5 @@
 {
- "bag": "36317aeaba0fdd89",
+ "bag": "f985bd8cac405d1e",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
@@ -10,7 +10,8 @@
   "rebound: plan 97ffbe0611e087c4 -> e1978e7df71b3b45, PTX equal: verified Stage 0.2: move symmetric contract from tile_domain pin to program symmetric=True (0 PTX change)",
   "2026-12-12 (verified Call C prep, 9f86c0fc): probe refreshed (PTX unchanged, norm 6f649f7c4558cd01 bag bb2a14c0e0964ecc): probes.make_probe fixed to copy a_sf->b_sf for symmetric=True block-scaled programs; canonical probe digest 157c6a8a7abfc7302b3cc3c7 (in 9bef1d21047fa7fc87c05c5b) -> c612dff91d6daac423bdc489 (in 2a1a2a0ad52bd99bfd48f4c5) verified on RTX 5070 Ti",
   "2026-12-11 14:01: norm 6f649f7c4558cd01 bag bb2a14c0e0964ecc, plan e1978e7df71b3b45: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "2026-12-14 16:41: norm 9f9a588569b1a06c bag 4471175fe94640f9, plan e1978e7df71b3b45: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
+  "2026-12-14 16:41: norm 9f9a588569b1a06c bag 4471175fe94640f9, plan e1978e7df71b3b45: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
+  "2026-12-15 18:01: norm ac3abd4c20fc5228 bag 36317aeaba0fdd89, plan e1978e7df71b3b45: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
  ],
  "lint": {
   "control_lint": "fail",
@@ -19,7 +20,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "ac3abd4c20fc5228",
+ "norm": "71e49e7b64b96464",
  "numeric_hash": "acf7208fcefab42a",
  "plan": "f419c21a6730c561",
  "probes": [
@@ -41,16 +42,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
+  "cuda_version": "13.5",
   "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "numpy": "2.5.5",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "date": "2026-12-15 18:01",
+  "date": "2026-12-27 08:59",
   "detail": [
    {
     "L": 3,
@@ -154,20 +155,20 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261215-175654.log",
+  "log": "baselines/runs/verify_20261227-085801.log",
   "matched_nonfinite_by_output": {},
   "oracle": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound; symmetric schedule: the lower triangle of tiles computed and mirrored, the stored matrix equal to its own transpose tile by tile (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "pass": true,
-  "source": "cca615b060685dfa",
+  "source": "6250b6594eb27db4",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
+   "cuda_version": "13.5",
    "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "numpy": "2.5.5",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   }
  },
- "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+ "why": "CUDA 13.5 (ptxas 13.5.79) + clean-room FastDivmod tile_scheduler sm_120a GPU oracle refresh"
 }

@@ -330,6 +330,17 @@ MMA_OPS = {
     "tcgen05.MmaMXF4NVF4Op": ({dt.e2m1}, dt.f32, (128, 128, 64), "tcgen05"),
 }
 
+
+def mma_legal_acc_dtypes(mma_op: str, a_dtype: DType, b_dtype: DType) -> tuple[str, ...]:
+    """Return legal hardware MMA accumulator dtypes (default ``'f32'`` first).
+
+    Opt-in ``'f16'`` accumulation (``mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16``) is legal
+    ONLY for ``MmaF16BF16Op`` with ``a_dtype == dt.f16 and b_dtype == dt.f16``.
+    """
+    if mma_op == "MmaF16BF16Op" and a_dtype == dt.f16 and b_dtype == dt.f16:
+        return ("f32", "f16")
+    return ("f32",)
+
 # Layout conversions, by (from, to): cost class.  Used by the layout check's message.
 CONVERSIONS = {
     ("smem_stage", "mma_operand_regs"): ("ldmatrix", "smem->registers, one instruction per 8x8x4"),

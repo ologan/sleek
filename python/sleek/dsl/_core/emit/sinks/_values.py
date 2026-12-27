@@ -18,12 +18,29 @@ class ValuesL(SinkL):
     through shared memory a quarter tile at a time when ``values.<input>.stage`` says so).  Taps reduce
     the FP32 value while it is computed.  The accumulator is left untouched."""
 
-    def __init__(self, epis, inputs, plan, taps=(), scalars=(), prepass=(), prog_where=None, val_where=None):
+    def __init__(self, epis, inputs, plan, taps=(), scalars=(), prepass=(), prog_where=None, val_where=None, extra_dscalars=()):
         self.epis, self.inputs = epis, inputs                    # [EpiL] in first-use order, [(name, GraphValue)]
-        self.scalars = list(scalars)                             # run-time scalars: kernel parameters by value
+        self.scalars = list(scalars)                             # run-time scalars: by value or device_scalar tensors
+        self.dscalars = {
+            nm
+            for e in epis
+            for nm, gv in getattr(getattr(e, "e", None), "extra_inputs", {}).items()
+            if getattr(gv, "role", "") == "scalar_in" and getattr(gv, "kind", "") == "dscalar"
+        }
+        self.scalar_dtypes = {
+            nm: gv.vtype.dtype.cutlass
+            for e in epis
+            for nm, gv in getattr(getattr(e, "e", None), "extra_inputs", {}).items()
+            if getattr(gv, "role", "") == "scalar_in"
+        }
+        for nm in extra_dscalars:
+            self.dscalars.add(nm)
+            if nm not in self.scalars:
+                self.scalars.append(nm)
         self.prepass = list(prepass)                             # L2 step 3b: prepass block_rstd specs
         self.var, self.body = "vals", "TileValuesBody"
         self.partial_tiles = plan.get("partial_tiles") is True
+        self.acc_f16 = plan.get("mma.acc_dtype", "f32") == "f16"
         self.held = {e.i: plan.get(f"epilogue.{e.i}.held") for e in epis}
         self.taps = {e.i: [t for t in taps if t.source == e.e.vid] for e in epis}
         self.form = {nm: plan.get(f"values.{nm}.load", "direct") for nm, _ in inputs}
@@ -156,7 +173,7 @@ class ValuesL(SinkL):
                 + [x for nm in self.tma for x in ((f"tma_atom_in_{nm}", "cute.CopyAtom"), (f"min_{nm}", "cute.Tensor"))]
                 + [(f"mR_{b.out}", "cute.Tensor") for b in self._pre_outs()]
                 + [(f"mT_{t.o}", "cute.Tensor") for t in self._tap_list()]
-                + [(f"p_{nm}", "cutlass.Float32") for nm in self.scalars])
+                + [(f"p_{nm}", "cute.Tensor" if nm in self.dscalars else f"cutlass.{self.scalar_dtypes.get(nm, 'Float32')}") for nm in self.scalars])
 
     def kernel_layout_params(self):
         return [(f"in_{nm}_layout_staged", "cute.ComposedLayout") for nm in self.tma]
@@ -188,10 +205,17 @@ class ValuesL(SinkL):
     def tile_call(self, frame):
         return None                     # values are computed by calls_before(), at their first consumer
 
+    def _acc_load(self, expr: str) -> str:
+        """Upcast FP16 MMA accumulator to FP32 at epilogue entry so epilogue math stays FP32."""
+        return f"{expr}.to(cutlass.Float32)" if self.acc_f16 else expr
+
     # ---- the body
     def call(self, e, args):
         """The call of epilogue ``e``'s function: its tensor arguments, then its run-time scalars."""
-        return f"{e.fn}({', '.join(list(args) + [f'self.p_{nm}' for nm in e.scalars])})"
+        slots = getattr(e, "slot_names", ())
+        ordered = [nm for nm in slots if nm in e.scalars] if slots else list(e.scalars)
+        sc_args = [f"s_dv_{nm}" if nm in self.dscalars else f"self.p_{nm}" for nm in ordered]
+        return f"{e.fn}({', '.join(list(args) + sc_args)})"
 
     def _store_value(self, w, e, expr, frag):
         """v_i[frag] = expr, with its taps on the FP32 value and its rounding."""
@@ -269,6 +293,9 @@ class ValuesL(SinkL):
                 with w.block():
                     w("acc = self.out.acc")
                     self._alloc(w, e)
+                    for nm in e.scalars:
+                        if nm in self.dscalars:
+                            w(f"s_dv_{nm} = self.p_{nm}[cutlass.Int32(0)]")
                     for t in self.taps[e.i]:
                         w(f"thread_amax_{t.o} = cutlass.Float32(0.0)", node=f"tap {t.o}")
                     if self._epi_pair_mode(e) in ("compact", "expand"):
@@ -276,9 +303,9 @@ class ValuesL(SinkL):
                         with w.block():
                             w("for fn in cutlass.range_constexpr(cute.size(acc, mode=[2])):")
                             with w.block():
-                                self._store_value(w, e, self.call(e, ["acc[(None, fm, fn)].load()"]), "(None, fm, fn)")
+                                self._store_value(w, e, self.call(e, [self._acc_load("acc[(None, fm, fn)].load()")]), "(None, fm, fn)")
                     else:
-                        self._store_value(w, e, self.call(e, ["acc.load()"]), None)
+                        self._store_value(w, e, self.call(e, [self._acc_load("acc.load()")]), None)
                     for t in self.taps[e.i]:
                         w(f"tap_flush_{t.o}(thread_amax_{t.o}, self.mT_{t.o})", node=f"tap {t.o}")
                 w("")
@@ -287,6 +314,9 @@ class ValuesL(SinkL):
                 w("def compute_inputs(self, tidx, tm, tn, tl" + (", nxt_valid, tm2, tn2, tl2, first" if self.ahead else "")
                   + "):")
                 with w.block():
+                    for nm in self.scalars:
+                        if nm in self.dscalars and any(nm in e.scalars for e in self.grouped):
+                            w(f"s_dv_{nm} = self.p_{nm}[cutlass.Int32(0)]")
                     if self.staged:
                         self._compute_staged(w)
                     elif self.tma:
@@ -403,7 +433,7 @@ class ValuesL(SinkL):
                         w(f"r_pre_{k}[1] = pv0_{k}")
                         w(f"r_pre_{k}[2] = pv1_{k}")
                         w(f"r_pre_{k}[3] = pv1_{k}")
-                    w("a = acc[(None, fm, fn)].load()")
+                    w(f"a = {self._acc_load('acc[(None, fm, fn)].load()')}")
                     for e in self.grouped:
                         args = ["a"] + [f"r_{nm}.load()" for nm, _ in e.inputs] + [f"r_pre_{idx}.load()" for idx, _ in e.prepass]
                         self._store_value(w, e, self.call(e, args), "(None, fm, fn)")
@@ -475,7 +505,7 @@ class ValuesL(SinkL):
                         w(f"r_pre_{k}[1] = pv0_{k}")
                         w(f"r_pre_{k}[2] = pv1_{k}")
                         w(f"r_pre_{k}[3] = pv1_{k}")
-                    w("a = acc[(None, fm, fn)].load()")
+                    w(f"a = {self._acc_load('acc[(None, fm, fn)].load()')}")
                     for e in self.grouped:
                         in_args = []
                         for nm, gv in e.inputs:
@@ -513,7 +543,7 @@ class ValuesL(SinkL):
                             with w.block():
                                 w(f"fn_pre = (g * PRE_SUBS_{k} + sb) * PRE_APS_{k} + a_n")
                                 for v0 in (0, 1):
-                                    w(f"x_{v0} = acc[{v0} + 2 * v1 + 4 * fm + 4 * MM_pre * fn_pre]")
+                                    w(f"x_{v0} = {self._acc_load(f'acc[{v0} + 2 * v1 + 4 * fm + 4 * MM_pre * fn_pre]')}")
                                     lines, res = _expr.emit_tensorssa_lines(p["inner"], {"acc": f"x_{v0}"},
                                                                             prefix=f"pr{k}_{v0}", contract=None)
                                     for ln in lines:
@@ -639,7 +669,7 @@ class ValuesL(SinkL):
                     with w.block():
                         for nm, g in self.inputs:
                             self._read_fragment(w, nm, g)
-                        w("a = acc[(None, fm, fn)].load()")
+                        w(f"a = {self._acc_load('acc[(None, fm, fn)].load()')}")
                         for e in self.grouped:
                             args = ["a"] + [f"r_{nm}.load()" for nm, _ in e.inputs]
                             self._store_value(w, e, self.call(e, args), "(None, fm, fn)")
@@ -762,7 +792,7 @@ class ValuesL(SinkL):
                     with w.block():
                         for nm, g in self.inputs:
                             self._read_fragment(w, nm, g)
-                        w("a = acc[(None, fm, fn)].load()")
+                        w(f"a = {self._acc_load('acc[(None, fm, fn)].load()')}")
                         for e in self.grouped:
                             args = ["a"] + [f"r_{nm}.load()" for nm, _ in e.inputs]
                             self._store_value(w, e, self.call(e, args), "(None, fm, fn)")

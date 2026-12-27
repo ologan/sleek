@@ -152,20 +152,54 @@ def check_program(prog, tgt):
             raise EmitError("E-ROLE", f"quantiser in role {q.role!r} reads the accumulator, a "
                             f"register tile of role {mma.acc.owner!r}", q.where,
                             INTERNAL_FIX)
-        if q.codes.dtype not in (dt.e4m3, dt.e2m1) or q.codes.role != "output":
+        if q.codes.dtype not in (dt.e4m3, dt.e5m2, dt.e2m1) or q.codes.role != "output":
             raise EmitError("E-QUANT-DTYPE", f"quantiser codes {q.codes.name} are {q.codes.dtype}; "
-                            "the images here are E4M3 (MXFP8) or E2M1 (MXFP4)", q.where,
+                            "the images here are E4M3 / E5M2 (MXFP8) or E2M1 (MXFP4 / NVFP4)", q.where,
                             INTERNAL_FIX)
         if q.scales.kind != "scale" or q.scales.of is not q.codes or q.scales.role != "output":
             raise EmitError("E-QUANT-SCALES", f"{q.scales.name} must be the scale output of "
                             f"{q.codes.name}", q.where,
                             INTERNAL_FIX)
+        sf_layout = getattr(q.scales, "sf_layout", "cutlass_128x4")
+        if sf_layout != "cutlass_128x4":
+            raise EmitError("E-QUANT-SCALES", f"quantiser scales {q.scales.name} have layout {sf_layout!r}; "
+                            "GEMM epilogue quantisers support 'cutlass_128x4' scales only", q.scales.where,
+                            "use cutlass_128x4 scales (drop .flat()) for GEMM epilogue outputs")
         ok_vec = (16,) if q.scales.dtype == dt.e4m3 else (32,)
         if q.scales.along not in q.codes.dims or q.scales.vec not in ok_vec:
             raise EmitError("E-QUANT-SCALES", f"scales along {q.scales.along!r} every "
                             f"{q.scales.vec}: blocks run along a dimension of {q.codes.name}"
                             f"{q.codes.dims}, {ok_vec[0]} elements each", q.scales.where,
                             INTERNAL_FIX)
+        pair_mode = getattr(q, "pair_mode", "")
+        if pair_mode not in ("", "compact") or (
+            pair_mode == "compact"
+            and (
+                q.codes.dtype.width != 8
+                or q.scales.along != q.codes.dims[1]
+                or q.codes.major != q.codes.dims[1]
+            )
+        ):
+            raise EmitError(
+                "E-QUANT-VIA",
+                f"quantiser {q.codes.name} ({q.codes.dtype}, major={q.codes.major!r}, "
+                f"scales along {q.scales.along!r}, pair_mode={pair_mode!r}): "
+                "block-scaled .compact_pairs requires 8-bit row-major codes blocked along "
+                f"{q.codes.dims[1]!r} and .paired is unsupported",
+                q.where,
+                "use MX8.compact_pairs / MX8_E5M2.compact_pairs (row-major, blocked along columns), "
+                "or omit .paired/.compact_pairs",
+            )
+        if q.codes.dtype.width == 4 and (q.codes.major != q.codes.dims[1] or q.scales.along != q.codes.dims[1]):
+            raise EmitError(
+                "E-QUANT-VIA",
+                f"4-bit quantiser {q.codes.name} (major={q.codes.major!r}, scales along {q.scales.along!r}): "
+                f"FP4 GEMM epilogue outputs require row-major codes and blocks along {q.codes.dims[1]!r} "
+                f"(one thread stores a whole {q.scales.vec}-code block, {q.scales.vec // 2} bytes; "
+                "non-contiguous stores would race on shared 4-bit bytes or write out of bounds)",
+                q.where,
+                f"declare {q.codes.name} contiguous and blocked along {q.codes.dims[1]}",
+            )
         if q.round_to is not None and q.round_to != dt.bf16:
             raise EmitError("E-QUANT-ROUND", f"quantising a {q.round_to} value", q.where,
                             "round_to(x, dt.bf16), or store the float32 value")

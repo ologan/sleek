@@ -47,11 +47,19 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "U16": ("._core.lang", "U16"),
     "U8": ("._core.lang", "U8"),
     "I64": ("._core.lang", "I64"),
-    "MX8": ("._core.lang", "MX8"),
-    "MX8_E5M2": ("._core.lang", "MX8_E5M2"),
-    "MXFP4": ("._core.lang", "MXFP4"),
-    "NVFP4": ("._core.lang", "NVFP4"),
-    "BlockScaled": ("._core.lang", "BlockScaled"),
+    "MX8": ("._core.blockscaled", "MX8"),
+    "MXFP8_E4M3": ("._core.blockscaled", "MXFP8_E4M3"),
+    "MX8_E5M2": ("._core.blockscaled", "MX8_E5M2"),
+    "MXFP8_E5M2": ("._core.blockscaled", "MXFP8_E5M2"),
+    "MXFP8_FLAT": ("._core.blockscaled", "MXFP8_FLAT"),
+    "MXFP4": ("._core.blockscaled", "MXFP4"),
+    "NVFP4": ("._core.blockscaled", "NVFP4"),
+    "NVFP4_RNE": ("._core.blockscaled", "NVFP4_RNE"),
+    "NVFP4_MODELOPT": ("._core.blockscaled", "NVFP4_MODELOPT"),
+    "FP8_BLOCK_1X128": ("._core.blockscaled", "FP8_BLOCK_1X128"),
+    "FP8_BLOCK_128X128": ("._core.blockscaled", "FP8_BLOCK_128X128"),
+    "BlockScaled": ("._core.blockscaled", "BlockScaled"),
+    "QuantPolicy": ("._core.blockscaled", "QuantPolicy"),
     "Program": ("._core.lang", "Program"),
     "cast": ("._core.lang", "cast"),
     "ex": ("._core.lang", "ex"),
@@ -124,12 +132,20 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "synthesize_fp8_attn_schedules": (".synthesize", "synthesize_fp8_attn_schedules"),
     "synthesize_attn_bwd_reg_splits": (".synthesize", "synthesize_attn_bwd_reg_splits"),
     "synthesize_program_schedules": (".synthesize", "synthesize_program_schedules"),
+    # FP8 attention & tcgen05 blockwise FP8 AOT precompile helpers (loaded lazily on access)
+    "list_fp8_attention_aot_specs": ("._device.fp8_ptx", "list_fp8_attention_aot_specs"),
+    "precompile_fp8_attention_kernels": ("._device.fp8_ptx", "precompile_fp8_attention_kernels"),
+    "list_tcgen05_blockwise_fp8_aot_specs": ("._device.fp8_ptx", "list_tcgen05_blockwise_fp8_aot_specs"),
+    "precompile_tcgen05_blockwise_fp8_kernels": ("._device.fp8_ptx", "precompile_tcgen05_blockwise_fp8_kernels"),
+    "tcgen05_blockwise_fp8_smem_bytes": ("._core.emit.sm10x.blockwise_fp8", "tcgen05_blockwise_fp8_smem_bytes"),
 }
 
 __all__ = [
     # the language
-    "Program", "kernel", "dims", "absmax", "BF16", "F16", "F32", "E4M3", "E5M2", "E2M1", "I32", "U32", "U16", "U8", "I64", "MX8", "MX8_E5M2", "MXFP4", "NVFP4",
-    "BlockScaled", "round_to", "f32", "cast", "ex", "dt", "stdlib",
+    "Program", "kernel", "dims", "absmax", "BF16", "F16", "F32", "E4M3", "E5M2", "E2M1", "I32", "U32", "U16", "U8", "I64",
+    "MX8", "MXFP8_E4M3", "MX8_E5M2", "MXFP8_E5M2", "MXFP8_FLAT", "MXFP4",
+    "NVFP4", "NVFP4_RNE", "NVFP4_MODELOPT", "FP8_BLOCK_1X128", "FP8_BLOCK_128X128",
+    "BlockScaled", "QuantPolicy", "round_to", "f32", "cast", "ex", "dt", "stdlib",
     "relu", "relu2", "gelu", "dgelu", "drelu_sq", "sigmoid", "silu", "dsilu", "swiglu", "dswiglu", "softplus", "dtanh", "EmitError",
     # pure artefacts
     "Catalog", "Plan", "make_plan", "Artefacts", "artefacts", "explain", "diff",
@@ -156,6 +172,10 @@ __all__ = [
     "synthesize_schedules", "synthesize_blockwise_fp8_schedules",
     "synthesize_fp8_attn_schedules", "synthesize_attn_bwd_reg_splits",
     "synthesize_program_schedules",
+    # FP8 attention & tcgen05 blockwise FP8 AOT precompile helpers
+    "list_fp8_attention_aot_specs", "precompile_fp8_attention_kernels",
+    "list_tcgen05_blockwise_fp8_aot_specs", "precompile_tcgen05_blockwise_fp8_kernels",
+    "tcgen05_blockwise_fp8_smem_bytes",
 ]
 
 

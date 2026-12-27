@@ -208,6 +208,7 @@ class ProductOp:
     out: str
     scales: tuple[tuple[str, str], ...] = ()  # ((along, vid), ...)
     batched: bool = False
+    split_k: bool = False
     symmetric: bool = False
     mma_op: str = "MmaF16BF16Op"
     atom: tuple[int, ...] | None = None
@@ -221,6 +222,7 @@ class ProductOp:
     channel_space: str = "smem"
     acc_layout: str = "mma_accumulator"
     acc_owner: str = "compute"
+    acc_dtype: str = "f32"
     chain_mid: _expr.Node | None = None
     chain_v: str | None = None
     gqa: tuple[str, str] = ()
@@ -275,6 +277,8 @@ class QuantiseOp:
     role: str = "compute"
     is_gemm_sink: bool = False
     pair_mode: str = ""          # R29b CODA: "" | "compact" | "expand"
+    rule: str = ""               # block-scaled scale rule ("mx" | "nv" | "nv_rne" | "")
+    norm_const: str = ""         # optional F32.device_scalar parameter name for NVFP4_RNE 2-level scaling
 @dataclass(frozen=True)
 class StoreOp:
     op_id: str

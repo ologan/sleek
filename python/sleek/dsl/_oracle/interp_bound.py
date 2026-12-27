@@ -57,7 +57,7 @@ def _is_nonneg_node(nd):
             return float(nd.attr) >= 0.0
         except (TypeError, ValueError):
             return False
-    if op in ("exp", "exp2", "exp2_poly", "abs", "sqrt"):
+    if op in ("exp", "exp2", "ex2_approx_ftz", "exp2_poly", "abs", "sqrt"):
         return True
     if op == "rcp_approx":
         return _pos_lower_bound(nd.args[0]) > 0.0
@@ -650,14 +650,14 @@ def _bound(node, env, memo, model=None):
             for t in model.terms(op, v):
                 e = e + t
             e = model.flushed(op, v, e)
-        elif op == "tanh":
+        elif op in ("tanh", "tanh_approx"):
             x, ex = a[0]
             v = np.tanh(x)
             t0 = np.tanh(np.maximum(np.abs(x) - ex, 0))
             e = _mul_err(ex, 1 - t0 * t0)
             for t in model.terms(op, v):
                 e = e + t
-        elif op == "exp2":
+        elif op in ("exp2", "ex2_approx_ftz"):
             x, ex = a[0]
             nonpos = _is_nonpos_node(node.args[0])
             v = np.exp2(x)
@@ -696,7 +696,7 @@ def _bound(node, env, memo, model=None):
                     e = e + t
                 e = model.flushed(op, v, e)
                 v, e = _fp32_overflow(v, e)
-        elif op == "log2":
+        elif op in ("log2", "lg2_approx"):
             x, ex = a[0]
             v = np.log2(x)
             lb = _pos_lower_bound(node.args[0])

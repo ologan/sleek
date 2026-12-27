@@ -95,6 +95,7 @@ def emit_attn_bwd_preprocess_module(
     dq_fp16: bool = False,
     fixed_shift_bwd: bool = False,
     from_thd: bool = False,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_100f",
     name: str | None = None,
 ) -> str:
@@ -118,8 +119,12 @@ def emit_attn_bwd_preprocess_module(
             None,
             "use cta_group=1, pack_gqa_5d=False, dq_fp16=False, fixed_shift_bwd=False for head_dim=256",
         )
+    is_f16 = str(qkv_dtype) in ("float16", "f16")
+    qkv_ct = "Float16" if is_f16 else "BFloat16"
+    cvt_ptx = "cvt.rn.f16x2.f32" if is_f16 else "cvt.rn.bf16x2.f32"
     kname = name or (
         f"attn_bwd_preprocess_v2_d{d_val}_{cg}cta"
+        + ("_f16" if is_f16 else "")
         + ("_pgqa5d" if pack_gqa_5d else "")
         + ("_dqf16" if dq_fp16 else "")
         + ("_fs" if fixed_shift_bwd else "")
@@ -151,7 +156,7 @@ def emit_attn_bwd_preprocess_module(
         w("@cute.jit")
         w("def _cvt_bf16x2(lo: Float32, hi: Float32) -> Uint32:")
         with w.block():
-            w("return cute.arch.inline_ptx('cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
+            w(f"return cute.arch.inline_ptx('{cvt_ptx} {{$w0}}, {{$r1}}, {{$r0}};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
         w("")
     params = [
         "do: cute.Tensor", "o: cute.Tensor", "lse: cute.Tensor",
@@ -216,11 +221,13 @@ def emit_attn_bwd_preprocess_module(
                 w("o_s0 = Int64(o.stride[0])")
                 w("o_s1 = Int64(o.stride[1])")
                 w("o_s2 = Int64(o.stride[2])")
-            w("r_do = cute.make_rmem_tensor((8,), BFloat16)")
-            w("r_o = cute.make_rmem_tensor((8,), BFloat16)")
+            w(f"r_do = cute.make_rmem_tensor((8,), {qkv_ct})")
+            w(f"r_o = cute.make_rmem_tensor((8,), {qkv_ct})")
             if fixed_shift_bwd:
                 w("r_do_u32 = cute.make_rmem_tensor((4,), Uint32)")
-                w("r_do_bf = cute.make_tensor(cute.recast_ptr(r_do_u32.iterator, dtype=BFloat16), cute.make_layout((8,)))")
+                w(f"r_do_bf = cute.make_tensor(cute.recast_ptr(r_do_u32.iterator, dtype={qkv_ct}), cute.make_layout((8,)))")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             w(f"for rp in cutlass.range_constexpr({n_passes}):")
             with w.block():
                 w(f"rr = Int32(rp * {rows_per_pass}) + row_in_p")
@@ -240,8 +247,8 @@ def emit_attn_bwd_preprocess_module(
                         w("o_off = Int64(q_idx) * o_s0 + Int64(h_eff * BD + lane_v * Int32(8))")
                     else:
                         w("o_off = Int64(batch) * o_s0 + Int64(h_eff) * o_s1 + Int64(q_idx) * o_s2 + Int64(lane_v * Int32(8))")
-                    w("p_do = cute.make_ptr(BFloat16, do_base + do_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
-                    w("p_o = cute.make_ptr(BFloat16, o_base + o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                    w(f"p_do = cute.make_ptr({qkv_ct}, do_base + do_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                    w(f"p_o = cute.make_ptr({qkv_ct}, o_base + o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
                     w("cute.autovec_copy(cute.make_tensor(p_do, cute.make_layout((8,))), r_do)")
                     w("cute.autovec_copy(cute.make_tensor(p_o, cute.make_layout((8,))), r_o)")
                     if fixed_shift_bwd:
@@ -252,7 +259,7 @@ def emit_attn_bwd_preprocess_module(
                             w("d1 = Float32(r_do[j2 * 2 + 1]) * l_sc")
                             w("r_do_u32[j2] = _cvt_bf16x2(d0, d1)")
                         w("do_o_off = Int64(batch) * do_out_s0 + Int64(h_eff) * do_out_s1 + Int64(q_idx) * do_out_s2 + Int64(lane_v * Int32(8))")
-                        w("p_do_o = cute.make_ptr(BFloat16, do_out_base + do_o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                        w(f"p_do_o = cute.make_ptr({qkv_ct}, do_out_base + do_o_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
                         w("cute.autovec_copy(r_do_bf, cute.make_tensor(p_do_o, cute.make_layout((8,))))")
                         w("for j in cutlass.range_constexpr(8):")
                         with w.block():
@@ -401,6 +408,8 @@ def emit_attn_bwd_dq_postprocess_module(
     dq_fp16: bool = False,
     dq_fp16_prescale: float = 32.0,
     dq_chunk_cols: int = 16,
+    use_pdl: bool = False,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_100f",
     name: str | None = None,
 ) -> str:
@@ -417,8 +426,12 @@ def emit_attn_bwd_dq_postprocess_module(
         raise EmitError("E-SHAPE", "TMEM_FRAG_2CTA postprocess requires head_dim=128", None, "use head_dim=128")
     if d_val == 256 and (pack_gqa_5d or dq_fp16):
         raise EmitError("E-SHAPE", "D=256 dq_postprocess uses standard 4D FP32 row-major dq_accum", None, "set pack_gqa_5d=False, dq_fp16=False")
+    is_f16 = str(qkv_dtype) in ("float16", "f16")
+    qkv_ct = "Float16" if is_f16 else "BFloat16"
+    cvt_ptx = "cvt.rn.f16x2.f32" if is_f16 else "cvt.rn.bf16x2.f32"
     kname = name or (
         f"attn_bwd_dq_postprocess_v2_d{d_val}_{cg}cta"
+        + ("_f16" if is_f16 else "")
         + ("_pgqa5d" if pack_gqa_5d else "")
         + ("_dqf16" if dq_fp16 else ("_c8" if (cg == 2 and int(dq_chunk_cols) == 8) else ""))
     )
@@ -434,11 +447,14 @@ def emit_attn_bwd_dq_postprocess_module(
     w(f"CTA_GROUP = {cg}")
     w(f"PACK_GQA_5D = {bool(pack_gqa_5d)!r}")
     w(f"DQ_FP16 = {bool(dq_fp16)!r}")
+    if use_pdl:
+        w("USE_PDL = True")
+    pdl_arg = ", use_pdl=True" if use_pdl else ""
     w("")
     w("@cute.jit")
     w("def _cvt_bf16x2(lo: Float32, hi: Float32) -> Uint32:")
     with w.block():
-        w("return cute.arch.inline_ptx('cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
+        w(f"return cute.arch.inline_ptx('{cvt_ptx} {{$w0}}, {{$r1}}, {{$r0}};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
     w("")
     w("def make_kernel(*, info=None, allow_racy=False):")
     with w.block():
@@ -464,6 +480,8 @@ def emit_attn_bwd_dq_postprocess_module(
                 w("sc_pair = (sm_scale, sm_scale)")
                 w("r4 = cute.make_rmem_tensor((4,), Float32)")
                 w("r_u2 = cute.make_rmem_tensor((2,), Uint32)")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_wait()")
                 w(f"for rp in cutlass.range_constexpr({n_passes}):")
                 with w.block():
                     w(f"q_idx = qb * Int32(64) + Int32(rp * {rows_per_pass}) + row_in_p")
@@ -477,6 +495,8 @@ def emit_attn_bwd_dq_postprocess_module(
                         w("r_u2[1] = _cvt_bf16x2(a2, a3)")
                         w("p_out = cute.make_ptr(Uint32, out_base + (out_bh + Int64(q_idx) * out_s2) * Int64(2), cute.AddressSpace.gmem, assumed_align=8)")
                         w("cute.autovec_copy(r_u2, cute.make_tensor(p_out, cute.make_layout((2,))))")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             w("")
             w("@cute.jit")
             w("def host(dq_accum: cute.Tensor, dq: cute.Tensor, batch_size: Int32, t_len: Int32, h_q: Int32, sm_scale: Float32, stream: cuda.CUstream):")
@@ -484,7 +504,7 @@ def emit_attn_bwd_dq_postprocess_module(
                 w("qb_end = (t_len + Int32(63)) // Int32(64)")
                 w("if qb_end > Int32(0) and batch_size > Int32(0) and h_q > Int32(0):")
                 with w.block():
-                    w("kernel(dq_accum, dq, batch_size, t_len, h_q, sm_scale).launch(grid=[qb_end, h_q, batch_size], block=[256, 1, 1], stream=stream)")
+                    w(f"kernel(dq_accum, dq, batch_size, t_len, h_q, sm_scale).launch(grid=[qb_end, h_q, batch_size], block=[256, 1, 1], stream=stream{pdl_arg})")
             w("")
             w("return host")
             w("")
@@ -502,10 +522,10 @@ def emit_attn_bwd_dq_postprocess_module(
                 w("h_q_grid = h_q")
             w("smem = utils.SmemAllocator()")
             if cg == 2:
-                w("sOut = smem.allocate_tensor(BFloat16, cute.make_layout((128, 128), stride=(144, 1)), 128)")
+                w(f"sOut = smem.allocate_tensor({qkv_ct}, cute.make_layout((128, 128), stride=(144, 1)), 128)")
                 w("sOut_u32 = cute.make_tensor(cute.recast_ptr(sOut.iterator, dtype=Uint32), cute.make_layout((128, 64), stride=(72, 1)))")
             else:
-                w(f"sOut = smem.allocate_tensor(BFloat16, cute.make_layout((128, {d_val}), stride=({d_val + 16}, 1)), 128)")
+                w(f"sOut = smem.allocate_tensor({qkv_ct}, cute.make_layout((128, {d_val}), stride=({d_val + 16}, 1)), 128)")
                 w(f"sOut_u32 = cute.make_tensor(cute.recast_ptr(sOut.iterator, dtype=Uint32), cute.make_layout((128, {d_val // 2}), stride=({d_val // 2 + 8}, 1)))")
             w("dq_acc_base = dq_accum.iterator.toint()")
             w("dq_out_base = dq.iterator.toint()")
@@ -526,6 +546,8 @@ def emit_attn_bwd_dq_postprocess_module(
                 w("sc_pair = (sm_scale, sm_scale)")
                 w("r4 = cute.make_rmem_tensor((4,), Float32)")
                 w("r_u2 = cute.make_rmem_tensor((2,), Uint32)")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             if cg == 2:
                 if dq_fp16:
                     # 2-CTA dq_fp16: 2 chunks of 32 FP16 cols (= 4096 FP16) per r_half (8192 FP16/half)!
@@ -646,7 +668,7 @@ def emit_attn_bwd_dq_postprocess_module(
                 n_passes = 128 // rows_per_pass
                 w(f"lane_vec = tidx & Int32({vecs_per_row - 1})")
                 w(f"row_base = tidx >> Int32({vecs_per_row.bit_length() - 1})")
-                w("r_bf8 = cute.make_rmem_tensor((8,), BFloat16)")
+                w(f"r_bf8 = cute.make_rmem_tensor((8,), {qkv_ct})")
                 w(f"for rp in cutlass.range_constexpr({n_passes}):")
                 with w.block():
                     w(f"rr = Int32(rp * {rows_per_pass}) + row_base")
@@ -662,8 +684,10 @@ def emit_attn_bwd_dq_postprocess_module(
                             w("out_off = dq_b_base + Int64(h_out) * dq_h_stride + Int64(q_idx) * dq_row_stride + Int64(lane_vec * Int32(8))")
                         else:
                             w("out_off = dq_bh_base + Int64(q_idx) * dq_row_stride + Int64(lane_vec * Int32(8))")
-                        w("p_out = cute.make_ptr(BFloat16, dq_out_base + out_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
+                        w(f"p_out = cute.make_ptr({qkv_ct}, dq_out_base + out_off * Int64(2), cute.AddressSpace.gmem, assumed_align=16)")
                         w("cute.autovec_copy(r_bf8, cute.make_tensor(p_out, cute.make_layout((8,))))")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w("def host(dq_accum: cute.Tensor, dq: cute.Tensor, batch_size: Int32, t_len: Int32, h_q: Int32, sm_scale: Float32, stream: cuda.CUstream):")
@@ -676,7 +700,7 @@ def emit_attn_bwd_dq_postprocess_module(
                 w("h_q_grid = h_q")
             w("if qb_end > Int32(0) and batch_size > Int32(0) and h_q_grid > Int32(0):")
             with w.block():
-                w("kernel(dq_accum, dq, batch_size, t_len, h_q, sm_scale).launch(grid=[qb_end, h_q_grid, batch_size], block=[256, 1, 1], stream=stream)")
+                w(f"kernel(dq_accum, dq, batch_size, t_len, h_q, sm_scale).launch(grid=[qb_end, h_q_grid, batch_size], block=[256, 1, 1], stream=stream{pdl_arg})")
         w("")
         w("return host")
     w("")
@@ -687,30 +711,37 @@ def emit_attn_bwd_dkv_postprocess_module(
     *,
     head_dim: int,
     nondet_dkv: bool = False,
+    use_pdl: bool = False,
+    qkv_dtype: str = "bfloat16",
     target: str = "sm_100f",
     name: str | None = None,
 ) -> str:
     """Emit ``dK``/``dV`` postprocess kernel for ``pack_factor < gqa`` (converts FP32
-    ``dk_accum``/``dv_accum`` to BF16 ``dk``/``dv`` with ``sm_scale`` on ``dk``;
+    ``dk_accum``/``dv_accum`` to BF16/FP16 ``dk``/``dv`` with ``sm_scale`` on ``dk``;
     deterministically sums ``n_packs`` slices when ``nondet_dkv=False``)."""
     d_val = int(head_dim)
     if d_val not in ATTN_BWD_VALID_HEAD_DIMS:
         raise EmitError("E-SHAPE", f"head_dim must be in {{64, 128, 256}}, got {head_dim}", None, "use 64, 128, or 256")
-    kname = name or f"attn_bwd_dkv_postprocess_v2_d{d_val}"
+    is_f16 = str(qkv_dtype) in ("float16", "f16")
+    cvt_ptx = "cvt.rn.f16x2.f32" if is_f16 else "cvt.rn.bf16x2.f32"
+    kname = name or (f"attn_bwd_dkv_postprocess_v2_d{d_val}" + ("_f16" if is_f16 else ""))
     w = _W()
     w(HEADER.format(gen=GEN, name=kname, phash="dkv_post_v2", nhash="dkv_post_v2").rstrip())
     w("import cutlass")
     w("import cutlass.cute as cute")
     w("import cuda.bindings.driver as cuda")
-    w("from cutlass import BFloat16, Float32, Int32, Int64, Uint32")
+    w("from cutlass import BFloat16, Float16, Float32, Int32, Int64, Uint32")
     w("")
     w(f"BD = {d_val}")
     w(f"NONDET_DKV = {bool(nondet_dkv)!r}")
+    if use_pdl:
+        w("USE_PDL = True")
+    pdl_arg = ", use_pdl=True" if use_pdl else ""
     w("")
     w("@cute.jit")
     w("def _cvt_bf16x2(lo: Float32, hi: Float32) -> Uint32:")
     with w.block():
-        w("return cute.arch.inline_ptx('cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
+        w(f"return cute.arch.inline_ptx('{cvt_ptx} {{$w0}}, {{$r1}}, {{$r0}};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
     w("")
     # 100% coalesced LDG.128 (512B/warp) + packed cvt.rn.bf16x2.f32 + 100% coalesced STG.64 (256B/warp),
     # 16 rows/CTA (high B200 SM occupancy), fused dK + dV in one pass with 0 SMEM and 0 barriers.
@@ -750,6 +781,8 @@ def emit_attn_bwd_dkv_postprocess_module(
             w("rk = cute.make_rmem_tensor((4,), Float32)")
             w("rv = cute.make_rmem_tensor((4,), Float32)")
             w("r_u2 = cute.make_rmem_tensor((2,), Uint32)")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_wait()")
             w(f"for rp in cutlass.range_constexpr({n_passes}):")
             with w.block():
                 w(f"k_idx = kv_blk * Int32(16) + Int32(rp * {rows_per_pass}) + row_in_p")
@@ -783,6 +816,8 @@ def emit_attn_bwd_dkv_postprocess_module(
                     w("r_u2[1] = _cvt_bf16x2(sv2, sv3)")
                     w("ov_addr = dv_out_base + (dv_out_bh + Int64(k_idx) * dv_out_s2) * Int64(2)")
                     w("cute.autovec_copy(r_u2, cute.make_tensor(cute.make_ptr(Uint32, ov_addr, cute.AddressSpace.gmem, assumed_align=8), cute.make_layout((2,))))")
+            if use_pdl:
+                w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
         w("def host(dk_accum: cute.Tensor, dv_accum: cute.Tensor, dk: cute.Tensor, dv: cute.Tensor, batch_size: Int32, t_len: Int32, h_kv: Int32, n_packs: Int32, sm_scale: Float32, stream: cuda.CUstream):")
@@ -790,7 +825,7 @@ def emit_attn_bwd_dkv_postprocess_module(
             w("n_kv = (t_len + Int32(15)) // Int32(16)")
             w("if n_kv > Int32(0) and batch_size > Int32(0) and h_kv > Int32(0):")
             with w.block():
-                w("kernel(dk_accum, dv_accum, dk, dv, batch_size, t_len, h_kv, n_packs, sm_scale).launch(grid=[n_kv, h_kv, batch_size], block=[128, 1, 1], stream=stream)")
+                w(f"kernel(dk_accum, dv_accum, dk, dv, batch_size, t_len, h_kv, n_packs, sm_scale).launch(grid=[n_kv, h_kv, batch_size], block=[128, 1, 1], stream=stream{pdl_arg})")
         w("")
         w("return host")
     w("")

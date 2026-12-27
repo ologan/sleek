@@ -39,14 +39,16 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                 w("if row < t_len and col < cols:")
                 with w.block():
                     w(f"tok = {tok_n}[row]")
-                    if use_pdl:
-                        w("cute.arch.griddepcontrol_launch_dependents()")
                     w(f"{out_n}[row, col] = {tbl_n}[tok, col]")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             elif op == "rms_norm":
                 x_n, wt_n, out_n, eps_n = _s("x"), _s("weight"), _s("out"), _s("eps")
                 w("row = bx")
                 w("smem = cutlass.utils.SmemAllocator()")
                 w("s_red = smem.allocate_tensor(F32, cute.make_layout(8), 16)")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_wait()")
                 w("if row < t_len:")
                 with w.block():
                     w("acc = F32(0.0)")
@@ -63,8 +65,6 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                     w("acc = acc + cute.arch.shuffle_sync_bfly(acc, offset=1)")
                     w("warp = tidx // I32(32)")
                     w("lane = tidx % I32(32)")
-                    if use_pdl:
-                        w("cute.arch.griddepcontrol_launch_dependents()")
                     w("if lane == I32(0):")
                     with w.block():
                         w("s_red[warp] = acc")
@@ -82,6 +82,8 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                         w(f"v = F32({x_n}[row, c]) * rstd")
                         w(f"{out_n}[row, c] = BF16(v * F32({wt_n}[c]))")
                         w("c = c + I32(256)")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             elif op == "rope_kv_write":
                 w("row = bx")
                 if use_pdl:
@@ -120,17 +122,25 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
             elif op == "swiglu":
                 g_n, u_n, out_n = _s("gate"), _s("up"), _s("out")
                 w("row, col = bx, by * I32(256) + tidx")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_wait()")
                 w("if row < t_len and col < cols:")
                 with w.block():
                     w(f"g, u = F32({g_n}[row, col]), F32({u_n}[row, col])")
                     w("silu = g / (F32(1.0) + cute.math.exp(-g))")
                     w(f"{out_n}[row, col] = BF16(silu * u)")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             elif op == "residual_add":
                 a_n, b_n, out_n = _s("a"), _s("b"), _s("out")
                 w("row, col = bx, by * I32(256) + tidx")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_wait()")
                 w("if row < t_len and col < cols:")
                 with w.block():
                     w(f"{out_n}[row, col] = BF16(F32({a_n}[row, col]) + F32({b_n}[row, col]))")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             elif op in ("bf16_gemv", "rms_gemv", "rms_swiglu_gemv", "gemv_residual"):
                 has_rms = op in ("rms_gemv", "rms_swiglu_gemv")
                 is_swiglu = op == "rms_swiglu_gemv"
@@ -172,8 +182,6 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                     w("sq1 = sq1 + cute.arch.shuffle_sync_bfly(sq1, offset=4)")
                     w("sq1 = sq1 + cute.arch.shuffle_sync_bfly(sq1, offset=2)")
                     w("sq1 = sq1 + cute.arch.shuffle_sync_bfly(sq1, offset=1)")
-                    if use_pdl:
-                        w("cute.arch.griddepcontrol_launch_dependents()")
                     w("if lane == I32(0):")
                     with w.block():
                         w("s_red[warp] = sq0")
@@ -255,8 +263,6 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                         w("acc_u = acc_u + cute.arch.shuffle_sync_bfly(acc_u, offset=4)")
                         w("acc_u = acc_u + cute.arch.shuffle_sync_bfly(acc_u, offset=2)")
                         w("acc_u = acc_u + cute.arch.shuffle_sync_bfly(acc_u, offset=1)")
-                    if use_pdl:
-                        w("cute.arch.griddepcontrol_launch_dependents()")
                     w("if lane == I32(0):")
                     with w.block():
                         if is_swiglu:
@@ -268,6 +274,8 @@ def emit_model_ops(w, prog, plan, tensors, scalars):
                             w(f"{y_n}[I32(0), row] = BF16(F32({res_n}[I32(0), row]) + F32(BF16(acc)))")
                         else:
                             w(f"{y_n}[I32(0), row] = BF16(acc)")
+                if use_pdl:
+                    w("cute.arch.griddepcontrol_launch_dependents()")
             elif op == "argmax_step":
                 w("smem = cutlass.utils.SmemAllocator()")
                 w("s_val = smem.allocate_tensor(F32, cute.make_layout(8), 16)")

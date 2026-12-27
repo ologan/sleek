@@ -56,7 +56,7 @@ class Tensors:
             if g.role == "scalar_in":
                 val = inputs[g.name]
                 self.t[g.name] = val
-                self.c[g.name] = _scalar_arg(g, val)
+                self.c[g.name] = view(g, val) if g.kind == "dscalar" else _scalar_arg(g, val)
                 continue
             if g.role == "input":
                 t = inputs[g.name]

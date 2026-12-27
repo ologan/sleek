@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ... import expr as _expr
@@ -80,6 +80,12 @@ class _Tcgen05EpiCtx:
     fuse_tma_q_with_c: bool
     hoist_row_quant: bool
     is_multicast: bool = False
+    is_split_k: bool = False
+    split_k_static: int | None = None
+    dscalar_names: tuple[str, ...] = ()
+    host_scalar_names: tuple[str, ...] = ()
+    dscalar_vars: dict[str, str] = field(default_factory=dict)
+    host_scalar_vars: dict[str, str] = field(default_factory=dict)
 
 
 def _fp8x2_ptx_tag(elem: str) -> str | None:
@@ -181,7 +187,7 @@ def _emit_tcgen05_quant_sink(
                 if hoisted_q and (cta_n % 128 == 0):
                     w(f"sfd_idx_{oc} = q_row_sfd_base + (({sn_expr}) // 4) * 512 + (({sn_expr}) % 4)")
                 else:
-                    w(f"blk_n_{oc} = n_t * (CTA_TILE_MNK[1] // 32) + {sn_expr}")
+                    w(f"blk_n_{oc} = n_t * (CTA_TILE_MNK[1] // 32) + ({sn_expr})")
                     b_pfx = "l_t * ((m_dim + 127) // 128) * ((n_dim + 127) // 128) * 512 + " if is_batched else ""
                     w(f"sfd_idx_{oc} = {b_pfx}(m_cta * ((n_dim + 127) // 128) + (blk_n_{oc} // 4)) * 512 + (tidx % 32) * 16 + (tidx // 32) * 4 + (blk_n_{oc} % 4)")
                 w(f"{mSFD}[sfd_idx_{oc}] = cutlass.Uint8(b)")
@@ -190,10 +196,10 @@ def _emit_tcgen05_quant_sink(
     if is_row and vec == 32 and src_is_bf16 and fmt.nan:
         if hoisted_q:
             w(f"q_row_{oc} = q_row_t")
-            w(f"q_col0_{oc} = q_col_tile + {sn_expr} * 32")
+            w(f"q_col0_{oc} = q_col_tile + ({sn_expr}) * 32")
         else:
             w(f"q_row_{oc} = m_cta * CTA_TILE_MNK[0] + sm * 128 + tidx")
-            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + {sn_expr} * 32")
+            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32")
         w(f"ru_{oc} = cute.recast_tensor({src_rmem}, cutlass.Uint32)")
         w(f"rm_{oc} = cute.make_rmem_tensor(cute.make_layout(16), cutlass.Uint32)")
         w("for _e in cutlass.range_constexpr(16):")
@@ -225,7 +231,7 @@ def _emit_tcgen05_quant_sink(
             with w.block():
                 if row_major:
                     off = (
-                        f"q_dst_row_base + {sn_expr} * 32"
+                        f"q_dst_row_base + ({sn_expr}) * 32"
                         if hoisted_q else
                         (f"(l_t * m_dim + q_row_{oc}) * n_dim + q_col0_{oc}" if is_batched else f"q_row_{oc} * n_dim + q_col0_{oc}")
                     )
@@ -242,12 +248,12 @@ def _emit_tcgen05_quant_sink(
         if hoisted_q:
             w(f"q_row0_{oc} = q_row0_w")
             w(f"q_lane_{oc} = q_lane_h")
-            w(f"q_col0_{oc} = q_col_tile + {sn_expr} * 32")
+            w(f"q_col0_{oc} = q_col_tile + ({sn_expr}) * 32")
             w(f"swz_w_{oc} = q_swz_w_h")
         else:
             w(f"q_row0_{oc} = m_cta * CTA_TILE_MNK[0] + sm * 128 + warp_id * 32")
             w(f"q_lane_{oc} = tidx % 32")
-            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + {sn_expr} * 32")
+            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32")
             w(f"swz_w_{oc} = (q_lane_{oc} >> 1) & 3")
         w(f"ru_in_{oc} = cute.recast_tensor({src_rmem}, cutlass.Uint32)")
         w("for _g in cutlass.range_constexpr(4):")
@@ -303,7 +309,7 @@ def _emit_tcgen05_quant_sink(
         w(f"if q_row0_{oc} < m_dim and col_g_{oc} < n_dim:")
         with w.block():
             if hoisted_q and (cta_n % 128 == 0):
-                w(f"sfd_idx_{oc} = q_col_sfd_base + ({sn_expr} // 4) * q_m_tiles_sf * 512 + ({sn_expr} % 4) * 4")
+                w(f"sfd_idx_{oc} = q_col_sfd_base + (({sn_expr}) // 4) * q_m_tiles_sf * 512 + (({sn_expr}) % 4) * 4")
             else:
                 b_pfx = "l_t * ((n_dim + 127) // 128) * ((m_dim + 127) // 128) * 512 + " if is_batched else ""
                 w(f"sfd_idx_{oc} = {b_pfx}((col_g_{oc} // 128) * ((m_dim + 127) // 128) + m_cta) * 512 + (col_g_{oc} % 32) * 16 + ((col_g_{oc} % 128) // 32) * 4 + warp_id")
@@ -327,10 +333,10 @@ def _emit_tcgen05_quant_sink(
     elif is_row and vec == 32:
         if hoisted_q:
             w(f"q_row_{oc} = q_row_t")
-            w(f"q_col0_{oc} = q_col_tile + {sn_expr} * 32")
+            w(f"q_col0_{oc} = q_col_tile + ({sn_expr}) * 32")
         else:
             w(f"q_row_{oc} = m_cta * CTA_TILE_MNK[0] + sm * 128 + tidx")
-            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + {sn_expr} * 32")
+            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32")
         w(f"rf_{oc} = cute.make_rmem_tensor(cute.make_layout(32), cutlass.Float32)")
         w("for _e in cutlass.range_constexpr(32):")
         with w.block():
@@ -351,7 +357,7 @@ def _emit_tcgen05_quant_sink(
             with w.block():
                 if row_major:
                     off = (
-                        f"q_dst_row_base + {sn_expr} * 32"
+                        f"q_dst_row_base + ({sn_expr}) * 32"
                         if hoisted_q else
                         (f"(l_t * m_dim + q_row_{oc}) * n_dim + q_col0_{oc}" if is_batched else f"q_row_{oc} * n_dim + q_col0_{oc}")
                     )
@@ -378,7 +384,7 @@ def _emit_tcgen05_quant_sink(
             fmt.scale_and_rescale(w)
             w(f"rq_{oc} = cute.make_rmem_tensor(cute.make_layout(16), cutlass.{fmt.elem})")
             fmt.codes(w, f"rf_{oc}", f"rq_{oc}", 16)
-            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + sn * 32 + 16 * _sub")
+            w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32 + 16 * _sub")
             w(f"if q_row_{oc} < m_dim and q_col0_{oc} < n_dim:")
             with w.block():
                 if row_major:
@@ -389,7 +395,7 @@ def _emit_tcgen05_quant_sink(
                     w("for _e in cutlass.range_constexpr(16):")
                     with w.block():
                         w(f"{mQ}[(q_row_{oc}, q_col0_{oc} + _e, l_t)] = rq_{oc}[_e]")
-                w(f"blk_n_{oc} = n_t * (CTA_TILE_MNK[1] // 16) + sn * 2 + _sub")
+                w(f"blk_n_{oc} = n_t * (CTA_TILE_MNK[1] // 16) + ({sn_expr}) * 2 + _sub")
                 b_pfx = "l_t * ((m_dim + 127) // 128) * ((n_dim + 63) // 64) * 512 + " if is_batched else ""
                 w(f"sfd_idx_{oc} = {b_pfx}(m_cta * ((n_dim + 63) // 64) + (blk_n_{oc} // 4)) * 512 + (tidx % 32) * 16 + (tidx // 32) * 4 + (blk_n_{oc} % 4)")
                 w(f"{mSFD}[sfd_idx_{oc}] = cutlass.Uint8(b)")
@@ -397,7 +403,7 @@ def _emit_tcgen05_quant_sink(
         w(f"q_row_{oc} = m_cta * CTA_TILE_MNK[0] + sm * 128 + tidx")
         w(f"q_row0_{oc} = m_cta * CTA_TILE_MNK[0] + sm * 128 + warp_id * 32")
         w(f"q_lane_{oc} = tidx % 32")
-        w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + sn * 32")
+        w(f"q_col0_{oc} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32")
         w(f"rf_sc_{oc} = cute.make_rmem_tensor(cute.make_layout(32), cutlass.Float32)")
         if use_tma_q:
             w(f"b_my_{oc} = cutlass.Uint32(0)")
@@ -409,7 +415,7 @@ def _emit_tcgen05_quant_sink(
                 w(f"a = cute.arch.fmax(a, cute.arch.shuffle_sync_bfly(a, offset={sh}), abs=True{fmt.max_kw})")
             w(f"a = cute.arch.fmax(a, -a{fmt.max_kw})")
             fmt.scale_and_rescale(w)
-            if fmt.nan:
+            if fmt.nan or fmt.is_e5m2:
                 w(f"rf_sc_{oc}[_c] = v_col * rescale")
             elif fmt.is_nvfp4:
                 w(f"rf_sc_{oc}[_c] = cutlass.select_(bad_or_zero, cutlass.Float32(0.0), v_col * rescale)")
@@ -460,7 +466,19 @@ def _emit_tcgen05_quant_sink(
                     with w.block():
                         w(f"{mQ}[(q_row_{oc}, q_col0_{oc} + _c, l_t)] = rq_{oc}[_c]")
     else:
-        raise EmitError("E-TARGET", f"tcgen05 quantize sink {oc!r}: unsupported orientation/vec (row={is_row}, vec={vec})", None, "use sm_120a")
+        if vec == 16 and not is_row:
+            raise EmitError(
+                "E-QUANT-VIA",
+                f"tcgen05 quantize sink {oc!r}: 4-bit vec=16 column-blocked quantisation is not supported",
+                None,
+                "declare blocks along the row-major column dimension",
+            )
+        raise EmitError(
+            "E-TARGET",
+            f"tcgen05 quantize sink {oc!r}: unsupported orientation/vec (row={is_row}, vec={vec})",
+            None,
+            "use row-blocked vec=16/32 or column-blocked vec=32 outputs",
+        )
 
 
 def _tcgen05_warp_run_offsets(blk_run: int) -> list[tuple[int, int, tuple[int, int, int, int]]]:
@@ -714,7 +732,7 @@ def _emit_bcolsum_write(w: W, ctx: _Tcgen05EpiCtx, cb: ReduceOp, sn_expr: str, w
     with w.block():
         w("if m_cta * CTA_TILE_MNK[0] < m_dim:")
         with w.block():
-            w(f"col_base_{cb.out} = n_t * CTA_TILE_MNK[1] + {sn_expr} * 32")
+            w(f"col_base_{cb.out} = n_t * CTA_TILE_MNK[1] + ({sn_expr}) * 32")
             w(f"stride_m_{cb.out} = mCR_{cb.out}.stride[0]")
             if ctx.g.batch:
                 w(f"stride_l_{cb.out} = mCR_{cb.out}.stride[2]")
@@ -817,7 +835,7 @@ def _emit_epi_1d_col_smem_load(w: W, en: str, sn_expr: str) -> None:
     w(f"rEpi_{en} = cute.make_rmem_tensor(tTR_rShape, cutlass.Float32)")
     w("for _ci in cutlass.range_constexpr(32):")
     with w.block():
-        w(f"rEpi_{en}[_ci] = sColVec_{en}[{sn_expr} * 32 + _ci]")
+        w(f"rEpi_{en}[_ci] = sColVec_{en}[({sn_expr}) * 32 + _ci]")
     w(f"v_{en} = rEpi_{en}.load()")
 
 
@@ -845,7 +863,7 @@ def _emit_chunk8_args(w: W, ctx: _Tcgen05EpiCtx, el: EpiL, ck_var: str, sn_expr:
             w(f"rIn_ck_{en} = cute.make_rmem_tensor(cute.make_layout(8), cutlass.Float32)")
             w("for _j in cutlass.range_constexpr(8):")
             with w.block():
-                w(f"rIn_ck_{en}[_j] = sColVec_{en}[{sn_expr} * 32 + {ck_var} * 8 + _j]")
+                w(f"rIn_ck_{en}[_j] = sColVec_{en}[({sn_expr}) * 32 + {ck_var} * 8 + _j]")
             c_args.append(f"rIn_ck_{en}.load()")
         else:
             w(f"rIn_ck_{en} = cute.make_rmem_tensor(cute.make_layout(8), cutlass.{eg.vtype.dtype.cutlass})")
@@ -853,7 +871,10 @@ def _emit_chunk8_args(w: W, ctx: _Tcgen05EpiCtx, el: EpiL, ck_var: str, sn_expr:
             with w.block():
                 w(f"rIn_ck_{en}[_j] = rEpi_{en}[{ck_var} * 8 + _j]")
             c_args.append(f"rIn_ck_{en}.load()")
-    c_args.extend([f"cutlass.Float32({sn})" for sn in ctx.slot_names if sn in el.scalars])
+    c_args.extend([
+        ctx.dscalar_vars.get(sn, f"s_dv_{sn}") if sn in ctx.dscalar_names else ctx.host_scalar_vars.get(sn, f"s_sc_{sn}")
+        for sn in ctx.slot_names if sn in el.scalars
+    ])
     return c_args
 
 

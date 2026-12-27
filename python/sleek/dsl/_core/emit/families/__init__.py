@@ -36,13 +36,14 @@ from . import select as _select
 from .common import _emit_example_args, _names, explain_sections, scalar_slots
 from .cta_reduce import emit_cta_stream, emit_cta_tile
 from .cta_rows import emit_cta_rows
+from .gemv import emit_gemv
 from .lower import _colimg, _dual_mx, reductions
 from .map import emit_map, emit_map_cols
 from .dual_quantize import emit_map_dual
 from ...plan.families import extent_rules, fields_cols, plan_family_schema as make_plan, row_stride_bytes
 from .rows import emit_rows
 
-FAMILIES = ("map", "row", "reduction") + registry.registered_names()
+FAMILIES = ("map", "row", "reduction", "gemv") + registry.registered_names()
 
 __all__ = ["FAMILIES", "registry", "make_plan", "emit", "explain_sections", "row_stride_bytes",
            "reductions", "scalar_slots", "fields_cols", "extent_rules"]
@@ -56,6 +57,7 @@ _BUILTIN_SKELETON_EMITTERS = {
     "cta_stream": emit_cta_stream,
     "cta_rows": emit_cta_rows,
     "rows": emit_rows,
+    "gemv": emit_gemv,
     "attn_tcgen05": registry.get("attention").emit_fn,
     "attn_warp_tc": registry.get("attention").emit_fn,
     "attn_scalar_prefill": registry.get("attention").emit_fn,
@@ -118,5 +120,6 @@ def emit(prog, plan):
     w("EXTENTS = {" + ", ".join(f"{r[1]!r}: ({r[0]!r}, {r[2]}, {r[3]!r}" + (f", {r[4]}" if len(r) > 4 and r[4] is not None else "") + ")"
                                 for r in ext) + "}")
     _select_emitter(prog, plan)(w, prog, plan, tensors, scalars)
-    _emit_example_args(w, prog, plan)
+    if fam != "gemv" and len(getattr(prog, "shape_dims", ())) != 3:
+        _emit_example_args(w, prog, plan)
     return w.text()

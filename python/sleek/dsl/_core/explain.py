@@ -244,12 +244,34 @@ def _roundings(c):
         out.append(f"{k} = {txt}" + (f"   ({'; '.join(notes)})" if notes else ""))
     for v, o, _ in p.stores:
         if o.spec.kind == "block":
-            out.append(f"store {v.name} -> {o.name}: per block of {o.spec.bs.block} along {o.spec.along.name}, "
-                       f"e = cvt.rp.ue8m0(amax * fl32(1/{448 if o.spec.bs.elem.width == 8 else 6})); codes = "
-                       f"cvt.rn.satfinite.{'e4m3' if o.spec.bs.elem.width == 8 else 'e2m1'}(v * 2^-(e-127)) "
-                       + ("" if o.spec.bs.elem.width == 8 else "(a block holding an Inf or NaN: e = 255, every code 0) ")
-                       + "(docs/FORMATS.md)"
-                       + ("" if v.dtype.name != "float32" else "  [the float32 value, unrounded]"))
+            bs = o.spec.bs
+            if bs.rule == "nv_rne":
+                q_op = next((op for op in c.graph.ops if getattr(op, "out_codes", None) == o.name), None)
+                nc = getattr(q_op, "norm_const", "")
+                nc_s = f" * {nc}" if nc else ""
+                num_s = nc if nc else "1"
+                out.append(
+                    f"store {v.name} -> {o.name}: per block of {bs.block} along {o.spec.along.name}, "
+                    f"s = cvt.rn.satfinite.e4m3(amax * fl32(1/6){nc_s}); codes = "
+                    f"cvt.rn.satfinite.e2m1(v * fl32({num_s} / fp32(s))) "
+                    "(non-finite/invalid scale: s = 0x7F, every code 0; +Inf with finite positive norm_const: "
+                    "s = 0x7E satfinite) (docs/FORMATS.md)"
+                    + ("" if v.dtype.name != "float32" else "  [the float32 value, unrounded]")
+                )
+            elif bs.elem.name == "float8_e5m2":
+                out.append(
+                    f"store {v.name} -> {o.name}: per block of {bs.block} along {o.spec.along.name}, "
+                    f"e = cvt.rp.ue8m0(amax * fl32(1/57344)); codes = "
+                    f"cvt.rn.satfinite.e5m2(v * 2^-(e-127)) (e = 255: rescale +FLT_MAX) (docs/FORMATS.md)"
+                    + ("" if v.dtype.name != "float32" else "  [the float32 value, unrounded]")
+                )
+            else:
+                out.append(f"store {v.name} -> {o.name}: per block of {o.spec.bs.block} along {o.spec.along.name}, "
+                           f"e = cvt.rp.ue8m0(amax * fl32(1/{448 if o.spec.bs.elem.width == 8 else 6})); codes = "
+                           f"cvt.rn.satfinite.{'e4m3' if o.spec.bs.elem.width == 8 else 'e2m1'}(v * 2^-(e-127)) "
+                           + ("" if o.spec.bs.elem.width == 8 else "(a block holding an Inf or NaN: e = 255, every code 0) ")
+                           + "(docs/FORMATS.md)"
+                           + ("" if v.dtype.name != "float32" else "  [the float32 value, unrounded]"))
         elif v.dtype == o.spec.dtype:
             out.append(f"store {v.name} -> {o.name}: no rounding (already {o.spec.dtype.name})")
         else:

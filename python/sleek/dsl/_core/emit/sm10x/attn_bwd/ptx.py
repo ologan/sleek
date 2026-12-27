@@ -8,21 +8,11 @@ from ...softmax_helpers import emit_ex2_emu_f32x2_fast_helper
 
 
 def emit_persistent_tile_preamble(w: _W, *, is_2cta: bool, extra_lines: tuple[str, ...] = ()) -> None:
-    """Emit the shared persistent KV-tile outer-loop coordinate decode & ``while`` header."""
+    """Emit the shared persistent KV-tile outer-loop O(1) coordinate decode & ``while`` header."""
     w("n_kv_tiles = cute.ceil_div(t_len, BM_KV_CL)")
     w("cl_id = bidx >> Int32(1)" if is_2cta else "cl_id = bidx")
-    w("work_n_ord = Int32(0)")
-    w("rem_bh = cl_id")
-    w("if bh_shift_in >= Int32(0):")
-    with w.block():
-        w("work_n_ord = cl_id >> bh_shift_in")
-        w("rem_bh = cl_id & ((Int32(1) << bh_shift_in) - Int32(1))")
-    w("else:")
-    with w.block():
-        w("while rem_bh >= bh_grid_in:")
-        with w.block():
-            w("rem_bh = rem_bh - bh_grid_in")
-            w("work_n_ord = work_n_ord + Int32(1)")
+    w("work_n_ord = cutlass.select_(bh_mul_in == Uint32(0), cl_id, Int32(_mulhi_u32(Uint32(cl_id), bh_mul_in) >> Uint32(bh_rshift_in)))")
+    w("rem_bh = cl_id - work_n_ord * bh_grid_in")
     for line in extra_lines:
         w(line)
     w("while work_n_ord < n_kv_tiles:")
@@ -32,25 +22,51 @@ def emit_persistent_tile_preamble(w: _W, *, is_2cta: bool, extra_lines: tuple[st
 _SMEM_DESC_HI_SW128 = 0x40004040  # SM100 128B swizzle (swz=2, ver=1, SBO=1024B -> 64*16B)
 
 
-def _tcgen05_idesc_bf16(m: int, n: int, *, a_mn: bool = False, b_mn: bool = False) -> int:
-    """Encode SM100 ``tcgen05.mma.kind::f16`` instruction descriptor (D=f32, A=bf16, B=bf16)."""
+def _tcgen05_idesc(
+    m: int,
+    n: int,
+    *,
+    a_mn: bool = False,
+    b_mn: bool = False,
+    qkv_dtype: str = "bfloat16",
+) -> int:
+    """Encode SM100 ``tcgen05.mma.kind::f16`` instruction descriptor (D=f32, A/B=bf16 or f16)."""
+    if qkv_dtype == "float16":
+        dt_bits = 0x00000010
+    elif qkv_dtype == "bfloat16":
+        dt_bits = 0x00000490
+    else:
+        raise ValueError(f"_tcgen05_idesc: unsupported qkv_dtype={qkv_dtype!r}")
     return (
         ((m >> 4) << 24)
         | ((n >> 3) << 17)
         | (0x00008000 if a_mn else 0)
         | (0x00010000 if b_mn else 0)
-        | 0x00000490
+        | dt_bits
     )
 
 
-def emit_bwd_mma_ptx_helpers(w: _W, *, bm_cl: int, bn_q: int, bd: int, is_2cta: bool) -> None:
+def _tcgen05_idesc_bf16(m: int, n: int, *, a_mn: bool = False, b_mn: bool = False) -> int:
+    """Encode SM100 ``tcgen05.mma.kind::f16`` instruction descriptor (D=f32, A=bf16, B=bf16)."""
+    return _tcgen05_idesc(m, n, a_mn=a_mn, b_mn=b_mn, qkv_dtype="bfloat16")
+
+
+def emit_bwd_mma_ptx_helpers(
+    w: _W,
+    *,
+    bm_cl: int,
+    bn_q: int,
+    bd: int,
+    is_2cta: bool,
+    qkv_dtype: str = "bfloat16",
+) -> None:
     """Emit unrolled inline-PTX ``tcgen05.mma`` helpers using 1 ``u32`` ``desc_lo`` +
     compile-time ``desc_hi`` (0x40004040) + compile-time ``idesc`` per operand (single ``elect_one``
     per GEMM, zero dynamic K-loops, anti-LICM loop-step tie + incremental address updates for 0 B stack)."""
     cg = 2 if is_2cta else 1
-    idesc_ss = _tcgen05_idesc_bf16(bm_cl, bn_q, a_mn=False, b_mn=False)
-    idesc_ts = _tcgen05_idesc_bf16(bm_cl, bd, a_mn=False, b_mn=True)
-    idesc_dq = _tcgen05_idesc_bf16(bn_q, bd, a_mn=True, b_mn=True)
+    idesc_ss = _tcgen05_idesc(bm_cl, bn_q, a_mn=False, b_mn=False, qkv_dtype=qkv_dtype)
+    idesc_ts = _tcgen05_idesc(bm_cl, bd, a_mn=False, b_mn=True, qkv_dtype=qkv_dtype)
+    idesc_dq = _tcgen05_idesc(bn_q, bd, a_mn=True, b_mn=True, qkv_dtype=qkv_dtype)
     nk_ss = bd // 16
     nk_ts = bn_q // 16
     nk_dq = bm_cl // 16
@@ -146,8 +162,42 @@ def emit_bwd_ptx_helpers(
     emit_lg2: bool = False,
     emit_score_bias: bool = False,
     emit_score_bias_grad: bool = False,
+    emit_fast_div: bool = False,
+    qkv_dtype: str = "bfloat16",
 ) -> None:
     """Emit minimal SM100 inline-PTX wrappers for v2.4 backward."""
+    is_f16 = qkv_dtype == "float16"
+    if emit_fast_div:
+        w("@cute.jit")
+        w("def _mulhi_u32(a: Uint32, b: Uint32) -> Uint32:")
+        with w.block():
+            w("return cute.arch.inline_ptx('mul.hi.u32 {$w0}, {$r0}, {$r1};', write_only_types=[Uint32], read_only_args=[a, b], has_side_effects=False)")
+        w("")
+        w("@cute.jit")
+        w("def _fast_div_params(d: Int32):")
+        with w.block():
+            w("d_safe = cutlass.max(d, Int32(2))")
+            w("dm1 = d_safe - Int32(1)")
+            w("sh = Int32(0)")
+            w("b16 = dm1 >= Int32(65536)")
+            w("dm1 = cutlass.select_(b16, dm1 >> Int32(16), dm1)")
+            w("sh = sh + cutlass.select_(b16, Int32(16), Int32(0))")
+            w("b8 = dm1 >= Int32(256)")
+            w("dm1 = cutlass.select_(b8, dm1 >> Int32(8), dm1)")
+            w("sh = sh + cutlass.select_(b8, Int32(8), Int32(0))")
+            w("b4 = dm1 >= Int32(16)")
+            w("dm1 = cutlass.select_(b4, dm1 >> Int32(4), dm1)")
+            w("sh = sh + cutlass.select_(b4, Int32(4), Int32(0))")
+            w("b2 = dm1 >= Int32(4)")
+            w("dm1 = cutlass.select_(b2, dm1 >> Int32(2), dm1)")
+            w("sh = sh + cutlass.select_(b2, Int32(2), Int32(0))")
+            w("sh = sh + cutlass.select_(dm1 >= Int32(2), Int32(1), Int32(0))")
+            w("d64 = Int64(d_safe)")
+            w("num = (Int64(1) << Int64(Int32(32) + sh)) + d64 - Int64(1)")
+            w("mul = Uint32(num // d64)")
+            w("is_one = d <= Int32(1)")
+            w("return cutlass.select_(is_one, Uint32(0), mul), cutlass.select_(is_one, Int32(0), sh)")
+        w("")
     w("@cute.jit")
     w("def _ex2_hw(a: Float32) -> Float32:")
     with w.block():
@@ -189,13 +239,14 @@ def emit_bwd_ptx_helpers(
         w("")
     if fast_exp2_mode != "none":
         emit_ex2_emu_f32x2_fast_helper(w, float_type="Float32")
-    w("@cute.jit")
-    w("def _cvt_bf16x2(lo: Float32, hi: Float32) -> Uint32:")
-    with w.block():
-        # PTX ISA: cvt.rn.bf16x2.f32 d, a, b -> d[31:16] = bf16(a), d[15:0] = bf16(b)
-        w("return cute.arch.inline_ptx('cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
-    w("")
-    if dq_fp16:
+    if not is_f16:
+        w("@cute.jit")
+        w("def _cvt_bf16x2(lo: Float32, hi: Float32) -> Uint32:")
+        with w.block():
+            # PTX ISA: cvt.rn.bf16x2.f32 d, a, b -> d[31:16] = bf16(a), d[15:0] = bf16(b)
+            w("return cute.arch.inline_ptx('cvt.rn.bf16x2.f32 {$w0}, {$r1}, {$r0};', write_only_types=[Uint32], read_only_args=[lo, hi], has_side_effects=False)")
+        w("")
+    if dq_fp16 or is_f16:
         w("@cute.jit")
         w("def _cvt_f16x2(lo: Float32, hi: Float32) -> Uint32:")
         with w.block():

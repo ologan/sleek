@@ -6,13 +6,18 @@ build-backend = "maturin"
 
 [project]
 name = "ologan-sleek"
-version = "0.2.1"
+version = "0.2.2"
 description = "Verified GPU kernels for NVIDIA Blackwell (SM100/SM103/SM120): a typed kernel generator, PTX checks, a lean CUDA runtime, and cheap local/Modal .so execution"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["numpy>=1.26", "sleek-ptx>=0.2.1"]
+dependencies = [
+    "numpy>=1.26",
+    "sleek-ptx>=0.2.2",
+    "nvidia-cutlass-dsl[cu13]==4.9.0",
+    "apache-tvm-ffi==0.1.14.post1",
+]
 keywords = ["cuda", "gpu", "blackwell", "ptx", "kernels", "verification", "cute"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -35,12 +40,11 @@ Changelog = "https://github.com/ologan/sleek/blob/main/CHANGELOG.md"
 sleek = "sleek.__main__:main"
 
 [project.optional-dependencies]
-# the CuTe DSL, pinned: verification records name the toolchain that compiled each kernel; TVM-FFI calls the kernels
-# compiled with --enable-tvm-ffi (the DSL does not depend on it)
-compile = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1"]
-dsl = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1"]
+# Kept as empty backwards-compatibility extras; CuTe DSL 4.9.0 & TVM-FFI are now core dependencies.
+compile = []
+dsl = []
 remote = ["modal>=1.0,<2"]
-all = ["nvidia-cutlass-dsl[cu13]==4.9.0", "apache-tvm-ffi==0.1.14.post1", "modal>=1.0,<2"]
+all = ["modal>=1.0,<2"]
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.16"]

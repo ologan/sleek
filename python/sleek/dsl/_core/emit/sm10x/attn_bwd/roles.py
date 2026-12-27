@@ -46,6 +46,7 @@ def emit_compute_wg(
     score_bias_grad: bool = False,
     persistent: bool = False,
     emit_tile_coords: Callable[..., None] | None = None,
+    qkv_dtype: str = "bfloat16",
 ) -> None:
     """Emit unified dual-WG compute body (compute_0 on q=0..63, compute_1 on q=64..127).
 
@@ -60,6 +61,9 @@ def emit_compute_wg(
         or ``split25`` interleaved), ``fixed_shift_bwd`` (skips ``sLSE`` loads completely),
         and ``causal=False`` dense support.
     """
+    is_f16 = qkv_dtype == "float16"
+    qkv_ct = "Float16" if is_f16 else "BFloat16"
+    cvt_16x2 = "_cvt_f16x2" if is_f16 else "_cvt_bf16x2"
     t_st_col = rmap["tST"].col_start
     t_dpt_col = rmap["tDPT"].col_start
     t_pt_col = rmap["tPT"].col_start
@@ -74,13 +78,13 @@ def emit_compute_wg(
     w("wg_bf16_col = cute.arch.make_warp_uniform(wg_id * Int32(32))")
     w("bar_compute = pipeline.NamedBarrier(barrier_id=1, num_threads=256)")
     w("ld_32_atom = cute.make_copy_atom(tcgen05.Ld32x32bOp(tcgen05.Repetition.x32, tcgen05.Pack.NONE), Float32)")
-    w("st_16_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16, tcgen05.Unpack.NONE), BFloat16)")
+    w(f"st_16_atom = cute.make_copy_atom(tcgen05.St32x32bOp(tcgen05.Repetition.x16, tcgen05.Unpack.NONE), {qkv_ct})")
     w(f"tST_wg = cute.local_tile(cute.make_tensor(tmem_ptr + (Int32({t_st_col}) + q_col_base), c_ss_fake.layout)[(None, None), 0, 0], (128, 64), (0, 0))")
     w(f"tDPT_wg = cute.local_tile(cute.make_tensor(tmem_ptr + (Int32({t_dpt_col}) + q_col_base), c_ss_fake.layout)[(None, None), 0, 0], (128, 64), (0, 0))")
     w(f"tPT_wg_acc = cute.local_tile(cute.make_tensor(tmem_ptr + (Int32({t_pt_col}) + wg_bf16_col), c_ss_fake.layout)[(None, None), 0, 0], (128, 32), (0, 0))")
     w(f"tDST_wg_acc = cute.local_tile(cute.make_tensor(tmem_ptr + (Int32({t_dst_col}) + wg_bf16_col), c_ss_fake.layout)[(None, None), 0, 0], (128, 32), (0, 0))")
-    w("tPT_wg = cute.recast_tensor(tPT_wg_acc, BFloat16)")
-    w("tDST_wg = cute.recast_tensor(tDST_wg_acc, BFloat16)")
+    w(f"tPT_wg = cute.recast_tensor(tPT_wg_acc, {qkv_ct})")
+    w(f"tDST_wg = cute.recast_tensor(tDST_wg_acc, {qkv_ct})")
     w("tiled_ld_32 = tcgen05.make_tmem_copy(ld_32_atom, cute.local_tile(tST_wg, (128, 32), (0, 0)))")
     w("tiled_st_16 = tcgen05.make_tmem_copy(st_16_atom, cute.local_tile(tPT_wg, (128, 32), (0, 0)))")
     w("thr_ld_32 = tiled_ld_32.get_slice(wg_tid)")
@@ -98,14 +102,14 @@ def emit_compute_wg(
     w("rDPT_32 = cute.make_rmem_tensor(thr_ld_32.partition_D(cute.make_identity_tensor((128, 32))).shape, Float32)")
     w("bf_shape = thr_st_16.partition_S(cute.make_identity_tensor((128, 32))).shape")
     if split_p_ds:
-        w("rBF_0 = cute.make_tensor(cute.recast_ptr(rDPT_32.iterator, dtype=BFloat16), cute.make_layout(bf_shape))")
-        w("st0_bf_t = cute.make_tensor(cute.recast_ptr(rST_0.iterator, dtype=BFloat16), rBF_0.layout)")
-        w("st0_bf_flat = cute.make_tensor(cute.recast_ptr(rST_0.iterator, dtype=BFloat16), cute.make_layout((32,)))")
-        w("st1_bf_t = cute.make_tensor(cute.recast_ptr(rST_1.iterator, dtype=BFloat16), rBF_0.layout)")
-        w("st1_bf_flat = cute.make_tensor(cute.recast_ptr(rST_1.iterator, dtype=BFloat16), cute.make_layout((32,)))")
+        w(f"rBF_0 = cute.make_tensor(cute.recast_ptr(rDPT_32.iterator, dtype={qkv_ct}), cute.make_layout(bf_shape))")
+        w(f"st0_bf_t = cute.make_tensor(cute.recast_ptr(rST_0.iterator, dtype={qkv_ct}), rBF_0.layout)")
+        w(f"st0_bf_flat = cute.make_tensor(cute.recast_ptr(rST_0.iterator, dtype={qkv_ct}), cute.make_layout((32,)))")
+        w(f"st1_bf_t = cute.make_tensor(cute.recast_ptr(rST_1.iterator, dtype={qkv_ct}), rBF_0.layout)")
+        w(f"st1_bf_flat = cute.make_tensor(cute.recast_ptr(rST_1.iterator, dtype={qkv_ct}), cute.make_layout((32,)))")
     else:
-        w("rBF_0 = cute.make_rmem_tensor(bf_shape, BFloat16)")
-        w("rBF_1 = cute.make_rmem_tensor(bf_shape, BFloat16)")
+        w(f"rBF_0 = cute.make_rmem_tensor(bf_shape, {qkv_ct})")
+        w(f"rBF_1 = cute.make_rmem_tensor(bf_shape, {qkv_ct})")
     w("st0_f = cute.make_tensor(rST_0.iterator, cute.make_layout((32,)))")
     w("st1_f = cute.make_tensor(rST_1.iterator, cute.make_layout((32,)))")
     w("st0_u32 = cute.make_tensor(cute.recast_ptr(rST_0.iterator, dtype=Uint32), cute.make_layout((32,)))")
@@ -123,8 +127,8 @@ def emit_compute_wg(
         w("rDoc_4 = cute.make_tensor(cute.recast_ptr(rStat_4.iterator, dtype=Int32), cute.make_layout((4,)))")
     if not is_2cta:
         w("sDS_wg_u32 = Uint32(storage.sDS.data_ptr().toint()) + Uint32(wg_id * Int32(16384))")
-        w("sDS_wg_ptr = cute.make_ptr(BFloat16, sDS_wg_u32, cute.AddressSpace.smem, assumed_align=128)")
-        w("sDS_wg = cute.make_tensor(cute.recast_ptr(sDS_wg_ptr, ds_half_lay.inner, dtype=BFloat16), ds_half_lay.outer)")
+        w(f"sDS_wg_ptr = cute.make_ptr({qkv_ct}, sDS_wg_u32, cute.AddressSpace.smem, assumed_align=128)")
+        w(f"sDS_wg = cute.make_tensor(cute.recast_ptr(sDS_wg_ptr, ds_half_lay.inner, dtype={qkv_ct}), ds_half_lay.outer)")
     else:
         w("sDS_wg = sDS_dst_2cta")
         w("peer_rank = cta_rank ^ Int32(1)")
@@ -283,7 +287,7 @@ def emit_compute_wg(
                                     w(f"v_lg2 = (raw_s * log2_scale + alibi_slope_lg2 * Float32(d_a)) - rStat_4[{sub * 2 + elem_k}]")
                                 w(f"{p_var} = _ex2_hw(v_lg2)")
                                 w(f"{st_arr}[{c_expr}] = {p_var}")
-                            w(f"{p1_bf_u32}[{bf_idx}] = _cvt_bf16x2(p0, p1)")
+                            w(f"{p1_bf_u32}[{bf_idx}] = {cvt_16x2}(p0, p1)")
                             continue
                         for elem_k in (0, 1):
                             c_expr = f"v4 * 4 + {sub * 2 + elem_k}"
@@ -358,7 +362,7 @@ def emit_compute_wg(
                                 w(f"{st_arr}[{c_expr}] = cutlass.select_(is_m, Float32(0.0), {p_var} * df_v)")
                             else:
                                 w(f"{st_arr}[{c_expr}] = {p_var}")
-                        w(f"{p1_bf_u32}[{bf_idx}] = _cvt_bf16x2(p0, p1)")
+                        w(f"{p1_bf_u32}[{bf_idx}] = {cvt_16x2}(p0, p1)")
                 w(f"cute.copy(tiled_st_16, {p1_bf_t}, {pt_st})")
                 return
             w("for v4 in cutlass.range_constexpr(8):")
@@ -394,7 +398,7 @@ def emit_compute_wg(
                         w("p1 = _ex2_hw(v1)")
                     w(f"{st_arr}[{c_base}] = p0")
                     w(f"{st_arr}[{c_next}] = p1")
-                    w(f"bf0_u32[{bf_idx}] = _cvt_bf16x2(p0, p1)")
+                    w(f"bf0_u32[{bf_idx}] = {cvt_16x2}(p0, p1)")
             w(f"cute.copy(tiled_st_16, rBF_0, {pt_st})")
 
         w("if total_steps > Int32(0):")
@@ -570,13 +574,13 @@ def emit_compute_wg(
                         if score_bias_grad:
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
-                        w("st0_u32[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
+                        w(f"st0_u32[v4 * 2] = {cvt_16x2}(ds0, ds1)")
                         w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                         w("ds2, ds3 = cute.arch.mul_packed_f32x2((st0_f[v4 * 4 + 2], st0_f[v4 * 4 + 3]), (df2, df3))")
                         if score_bias_grad:
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
-                        w("st0_u32[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
+                        w(f"st0_u32[v4 * 2 + 1] = {cvt_16x2}(ds2, ds3)")
                     w("cute.copy(tiled_ld_32, tDPT_ld1, rDPT_32)")
                     w("cute.copy(tiled_st_16, st0_bf_t, tDST_st0)")
                     w("for v_ds in cutlass.range_constexpr(4):")
@@ -602,13 +606,13 @@ def emit_compute_wg(
                         if score_bias_grad:
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
-                        w("st1_u32[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
+                        w(f"st1_u32[v4 * 2] = {cvt_16x2}(ds0, ds1)")
                         w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                         w("ds2, ds3 = cute.arch.mul_packed_f32x2((st1_f[v4 * 4 + 2], st1_f[v4 * 4 + 3]), (df2, df3))")
                         if score_bias_grad:
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
                             w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
-                        w("st1_u32[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
+                        w(f"st1_u32[v4 * 2 + 1] = {cvt_16x2}(ds2, ds3)")
                     w("cute.copy(tiled_st_16, st1_bf_t, tDST_st1)")
                     w("for v_ds in cutlass.range_constexpr(4):")
                     with w.block():
@@ -647,13 +651,13 @@ def emit_compute_wg(
                             if score_bias_grad:
                                 w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds0, Int32(1) if (Int32(v4 * 4) < dsb_q_rem) else Int32(0))")
                                 w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds1, Int32(1) if (Int32(v4 * 4 + 1) < dsb_q_rem) else Int32(0))")
-                            w(f"{bf_u32}[v4 * 2] = _cvt_bf16x2(ds0, ds1)")
+                            w(f"{bf_u32}[v4 * 2] = {cvt_16x2}(ds0, ds1)")
                             w("df2, df3 = cute.arch.sub_packed_f32x2((dpt_f[v4 * 4 + 2], dpt_f[v4 * 4 + 3]), (rStat_4[2], rStat_4[3]))")
                             w(f"ds2, ds3 = cute.arch.mul_packed_f32x2(({st_arr}[v4 * 4 + 2], {st_arr}[v4 * 4 + 3]), (df2, df3))")
                             if score_bias_grad:
                                 w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds2, Int32(1) if (Int32(v4 * 4 + 2) < dsb_q_rem) else Int32(0))")
                                 w("dsb_ptr = _red_add_f32_pred_step(dsb_ptr, Uint64(sb_q_stride_b), ds3, Int32(1) if (Int32(v4 * 4 + 3) < dsb_q_rem) else Int32(0))")
-                            w(f"{bf_u32}[v4 * 2 + 1] = _cvt_bf16x2(ds2, ds3)")
+                            w(f"{bf_u32}[v4 * 2 + 1] = {cvt_16x2}(ds2, ds3)")
                     w("bar_compute.arrive_and_wait()")
                     w("with cute.arch.elect_one():")
                     with w.block():
@@ -739,10 +743,10 @@ def emit_compute_wg(
                 # Alias sK (32 KiB, wg_id=0) and sV (32 KiB, wg_id=1) as 2 x 16 KiB K_SW128 TMA staging buffers!
                 w("epi_base_u32 = Uint32(storage.sK.data_ptr().toint()) if wg_id == Int32(0) else Uint32(storage.sV.data_ptr().toint())")
                 if pack_factor == 0:
-                    w("sDK_epi_ptr = cute.make_ptr(BFloat16, epi_base_u32, cute.AddressSpace.smem, assumed_align=128)")
-                    w("sDV_epi_ptr = cute.make_ptr(BFloat16, epi_base_u32 + Uint32(16384), cute.AddressSpace.smem, assumed_align=128)")
-                    w("sDK_epi = cute.make_tensor(cute.recast_ptr(sDK_epi_ptr, lay_dkv_epi.inner, dtype=BFloat16), lay_dkv_epi.outer)")
-                    w("sDV_epi = cute.make_tensor(cute.recast_ptr(sDV_epi_ptr, lay_dkv_epi.inner, dtype=BFloat16), lay_dkv_epi.outer)")
+                    w(f"sDK_epi_ptr = cute.make_ptr({qkv_ct}, epi_base_u32, cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sDV_epi_ptr = cute.make_ptr({qkv_ct}, epi_base_u32 + Uint32(16384), cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sDK_epi = cute.make_tensor(cute.recast_ptr(sDK_epi_ptr, lay_dkv_epi.inner, dtype={qkv_ct}), lay_dkv_epi.outer)")
+                    w(f"sDV_epi = cute.make_tensor(cute.recast_ptr(sDV_epi_ptr, lay_dkv_epi.inner, dtype={qkv_ct}), lay_dkv_epi.outer)")
                     w("sc_dk = (sm_scale, sm_scale)")
                     # dK: load tDK -> scale + cvt bf16x2 -> STS.128 to sDK_epi -> fence_proxy -> bar_compute -> UTMASTG.4D
                     w("dk_pipe.consumer_wait(dk_cons)")
@@ -760,8 +764,8 @@ def emit_compute_wg(
                     with w.block():
                         w("k0, k1 = cute.arch.mul_packed_f32x2((st0_f[c2 * 2], st0_f[c2 * 2 + 1]), sc_dk)")
                         w("k2, k3 = cute.arch.mul_packed_f32x2((st1_f[c2 * 2], st1_f[c2 * 2 + 1]), sc_dk)")
-                        w("bf0_u32[c2] = _cvt_bf16x2(k0, k1)")
-                        w("bf1_u32[c2] = _cvt_bf16x2(k2, k3)")
+                        w(f"bf0_u32[c2] = {cvt_16x2}(k0, k1)")
+                        w(f"bf1_u32[c2] = {cvt_16x2}(k2, k3)")
                     w("for v_ep in cutlass.range_constexpr(4):")
                     with w.block():
                         w("cute.autovec_copy(cute.local_tile(bf0_flat, (8,), (v_ep,)), cute.local_tile(sDK_epi[wg_tid, None], (8,), (v_ep,)))")
@@ -793,8 +797,8 @@ def emit_compute_wg(
                     w("dv_cons.advance()")
                     w("for c2 in cutlass.range_constexpr(16):")
                     with w.block():
-                        w("bf0_u32[c2] = _cvt_bf16x2(st0_f[c2 * 2], st0_f[c2 * 2 + 1])")
-                        w("bf1_u32[c2] = _cvt_bf16x2(st1_f[c2 * 2], st1_f[c2 * 2 + 1])")
+                        w(f"bf0_u32[c2] = {cvt_16x2}(st0_f[c2 * 2], st0_f[c2 * 2 + 1])")
+                        w(f"bf1_u32[c2] = {cvt_16x2}(st1_f[c2 * 2], st1_f[c2 * 2 + 1])")
                     w("for v_ep in cutlass.range_constexpr(4):")
                     with w.block():
                         w("cute.autovec_copy(cute.local_tile(bf0_flat, (8,), (v_ep,)), cute.local_tile(sDV_epi[wg_tid, None], (8,), (v_ep,)))")
@@ -923,15 +927,15 @@ def emit_compute_wg(
                 if pack_factor == 0:
                     # 16 KiB BF16 K_SW128: compute_0 -> sK (16 KiB), compute_1 -> sV (16 KiB)
                     w("epi_u32 = Uint32(storage.sK.data_ptr().toint()) if wg_id == Int32(0) else Uint32(storage.sV.data_ptr().toint())")
-                    w("sEpi_ptr = cute.make_ptr(BFloat16, epi_u32, cute.AddressSpace.smem, assumed_align=128)")
-                    w("sEpi_bf = cute.make_tensor(cute.recast_ptr(sEpi_ptr, lay_dkv_epi.inner, dtype=BFloat16), lay_dkv_epi.outer)")
+                    w(f"sEpi_ptr = cute.make_ptr({qkv_ct}, epi_u32, cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sEpi_bf = cute.make_tensor(cute.recast_ptr(sEpi_ptr, lay_dkv_epi.inner, dtype={qkv_ct}), lay_dkv_epi.outer)")
                     w("sc_epi = sm_scale if wg_id == Int32(0) else Float32(1.0)")
                     w("sc_pair = (sc_epi, sc_epi)")
                     for half_i, st_arr in ((0, "st0_f"), (1, "st1_f")):
                         w("for c2 in cutlass.range_constexpr(16):")
                         with w.block():
                             w(f"e0, e1 = cute.arch.mul_packed_f32x2(({st_arr}[c2 * 2], {st_arr}[c2 * 2 + 1]), sc_pair)")
-                            w("bf0_u32[c2] = _cvt_bf16x2(e0, e1)")
+                            w(f"bf0_u32[c2] = {cvt_16x2}(e0, e1)")
                         w("for v_ep in cutlass.range_constexpr(4):")
                         with w.block():
                             w(f"cute.autovec_copy(cute.local_tile(bf0_flat, (8,), (v_ep,)), cute.local_tile(sEpi_bf[wg_tid, None], (8,), ({half_i * 4} + v_ep,)))")
@@ -1011,8 +1015,8 @@ def emit_compute_wg(
             with w.block():
                 if bd == 128:
                     w("epi_z_u32 = Uint32(storage.sK.data_ptr().toint()) if wg_id == Int32(0) else Uint32(storage.sV.data_ptr().toint())")
-                    w("sZ_ptr = cute.make_ptr(BFloat16, epi_z_u32, cute.AddressSpace.smem, assumed_align=128)")
-                    w("sZ_epi = cute.make_tensor(cute.recast_ptr(sZ_ptr, lay_dkv_epi.inner, dtype=BFloat16), lay_dkv_epi.outer)")
+                    w(f"sZ_ptr = cute.make_ptr({qkv_ct}, epi_z_u32, cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sZ_epi = cute.make_tensor(cute.recast_ptr(sZ_ptr, lay_dkv_epi.inner, dtype={qkv_ct}), lay_dkv_epi.outer)")
                     w("for c2 in cutlass.range_constexpr(16):")
                     with w.block():
                         w("bf0_u32[c2] = Uint32(0)")
@@ -1039,8 +1043,8 @@ def emit_compute_wg(
                         w("cute.arch.cp_async_bulk_wait_group(0, read=True)")
                 else:
                     w("epi_z_u32 = Uint32(storage.sK.data_ptr().toint()) if wg_id == Int32(0) else Uint32(storage.sV.data_ptr().toint())")
-                    w("sZ_ptr = cute.make_ptr(BFloat16, epi_z_u32, cute.AddressSpace.smem, assumed_align=128)")
-                    w("sZ_epi = cute.make_tensor(cute.recast_ptr(sZ_ptr, lay_dkv_epi.inner, dtype=BFloat16), lay_dkv_epi.outer)")
+                    w(f"sZ_ptr = cute.make_ptr({qkv_ct}, epi_z_u32, cute.AddressSpace.smem, assumed_align=128)")
+                    w(f"sZ_epi = cute.make_tensor(cute.recast_ptr(sZ_ptr, lay_dkv_epi.inner, dtype={qkv_ct}), lay_dkv_epi.outer)")
                     w("for c2 in cutlass.range_constexpr(16):")
                     with w.block():
                         w("bf0_u32[c2] = Uint32(0)")
