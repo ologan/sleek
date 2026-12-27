@@ -113,14 +113,20 @@ def _is_plain_bs_bf16_gemm(f: GemmFacts) -> bool:
     return False
 
 
-def _tcgen05_default_tile_k(facts: GemmFacts) -> int:
+def _is_sm103_k96_op(op_s: str) -> bool:
+    return op_s == "tcgen05.SM103MmaMXF4NVF4Op"
+
+
+def _tcgen05_default_tile_k(facts: GemmFacts, mma_op: str | None = None) -> int:
     if not facts.is_blockscaled:
         return 64
-    op_s = facts.mma_op
+    op_s = facts.mma_op if mma_op is None else str(mma_op)
     if op_s == "tcgen05.MmaMXF8F6F4Op":
         return 128
     if op_s in ("tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op"):
         return 256
+    if _is_sm103_k96_op(op_s):
+        return 768
     raise InternalScheduleError(f"unsupported block-scaled tcgen05 op {op_s!r}", where=facts.mma_where)
 
 
@@ -135,9 +141,10 @@ def _tcgen05_fast_axis(facts: GemmFacts, mma_mn: tuple[int, int]) -> str:
     return "N"
 
 
-def _tcgen05_extents(facts: GemmFacts, split_k_val: Any = None) -> tuple:
+def _tcgen05_extents(facts: GemmFacts, split_k_val: Any = None, mma_op: str | None = None) -> tuple:
     from ..graph.nodes import QuantiseOp, ReduceOp, StoreOp
     g = facts.prog
+    is_sm103_k96 = _is_sm103_k96_op(facts.mma_op if mma_op is None else str(mma_op))
     ext = []
     stores = [op for op in g.ops if isinstance(op, StoreOp)]
     quants = [op for op in g.ops if isinstance(op, QuantiseOp) and op.is_gemm_sink]
@@ -174,8 +181,12 @@ def _tcgen05_extents(facts: GemmFacts, split_k_val: Any = None) -> tuple:
                 mult = mult * bv // math.gcd(mult, bv)
         if d == "N" and has_compact:
             mult = mult * 2 // math.gcd(mult, 2)
+        if is_sm103_k96 and d == "K":
+            mult = math.lcm(mult, 96)
         dname = g.dim_name(d)
-        if facts.is_blockscaled and d == "K":
+        if is_sm103_k96 and d == "K":
+            ext.append((d, dname, mult, "16-byte TMA alignment and SM103 Ultra FP4 K=96 MMA"))
+        elif facts.is_blockscaled and d == "K":
             ext.append((d, dname, mult, f"16-byte TMA alignment and scale block length ({facts.sf_vec})"))
         elif q_vecs:
             ext.append((d, dname, mult, f"16-byte TMA alignment and quantize block length ({max(q_vecs)})"))
@@ -198,11 +209,17 @@ def _tcgen05_stage_bytes_cta(facts: GemmFacts, res: dict[str, Any]) -> int:
     cta_group = int(res["tcgen05.cta_group"])
     mma_mn = res["tcgen05.mma_tiler_mn"]
     tile_k = int(res["tcgen05.tile_k"])
+    op_s = str(res.get("mma_op", facts.mma_op))
+    if _is_sm103_k96_op(op_s):
+        # SM103 circular AB buffer: one 256-K FP4 (0.5 B/elem = 128 B/row) box per CTA
+        cta_m = int(mma_mn[0]) // cta_group
+        b_rows = int(mma_mn[1]) // cta_group
+        return (cta_m + b_rows) * 128
     if facts.is_blockscaled:
         a_bits = facts.prog.values[facts.mma.a].vtype.dtype.width
         b_bits = facts.prog.values[facts.mma.b].vtype.dtype.width
         # kind::mxf8f6f4 unpacks sub-byte (e2m1) operands to 8-bit b4x16_p64 containers in SMEM.
-        if facts.mma_op == "tcgen05.MmaMXF8F6F4Op":
+        if op_s == "tcgen05.MmaMXF8F6F4Op":
             a_bits = max(a_bits, 8)
             b_bits = max(b_bits, 8)
         per_cta_a = ((int(mma_mn[0]) // cta_group) * tile_k * a_bits) // 8
@@ -259,14 +276,22 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         isinstance(op, ReduceOp) and op.kind == "col_block" and op.reduce_op == "colsum"
         for op in facts.prog.ops
     )
-    has_expand_pair_tma = any(
-        isinstance(op, StoreOp) and not op.dest.endswith("_mirror") and op.pair_mode == "expand"
-        for op in facts.prog.ops
-    )
-    has_compact_quant = any(
-        isinstance(op, QuantiseOp) and op.is_gemm_sink and op.pair_mode == "compact"
-        for op in facts.prog.ops
-    )
+    pair_stores = [
+        op for op in facts.prog.ops
+        if isinstance(op, StoreOp) and not op.dest.endswith("_mirror") and op.pair_mode
+    ]
+    expand_pair_stores = [op for op in pair_stores if op.pair_mode == "expand"]
+    has_expand_pair_tma = bool(expand_pair_stores)
+    compact_pair_stores = [op for op in pair_stores if op.pair_mode == "compact"]
+    normal_quants = [
+        op for op in facts.prog.ops
+        if isinstance(op, QuantiseOp) and op.is_gemm_sink and not op.pair_mode
+    ]
+    compact_quants = [
+        op for op in facts.prog.ops
+        if isinstance(op, QuantiseOp) and op.is_gemm_sink and op.pair_mode == "compact"
+    ]
+    has_compact_quant = bool(compact_quants)
     tma_eligible_quants = [
         op for op in facts.prog.ops
         if isinstance(op, QuantiseOp) and op.is_gemm_sink and not op.pair_mode
@@ -307,11 +332,16 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
     has_single_row_quant_with_epi_in = has_single_row_quant_tma_store and bool(epi_2d_load_items)
 
     def _tcgen05_col_tmp_bytes(res: dict[str, Any]) -> int:
+        cta_m = int(res["tcgen05.mma_tiler_mn"][0]) // int(res["tcgen05.cta_group"])
         return (
             8192
-            if res.get("tcgen05.quant_tma_store")
+            if cta_m == 128
+            and res.get("tcgen05.quant_tma_store")
             and any(
                 facts.prog.values[q.out_scales].along != facts.prog.values[q.out_codes].vtype.shape[1]
+                and facts.prog.values[q.out_codes].vtype.dtype.cutlass == "Float8E4M3FN"
+                and q.round_to is not None
+                and q.round_to.cutlass == "BFloat16"
                 for q in tma_eligible_quants
             )
             else 0
@@ -336,16 +366,86 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         )
         return 36 * 1024 - c_save + extra_f32 + extra_bf16_q + q_tma_bytes
 
+    def _tcgen05_sm103_epi_bytes(f: GemmFacts, res: dict[str, Any]) -> int:
+        cta_group = int(res["tcgen05.cta_group"])
+        mma_m, mma_n = int(res["tcgen05.mma_tiler_mn"][0]), int(res["tcgen05.mma_tiler_mn"][1])
+        cta_m = mma_m // cta_group
+        cta_n = mma_n
+        epi_st = int(res["tcgen05.epi_stages"])
+        use_tma_store = bool(res["tcgen05.use_tma_store"])
+        use_compact_pair_tma = (
+            not use_tma_store
+            and not normal_stores
+            and bool(compact_pair_stores)
+            and not expand_pair_stores
+            and all(op.pair_mode == "compact" for op in pair_stores)
+            and bool(compact_quants)
+            and not normal_quants
+            and cta_m == 128
+            and cta_n % 64 == 0
+        )
+        if use_tma_store:
+            epi_b = epi_st * min(64, cta_m) * min(64, cta_n) * f.c_out_bytes
+        elif use_compact_pair_tma:
+            epi_b = (
+                sum(2 * 128 * 32 * max(2, f.prog.values[op.dest].vtype.dtype.width // 8) for op in compact_pair_stores)
+                + len(compact_quants) * 2 * 128 * 32 * 1
+            )
+        else:
+            epi_b = 0
+        epi_in_b = sum(2 * 128 * 32 * eb for fn, eb in epi_2d_load_items if res.get(fn) == "tma")
+        q_tma_b = len(tma_eligible_quants) * 2 * 128 * 32 if (res.get("tcgen05.quant_tma_store") and cta_m == 128) else 0
+        return epi_b + epi_in_b + q_tma_b
+
+    def _tcgen05_sm103_smem_used(f: GemmFacts, res: dict[str, Any], ab_st: int, sf_st: int) -> int:
+        cta_group = int(res["tcgen05.cta_group"])
+        mma_m, mma_n = int(res["tcgen05.mma_tiler_mn"][0]), int(res["tcgen05.mma_tiler_mn"][1])
+        cta_m = mma_m // cta_group
+        ab_box = (cta_m + mma_n // cta_group) * 128
+        sf_stage = (cta_m + mma_n) * 12
+        return (
+            ab_st * ab_box
+            + sf_st * sf_stage
+            + _tcgen05_sm103_epi_bytes(f, res)
+            + _tcgen05_col_tmp_bytes(res)
+            + 2048
+        )
+
+    def _sm103_default_ab_stages(f: GemmFacts, res: dict[str, Any]) -> int:
+        hw_cap = int(f.tgt.smem_capacity)
+        cap = min(int(res["tcgen05.smem_cap"]), hw_cap) // int(res.get("tcgen05.ctas_per_sm", 1) or 1)
+        if _tcgen05_sm103_smem_used(f, res, 6, 3) <= cap:
+            return 6
+        return 3
+
+    def _sm103_default_sf_stages(f: GemmFacts, res: dict[str, Any]) -> int:
+        hw_cap = int(f.tgt.smem_capacity)
+        cap = min(int(res["tcgen05.smem_cap"]), hw_cap) // int(res.get("tcgen05.ctas_per_sm", 1) or 1)
+        ab_st = int(res["tcgen05.ab_stages"])
+        for sf_st in (4, 3, 2):
+            if _tcgen05_sm103_smem_used(f, res, ab_st, sf_st) <= cap:
+                return sf_st
+        return 2
+
     def _check_target_forms(f: GemmFacts, res: dict[str, Any]) -> str | None:
         cta_group = int(res["tcgen05.cta_group"])
         if f.is_blockscaled:
-            op_s = f.mma_op
+            op_s = str(res.get("mma_op", f.mma_op))
             if op_s == "tcgen05.MmaMXF8F6F4Op":
                 bs_form = f"tcgen05_mma_mxf8f6f4_block32_{cta_group}cta"
             elif op_s == "tcgen05.MmaMXF4Op":
                 bs_form = f"tcgen05_mma_mxf4nvf4_block32_{cta_group}cta"
             elif op_s == "tcgen05.MmaMXF4NVF4Op":
                 bs_form = f"tcgen05_mma_mxf4nvf4_block16_{cta_group}cta"
+            elif _is_sm103_k96_op(op_s):
+                a_maj = f.prog.values[f.mma.a].vtype.major
+                b_maj = f.prog.values[f.mma.b].vtype.major
+                if a_maj != "K" or b_maj != "K":
+                    return (
+                        f"tcgen05.SM103MmaMXF4NVF4Op requires K-major A and B "
+                        f"(got A={a_maj}, B={b_maj})"
+                    )
+                bs_form = f"tcgen05_mma_sm103_mxf4nvf4_k96_{cta_group}cta"
             else:
                 return f"unsupported block-scaled tcgen05 op {op_s!r}"
             require_target_form(f.tgt, bs_form, f.mma_where)
@@ -358,8 +458,21 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         return None
 
     is_split_k = bool(facts.mma.split_k)
+    is_sm103_k96 = _is_sm103_k96_op(facts.mma_op)
+    is_nvfp4_pair = (
+        facts.is_blockscaled
+        and facts.sf_vec == 16
+        and facts.prog.values[facts.mma.a].vtype.dtype.name == "float4_e2m1fn"
+        and facts.prog.values[facts.mma.b].vtype.dtype.name == "float4_e2m1fn"
+        and facts.prog.values[facts.mma.tile_blocks[2][0]].vtype.dtype.name == "float8_e4m3fn"
+    )
+    mma_op_legal = (
+        ChoiceSet(("tcgen05.MmaMXF4NVF4Op", "tcgen05.SM103MmaMXF4NVF4Op"))
+        if (is_nvfp4_pair and facts.tgt.has("tcgen05_mma_sm103_mxf4nvf4_k96_1cta"))
+        else None
+    )
     fields: list[PlanField] = common_gemm_plan_fields(
-        facts.core_hash, facts.tgt, facts.mma_op, card_name=facts.card_name,
+        facts.core_hash, facts.tgt, facts.mma_op, card_name=facts.card_name, mma_op_legal=mma_op_legal,
     )
     fields.extend([
         PlanField(
@@ -409,8 +522,22 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.cluster_shape_mn",
-            inputs=("tcgen05.cta_group",),
-            legal=ChoiceSet(((1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (2, 4), (4, 2), (4, 4))),
+            inputs=("mma_op", "tcgen05.cta_group"),
+            legal=ChoiceSet(((1, 1), (2, 1))) if is_sm103_k96 else ChoiceSet(((1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (2, 4), (4, 2), (4, 4))),
+            extra_check=lambda v, f, r: (
+                f"tcgen05.SM103MmaMXF4NVF4Op requires tcgen05.cluster_shape_mn == ({int(r['tcgen05.cta_group'])}, 1) "
+                f"(got cluster_shape_mn={tuple(v)} with cta_group={int(r['tcgen05.cta_group'])})"
+                if (
+                    _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                    and tuple(int(x) for x in v) != (int(r["tcgen05.cta_group"]), 1)
+                )
+                else None
+            ),
+            legal_hint=(
+                "(1, 1) for cta_group=1; (2, 1) for cta_group=2"
+                if is_sm103_k96
+                else ""
+            ),
             rules=(DefaultRule(
                 "tcgen05_cluster_from_cta_group", lambda _f: True,
                 lambda _f, r: (2, 1) if int(r["tcgen05.cta_group"]) == 2 else (1, 1),
@@ -419,12 +546,33 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.mma_tiler_mn",
-            inputs=("tcgen05.cta_group",),
-            legal=TupleDomain((ChoiceSet((128, 256)), ChoiceSet((64, 128, 256)))),
+            inputs=("mma_op", "tcgen05.cta_group"),
+            legal=TupleDomain((ChoiceSet((128, 256)), ChoiceSet((128, 256)))) if is_sm103_k96 else TupleDomain((ChoiceSet((128, 256)), ChoiceSet((64, 128, 256)))),
+            extra_check=lambda v, f, r: (
+                f"tcgen05.SM103MmaMXF4NVF4Op requires tcgen05.mma_tiler_mn[0] == 128 * tcgen05.cta_group "
+                f"(got mma_tiler_mn={tuple(v)} with cta_group={int(r['tcgen05.cta_group'])})"
+                if (
+                    _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                    and int(v[0]) != 128 * int(r["tcgen05.cta_group"])
+                )
+                else (
+                    f"tcgen05.SM103MmaMXF4NVF4Op requires tcgen05.mma_tiler_mn[1] in (128, 256) (got {tuple(v)})"
+                    if (
+                        _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                        and int(v[1]) not in (128, 256)
+                    )
+                    else None
+                )
+            ),
+            legal_hint=(
+                "(128, 128) or (128, 256) for cta_group=1; (256, 128) or (256, 256) for cta_group=2"
+                if is_sm103_k96
+                else ""
+            ),
             rules=(
                 DefaultRule(
                     "tcgen05_bs_fp4_mma_tiler_measured",
-                    lambda f: _is_plain_bs_bf16_gemm(f) and f.mma_op in ("tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op"),
+                    lambda f: _is_plain_bs_bf16_gemm(f) and f.mma_op in ("tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op", "tcgen05.SM103MmaMXF4NVF4Op"),
                     lambda _f, r: (256, 256) if int(r["tcgen05.cta_group"]) == 2 else (128, 128),
                     "measured",
                     "2CTA 256x256 (acc_stages=1) beats 256x128 (acc_stages=2) on B200 8192^3 random quantised FP4: "
@@ -463,12 +611,26 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.tile_k",
-            legal=ChoiceSet((64, 128, 256)),
+            inputs=("mma_op",),
+            legal=ChoiceSet((768,)) if is_sm103_k96 else ChoiceSet((64, 128, 256, 768)),
+            extra_check=lambda v, f, r: (
+                f"tcgen05.SM103MmaMXF4NVF4Op requires tcgen05.tile_k=768 (got {v})"
+                if (_is_sm103_k96_op(str(r.get("mma_op", f.mma_op))) and int(v) != 768)
+                else (
+                    f"tcgen05.tile_k=768 is only valid for tcgen05.SM103MmaMXF4NVF4Op (got {r.get('mma_op', f.mma_op)})"
+                    if ((not _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))) and int(v) == 768)
+                    else None
+                )
+            ),
             rules=(
                 DefaultRule(
                     "tcgen05_bs_tile_k_default", lambda f: f.is_blockscaled,
-                    lambda f, _r: _tcgen05_default_tile_k(f), "arbitrary",
-                    lambda f, v, _r: f"4 K-blocks per stage ({v} elements = 128 B/row for {f.prog.values[f.mma.a].vtype.dtype.name}; untimed on B200)",
+                    lambda f, r: _tcgen05_default_tile_k(f, r.get("mma_op")), "arbitrary",
+                    lambda f, v, r: (
+                        "SM103 Ultra FP4 768-K super-tile (3x256 AB boxes, 4x192 SF chunks, 8x96 MMAs)"
+                        if _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                        else f"4 K-blocks per stage ({v} elements = 128 B/row for {f.prog.values[f.mma.a].vtype.dtype.name}; untimed on B200)"
+                    ),
                 ),
                 DefaultRule(
                     "tcgen05_dense_tile_k_measured", lambda f: not f.is_blockscaled, 64, "measured",
@@ -489,8 +651,32 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tile_mnk",
-            inputs=("tcgen05.mma_tiler_mn", "tcgen05.tile_k"),
-            legal=TupleDomain((IntRange(64, 256, 64), IntRange(64, 256, 64), ChoiceSet((64, 128, 256)))),
+            inputs=("mma_op", "tcgen05.cta_group", "tcgen05.mma_tiler_mn", "tcgen05.tile_k"),
+            legal=TupleDomain((IntRange(64, 256, 64), IntRange(64, 256, 64), ChoiceSet((64, 128, 256, 768)))),
+            extra_check=lambda v, f, r: (
+                f"tcgen05.SM103MmaMXF4NVF4Op requires K tile 768 (got {v})"
+                if (_is_sm103_k96_op(str(r.get("mma_op", f.mma_op))) and int(v[2]) != 768)
+                else (
+                    f"tcgen05.SM103MmaMXF4NVF4Op requires M tile == 128 * tcgen05.cta_group "
+                    f"(got tile_mnk={tuple(v)} with cta_group={int(r['tcgen05.cta_group'])})"
+                    if (
+                        _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                        and int(v[0]) != 128 * int(r["tcgen05.cta_group"])
+                    )
+                    else (
+                        f"tcgen05.SM103MmaMXF4NVF4Op requires N tile in (128, 256) (got {tuple(v)})"
+                        if (
+                            _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))
+                            and int(v[1]) not in (128, 256)
+                        )
+                        else (
+                            f"K tile 768 is only valid for tcgen05.SM103MmaMXF4NVF4Op (got {r.get('mma_op', f.mma_op)})"
+                            if ((not _is_sm103_k96_op(str(r.get("mma_op", f.mma_op)))) and int(v[2]) == 768)
+                            else None
+                        )
+                    )
+                )
+            ),
             rules=(DefaultRule(
                 "tcgen05_tile_mnk_derived", lambda _f: True,
                 lambda _f, r: (int(r["tcgen05.mma_tiler_mn"][0]), int(r["tcgen05.mma_tiler_mn"][1]), int(r["tcgen05.tile_k"])),
@@ -504,7 +690,7 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
             rules=(
                 DefaultRule(
                     "tcgen05_bs_fp4_256n_acc_stages_measured",
-                    lambda f: _is_plain_bs_bf16_gemm(f) and f.mma_op in ("tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op"),
+                    lambda f: _is_plain_bs_bf16_gemm(f) and f.mma_op in ("tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op", "tcgen05.SM103MmaMXF4NVF4Op"),
                     lambda _f, r: 1 if (int(r["tcgen05.mma_tiler_mn"][1]) == 256 or int(r.get("tcgen05.ctas_per_sm", 1) or 1) >= 2) else 2,
                     "measured",
                     lambda _f, v, r: (
@@ -607,17 +793,38 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.epi_stages",
+            inputs=("mma_op", "tcgen05.cta_group", "tcgen05.mma_tiler_mn"),
             legal=IntRange(1, 8),
             rules=(
                 DefaultRule(
+                    "tcgen05_sm103_epi_stages_derived",
+                    lambda f: _is_sm103_k96_op(f.mma_op),
+                    lambda f, r: (
+                        2
+                        if (
+                            f.c_out_bytes > 2
+                            or (
+                                int(r["tcgen05.mma_tiler_mn"][0]) // int(r["tcgen05.cta_group"])
+                                + int(r["tcgen05.mma_tiler_mn"][1]) // int(r["tcgen05.cta_group"])
+                            ) == 256
+                        )
+                        else 4
+                    ),
+                    "derived",
+                    lambda f, v, _r: (
+                        f"{v}-stage epilogue SMEM staging ({f.c_out_bytes} B/elem) sized for SM103 Ultra FP4 "
+                        f"circular AB/SF buffers"
+                    ),
+                ),
+                DefaultRule(
                     "tcgen05_epi_stages_quant_epi_in_derived",
-                    lambda _f: has_single_row_quant_with_epi_in,
+                    lambda f: (not _is_sm103_k96_op(f.mma_op)) and has_single_row_quant_with_epi_in,
                     2,
                     "derived",
                     "2-stage epilogue SMEM staging matching 2-stage TMA quantize & 2-stage TMA epilogue input so ab_stages fits 7",
                 ),
                 DefaultRule(
-                    "tcgen05_epi_stages_derived", lambda _f: not has_single_row_quant_with_epi_in,
+                    "tcgen05_epi_stages_derived", lambda f: (not _is_sm103_k96_op(f.mma_op)) and (not has_single_row_quant_with_epi_in),
                     lambda f, _r: 4 if f.c_out_bytes <= 2 else 2, "derived",
                     lambda f, v, _r: f"{v}-stage epilogue SMEM staging ({f.c_out_bytes} B/elem) fitting <= 32 KiB reserve",
                 ),
@@ -688,14 +895,24 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.ab_stages",
-            inputs=("tcgen05.cta_group", "tcgen05.mma_tiler_mn", "tcgen05.tile_k", "tcgen05.epi_stages", "tcgen05.use_tma_store", "tcgen05.quant_tma_store", "tcgen05.smem_cap", "tcgen05.ctas_per_sm") + all_2d_epi_load_fields,
-            legal=IntRange(1, 9),
+            inputs=("mma_op", "tcgen05.cta_group", "tcgen05.mma_tiler_mn", "tcgen05.tile_k", "tcgen05.epi_stages", "tcgen05.use_tma_store", "tcgen05.quant_tma_store", "tcgen05.smem_cap", "tcgen05.ctas_per_sm") + all_2d_epi_load_fields,
+            legal=ChoiceSet((3, 6)) if is_sm103_k96 else IntRange(1, 9),
             rules=(
+                DefaultRule(
+                    "tcgen05_sm103_ab_stages_derived",
+                    lambda f: _is_sm103_k96_op(f.mma_op),
+                    _sm103_default_ab_stages,
+                    "derived",
+                    lambda f, v, r: (
+                        f"SM103 circular AB 256-K boxes ({v} boxes = {v // 3} x 3-box half-ring(s), "
+                        f"{_tcgen05_stage_bytes_cta(f, r) // 1024} KiB/box in {int(r['tcgen05.smem_cap'])} B SMEM)"
+                    ),
+                ),
                 # Update §5.1: reproduce today's 36 KiB / 4 KiB epi_reserve on existing builds so 0 records move;
                 # add 30 KiB per active float32 TMA epilogue input (2-stage 128x32x4B = 32 KiB) so block-scaled
                 # FP32-acc GEMMs stay within SM100 227 KiB SMEM.
                 DefaultRule(
-                    "tcgen05_bs_ab_stages_derived", lambda f: f.is_blockscaled,
+                    "tcgen05_bs_ab_stages_derived", lambda f: f.is_blockscaled and not _is_sm103_k96_op(f.mma_op),
                     lambda f, r: max(2, min(
                         7 if r["tcgen05.use_tma_store"] else 9,
                         (
@@ -729,6 +946,25 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
                     ),
                     evidence_card="b200",
                     evidence_ref="r25_call_b_b200.json: max ab_stages vs ab4 +29%..+50%",
+                ),
+            ),
+        ),
+        PlanField(
+            "tcgen05.sf_stages",
+            applies_to=lambda f: _is_sm103_k96_op(f.mma_op),
+            inputs=("tcgen05.cta_group", "tcgen05.mma_tiler_mn", "tcgen05.ab_stages", "tcgen05.epi_stages", "tcgen05.use_tma_store", "tcgen05.quant_tma_store", "tcgen05.smem_cap", "tcgen05.ctas_per_sm") + all_2d_epi_load_fields,
+            legal=IntRange(2, 4),
+            rules=(
+                DefaultRule(
+                    "tcgen05_sm103_sf_stages_derived",
+                    lambda f: _is_sm103_k96_op(f.mma_op),
+                    _sm103_default_sf_stages,
+                    "derived",
+                    lambda f, v, r: (
+                        f"SM103 independent 192-K SF pipeline stages ({v} stages, total SMEM "
+                        f"{_tcgen05_sm103_smem_used(f, r, int(r['tcgen05.ab_stages']), v)} B <= "
+                        f"{min(int(r['tcgen05.smem_cap']), int(f.tgt.smem_capacity))} B)"
+                    ),
                 ),
             ),
         ),
@@ -814,7 +1050,13 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         PlanField(
             "tcgen05.split_ab",
-            legal=BoolDomain(),
+            inputs=("mma_op",),
+            legal=ChoiceSet((False,)) if is_sm103_k96 else BoolDomain(),
+            extra_check=lambda v, f, r: (
+                "tcgen05.SM103MmaMXF4NVF4Op requires tcgen05.split_ab=False"
+                if (_is_sm103_k96_op(str(r.get("mma_op", f.mma_op))) and bool(v))
+                else None
+            ),
             omit_when_unpinned=True,
             rules=(DefaultRule("tcgen05_split_ab_default", lambda _f: True, False, "derived",
                                "separate A and B TMA loader warps/channels"),),
@@ -1093,10 +1335,10 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
 
     fields.append(PlanField(
         "extents",
-        inputs=("split_k",) if is_split_k else (),
+        inputs=("mma_op", "split_k") if is_split_k else ("mma_op",),
         legal=Unbounded("tuple"),
         pinnable=False,
-        rules=(DefaultRule("tcgen05_tma_extents", lambda _f: True, lambda f, r: _tcgen05_extents(f, r.get("split_k")), "derived",
+        rules=(DefaultRule("tcgen05_tma_extents", lambda _f: True, lambda f, r: _tcgen05_extents(f, r.get("split_k"), r.get("mma_op")), "derived",
                            "TMA alignment rules for tcgen05 operands and output"),),
     ))
 
@@ -1168,10 +1410,14 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
                 f"(excess +{req_cap - hw_cap} bytes)"
             )
         cap = min(req_cap, hw_cap)
-        epi_reserve = _tcgen05_epi_reserve(res)
-        stage_b = _tcgen05_stage_bytes_cta(f, res)
         ab_stages = int(res["tcgen05.ab_stages"])
-        used = ab_stages * stage_b + epi_reserve
+        if _is_sm103_k96_op(str(res.get("mma_op", f.mma_op))):
+            sf_stages = int(res.get("tcgen05.sf_stages", 3))
+            used = _tcgen05_sm103_smem_used(f, res, ab_stages, sf_stages)
+        else:
+            epi_reserve = _tcgen05_epi_reserve(res)
+            stage_b = _tcgen05_stage_bytes_cta(f, res)
+            used = ab_stages * stage_b + epi_reserve
         if used > cap:
             return (
                 f"[tcgen05_smem_limit] shared memory {used} B exceeds {cap} B "
@@ -1182,11 +1428,22 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
     def _tcgen05_ab_stages_check(f: GemmFacts, res: dict[str, Any]) -> str | None:
         hw_cap = int(f.tgt.smem_capacity)
         cap = min(int(res.get("tcgen05.smem_cap", hw_cap)), hw_cap)
+        ab_stages = int(res["tcgen05.ab_stages"])
+        if _is_sm103_k96_op(str(res.get("mma_op", f.mma_op))):
+            if ab_stages not in (3, 6):
+                return f"[tcgen05_ab_stages_limit] SM103 ab_stages must be 3 or 6 (got {ab_stages})"
+            sf_stages = int(res.get("tcgen05.sf_stages", 3))
+            used = _tcgen05_sm103_smem_used(f, res, ab_stages, sf_stages)
+            if used > cap:
+                return (
+                    f"[tcgen05_ab_stages_limit] SM103 ab_stages={ab_stages}, sf_stages={sf_stages} "
+                    f"uses {used} B > {cap} B"
+                )
+            return None
         epi_reserve = _tcgen05_epi_reserve(res)
         stage_b = _tcgen05_stage_bytes_cta(f, res)
         max_cap = 7 if res["tcgen05.use_tma_store"] else 9
         max_st = min(max_cap, max(1, (cap - epi_reserve) // max(1, stage_b)))
-        ab_stages = int(res["tcgen05.ab_stages"])
         if ab_stages < 1:
             return f"[tcgen05_ab_stages_limit] ab_stages={ab_stages} < 1"
         if ab_stages > max_st:
@@ -1219,6 +1476,11 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
     def _tcgen05_cluster_shape_check(f: GemmFacts, res: dict[str, Any]) -> str | None:
         cg = int(res["tcgen05.cta_group"])
         cm, cn = tuple(int(x) for x in res["tcgen05.cluster_shape_mn"])
+        if _is_sm103_k96_op(str(res.get("mma_op", f.mma_op))) and (cm, cn) != (cg, 1):
+            return (
+                f"[tcgen05_cluster_shape_compat] tcgen05.SM103MmaMXF4NVF4Op requires "
+                f"cluster_shape_mn=({cg}, 1) for cta_group={cg} (got ({cm}, {cn}))"
+            )
         if cm < cg or (cm % cg) != 0:
             return (
                 f"[tcgen05_cluster_shape_compat] cluster_shape_mn=({cm}, {cn}) incompatible with "
@@ -1243,7 +1505,12 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
             )
         hw_cap = int(f.tgt.smem_capacity)
         cap = min(int(res.get("tcgen05.smem_cap", hw_cap)), hw_cap)
-        used = int(res["tcgen05.ab_stages"]) * _tcgen05_stage_bytes_cta(f, res) + _tcgen05_epi_reserve(res) + _tcgen05_col_tmp_bytes(res)
+        if _is_sm103_k96_op(str(res.get("mma_op", f.mma_op))):
+            used = _tcgen05_sm103_smem_used(
+                f, res, int(res["tcgen05.ab_stages"]), int(res.get("tcgen05.sf_stages", 3)),
+            )
+        else:
+            used = int(res["tcgen05.ab_stages"]) * _tcgen05_stage_bytes_cta(f, res) + _tcgen05_epi_reserve(res) + _tcgen05_col_tmp_bytes(res)
         if used * cps > cap:
             return (
                 f"[tcgen05_ctas_per_sm_limit] {cps} CTAs/SM requires {used * cps} B SMEM > {cap} B "
@@ -1278,28 +1545,30 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
         ),
         ResourceConstraint(
             "tcgen05_smem_limit", "E-SMEM",
-            ("tcgen05.ab_stages", "tcgen05.epi_stages", "tcgen05.smem_cap", "tcgen05.mma_tiler_mn", "tcgen05.tile_k", "tcgen05.use_tma_store"),
+            ("tcgen05.ab_stages", "tcgen05.epi_stages", "tcgen05.smem_cap", "tcgen05.mma_tiler_mn", "tcgen05.tile_k", "tcgen05.use_tma_store")
+            + (("tcgen05.sf_stages",) if is_sm103_k96 else ()),
             _tcgen05_smem_check,
             "reduce tcgen05.ab_stages or tile size to fit shared memory capacity",
             resource="bytes",
         ),
         ResourceConstraint(
             "tcgen05_ab_stages_limit", "E-SMEM",
-            ("tcgen05.ab_stages", "tcgen05.smem_cap"),
+            ("tcgen05.ab_stages", "tcgen05.smem_cap") + (("tcgen05.sf_stages",) if is_sm103_k96 else ()),
             _tcgen05_ab_stages_check,
             "reduce tcgen05.ab_stages to fit the stage budget",
             resource="stages",
         ),
         ResourceConstraint(
             "tcgen05_cluster_shape_compat", "E-PIN",
-            ("tcgen05.cta_group", "tcgen05.cluster_shape_mn"),
+            ("mma_op", "tcgen05.cta_group", "tcgen05.cluster_shape_mn"),
             _tcgen05_cluster_shape_check,
             "choose tcgen05.cluster_shape_mn with cluster_m % cta_group == 0 and cluster_m * cluster_n <= 16",
             resource="cluster",
         ),
         ResourceConstraint(
             "tcgen05_ctas_per_sm_limit", "E-WS",
-            ("tcgen05.ctas_per_sm", "tcgen05.tmem_cols", "tcgen05.ab_stages", "tcgen05.smem_cap"),
+            ("tcgen05.ctas_per_sm", "tcgen05.tmem_cols", "tcgen05.ab_stages", "tcgen05.epi_stages", "tcgen05.smem_cap")
+            + (("tcgen05.sf_stages",) if is_sm103_k96 else ()),
             _tcgen05_ctas_per_sm_check,
             "reduce tcgen05.acc_stages / tcgen05.ab_stages or pin tcgen05.ctas_per_sm=1",
             resource="occupancy",
@@ -1324,6 +1593,9 @@ def plan_tcgen05_gemm(g, core, pop, tgt, pins, card_key, card_name):
         )
 
     mma_op, mma_where = _effective_mma_op(g, pop, tgt.arch)
+    if "mma_op" in pins:
+        mma_op = str(pins["mma_op"][0])
+        mma_where = pin_where.get("mma_op", mma_where)
     epilogues = _graph_epilogues(g)
     core_hash = hashlib.sha256(core.core_text(canonical=True).encode()).hexdigest()[:16] if core is not None else None
     c_out_bytes = max(
@@ -1334,7 +1606,9 @@ def plan_tcgen05_gemm(g, core, pop, tgt, pins, card_key, card_name):
     facts = GemmFacts(
         prog=g, core=core, mma=pop, mma_op=mma_op, mma_where=mma_where, epilogues=epilogues,
         tgt=tgt, card_key=card_key, card_name=card_name,
-        is_blockscaled=is_blockscaled, kop=mma_op, inst=(128, 256, 16), sf_vec=sf_vec,
+        is_blockscaled=is_blockscaled, kop=mma_op,
+        inst=(128, 128, 96) if _is_sm103_k96_op(mma_op) else (128, 256, 16),
+        sf_vec=sf_vec,
         c_out_bytes=c_out_bytes, hints=dict(g.size_hints), card_l2=CARDS[card_key].l2_bytes,
         core_hash=core_hash, vias={}, value_inputs={}, staged={}, pre_items=[], pre_fused=set(),
         tbytes=[], stage_bytes=0, aux={},

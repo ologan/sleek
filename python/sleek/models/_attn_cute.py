@@ -64,7 +64,7 @@ __all__ = [
     "precompile_attention_kernels",
 ]
 
-ATTENTION_AOT_TARGETS = ("sm_120a", "sm_100f", "sm_100a", "sm_103f")
+ATTENTION_AOT_TARGETS = ("sm_120a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")
 _THIS_MOD = "sleek.models._attn_cute"
 _THIS_FILE = Path(__file__).resolve()
 _LOG2E_F32 = 1.4426950408889634

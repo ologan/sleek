@@ -255,6 +255,8 @@ def emit_tcgen05_from_spec(
 
     cta_group = spec.cta_group
     use_2cta = (cta_group == 2)
+    is_sm103_k96 = (plan.get("mma_op") == "tcgen05.SM103MmaMXF4NVF4Op")
+    sf_stages = int(plan.get("tcgen05.sf_stages", 4)) if is_sm103_k96 else 0
     mma_m, mma_n = tuple(int(x) for x in plan["tcgen05.mma_tiler_mn"])
     tile_k = int(plan["tcgen05.tile_k"])
     ab_stages = int(plan["tcgen05.ab_stages"])
@@ -269,7 +271,20 @@ def emit_tcgen05_from_spec(
     is_multicast = (mcast_m > 1 or mcast_n > 1)
     mcast_a = (mcast_n > 1)
     mcast_b = (mcast_m > 1)
-    mcast_sfb = (cluster_m > 1)
+    # SM103 2-CTA N=128 has SFB box mode-1 extent 3 (indivisible by multicast 2), so SFB MUST be non-multicast.
+    mcast_sfb = (use_2cta and mma_n == 256) if is_sm103_k96 else (cluster_m > 1)
+    if is_sm103_k96 and (is_multicast or (cluster_m, cluster_n) != (cta_group, 1)):
+        raise EmitError(
+            "E-SHAPE",
+            f"{g.name}: tcgen05.SM103MmaMXF4NVF4Op does not support multicast clusters "
+            f"(got cluster_shape=({cluster_m}, {cluster_n}, 1) with cta_group={cta_group})",
+            g.where,
+            f"use tcgen05.cluster_shape_mn=({cta_group}, 1)",
+        )
+    b_rows = mma_n // cta_group
+    sfa_slot_cols = 12
+    sfb_slot_cols = 24 if mma_n == 256 else 12
+    sfb_chunk_stride = 32 if mma_n == 256 else 16
     use_tma_store = bool(plan.get("tcgen05.use_tma_store", store is not None)) and (store is not None)
     epi_elect = bool(plan.get("tcgen05.epi_elect", False))
     epi_1bar = bool(plan.get("tcgen05.epi_1bar", False))
@@ -380,19 +395,6 @@ def emit_tcgen05_from_spec(
             epi_scalars.append((q.norm_const, g.values[q.norm_const]))
     epi_1d_row_tensors = [(en, eg) for en, eg in epi_1d_tensors if eg.vtype.shape[0] == "M"]
     epi_1d_col_tensors = [(en, eg) for en, eg in epi_1d_tensors if eg.vtype.shape[0] != "M"]
-    _col_smem_cands = [
-        (en, eg) for en, eg in epi_1d_col_tensors
-        if eg.vtype.dtype.is_float and not picks and (cta_n % 128 == 0)
-    ]
-    _allow_col_smem = (
-        bool(_col_smem_cands)
-        and (spec.smem_bytes + len(_col_smem_cands) * cta_n * 4 <= spec.smem_cap)
-    )
-    epi_1d_col_smem_tensors = _col_smem_cands if _allow_col_smem else []
-    epi_1d_col_direct_tensors = [
-        (en, eg) for en, eg in epi_1d_col_tensors
-        if not (_allow_col_smem and eg.vtype.dtype.is_float and not picks and (cta_n % 128 == 0))
-    ]
     pick_extra_indices: list[str] = []
     for pk in picks:
         if pk.index not in seen_et1 and pk.index not in pick_extra_indices:
@@ -446,6 +448,7 @@ def emit_tcgen05_from_spec(
         if quant_tma_store else []
     )
     tma_quant_names = {q.out_codes for q, _cgv, _sgv, _qfmt in tma_quant_specs}
+    cta_smem_cap = spec.smem_cap // ctas_per_sm
     use_col_smem_bf16 = (
         any(
             (sgv.along != cgv.vtype.shape[1])
@@ -455,8 +458,22 @@ def emit_tcgen05_from_spec(
             and q.round_to.cutlass == "BFloat16"
             for q, cgv, sgv, qfmt in tma_quant_specs
         )
-        and (spec.smem_bytes + 8192 <= spec.smem_cap)
+        and (spec.smem_bytes + 8192 <= cta_smem_cap)
     )
+    _col_smem_cands = [
+        (en, eg) for en, eg in epi_1d_col_tensors
+        if eg.vtype.dtype.is_float and not picks and (cta_n % 128 == 0)
+    ]
+    _col_tmp_bytes = 8192 if use_col_smem_bf16 else 0
+    _allow_col_smem = (
+        bool(_col_smem_cands)
+        and (spec.smem_bytes + _col_tmp_bytes + len(_col_smem_cands) * cta_n * 4 <= cta_smem_cap)
+    )
+    epi_1d_col_smem_tensors = _col_smem_cands if _allow_col_smem else []
+    epi_1d_col_direct_tensors = [
+        (en, eg) for en, eg in epi_1d_col_tensors
+        if not (_allow_col_smem and eg.vtype.dtype.is_float and not picks and (cta_n % 128 == 0))
+    ]
     compact_quant_specs = [
         (q, g.values[q.out_codes], g.values[q.out_scales],
          QFmt(g.values[q.out_codes], g.values[q.out_scales], rule=q.rule, norm_const=q.norm_const,
@@ -555,6 +572,8 @@ def emit_tcgen05_from_spec(
     w("import cuda.bindings.driver as cuda")
     w("import cutlass")
     w("import cutlass.cute as cute")
+    if is_sm103_k96:
+        w("import cutlass.cute.experimental as cexp")
     w("import cutlass.memory as cutlass_mem")
     w("import cutlass.pipeline as pipeline")
     w("import cutlass.tensor_utils as tensor_utils")
@@ -580,6 +599,12 @@ def emit_tcgen05_from_spec(
     w(f"MMA_TILER_MNK = ({mma_m}, {mma_n}, {tile_k})")
     w(f"CTA_TILE_MNK = ({cta_m}, {cta_n}, {tile_k})")
     w(f"AB_STAGES = {ab_stages}")
+    if is_sm103_k96:
+        w(f"SF_STAGES = {sf_stages}")
+        w(f"B_ROWS = {b_rows}")
+        w(f"SFA_SLOT_COLS = {sfa_slot_cols}")
+        w(f"SFB_SLOT_COLS = {sfb_slot_cols}")
+        w(f"SFB_CHUNK_STRIDE = {sfb_chunk_stride}")
     w(f"ACC_STAGES = {acc_stages}")
     w(f"EPI_STAGES = {epi_stages}")
     w(f"TMEM_COLS = {tmem_cols}")
@@ -713,57 +738,95 @@ def emit_tcgen05_from_spec(
         w("@cute.jit")
         w(f"def __call__(self, {', '.join(wparams)}):")
         with w.block():
-            if is_blockscaled:
-                w("tiled_mma = bh.make_blockscaled_trivial_tiled_mma(")
-                w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
+            if is_sm103_k96:
+                w("tiled_mma = bh.sm103_make_blockscaled_trivial_tiled_mma(")
                 w("    self.sf_dtype, SF_VEC, self.cta_group, (MMA_TILER_MNK[0], MMA_TILER_MNK[1]),")
-                w(")")
-                w("tiled_mma_sfb = bh.make_blockscaled_trivial_tiled_mma(")
-                w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
-                w("    self.sf_dtype, SF_VEC, tcgen05.CtaGroup.ONE, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]),")
+                w("    tcgen05.OperandSource.SMEM,")
                 w(")")
                 w("cta_layout_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma.thr_id.shape,))")
-                w("cta_layout_sfb_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma_sfb.thr_id.shape,))")
-            else:
-                w("tiled_mma = bh.make_trivial_tiled_mma(")
-                w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
-                w("    self.acc_dtype, self.cta_group, (MMA_TILER_MNK[0], MMA_TILER_MNK[1]),")
-                w(")")
-                w("cta_layout_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma.thr_id.shape,))")
-            a_fp4_mixed = (plan.get("mma_op") == "tcgen05.MmaMXF8F6F4Op" and a_t.vtype.dtype.width < 8)
-            b_fp4_mixed = (plan.get("mma_op") == "tcgen05.MmaMXF8F6F4Op" and b_t.vtype.dtype.width < 8)
-            a_smem_dt = "cutlass.Int8" if a_fp4_mixed else "self.a_dtype"
-            b_smem_dt = "cutlass.Int8" if b_fp4_mixed else "self.b_dtype"
-            w(f"a_smem_staged = bh.make_smem_layout_a(tiled_mma, MMA_TILER_MNK, {a_smem_dt}, AB_STAGES)")
-            w(f"b_smem_staged = bh.make_smem_layout_b(tiled_mma, MMA_TILER_MNK, {b_smem_dt}, AB_STAGES)")
-            if is_blockscaled:
-                w("sfa_smem_staged = bsl.make_smem_layout_sfa(tiled_mma, MMA_TILER_MNK, SF_VEC, AB_STAGES)")
-                w("sfb_smem_staged = bsl.make_smem_layout_sfb(tiled_mma_sfb, CTA_TILE_MNK, SF_VEC, AB_STAGES)")
-            w("epi_tile = bh.compute_epilogue_tile_shape(CTA_TILE_MNK, USE_2CTA, self.c_layout, self.c_dtype)")
-            if use_tma_store:
-                w("c_smem_staged = bh.make_smem_layout_epi(self.c_dtype, self.c_layout, epi_tile, EPI_STAGES)")
-            w("")
-            w("a_smem_one = cute.slice_(a_smem_staged, (None, None, None, 0))")
-            w("b_smem_one = cute.slice_(b_smem_staged, (None, None, None, 0))")
-            if is_blockscaled:
-                w("sfa_smem_one = cute.slice_(sfa_smem_staged, (None, None, None, 0))")
-                w("sfb_smem_one = cute.slice_(sfb_smem_staged, (None, None, None, 0))")
-            if use_tma_store:
-                w("c_smem_one = cute.slice_(c_smem_staged, (None, None, 0))")
-            w("")
-            w("tma_op_a = bh.cluster_shape_to_tma_atom_A(CLUSTER_MNK, tiled_mma.thr_id)")
-            w("tma_op_b = bh.cluster_shape_to_tma_atom_B(CLUSTER_MNK, tiled_mma.thr_id)")
-            a_tma_extra = ", internal_type=cutlass.Int8" if a_fp4_mixed else ""
-            b_tma_extra = ", internal_type=cutlass.Int8" if b_fp4_mixed else ""
-            w(f"tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(tma_op_a, {a_t.vid}, a_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape{a_tma_extra})")
-            w(f"tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(tma_op_b, {b_t.vid}, b_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape{b_tma_extra})")
-            if is_blockscaled:
+                w("cta_layout_sfb_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (1,))")
+                w("sw128 = cute.make_swizzle(3, 4, 3)")
+                w("a_box_smem = cute.make_composed_layout(sw128, 0, cute.make_layout((CTA_TILE_MNK[0], 256), stride=(256, 1)))")
+                w("b_box_smem = cute.make_composed_layout(sw128, 0, cute.make_layout((B_ROWS, 256), stride=(256, 1)))")
+                w("a_smem_staged = cute.make_composed_layout(sw128, 0, cute.make_layout((CTA_TILE_MNK[0], 256, AB_STAGES), stride=(256, 1, CTA_TILE_MNK[0] * 256)))")
+                w("b_smem_staged = cute.make_composed_layout(sw128, 0, cute.make_layout((B_ROWS, 256, AB_STAGES), stride=(256, 1, B_ROWS * 256)))")
+                w("sfa_smem_staged = bsl.sm103_make_smem_layout_sfa(tiled_mma, MMA_TILER_MNK, SF_VEC, SF_STAGES)")
+                w("sfb_smem_staged = bsl.sm103_make_smem_layout_sfb(tiled_mma, MMA_TILER_MNK, SF_VEC, SF_STAGES)")
+                w("sfa_tma_one = cute.make_layout(((8, 4, 4), (16, 4, 3)), stride=((16, 128, 4), (0, 1, 512)))")
+                if mma_n == 256:
+                    w("sfb_tma_one = cute.make_layout(((32, 4, 2), (16, 4, 3)), stride=((16, 4, 1536), (0, 1, 512)))")
+                else:
+                    w("sfb_tma_one = cute.make_layout(((8, 4, 4), (16, 4, 3)), stride=((16, 128, 4), (0, 1, 512)))")
+                w("epi_tile = bh.compute_epilogue_tile_shape(CTA_TILE_MNK, USE_2CTA, self.c_layout, self.c_dtype)")
+                if use_tma_store:
+                    w("c_smem_staged = bh.make_smem_layout_epi(self.c_dtype, self.c_layout, epi_tile, EPI_STAGES)")
+                    w("c_smem_one = cute.slice_(c_smem_staged, (None, None, 0))")
+                w("")
+                w("tma_op_ab = cpasync.CopyBulkTensorTileG2SOp(self.cta_group)")
+                w(f"tma_atom_a, tma_tensor_a = cpasync.make_tiled_tma_atom(tma_op_ab, {a_t.vid}, a_box_smem, (CTA_TILE_MNK[0], 256), num_multicast=1)")
+                w(f"tma_atom_b, tma_tensor_b = cpasync.make_tiled_tma_atom(tma_op_ab, {b_t.vid}, b_box_smem, (B_ROWS, 256), num_multicast=1)")
                 w(f"mSFA_view = cute.make_tensor({sfa_t.vid}.iterator, bsl.tile_atom_to_shape_SF({a_t.vid}.shape, SF_VEC))")
                 w(f"mSFB_view = cute.make_tensor({sfb_t.vid}.iterator, bsl.tile_atom_to_shape_SF({b_t.vid}.shape, SF_VEC))")
-                w("tma_op_sfa = bh.cluster_shape_to_tma_atom_A(CLUSTER_MNK, tiled_mma.thr_id)")
-                w("tma_op_sfb = bh.cluster_shape_to_tma_atom_SFB(CLUSTER_MNK, tiled_mma.thr_id)")
-                w("tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(tma_op_sfa, mSFA_view, sfa_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape, internal_type=cutlass.Int16)")
-                w("tma_atom_sfb, tma_tensor_sfb = cute.nvgpu.make_tiled_tma_atom_B(tma_op_sfb, mSFB_view, sfb_smem_one, CTA_TILE_MNK, tiled_mma_sfb, cta_layout_sfb_vmnk.shape, internal_type=cutlass.Int16)")
+                w("tma_atom_sfa, tma_tensor_sfa = cpasync.make_tiled_tma_atom(tma_op_ab, mSFA_view, sfa_tma_one, (CTA_TILE_MNK[0], 192), num_multicast=1, internal_type=cutlass.Int16)")
+                if mcast_sfb:
+                    w("tma_op_sfb = cpasync.CopyBulkTensorTileG2SMulticastOp(self.cta_group)")
+                    w("tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(tma_op_sfb, mSFB_view, sfb_tma_one, (CTA_TILE_MNK[1], 192), num_multicast=2, internal_type=cutlass.Int16)")
+                else:
+                    w("tma_atom_sfb, tma_tensor_sfb = cpasync.make_tiled_tma_atom(tma_op_ab, mSFB_view, sfb_tma_one, (CTA_TILE_MNK[1], 192), num_multicast=1, internal_type=cutlass.Int16)")
+                a_smem_dt = "self.a_dtype"
+                b_smem_dt = "self.b_dtype"
+            else:
+                if is_blockscaled:
+                    w("tiled_mma = bh.make_blockscaled_trivial_tiled_mma(")
+                    w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
+                    w("    self.sf_dtype, SF_VEC, self.cta_group, (MMA_TILER_MNK[0], MMA_TILER_MNK[1]),")
+                    w(")")
+                    w("tiled_mma_sfb = bh.make_blockscaled_trivial_tiled_mma(")
+                    w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
+                    w("    self.sf_dtype, SF_VEC, tcgen05.CtaGroup.ONE, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]),")
+                    w(")")
+                    w("cta_layout_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma.thr_id.shape,))")
+                    w("cta_layout_sfb_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma_sfb.thr_id.shape,))")
+                else:
+                    w("tiled_mma = bh.make_trivial_tiled_mma(")
+                    w("    self.a_dtype, self.b_dtype, self.a_major, self.b_major,")
+                    w("    self.acc_dtype, self.cta_group, (MMA_TILER_MNK[0], MMA_TILER_MNK[1]),")
+                    w(")")
+                    w("cta_layout_vmnk = cute.tiled_divide(cute.make_layout(CLUSTER_MNK), (tiled_mma.thr_id.shape,))")
+                a_fp4_mixed = (plan.get("mma_op") == "tcgen05.MmaMXF8F6F4Op" and a_t.vtype.dtype.width < 8)
+                b_fp4_mixed = (plan.get("mma_op") == "tcgen05.MmaMXF8F6F4Op" and b_t.vtype.dtype.width < 8)
+                a_smem_dt = "cutlass.Int8" if a_fp4_mixed else "self.a_dtype"
+                b_smem_dt = "cutlass.Int8" if b_fp4_mixed else "self.b_dtype"
+                w(f"a_smem_staged = bh.make_smem_layout_a(tiled_mma, MMA_TILER_MNK, {a_smem_dt}, AB_STAGES)")
+                w(f"b_smem_staged = bh.make_smem_layout_b(tiled_mma, MMA_TILER_MNK, {b_smem_dt}, AB_STAGES)")
+                if is_blockscaled:
+                    w("sfa_smem_staged = bsl.make_smem_layout_sfa(tiled_mma, MMA_TILER_MNK, SF_VEC, AB_STAGES)")
+                    w("sfb_smem_staged = bsl.make_smem_layout_sfb(tiled_mma_sfb, CTA_TILE_MNK, SF_VEC, AB_STAGES)")
+                w("epi_tile = bh.compute_epilogue_tile_shape(CTA_TILE_MNK, USE_2CTA, self.c_layout, self.c_dtype)")
+                if use_tma_store:
+                    w("c_smem_staged = bh.make_smem_layout_epi(self.c_dtype, self.c_layout, epi_tile, EPI_STAGES)")
+                w("")
+                w("a_smem_one = cute.slice_(a_smem_staged, (None, None, None, 0))")
+                w("b_smem_one = cute.slice_(b_smem_staged, (None, None, None, 0))")
+                if is_blockscaled:
+                    w("sfa_smem_one = cute.slice_(sfa_smem_staged, (None, None, None, 0))")
+                    w("sfb_smem_one = cute.slice_(sfb_smem_staged, (None, None, None, 0))")
+                if use_tma_store:
+                    w("c_smem_one = cute.slice_(c_smem_staged, (None, None, 0))")
+                w("")
+                w("tma_op_a = bh.cluster_shape_to_tma_atom_A(CLUSTER_MNK, tiled_mma.thr_id)")
+                w("tma_op_b = bh.cluster_shape_to_tma_atom_B(CLUSTER_MNK, tiled_mma.thr_id)")
+                a_tma_extra = ", internal_type=cutlass.Int8" if a_fp4_mixed else ""
+                b_tma_extra = ", internal_type=cutlass.Int8" if b_fp4_mixed else ""
+                w(f"tma_atom_a, tma_tensor_a = cute.nvgpu.make_tiled_tma_atom_A(tma_op_a, {a_t.vid}, a_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape{a_tma_extra})")
+                w(f"tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(tma_op_b, {b_t.vid}, b_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape{b_tma_extra})")
+                if is_blockscaled:
+                    w(f"mSFA_view = cute.make_tensor({sfa_t.vid}.iterator, bsl.tile_atom_to_shape_SF({a_t.vid}.shape, SF_VEC))")
+                    w(f"mSFB_view = cute.make_tensor({sfb_t.vid}.iterator, bsl.tile_atom_to_shape_SF({b_t.vid}.shape, SF_VEC))")
+                    w("tma_op_sfa = bh.cluster_shape_to_tma_atom_A(CLUSTER_MNK, tiled_mma.thr_id)")
+                    w("tma_op_sfb = bh.cluster_shape_to_tma_atom_SFB(CLUSTER_MNK, tiled_mma.thr_id)")
+                    w("tma_atom_sfa, tma_tensor_sfa = cute.nvgpu.make_tiled_tma_atom_A(tma_op_sfa, mSFA_view, sfa_smem_one, MMA_TILER_MNK, tiled_mma, cta_layout_vmnk.shape, internal_type=cutlass.Int16)")
+                    w("tma_atom_sfb, tma_tensor_sfb = cute.nvgpu.make_tiled_tma_atom_B(tma_op_sfb, mSFB_view, sfb_smem_one, CTA_TILE_MNK, tiled_mma_sfb, cta_layout_sfb_vmnk.shape, internal_type=cutlass.Int16)")
             if use_tma_store:
                 w("tma_op_c = cpasync.CopyBulkTensorTileS2GOp()")
                 w(f"tma_atom_c, tma_tensor_c = cpasync.make_tiled_tma_atom(tma_op_c, {c_t.vid}, c_smem_one, epi_tile)")
@@ -811,22 +874,30 @@ def emit_tcgen05_from_spec(
                     w(f"tma_atom_cq_{oc}, tma_tensor_cq_{oc} = cpasync.make_tiled_tma_atom(tma_op_cq_{oc}, {oc}, cq_smem_one_{oc}, (128, 32))")
             w("")
             # TMA mbarrier tx_count tracks source-dtype bytes (0.5 B/elem for packed e2m1 even with Int8 b4x16_p64 SMEM).
-            w("a_bytes = cute.size_in_bytes(self.a_dtype, a_smem_one)")
-            w("b_bytes = cute.size_in_bytes(self.b_dtype, b_smem_one)")
-            if is_blockscaled:
-                w("sfa_bytes = cute.size_in_bytes(self.sf_dtype, sfa_smem_one)")
-                w("sfb_bytes = cute.size_in_bytes(self.sf_dtype, sfb_smem_one)")
-                if split_ab:
-                    w("tx_bytes_a = (a_bytes + sfa_bytes) * CTA_GROUP_N")
-                    w("tx_bytes_b = (b_bytes + sfb_bytes) * CTA_GROUP_N")
-                else:
-                    w("tx_bytes = (a_bytes + b_bytes + sfa_bytes + sfb_bytes) * CTA_GROUP_N")
+            if is_sm103_k96:
+                w("a_bytes = cute.size_in_bytes(self.a_dtype, a_box_smem)")
+                w("b_bytes = cute.size_in_bytes(self.b_dtype, b_box_smem)")
+                w("sfa_bytes = cute.size_in_bytes(self.sf_dtype, sfa_tma_one)")
+                w("sfb_bytes = cute.size_in_bytes(self.sf_dtype, sfb_tma_one)")
+                w("tx_bytes_ab = (a_bytes + b_bytes) * CTA_GROUP_N")
+                w("tx_bytes_sf = (sfa_bytes + sfb_bytes) * CTA_GROUP_N")
             else:
-                if split_ab:
-                    w("tx_bytes_a = a_bytes * CTA_GROUP_N")
-                    w("tx_bytes_b = b_bytes * CTA_GROUP_N")
+                w("a_bytes = cute.size_in_bytes(self.a_dtype, a_smem_one)")
+                w("b_bytes = cute.size_in_bytes(self.b_dtype, b_smem_one)")
+                if is_blockscaled:
+                    w("sfa_bytes = cute.size_in_bytes(self.sf_dtype, sfa_smem_one)")
+                    w("sfb_bytes = cute.size_in_bytes(self.sf_dtype, sfb_smem_one)")
+                    if split_ab:
+                        w("tx_bytes_a = (a_bytes + sfa_bytes) * CTA_GROUP_N")
+                        w("tx_bytes_b = (b_bytes + sfb_bytes) * CTA_GROUP_N")
+                    else:
+                        w("tx_bytes = (a_bytes + b_bytes + sfa_bytes + sfb_bytes) * CTA_GROUP_N")
                 else:
-                    w("tx_bytes = (a_bytes + b_bytes) * CTA_GROUP_N")
+                    if split_ab:
+                        w("tx_bytes_a = a_bytes * CTA_GROUP_N")
+                        w("tx_bytes_b = b_bytes * CTA_GROUP_N")
+                    else:
+                        w("tx_bytes = (a_bytes + b_bytes) * CTA_GROUP_N")
             w("")
             if ref_t is not None:
                 w(f"m_dim = cute.size({ref_t.vid}.shape[0])")
@@ -883,7 +954,10 @@ def emit_tcgen05_from_spec(
             w("@cute.struct")
             w("class SmemLayout:")
             with w.block():
-                if split_ab:
+                if is_sm103_k96:
+                    w("ab_mbar: cute.struct.MemRange[cutlass.Int64, AB_STAGES * 2]")
+                    w("sf_mbar: cute.struct.MemRange[cutlass.Int64, SF_STAGES * 2]")
+                elif split_ab:
                     w("a_mbar: cute.struct.MemRange[cutlass.Int64, AB_STAGES * 2]")
                     w("b_mbar: cute.struct.MemRange[cutlass.Int64, AB_STAGES * 2]")
                 else:
@@ -935,7 +1009,11 @@ def emit_tcgen05_from_spec(
                 )
                 + [cb.out for cb in bcolsum_ops]
             )
-            tx_call_args = ["tx_bytes_a", "tx_bytes_b"] if split_ab else ["tx_bytes"]
+            tx_call_args = (
+                ["tx_bytes_ab", "tx_bytes_sf"]
+                if is_sm103_k96
+                else (["tx_bytes_a", "tx_bytes_b"] if split_ab else ["tx_bytes"])
+            )
             sched_call_args = (
                 (["tile_sched_params"] if use_clc else ["active_clusters"])
                 + (["l2_group_rt"] if l2_group_auto else [])
@@ -948,9 +1026,14 @@ def emit_tcgen05_from_spec(
                 )
             )
             bs_call_args = (
-                ["tiled_mma_sfb", "tma_atom_sfa", "tma_tensor_sfa", "tma_atom_sfb", "tma_tensor_sfb",
+                ["tma_atom_sfa", "tma_tensor_sfa", "tma_atom_sfb", "tma_tensor_sfb",
                  "sfa_smem_staged", "sfb_smem_staged", "cta_layout_sfb_vmnk"]
-                if is_blockscaled else []
+                if is_sm103_k96
+                else (
+                    ["tiled_mma_sfb", "tma_atom_sfa", "tma_tensor_sfa", "tma_atom_sfb", "tma_tensor_sfb",
+                     "sfa_smem_staged", "sfb_smem_staged", "cta_layout_sfb_vmnk"]
+                    if is_blockscaled else []
+                )
             )
             k_call = (
                 ["tiled_mma", "tma_atom_a", "tma_tensor_a", "tma_atom_b", "tma_tensor_b"]
@@ -1005,8 +1088,12 @@ def emit_tcgen05_from_spec(
             + [f"mCR_{cb.out}: cute.Tensor" for cb in bcolsum_ops]
         )
         tx_dev_params = (
-            ["tx_bytes_a: cutlass.Constexpr", "tx_bytes_b: cutlass.Constexpr"]
-            if split_ab else ["tx_bytes: cutlass.Constexpr"]
+            ["tx_bytes_ab: cutlass.Constexpr[int]", "tx_bytes_sf: cutlass.Constexpr[int]"]
+            if is_sm103_k96
+            else (
+                ["tx_bytes_a: cutlass.Constexpr", "tx_bytes_b: cutlass.Constexpr"]
+                if split_ab else ["tx_bytes: cutlass.Constexpr"]
+            )
         )
         sched_dev_params = (
             (["tile_sched_params: TileGrid"]
@@ -1024,13 +1111,22 @@ def emit_tcgen05_from_spec(
         )
         bs_dev_params = (
             [
-                "tiled_mma_sfb: cute.TiledMma",
                 "tma_atom_sfa: cute.CopyAtom", "mSFA_tma: cute.Tensor",
                 "tma_atom_sfb: cute.CopyAtom", "mSFB_tma: cute.Tensor",
                 "sfa_smem_staged: cute.Layout", "sfb_smem_staged: cute.Layout",
                 "cta_layout_sfb_vmnk: cute.Layout",
             ]
-            if is_blockscaled else []
+            if is_sm103_k96
+            else (
+                [
+                    "tiled_mma_sfb: cute.TiledMma",
+                    "tma_atom_sfa: cute.CopyAtom", "mSFA_tma: cute.Tensor",
+                    "tma_atom_sfb: cute.CopyAtom", "mSFB_tma: cute.Tensor",
+                    "sfa_smem_staged: cute.Layout", "sfb_smem_staged: cute.Layout",
+                    "cta_layout_sfb_vmnk: cute.Layout",
+                ]
+                if is_blockscaled else []
+            )
         )
         k_params = (
             [
@@ -1133,7 +1229,38 @@ def emit_tcgen05_from_spec(
             w("storage = smem.allocate(SmemLayout)")
             w("")
             # Initialize channels from spec.channels (honoring overrides directly so faulty specs change printed code)
-            if split_ab:
+            if is_sm103_k96:
+                ch_ab = cmap["ab"]
+                ch_sf = cmap["sf"]
+                tx_ab_expr = str(ch_ab.tx_bytes_override) if ch_ab.tx_bytes_override is not None else "tx_bytes_ab"
+                tx_sf_expr = str(ch_sf.tx_bytes_override) if ch_sf.tx_bytes_override is not None else "tx_bytes_sf"
+                ab_cons_arr = (
+                    ch_ab.consumer_arrivals_override
+                    if ch_ab.consumer_arrivals_override is not None
+                    else ch_ab.derived_consumer_arrivals(rmap)
+                )
+                sf_cons_arr = (
+                    ch_sf.consumer_arrivals_override
+                    if ch_sf.consumer_arrivals_override is not None
+                    else ch_sf.derived_consumer_arrivals(rmap)
+                )
+                w("ab_pipe = pipeline.PipelineTmaUmma.create(")
+                w("    num_stages=AB_STAGES,")
+                w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+                w(f"    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, {ab_cons_arr}),")
+                w(f"    tx_count={tx_ab_expr},")
+                w("    barrier_storage=storage.ab_mbar.data_ptr(),")
+                w("    cta_layout_vmnk=cta_layout_vmnk,")
+                w(")")
+                w("sf_pipe = pipeline.PipelineTmaUmma.create(")
+                w("    num_stages=SF_STAGES,")
+                w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread),")
+                w(f"    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, {sf_cons_arr}),")
+                w(f"    tx_count={tx_sf_expr},")
+                w("    barrier_storage=storage.sf_mbar.data_ptr(),")
+                w("    cta_layout_vmnk=cta_layout_vmnk,")
+                w(")")
+            elif split_ab:
                 ch_a, ch_b = cmap["a"], cmap["b"]
                 tx_a_expr = str(ch_a.tx_bytes_override) if ch_a.tx_bytes_override is not None else "tx_bytes_a"
                 tx_b_expr = str(ch_b.tx_bytes_override) if ch_b.tx_bytes_override is not None else "tx_bytes_b"
@@ -1256,7 +1383,17 @@ def emit_tcgen05_from_spec(
             w("")
             w("sA = storage.sA.get_tensor(a_smem_staged.outer, swizzle=a_smem_staged.inner)")
             w("sB = storage.sB.get_tensor(b_smem_staged.outer, swizzle=b_smem_staged.inner)")
-            if is_blockscaled:
+            if is_sm103_k96:
+                w("sSFA = storage.sSFA.get_tensor(sfa_smem_staged)")
+                w("sSFB = storage.sSFB.get_tensor(sfb_smem_staged)")
+                w("sfa_tma_staged = cute.make_layout(((8, 4, 4), (16, 4, 3), SF_STAGES), stride=((16, 128, 4), (0, 1, 512), 1536))")
+                if mma_n == 256:
+                    w("sfb_tma_staged = cute.make_layout(((32, 4, 2), (16, 4, 3), SF_STAGES), stride=((16, 4, 1536), (0, 1, 512), 3072))")
+                else:
+                    w("sfb_tma_staged = cute.make_layout(((8, 4, 4), (16, 4, 3), SF_STAGES), stride=((16, 128, 4), (0, 1, 512), 1536))")
+                w("sSFA_tma = storage.sSFA.get_tensor(sfa_tma_staged)")
+                w("sSFB_tma = storage.sSFB.get_tensor(sfb_tma_staged)")
+            elif is_blockscaled:
                 w("sSFA = storage.sSFA.get_tensor(sfa_smem_staged)")
                 w("sSFB = storage.sSFB.get_tensor(sfb_smem_staged)")
             _emit_epi_smem_tensors(w, epi_ctx)
@@ -1266,75 +1403,141 @@ def emit_tcgen05_from_spec(
                 w("    tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim(), clc_resp_ptr,")
                 w(")")
             w("")
-            w("thr_mma = tiled_mma.get_slice(cta_v)" if is_multicast else "thr_mma = tiled_mma.get_slice(cta_rank)")
-            w("tCrA = tiled_mma.make_fragment_A(sA)")
-            w("tCrB = tiled_mma.make_fragment_B(sB)")
-            w("acc_shape = tiled_mma.partition_shape_C((MMA_TILER_MNK[0], MMA_TILER_MNK[1]))")
-            w("tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, ACC_STAGES))")
-            w("")
-            w("gA_all = cute.local_tile(mA_tma, (MMA_TILER_MNK[0], MMA_TILER_MNK[2]), (None, None, None))")
-            w("gB_all = cute.local_tile(mB_tma, (MMA_TILER_MNK[1], MMA_TILER_MNK[2]), (None, None, None))")
-            if c_t is not None:
-                w("gC_all = cute.local_tile(mC_tma, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
-                for es, _egv in extra_tma_stores:
-                    w(f"gC_all_{es.dest} = cute.local_tile(mC_tma_{es.dest}, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
-            w("tCgA = thr_mma.partition_A(gA_all)")
-            w("tCgB = thr_mma.partition_B(gB_all)")
-            if mcast_a:
-                w("a_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_vmnk, cta_coord_vmnk, mcast_mode=2)")
-                w("tAsA, tAgA_all = cpasync.tma_partition(tma_atom_a, cta_n_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[2])), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))")
-            else:
-                w("tAsA, tAgA_all = cpasync.tma_partition(tma_atom_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))")
-            if mcast_b:
-                w("b_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_vmnk, cta_coord_vmnk, mcast_mode=1)")
-                w("tBsB, tBgB_all = cpasync.tma_partition(tma_atom_b, cta_m_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[1])), cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))")
-            else:
-                w("tBsB, tBgB_all = cpasync.tma_partition(tma_atom_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))")
-            if is_blockscaled:
-                w("thr_mma_sfb = tiled_mma_sfb.get_slice(cutlass.Int32(0))")
-                w("gSFA_all = cute.local_tile(mSFA_tma, (MMA_TILER_MNK[0], MMA_TILER_MNK[2]), (None, None, None))")
-                w("gSFB_all = cute.local_tile(mSFB_tma, (CTA_TILE_MNK[1], MMA_TILER_MNK[2]), (None, None, None))")
-                w("tCgSFA = thr_mma.partition_A(gSFA_all)")
-                w("tCgSFB = thr_mma_sfb.partition_B(gSFB_all)")
-                if mcast_a:
-                    w("sfa_mcast_mask = a_mcast_mask")
-                    w("tAsSFA, tAgSFA_all = cpasync.tma_partition(tma_atom_sfa, cta_n_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[2])), cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))")
-                else:
-                    w("tAsSFA, tAgSFA_all = cpasync.tma_partition(tma_atom_sfa, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))")
+            if is_sm103_k96:
+                w("sw128 = cute.make_swizzle(3, 4, 3)")
+                w("a_4d_3 = cute.make_layout(((CTA_TILE_MNK[0], 256), 1, 1, 3), stride=((256, 1), 0, 0, CTA_TILE_MNK[0] * 256))")
+                w("a_outer8 = cute.make_layout(((CTA_TILE_MNK[0], 96), 1, 8), stride=((1, CTA_TILE_MNK[0]), 0, CTA_TILE_MNK[0] * 96))")
+                w("a_comp8 = cute.make_composed_layout(a_4d_3, 0, a_outer8)")
+                w("b_4d_3 = cute.make_layout(((B_ROWS, 256), 1, 1, 3), stride=((256, 1), 0, 0, B_ROWS * 256))")
+                w("b_outer8 = cute.make_layout(((B_ROWS, 96), 1, 8), stride=((1, B_ROWS), 0, B_ROWS * 96))")
+                w("b_comp8 = cute.make_composed_layout(b_4d_3, 0, b_outer8)")
+                w("sA_ptr0 = cute.make_ptr(self.a_dtype, storage.sA.data_ptr().toint(), cutlass.AddressSpace.smem, assumed_align=128)")
+                w("sA_h0 = cute.make_tensor(cute.recast_ptr(sA_ptr0, sw128, dtype=self.a_dtype), a_comp8)")
+                w("sB_ptr0 = cute.make_ptr(self.b_dtype, storage.sB.data_ptr().toint(), cutlass.AddressSpace.smem, assumed_align=128)")
+                w("sB_h0 = cute.make_tensor(cute.recast_ptr(sB_ptr0, sw128, dtype=self.b_dtype), b_comp8)")
+                if ab_stages == 6:
+                    w("sA_h1 = cute.make_tensor(cute.recast_ptr(sA_ptr0 + (3 * CTA_TILE_MNK[0] * 256), sw128, dtype=self.a_dtype), a_comp8)")
+                    w("sB_h1 = cute.make_tensor(cute.recast_ptr(sB_ptr0 + (3 * B_ROWS * 256), sw128, dtype=self.b_dtype), b_comp8)")
+                w("acc_shape = tiled_mma.partition_shape_C((MMA_TILER_MNK[0], MMA_TILER_MNK[1]))")
+                w("tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, ACC_STAGES))")
+                w("")
+                w("gA_all = cute.local_tile(mA_tma, (CTA_TILE_MNK[0], 256), (None, None, None))")
+                w("gB_all = cute.local_tile(mB_tma, (B_ROWS, 256), (None, None, None))")
+                if c_t is not None:
+                    w("gC_all = cute.local_tile(mC_tma, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
+                    for es, _egv in extra_tma_stores:
+                        w(f"gC_all_{es.dest} = cute.local_tile(mC_tma_{es.dest}, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
+                w("tAsA, tAgA_all = cpasync.tma_partition(tma_atom_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA, 0, 2), cute.group_modes(gA_all, 0, 2))")
+                w("tBsB, tBgB_all = cpasync.tma_partition(tma_atom_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB, 0, 2), cute.group_modes(gB_all, 0, 2))")
+                w("gSFA_all = cute.local_tile(mSFA_tma, (CTA_TILE_MNK[0], 192), (None, None, None))")
+                w("gSFB_all = cute.local_tile(mSFB_tma, (CTA_TILE_MNK[1], 192), (None, None, None))")
+                w("tAsSFA, tAgSFA_all = cpasync.tma_partition(tma_atom_sfa, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFA_tma, 0, 2), cute.group_modes(gSFA_all, 0, 2))")
                 w("tAsSFA = cute.filter_zeros(tAsSFA)")
                 w("tAgSFA_all = cute.filter_zeros(tAgSFA_all)")
                 if mcast_sfb:
                     w("cta_coord_sfb = cta_layout_sfb_vmnk.get_hier_coord(cta_rank)")
                     w("sfb_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_sfb_vmnk, cta_coord_sfb, mcast_mode=1)")
-                    w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cta_coord_sfb[1], cute.make_layout(cute.size(cta_layout_sfb_vmnk, mode=[1])), cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))")
+                    w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cta_coord_sfb[1], cute.make_layout(cute.size(cta_layout_sfb_vmnk, mode=[1])), cute.group_modes(sSFB_tma, 0, 2), cute.group_modes(gSFB_all, 0, 2))")
                 else:
-                    w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))")
+                    w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFB_tma, 0, 2), cute.group_modes(gSFB_all, 0, 2))")
                 w("tBsSFB = cute.filter_zeros(tBsSFB)")
                 w("tBgSFB_all = cute.filter_zeros(tBgSFB_all)")
-            w("")
-            w("tmem.allocate(TMEM_COLS)")
-            w("tmem.relinquish_alloc_permit()")
-            w("tmem.wait_for_alloc()")
-            w("tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)")
-            w("tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)")
-            if is_blockscaled:
+                w("")
+                w("tmem.allocate(TMEM_COLS)")
+                w("tmem.relinquish_alloc_permit()")
+                w("tmem.wait_for_alloc()")
+                w("tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)")
+                w("tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)")
                 w("sfa_smem_one_k = cute.slice_(sfa_smem_staged, (None, None, None, 0))")
                 w("sfb_smem_one_k = cute.slice_(sfb_smem_staged, (None, None, None, 0))")
                 w("sfa_tmem_layout = bsl.make_tmem_layout_sfa(tiled_mma, MMA_TILER_MNK, SF_VEC, sfa_smem_one_k)")
-                w("sfb_tmem_layout = bsl.make_tmem_layout_sfb(tiled_mma_sfb, CTA_TILE_MNK, SF_VEC, sfb_smem_one_k)")
-                w("tmem_sfa_ptr = cute.recast_ptr(tmem_ptr + SFA_TMEM_OFFSET, dtype=self.sf_dtype)")
-                w("tmem_sfb_ptr = cute.recast_ptr(tmem_ptr + SFB_TMEM_OFFSET, dtype=self.sf_dtype)")
-                w("tCtSFA = cute.make_tensor(tmem_sfa_ptr, sfa_tmem_layout)")
-                w("tCtSFB = cute.make_tensor(tmem_sfb_ptr, sfb_tmem_layout)")
+                w("sfb_tmem_layout = bsl.make_tmem_layout_sfb(tiled_mma, MMA_TILER_MNK, SF_VEC, sfb_smem_one_k)")
                 w("cp_s2t_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(self.cta_group), self.sf_dtype)")
-                w("tiled_s2t_sfa = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFA))")
-                w("tiled_s2t_sfb = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFB))")
+                w("tCtSFA_0 = cute.make_tensor(cute.recast_ptr(tmem_ptr + SFA_TMEM_OFFSET, dtype=self.sf_dtype), sfa_tmem_layout)")
+                w("tCtSFB_0 = cute.make_tensor(cute.recast_ptr(tmem_ptr + SFB_TMEM_OFFSET, dtype=self.sf_dtype), sfb_tmem_layout)")
+                w("tiled_s2t_sfa = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFA_0))")
+                w("tiled_s2t_sfb = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFB_0))")
                 w("thr_s2t_sfa = tiled_s2t_sfa.get_slice(0)")
                 w("thr_s2t_sfb = tiled_s2t_sfb.get_slice(0)")
                 w("tCsSFA_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_s2t_sfa, thr_s2t_sfa.partition_S(cute.filter_zeros(sSFA)))")
-                w("tCtSFA_s2t = thr_s2t_sfa.partition_D(cute.filter_zeros(tCtSFA))")
                 w("tCsSFB_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_s2t_sfb, thr_s2t_sfb.partition_S(cute.filter_zeros(sSFB)))")
-                w("tCtSFB_s2t = thr_s2t_sfb.partition_D(cute.filter_zeros(tCtSFB))")
+                for _slot in range(4):
+                    w(f"tmem_sfa_s{_slot} = cute.recast_ptr(tmem_ptr + (SFA_TMEM_OFFSET + {_slot} * SFA_SLOT_COLS), dtype=self.sf_dtype)")
+                    w(f"tmem_sfb_s{_slot} = cute.recast_ptr(tmem_ptr + (SFB_TMEM_OFFSET + {_slot} * SFB_SLOT_COLS), dtype=self.sf_dtype)")
+                    w(f"tCtSFA_s2t_s{_slot} = thr_s2t_sfa.partition_D(cute.filter_zeros(cute.make_tensor(tmem_sfa_s{_slot}, sfa_tmem_layout)))")
+                    w(f"tCtSFB_s2t_s{_slot} = thr_s2t_sfb.partition_D(cute.filter_zeros(cute.make_tensor(tmem_sfb_s{_slot}, sfb_tmem_layout)))")
+                w("sfa_k_lay = cute.slice_(sfa_tmem_layout, (None, None, 0))")
+                w("sfb_k_lay = cute.slice_(sfb_tmem_layout, (None, None, 0))")
+            else:
+                w("thr_mma = tiled_mma.get_slice(cta_v)" if is_multicast else "thr_mma = tiled_mma.get_slice(cta_rank)")
+                w("tCrA = tiled_mma.make_fragment_A(sA)")
+                w("tCrB = tiled_mma.make_fragment_B(sB)")
+                w("acc_shape = tiled_mma.partition_shape_C((MMA_TILER_MNK[0], MMA_TILER_MNK[1]))")
+                w("tCtAcc_fake = tiled_mma.make_fragment_C(cute.append(acc_shape, ACC_STAGES))")
+                w("")
+                w("gA_all = cute.local_tile(mA_tma, (MMA_TILER_MNK[0], MMA_TILER_MNK[2]), (None, None, None))")
+                w("gB_all = cute.local_tile(mB_tma, (MMA_TILER_MNK[1], MMA_TILER_MNK[2]), (None, None, None))")
+                if c_t is not None:
+                    w("gC_all = cute.local_tile(mC_tma, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
+                    for es, _egv in extra_tma_stores:
+                        w(f"gC_all_{es.dest} = cute.local_tile(mC_tma_{es.dest}, (CTA_TILE_MNK[0], CTA_TILE_MNK[1]), (None, None, None))")
+                w("tCgA = thr_mma.partition_A(gA_all)")
+                w("tCgB = thr_mma.partition_B(gB_all)")
+                if mcast_a:
+                    w("a_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_vmnk, cta_coord_vmnk, mcast_mode=2)")
+                    w("tAsA, tAgA_all = cpasync.tma_partition(tma_atom_a, cta_n_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[2])), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))")
+                else:
+                    w("tAsA, tAgA_all = cpasync.tma_partition(tma_atom_a, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sA, 0, 3), cute.group_modes(tCgA, 0, 3))")
+                if mcast_b:
+                    w("b_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_vmnk, cta_coord_vmnk, mcast_mode=1)")
+                    w("tBsB, tBgB_all = cpasync.tma_partition(tma_atom_b, cta_m_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[1])), cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))")
+                else:
+                    w("tBsB, tBgB_all = cpasync.tma_partition(tma_atom_b, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sB, 0, 3), cute.group_modes(tCgB, 0, 3))")
+                if is_blockscaled:
+                    w("thr_mma_sfb = tiled_mma_sfb.get_slice(cutlass.Int32(0))")
+                    w("gSFA_all = cute.local_tile(mSFA_tma, (MMA_TILER_MNK[0], MMA_TILER_MNK[2]), (None, None, None))")
+                    w("gSFB_all = cute.local_tile(mSFB_tma, (CTA_TILE_MNK[1], MMA_TILER_MNK[2]), (None, None, None))")
+                    w("tCgSFA = thr_mma.partition_A(gSFA_all)")
+                    w("tCgSFB = thr_mma_sfb.partition_B(gSFB_all)")
+                    if mcast_a:
+                        w("sfa_mcast_mask = a_mcast_mask")
+                        w("tAsSFA, tAgSFA_all = cpasync.tma_partition(tma_atom_sfa, cta_n_peer, cute.make_layout(cute.size(cta_layout_vmnk, mode=[2])), cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))")
+                    else:
+                        w("tAsSFA, tAgSFA_all = cpasync.tma_partition(tma_atom_sfa, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFA, 0, 3), cute.group_modes(tCgSFA, 0, 3))")
+                    w("tAsSFA = cute.filter_zeros(tAsSFA)")
+                    w("tAgSFA_all = cute.filter_zeros(tAgSFA_all)")
+                    if mcast_sfb:
+                        w("cta_coord_sfb = cta_layout_sfb_vmnk.get_hier_coord(cta_rank)")
+                        w("sfb_mcast_mask = cpasync.create_tma_multicast_mask(cta_layout_sfb_vmnk, cta_coord_sfb, mcast_mode=1)")
+                        w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cta_coord_sfb[1], cute.make_layout(cute.size(cta_layout_sfb_vmnk, mode=[1])), cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))")
+                    else:
+                        w("tBsSFB, tBgSFB_all = cpasync.tma_partition(tma_atom_sfb, cutlass.Int32(0), cute.make_layout(1), cute.group_modes(sSFB, 0, 3), cute.group_modes(tCgSFB, 0, 3))")
+                    w("tBsSFB = cute.filter_zeros(tBsSFB)")
+                    w("tBgSFB_all = cute.filter_zeros(tBgSFB_all)")
+                w("")
+                w("tmem.allocate(TMEM_COLS)")
+                w("tmem.relinquish_alloc_permit()")
+                w("tmem.wait_for_alloc()")
+                w("tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)")
+                w("tCtAcc_base = cute.make_tensor(tmem_ptr, tCtAcc_fake.layout)")
+                if is_blockscaled:
+                    w("sfa_smem_one_k = cute.slice_(sfa_smem_staged, (None, None, None, 0))")
+                    w("sfb_smem_one_k = cute.slice_(sfb_smem_staged, (None, None, None, 0))")
+                    w("sfa_tmem_layout = bsl.make_tmem_layout_sfa(tiled_mma, MMA_TILER_MNK, SF_VEC, sfa_smem_one_k)")
+                    w("sfb_tmem_layout = bsl.make_tmem_layout_sfb(tiled_mma_sfb, CTA_TILE_MNK, SF_VEC, sfb_smem_one_k)")
+                    w("tmem_sfa_ptr = cute.recast_ptr(tmem_ptr + SFA_TMEM_OFFSET, dtype=self.sf_dtype)")
+                    w("tmem_sfb_ptr = cute.recast_ptr(tmem_ptr + SFB_TMEM_OFFSET, dtype=self.sf_dtype)")
+                    w("tCtSFA = cute.make_tensor(tmem_sfa_ptr, sfa_tmem_layout)")
+                    w("tCtSFB = cute.make_tensor(tmem_sfb_ptr, sfb_tmem_layout)")
+                    w("cp_s2t_atom = cute.make_copy_atom(tcgen05.Cp4x32x128bOp(self.cta_group), self.sf_dtype)")
+                    w("tiled_s2t_sfa = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFA))")
+                    w("tiled_s2t_sfb = tcgen05.make_s2t_copy(cp_s2t_atom, cute.filter_zeros(tCtSFB))")
+                    w("thr_s2t_sfa = tiled_s2t_sfa.get_slice(0)")
+                    w("thr_s2t_sfb = tiled_s2t_sfb.get_slice(0)")
+                    w("tCsSFA_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_s2t_sfa, thr_s2t_sfa.partition_S(cute.filter_zeros(sSFA)))")
+                    w("tCtSFA_s2t = thr_s2t_sfa.partition_D(cute.filter_zeros(tCtSFA))")
+                    w("tCsSFB_s2t = tcgen05.get_s2t_smem_desc_tensor(tiled_s2t_sfb, thr_s2t_sfb.partition_S(cute.filter_zeros(sSFB)))")
+                    w("tCtSFB_s2t = thr_s2t_sfb.partition_D(cute.filter_zeros(tCtSFB))")
             if spec.use_pdl:
                 w("cute.arch.griddepcontrol_wait()")
             w("")
@@ -1496,6 +1699,72 @@ def emit_tcgen05_from_spec(
                     return
 
                 if role.kind == "load":
+                    if is_sm103_k96:
+                        w("# ---- Role 1: SM103 Ultra FP4 TMA Loader Warp (3x256 AB boxes + 4x192 SF chunks)")
+                        w("if warp_id == TMA_WARP:")
+                        with w.block():
+                            _emit_role_regs(w, role.regs)
+                            w("ab_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, AB_STAGES)")
+                            w("sf_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, SF_STAGES)")
+                            _emit_tile_loop_open(w, True)
+                            with w.block():
+                                _emit_tile_coords(w)
+                                for st in rs.per_tile:
+                                    if st.op in ("wait", "clc_wait_decode"):
+                                        continue
+                                    _print_extra_step(w, st)
+                                l_in_expr = "cutlass.Int32(0)" if is_split_k else "l_t"
+                                w("m_cta = m_cl * CTA_GROUP_N + cta_rank")
+                                w("b_tile_idx = n_t * CTA_GROUP_N + cta_rank")
+                                w(f"tAgA = tAgA_all[(None, m_cta, None, {l_in_expr})]")
+                                w(f"tBgB = tBgB_all[(None, b_tile_idx, None, {l_in_expr})]")
+                                w(f"tAgSFA = tAgSFA_all[(None, m_cta, None, {l_in_expr})]")
+                                w(f"tBgSFB = tBgSFB_all[(None, n_t, None, {l_in_expr})]")
+                                if is_split_k:
+                                    _emit_split_k_bounds(w, need_start=True)
+                                    w("for k_off in range(k_len):")
+                                else:
+                                    w("for ks in range(k_tiles):")
+                                with w.block():
+                                    if is_split_k:
+                                        w("ks = k_start + k_off")
+
+                                    def _emit_ab_box(box_i: int) -> None:
+                                        w("ab_pipe.producer_acquire(ab_prod)")
+                                        w("mbar_ab = ab_pipe.producer_get_barrier(ab_prod)")
+                                        w(f"cute.copy(tma_atom_a, tAgA[(None, ks * 3 + {box_i})], tAsA[(None, ab_prod.index)], tma_bar_ptr=mbar_ab)")
+                                        w(f"cute.copy(tma_atom_b, tBgB[(None, ks * 3 + {box_i})], tBsB[(None, ab_prod.index)], tma_bar_ptr=mbar_ab)")
+                                        w("ab_prod.advance()")
+
+                                    def _emit_sf_chunk(sf_i: int) -> None:
+                                        w("sf_pipe.producer_acquire(sf_prod)")
+                                        w("mbar_sf = sf_pipe.producer_get_barrier(sf_prod)")
+                                        w(f"cute.copy(tma_atom_sfa, tAgSFA[(None, ks * 4 + {sf_i})], tAsSFA[(None, sf_prod.index)], tma_bar_ptr=mbar_sf)")
+                                        if mcast_sfb:
+                                            w(f"cute.copy(tma_atom_sfb, tBgSFB[(None, ks * 4 + {sf_i})], tBsSFB[(None, sf_prod.index)], tma_bar_ptr=mbar_sf, mcast_mask=sfb_mcast_mask)")
+                                        else:
+                                            w(f"cute.copy(tma_atom_sfb, tBgSFB[(None, ks * 4 + {sf_i})], tBsSFB[(None, sf_prod.index)], tma_bar_ptr=mbar_sf)")
+                                        w("sf_prod.advance()")
+
+                                    # Deadlock-free order: (AB Box0, SF0) -> (AB Box1, SF1) -> (SF2) -> (AB Box2, SF3)
+                                    _emit_ab_box(0)
+                                    _emit_sf_chunk(0)
+                                    _emit_ab_box(1)
+                                    _emit_sf_chunk(1)
+                                    _emit_sf_chunk(2)
+                                    _emit_ab_box(2)
+                                    _emit_sf_chunk(3)
+                                _emit_tile_loop_advance(w)
+                            for st in rs.tail:
+                                if st.op == "tail_drain":
+                                    w(f"{st.target}_pipe.producer_tail({st.target}_prod)")
+                                elif (st.op in ("named_barrier", "cluster_sync") and st.target in ("init", "exit", "done")) or st.op == "pdl_launch":
+                                    continue
+                                else:
+                                    _print_extra_step(w, st)
+                        w("")
+                        return
+
                     if rs.role == "tma_a":
                         w("# ---- Role: TMA A Loader Warp (E3 split_ab)")
                         w("if warp_id == TMA_A_WARP:")
@@ -1575,6 +1844,129 @@ def emit_tcgen05_from_spec(
                     return
 
                 if role.kind == "mma":
+                    if is_sm103_k96:
+                        w("# ---- Role 2: SM103 Ultra FP4 MMA Warp (leader CTA, K=96 x 8 per 768-K super-tile)")
+                        w("if warp_id == MMA_WARP and is_leader:")
+                        with w.block():
+                            _emit_role_regs(w, role.regs)
+                            w("ab_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, AB_STAGES)")
+                            w("ab_rel = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, AB_STAGES)")
+                            w("sf_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, SF_STAGES)")
+                            w("acc_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, ACC_STAGES)")
+                            w("mma_atom = cute.make_mma_atom(tiled_mma.op)")
+                            _emit_tile_loop_open(w, False)
+                            with w.block():
+                                for st in rs.per_tile:
+                                    if st.op == "acquire" and st.target == "acc":
+                                        w("acc_pipe.producer_acquire(acc_prod)")
+                                        w("tCtAcc = tCtAcc_base[(None, None, None, acc_prod.index)]")
+                                        w("mma_atom.set(tcgen05.Field.ACCUMULATE, False)")
+                                    elif st.op in ("wait", "clc_wait_decode"):
+                                        continue
+                                    else:
+                                        _print_extra_step(w, st)
+                                if is_split_k:
+                                    if use_clc:
+                                        w("l_t = work_tile.coord[2]")
+                                    else:
+                                        w("l_t = cid // (m_clusters * n_tiles)")
+                                    _emit_split_k_bounds(w, need_start=False)
+                                    w("for ks in range(k_len):")
+                                else:
+                                    w("for ks in range(k_tiles):")
+                                with w.block():
+                                    if ab_stages == 6:
+                                        w("is_h0 = (ab_cons.index == 0)")
+
+                                    def _emit_dot_kb(kb: int) -> None:
+                                        slot = kb // 2
+                                        if kb == 0:
+                                            w("mma_atom.set(tcgen05.Field.ACCUMULATE, ks > 0)")
+                                        elif kb == 1:
+                                            w("mma_atom.set(tcgen05.Field.ACCUMULATE, True)")
+                                        if kb % 2 == 0:
+                                            w(f"sfa_k = cute.make_tensor(tmem_sfa_s{slot}, sfa_k_lay)")
+                                            w(f"sfb_k = cute.make_tensor(tmem_sfb_s{slot}, sfb_k_lay)")
+                                        else:
+                                            w(f"sfa_k = cute.make_tensor(tmem_sfa_s{slot} + 18, sfa_k_lay)")
+                                            w(f"sfb_k = cute.make_tensor(tmem_sfb_s{slot} + (SFB_CHUNK_STRIDE + 2), sfb_k_lay)")
+                                        if ab_stages == 6:
+                                            w("if is_h0:")
+                                            with w.block():
+                                                w(f"cexp.dot_block_scaled(mma_atom, sA_h0[(None, None, {kb})], sfa_k, sB_h0[(None, None, {kb})], sfb_k, tCtAcc)")
+                                            w("else:")
+                                            with w.block():
+                                                w(f"cexp.dot_block_scaled(mma_atom, sA_h1[(None, None, {kb})], sfa_k, sB_h1[(None, None, {kb})], sfb_k, tCtAcc)")
+                                        else:
+                                            w(f"cexp.dot_block_scaled(mma_atom, sA_h0[(None, None, {kb})], sfa_k, sB_h0[(None, None, {kb})], sfb_k, tCtAcc)")
+
+                                    # Wait Box0 + SF0 -> S2T slot 0 -> kb 0, 1 -> release SF0
+                                    w("ab_pipe.consumer_wait(ab_cons)")
+                                    w("ab_cons.advance()")
+                                    w("sf_pipe.consumer_wait(sf_cons)")
+                                    w("cute.copy(tiled_s2t_sfa, tCsSFA_s2t[(None, None, None, None, sf_cons.index)], tCtSFA_s2t_s0)")
+                                    w("cute.copy(tiled_s2t_sfb, tCsSFB_s2t[(None, None, None, None, sf_cons.index)], tCtSFB_s2t_s0)")
+                                    _emit_dot_kb(0)
+                                    _emit_dot_kb(1)
+                                    w("sf_pipe.consumer_release(sf_cons)")
+                                    w("sf_cons.advance()")
+
+                                    # Wait Box1 + SF1 -> S2T slot 1 -> kb 2 -> release Box0 -> kb 3 -> release SF1
+                                    w("ab_pipe.consumer_wait(ab_cons)")
+                                    w("ab_cons.advance()")
+                                    w("sf_pipe.consumer_wait(sf_cons)")
+                                    w("cute.copy(tiled_s2t_sfa, tCsSFA_s2t[(None, None, None, None, sf_cons.index)], tCtSFA_s2t_s1)")
+                                    w("cute.copy(tiled_s2t_sfb, tCsSFB_s2t[(None, None, None, None, sf_cons.index)], tCtSFB_s2t_s1)")
+                                    _emit_dot_kb(2)
+                                    w("ab_pipe.consumer_release(ab_rel)")
+                                    w("ab_rel.advance()")
+                                    _emit_dot_kb(3)
+                                    w("sf_pipe.consumer_release(sf_cons)")
+                                    w("sf_cons.advance()")
+
+                                    # Wait SF2 -> S2T slot 2 -> kb 4 -> wait Box2 -> kb 5 -> release Box1 -> release SF2
+                                    w("sf_pipe.consumer_wait(sf_cons)")
+                                    w("cute.copy(tiled_s2t_sfa, tCsSFA_s2t[(None, None, None, None, sf_cons.index)], tCtSFA_s2t_s2)")
+                                    w("cute.copy(tiled_s2t_sfb, tCsSFB_s2t[(None, None, None, None, sf_cons.index)], tCtSFB_s2t_s2)")
+                                    _emit_dot_kb(4)
+                                    w("ab_pipe.consumer_wait(ab_cons)")
+                                    w("ab_cons.advance()")
+                                    _emit_dot_kb(5)
+                                    w("ab_pipe.consumer_release(ab_rel)")
+                                    w("ab_rel.advance()")
+                                    w("sf_pipe.consumer_release(sf_cons)")
+                                    w("sf_cons.advance()")
+
+                                    # Wait SF3 -> S2T slot 3 -> kb 6, 7 -> release Box2 -> release SF3
+                                    w("sf_pipe.consumer_wait(sf_cons)")
+                                    w("cute.copy(tiled_s2t_sfa, tCsSFA_s2t[(None, None, None, None, sf_cons.index)], tCtSFA_s2t_s3)")
+                                    w("cute.copy(tiled_s2t_sfb, tCsSFB_s2t[(None, None, None, None, sf_cons.index)], tCtSFB_s2t_s3)")
+                                    _emit_dot_kb(6)
+                                    _emit_dot_kb(7)
+                                    w("ab_pipe.consumer_release(ab_rel)")
+                                    w("ab_rel.advance()")
+                                    w("sf_pipe.consumer_release(sf_cons)")
+                                    w("sf_cons.advance()")
+
+                                for st in rs.per_tile_epilogue:
+                                    if st.op == "commit" and st.target == "acc":
+                                        w("acc_pipe.producer_commit(acc_prod)")
+                                        w("acc_prod.advance()")
+                                    elif st.op == "release" and st.target == "clc":
+                                        continue
+                                    else:
+                                        _print_extra_step(w, st)
+                                _emit_tile_loop_advance(w)
+                            for st in rs.tail:
+                                if st.op == "tail_drain":
+                                    w(f"{st.target}_pipe.producer_tail({st.target}_prod)")
+                                elif (st.op in ("named_barrier", "cluster_sync", "tmem_dealloc") and st.target in ("init", "exit", "done", "tAcc")) or st.op == "pdl_launch":
+                                    continue
+                                else:
+                                    _print_extra_step(w, st)
+                        w("")
+                        return
+
                     w("# ---- Role 2: MMA Warp (leader CTA)")
                     w("if warp_id == MMA_WARP and is_leader:")
                     with w.block():

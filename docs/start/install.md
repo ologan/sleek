@@ -14,7 +14,7 @@ Sleek is distributed as two Python packages:
 |---|---|
 | install and use CPU parts (`sleek-ptx`, plans, `sleek explain`, host tensors, flat tensor I/O, memory plans) | Linux (`x86_64` or `aarch64`, glibc >= 2.28), CPython >= 3.11 |
 | place tensors on a local GPU and launch verified kernels | an NVIDIA GPU and its driver (`libcuda.so.1`); no CUDA toolkit |
-| compile kernels on CPU (`sleek build`, `.so` bundles) | included by default (`nvidia-cutlass-dsl[cu13]==4.9.0`, `apache-tvm-ffi==0.1.14.post1`) |
+| compile kernels on CPU (`sleek build`, `.so` bundles) | included by default (`nvidia-cutlass-dsl[cu13]==4.9.0`, `apache-tvm-ffi>=0.1.16,<0.2`) |
 | run pre-compiled `.so` bundles on Modal (`B200` / `B300` / `H100`) | the `remote` extra (`modal>=1.0,<2`) and `modal setup` |
 
 Sleek targets NVIDIA Blackwell: workstation cards (`sm_120a`), B200 (`sm_100f` / `sm_100a`), and B300 (`sm_100f`
@@ -37,7 +37,7 @@ Tagged releases and rolling `dev` wheels from `main` are also published as GitHu
 
 ```bash
 # Tagged release:
-pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.2.2 ologan-sleek
+pip install --find-links https://github.com/ologan/sleek/releases/expanded_assets/v0.2.3 ologan-sleek
 
 # Rolling dev wheels from main:
 pip install --pre --find-links https://github.com/ologan/sleek/releases/expanded_assets/dev ologan-sleek
@@ -74,7 +74,7 @@ sleek doctor --no-gpu
 
 ## Agent Skills
 
-`ologan-sleek` bundles two Agent Skills (`sleek-kernels` and `sleek-autograd-runtime`) matching the installed wheel version:
+`ologan-sleek` bundles seven Agent Skills (`sleek-quickstart`, `sleek-ptx`, `sleek-kernels`, `sleek-autograd-runtime`, `sleek-perf-profiling`, `sleek-modal-preflight`, and `sleek-adversarial-review`) matching the installed wheel version:
 
 ```bash
 sleek skills install             # installs into .agents/skills/ (default)

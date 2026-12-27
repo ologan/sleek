@@ -103,14 +103,14 @@ dependencies = [
 
 [[package]]
 name = "sleek-host-verify"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "sleek-native"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "pyo3",

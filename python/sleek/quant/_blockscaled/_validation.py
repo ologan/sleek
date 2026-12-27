@@ -660,16 +660,19 @@ def validate_fp8_128x128_quant(
 
 
 def validate_nvfp4_layout(sf_layout: str = "cutlass_128x4", *, fn_name: str = "nvfp4_quant") -> str:
-    """Validate NVFP4 scale-factor layout, rejecting ``NVFP4_MODELOPT`` ``flat_2d`` GPU quant loudly."""
+    """Validate NVFP4 scale-factor layout, accepting ``cutlass_128x4`` and bit-identical ``sm103_8x4x4``."""
     norm = str(sf_layout).strip().lower()
     if norm == "flat_2d":
         raise NotImplementedError(
             f"{fn_name}: GPU quantization for NVFP4_MODELOPT ('flat_2d') layout is not implemented; "
-            "use 'cutlass_128x4' for GPU quantization or pack_nvfp4_modelopt_np on host"
+            "use 'cutlass_128x4' or 'sm103_8x4x4' for GPU quantization or pack_nvfp4_modelopt_np on host"
         )
-    if norm != "cutlass_128x4":
-        raise ValueError(f"{fn_name}: unsupported NVFP4 sf_layout {sf_layout!r}; expected 'cutlass_128x4'")
-    return "cutlass_128x4"
+    if norm not in ("cutlass_128x4", "sm103_8x4x4"):
+        raise ValueError(
+            f"{fn_name}: unsupported NVFP4 sf_layout {sf_layout!r}; "
+            "expected 'cutlass_128x4' or 'sm103_8x4x4'"
+        )
+    return norm
 
 
 def _resolve_2d_dims(

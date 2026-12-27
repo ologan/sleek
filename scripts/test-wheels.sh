@@ -19,6 +19,28 @@ CONTAINER=${CONTAINER:-$(command -v docker || command -v podman || true)}
 [ -n "$CONTAINER" ] || { echo "test-wheels.sh: neither docker nor podman found" >&2; exit 2; }
 PY_HOST=${PY_HOST:-$(command -v python3)}
 "$PY_HOST" scripts/build_wheel_index.py --audit-dist "$OUT"
+if [ "${SKIP_PYPI_YANK_CHECK:-0}" != "1" ] && command -v uv >/dev/null 2>&1; then
+    _uv_tmp="$(mktemp -d)"
+    _sleek_whl=""
+    for _w in "$OUT"/ologan_sleek-*"_${ARCH}.whl" "$OUT"/ologan_sleek-*.whl; do
+        [ -f "$_w" ] && { _sleek_whl="$_w"; break; }
+    done
+    _ptx_whl=""
+    for _w in "$OUT"/sleek_ptx-*.whl; do
+        [ -f "$_w" ] && { _ptx_whl="$_w"; break; }
+    done
+    if [ -n "$_sleek_whl" ] && [ -n "$_ptx_whl" ]; then
+        _uv_plat=()
+        if [ "$ARCH" != "$(uname -m)" ]; then
+            _uv_plat=(--python-platform "${ARCH}-unknown-linux-gnu")
+        fi
+        uv venv -q --python 3.12 "$_uv_tmp/v" \
+            && uv pip install --python "$_uv_tmp/v/bin/python" ${_uv_plat[@]+"${_uv_plat[@]}"} --dry-run --no-progress "$_sleek_whl" "$_ptx_whl" >/dev/null \
+            || { rm -rf "$_uv_tmp"; echo "test-wheels.sh: uv PyPI dependency resolution / yank check FAILED for $_sleek_whl" >&2; exit 1; }
+        echo "test-wheels.sh: uv PyPI dependency resolution & yank check PASS (arch=$ARCH)"
+    fi
+    rm -rf "$_uv_tmp"
+fi
 EXTRA_ENV=(-e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1)
 if [ "$ARCH" = "aarch64" ] && [ "$(uname -m)" != "aarch64" ]; then
     # Avoid QEMU user-mode SVE bugs in OpenBLAS inside emulated aarch64 containers.
@@ -44,7 +66,7 @@ run_one_python() {
     local log="/tmp/test-$py.log"
     {
         /opt/python/$py/bin/python -m venv "/tmp/$py"
-        "/tmp/$py/bin/python" -m pip install -q --cache-dir "$PIP_CACHE_DIR" pytest pytest-xdist numpy "nvidia-cutlass-dsl[cu13]==4.9.0" "apache-tvm-ffi==0.1.14.post1"
+        "/tmp/$py/bin/python" -m pip install -q --cache-dir "$PIP_CACHE_DIR" pytest pytest-xdist numpy "nvidia-cutlass-dsl[cu13]==4.9.0" "apache-tvm-ffi>=0.1.16,<0.2"
         "/tmp/$py/bin/python" -m pip install -q --no-index --find-links "/io/$OUT" ologan-sleek sleek-ptx
         export SLEEK_DSL_BLOCK=torch
         "/tmp/$py/bin/sleek" --version >/dev/null

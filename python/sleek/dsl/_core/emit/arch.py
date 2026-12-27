@@ -69,6 +69,10 @@ class BlackwellArch:
         return self.target.has("warp_mma_blockscaled") or self.target.has("tcgen05_mma_mxf4nvf4_block16_1cta")
 
     @property
+    def has_ultra_fp4_k96(self) -> bool:
+        return self.target.has("tcgen05_mma_sm103_mxf4nvf4_k96_1cta")
+
+    @property
     def has_tma_reduce_store(self) -> bool:
         return self.target.has("tma_reduce_add_2d") or self.target.has("tma")
 

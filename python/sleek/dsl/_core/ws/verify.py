@@ -297,13 +297,27 @@ class _Tcgen05Verifier:
 
         # Per-role single-tile step order checks (bracketing, swapped steps, wait_tmem_ld/st, fence_proxy)
         for rn, rs in smap.items():
-            # Unroll 1 tile with K=1 to inspect exact per-role local ordering
+            # Unroll 1 tile with K=1 to inspect exact per-role local ordering.
+            # Track reference counts so overlapping multi-stage brackets (e.g. SM103
+            # 3-box AB circular buffer holding Box0+Box1 simultaneously) verify cleanly.
             body = rs.per_tile + rs.per_k + rs.per_tile_epilogue
-            acquired: set[tuple[str, int]] = set()
-            waited: set[tuple[str, int]] = set()
+            acquired: dict[tuple[str, int], int] = {}
+            waited: dict[tuple[str, int], int] = {}
             tmem_ld_pending: set[str] = set()
             tmem_st_pending: set[str] = set()
             proxy_fenced = False
+
+            def _held(counts: dict[tuple[str, int], int], tgt: str, chk: int) -> bool:
+                return counts.get((tgt, chk), 0) > 0 or counts.get((tgt, -1), 0) > 0
+
+            def _inc(counts: dict[tuple[str, int], int], tgt: str, chk: int) -> None:
+                counts[(tgt, chk)] = counts.get((tgt, chk), 0) + 1
+
+            def _dec(counts: dict[tuple[str, int], int], tgt: str, chk: int) -> None:
+                if counts.get((tgt, chk), 0) > 0:
+                    counts[(tgt, chk)] -= 1
+                elif counts.get((tgt, -1), 0) > 0:
+                    counts[(tgt, -1)] -= 1
 
             for st in body:
                 if st.op == "acquire":
@@ -311,14 +325,14 @@ class _Tcgen05Verifier:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} acquire unknown channel {st.target!r}", None, "declare channel")
                     if cmap[st.target].producer_role != rn:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} acquires channel {st.target!r} owned by {cmap[st.target].producer_role!r}", None, "match producer role")
-                    acquired.add((st.target, st.chunk))
+                    _inc(acquired, st.target, st.chunk)
                 elif st.op == "issue_tma":
-                    if (st.target, st.chunk) not in acquired and (st.target, -1) not in acquired:
+                    if not _held(acquired, st.target, st.chunk):
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} issue_tma({st.target}) outside acquire..commit bracket (swapped steps)", None, "place issue_tma between acquire and commit")
                 elif st.op == "tmem_copy":
                     # S2T tcgen05.cp (scale factors SMEM -> TMEM) issued by MMA warp inside wait..release bracket
                     if st.target in cmap:
-                        if (st.target, st.chunk) not in waited and (st.target, -1) not in waited:
+                        if not _held(waited, st.target, st.chunk):
                             raise EmitError(
                                 "E-WS",
                                 f"{self.name}: role {rn!r} tmem_copy({st.target}) outside wait..release bracket",
@@ -345,14 +359,14 @@ class _Tcgen05Verifier:
                 elif st.op == "issue_mma":
                     for src in st.sources:
                         if src in cmap:
-                            if (src, st.chunk) not in waited and (src, -1) not in waited:
+                            if not _held(waited, src, st.chunk):
                                 raise EmitError(
                                     "E-WS",
                                     f"{self.name}: role {rn!r} issue_mma reads {src!r} outside wait..release bracket (dropped wait or early release)",
                                     None, "wait on source channel before issue_mma and release only after",
                                 )
                     if st.dest in cmap:
-                        if (st.dest, st.chunk) not in acquired and (st.dest, -1) not in acquired:
+                        if not _held(acquired, st.dest, st.chunk):
                             raise EmitError(
                                 "E-WS",
                                 f"{self.name}: role {rn!r} issue_mma writes {st.dest!r} outside acquire..commit bracket",
@@ -361,11 +375,11 @@ class _Tcgen05Verifier:
                 elif st.op == "tmem_load":
                     if st.target in cmap:
                         ch_l = cmap[st.target]
-                        in_wait = (st.target, st.chunk) in waited or (st.target, -1) in waited
+                        in_wait = _held(waited, st.target, st.chunk)
                         in_acq_rmw = (
                             ch_l.kind == "threads_to_threads"
                             and ch_l.resource in self.res_map()
-                            and ((st.target, st.chunk) in acquired or (st.target, -1) in acquired)
+                            and _held(acquired, st.target, st.chunk)
                         )
                         if not (in_wait or in_acq_rmw):
                             raise EmitError(
@@ -379,11 +393,11 @@ class _Tcgen05Verifier:
                 elif st.op == "tmem_store":
                     if st.target in cmap:
                         ch_s = cmap[st.target]
-                        in_acq = (st.target, st.chunk) in acquired or (st.target, -1) in acquired
+                        in_acq = _held(acquired, st.target, st.chunk)
                         in_one_way_prod = ch_s.one_way and ch_s.producer_role == rn
                         in_wait_inplace = (
                             ch_s.kind == "mma_to_threads"
-                            and ((st.target, st.chunk) in waited or (st.target, -1) in waited)
+                            and _held(waited, st.target, st.chunk)
                         )
                         if not (in_acq or in_one_way_prod or in_wait_inplace):
                             raise EmitError(
@@ -398,7 +412,7 @@ class _Tcgen05Verifier:
                     ch = cmap.get(st.target)
                     if ch is None:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} commit unknown channel {st.target!r}", None, "declare channel")
-                    if not ch.one_way and (st.target, st.chunk) not in acquired and (st.target, -1) not in acquired:
+                    if not ch.one_way and not _held(acquired, st.target, st.chunk):
                         raise EmitError(
                             "E-WS",
                             f"{self.name}: role {rn!r} commit({st.target}) without prior acquire (swapped steps)",
@@ -413,19 +427,18 @@ class _Tcgen05Verifier:
                             f"{self.name}: role {rn!r} commits {ch.kind} channel {st.target!r} before wait_tmem_st (tcgen05.wait::st required)",
                             None, "emit wait_tmem_st (fence_view_async_tmem_store) before producer_commit",
                         )
-                    acquired.discard((st.target, st.chunk))
-                    acquired.discard((st.target, -1))
+                    _dec(acquired, st.target, st.chunk)
                 elif st.op == "wait":
                     if st.target not in cmap:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} wait unknown channel {st.target!r}", None, "declare channel")
                     if rn not in cmap[st.target].consumer_roles:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} waits on channel {st.target!r} without being a declared consumer", None, "add role to consumer_roles")
-                    waited.add((st.target, st.chunk))
+                    _inc(waited, st.target, st.chunk)
                 elif st.op == "release":
                     ch = cmap.get(st.target)
                     if ch is None:
                         raise EmitError("E-WS", f"{self.name}: role {rn!r} release unknown channel {st.target!r}", None, "declare channel")
-                    if (st.target, st.chunk) not in waited and (st.target, -1) not in waited:
+                    if not _held(waited, st.target, st.chunk):
                         raise EmitError(
                             "E-WS",
                             f"{self.name}: role {rn!r} release({st.target}) without prior wait (swapped steps)",
@@ -452,8 +465,7 @@ class _Tcgen05Verifier:
                         )
                     if ch.kind == "tma_to_threads":
                         proxy_fenced = False
-                    waited.discard((st.target, st.chunk))
-                    waited.discard((st.target, -1))
+                    _dec(waited, st.target, st.chunk)
                 elif st.op == "fence_proxy":
                     if not allow_racy and tmem_ld_pending:
                         raise EmitError(

@@ -127,6 +127,7 @@ from ._gdn_ptx_common import (
     _validate_gdp_step_dk,
     _validate_gdp_step_dv,
     _validate_io_dtype,
+    _validate_state_rec_bv_tile,
 )
 from ._gdp import (
     GDPBwdWorkspace,
@@ -449,6 +450,7 @@ def _gdn_spec_state_rec(
     io_dtype: str = "bfloat16",
     has_doc_id: bool = False,
     pdl: bool = True,
+    bv_tile: int = 32,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     fn = "gdn_aot_spec('state_recurrence')"
@@ -456,10 +458,21 @@ def _gdn_spec_state_rec(
     C = _validate_chunk_size(chunk_size, fn)
     DK = _validate_gdn_dim(d_k, "d_k", fn)
     DV = _validate_gdn_dim(d_v, "d_v", fn)
+    bv = _validate_state_rec_bv_tile(bv_tile, fn)
     io_norm = _validate_io_dtype(io_dtype, "io_dtype", fn)
     doc_f = bool(has_doc_id)
     return _state_rec_aot_spec(
-        tgt, C=C, DK=DK, DV=DV, nh=1, io_dt=io_norm, has_doc_id=doc_f, pad_resets_state=doc_f, pdl=bool(pdl), cache_dir=cache_dir
+        tgt,
+        C=C,
+        DK=DK,
+        DV=DV,
+        nh=1,
+        io_dt=io_norm,
+        has_doc_id=doc_f,
+        pad_resets_state=doc_f,
+        pdl=bool(pdl),
+        bv_tile=bv,
+        cache_dir=cache_dir,
     )
 
 
@@ -681,7 +694,9 @@ def gdn_aot_spec(
     """Build a Layer-2 CuTe-AOT factory spec dict for a Gated DeltaNet fwd, step, or bwd kernel.
 
     Preserves ``max_regs=(32 if C == 32 else 48)`` on ``"tri_inv"``, ``pad_resets_state=bool(has_doc_id)``,
-    and ``supports_pdl(target)`` gating so offline AOT cache keys match runtime 1:1.
+    and ``supports_pdl(target)`` gating so offline AOT cache keys match runtime 1:1. For
+    ``kind="state_recurrence"``, ``bv_tile`` defaults to ``32``; pass ``bv_tile=16`` when
+    precompiling small-grid ``d_v >= 64`` shapes (``B * H * (d_v // 32) <= 128``).
     """
     dispatch = {
         "chunk_cumsum": _gdn_spec_chunk_cumsum,
@@ -843,6 +858,7 @@ def _gdp_spec_state_rec(
     io_dtype: str = "bfloat16",
     has_doc_id: bool = False,
     pdl: bool = True,
+    bv_tile: int = 32,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     fn = "gdp_aot_spec('state_recurrence')"
@@ -851,6 +867,7 @@ def _gdp_spec_state_rec(
     DK = _validate_gdp_dk(d_k, "d_k", fn)
     DV = _validate_gdp_dv(d_v, "d_v", fn)
     nh = _validate_gdp_nh_val(n_h, fn)
+    bv = _validate_state_rec_bv_tile(bv_tile, fn)
     io_norm = _validate_io_dtype(io_dtype, "io_dtype", fn)
     return _state_rec_aot_spec(
         tgt,
@@ -862,6 +879,7 @@ def _gdp_spec_state_rec(
         has_doc_id=bool(has_doc_id),
         pad_resets_state=False,
         pdl=bool(pdl),
+        bv_tile=bv,
         cache_dir=cache_dir,
     )
 
@@ -1176,7 +1194,9 @@ def gdp_aot_spec(
     """Build a Layer-2 CuTe-AOT factory spec dict for a Gated DeltaProduct fwd, step, bwd, gates, or pack kernel.
 
     Preserves ``max_regs=(32 if C == 32 else 48)`` on ``"tri_inv"``, ``pad_resets_state=False``,
-    and ``supports_pdl(target)`` gating so offline AOT cache keys match runtime 1:1.
+    and ``supports_pdl(target)`` gating so offline AOT cache keys match runtime 1:1. For
+    ``kind="state_recurrence"``, ``bv_tile`` defaults to ``32``; pass ``bv_tile=16`` when
+    precompiling small-grid ``d_v >= 64`` shapes (``B * H_v * (d_v // 32) <= 128``).
     """
     dispatch = {
         "pack_vkq": _gdp_spec_pack_vkq,
@@ -1299,7 +1319,8 @@ def _gdn_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) -> 
         gdn_aot_spec("chunk_tx", tgt, chunk_size=64, dim=64, mode="w", pdl=use_pdl, cache_dir=cache_dir),
         gdn_aot_spec("chunk_tx", tgt, chunk_size=64, dim=64, mode="u", pdl=use_pdl, cache_dir=cache_dir),
         gdn_aot_spec("chunk_tx", tgt, chunk_size=64, dim=64, mode="bwd_r", pdl=use_pdl, cache_dir=cache_dir),
-        gdn_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, pdl=use_pdl, cache_dir=cache_dir),
+        gdn_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, bv_tile=32, pdl=use_pdl, cache_dir=cache_dir),
+        gdn_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, bv_tile=16, pdl=use_pdl, cache_dir=cache_dir),
         gdn_aot_spec("chunk_output", tgt, chunk_size=64, d_k=64, d_v=64, pdl=use_pdl, cache_dir=cache_dir),
         gdn_aot_spec("step", tgt, d_k=64, d_v=64, pdl=use_pdl, cache_dir=cache_dir),
         gdn_aot_spec("bwd_du_intra", tgt, chunk_size=64, d_k=64, d_v=64, pdl=use_pdl, cache_dir=cache_dir),
@@ -1321,7 +1342,9 @@ def _gdp_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) -> 
         gdp_aot_spec("chunk_tx", tgt, chunk_size=64, dim=64, mode="w", n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_tx", tgt, chunk_size=64, dim=32, mode="u", n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_tx", tgt, chunk_size=64, dim=32, mode="bwd_r", n_h=3, pdl=use_pdl, cache_dir=cache_dir),
-        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, n_h=3, bv_tile=32, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, n_h=3, bv_tile=16, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_output", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("step", tgt, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("bwd_du_intra", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),

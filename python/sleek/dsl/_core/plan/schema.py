@@ -827,6 +827,7 @@ def common_gemm_plan_fields(
     mma_op: str,
     *,
     card_name: str | None = None,
+    mma_op_legal: LegalDomain | None = None,
 ) -> list[PlanField]:
     """Build the common leading ``PlanField`` list shared by SM10x and SM12x GEMM schemas."""
     fields: list[PlanField] = []
@@ -846,9 +847,14 @@ def common_gemm_plan_fields(
             DefaultRule("target_smem_cap", lambda _f: True, tgt.smem_capacity, "derived",
                         "target's per-block shared memory (explicit, never queried)"),
         )),
-        PlanField("mma_op", legal=Unbounded("str"), pinnable=False, rules=(
-            DefaultRule("program_mma_op", lambda _f: True, mma_op, "derived", "the program's MMA"),
-        )),
+        PlanField(
+            "mma_op",
+            legal=mma_op_legal if mma_op_legal is not None else Unbounded("str"),
+            pinnable=mma_op_legal is not None,
+            rules=(
+                DefaultRule("program_mma_op", lambda _f: True, mma_op, "derived", "the program's MMA"),
+            ),
+        ),
     ])
     if card_name is not None:
         fields.append(PlanField("card", legal=Unbounded("str"), pinnable=False, rules=(

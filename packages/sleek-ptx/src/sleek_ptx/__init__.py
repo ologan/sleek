@@ -19,7 +19,7 @@ from .fence_lint import async_free, diagnostics, lint_accepts, lint_text, pdl_li
 from .ptx_fingerprint import bag_diff, fingerprint
 from .sass_stats import inspect_object, inspect_symbols, parse_elf_symbols
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __all__ = ["RULES", "Rule", "__version__", "async_free", "bag_diff", "diagnostics", "fingerprint", "get_rule",
            "inspect_object", "inspect_symbols", "lint_accepts", "lint_text", "list_rules", "module_fingerprint",
            "parse_elf_symbols", "pdl_lint_text", "reasons", "to_sarif", "verdict"]

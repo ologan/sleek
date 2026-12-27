@@ -18,7 +18,11 @@ from .._tensor_checks import (
     _pick_stream_ref,
     _record_foreign_stream,
 )
-from ..ptx import alloc_like, resolve_stream
+from ..ptx import alloc_like, resolve_stream, resolve_target
+from ._dsl_ops import (
+    _hosted_live_device_arch,
+    _try_hosted_tc_kernel as _shared_try_hosted_tc_kernel,
+)
 from ._attn_cute import (
     ATTENTION_AOT_TARGETS,
     gqa_decode_fused,
@@ -68,13 +72,30 @@ def _try_hosted_kernel(name: str, htgt: str) -> Any | None:
         return None
     try:
         kern = hosted.kernel(name, target=htgt)
-    except (SystemExit, FileNotFoundError, OSError, RuntimeError, LookupError, ImportError):
+    except (
+        hosted.UnverifiedError,
+        SystemExit,
+        FileNotFoundError,
+        OSError,
+        RuntimeError,
+        LookupError,
+        ImportError,
+    ):
         with _HOSTED_KERNEL_LOCK:
             _HOSTED_KERNEL_CACHE[ckey] = None
         return None
     with _HOSTED_KERNEL_LOCK:
         _HOSTED_KERNEL_CACHE[ckey] = kern
     return kern
+
+
+def _try_hosted_tc_kernel(name: str, raw_target: str | None) -> Any | None:
+    """Resolve a hosted Tensor-Core attention kernel along ``htgt -> TARGETS[t].parent``."""
+    return _shared_try_hosted_tc_kernel(
+        name,
+        raw_target,
+        lookup_fn=_try_hosted_kernel,
+    )
 
 
 @dataclass
@@ -215,8 +236,9 @@ def prefill(
     - When ``pos_dev is None``, ``use_hosted_tc`` (defaulting to ``use_tc``) is True, and
       ``head_dim in (64, 128)`` with ``T >= 16`` (or explicit ``lse`` / ``window != 0``),
       dispatches the verified Tensor-Core FlashAttention kernel (``attn_prefill_tc_gqa_d64`` /
-      ``d128``) with automatic ``sm_100a -> sm_100f`` baseline normalization and capture-safe
-      fallback to the portable pure-PTX kernel when ``window == 0``.
+      ``d128``) along the ``htgt -> TARGETS[t].parent`` chain (e.g.
+      ``sm_103a -> sm_103f -> sm_100f``, ``sm_100a -> sm_100f``, ``sm_121a -> sm_120a``) with
+      capture-safe fallback to the portable pure-PTX kernel when ``window == 0``.
     - When ``pos_dev is not None`` (100% ``CUDAGraph``-safe verify), ``T < 16`` (without
       ``lse``/``window``), ``head_dim not in (64, 128)``, or ``use_tc=False``, dispatches directly
       to the portable 4-target pure-PTX kernel (``window == 0`` only).
@@ -242,10 +264,8 @@ def prefill(
         and (t_len >= 16 or window != 0 or lse is not None)
     )
     if want_hosted_tc:
-        htgt = hosted.resolve_target(target)
-        hosted_lookup_tgt = "sm_100f" if htgt == "sm_100a" else htgt
         kname = "attn_prefill_tc_gqa_d64" if head_dim == 64 else "attn_prefill_tc_gqa_d128"
-        hk = _try_hosted_kernel(kname, hosted_lookup_tgt) if hosted_lookup_tgt in ("sm_120a", "sm_100f") else None
+        hk = _try_hosted_tc_kernel(kname, target)
         if hk is None and _capture.depth > 0 and (window != 0 or lse is not None):
             raise CaptureError(
                 "sleek.models.attention.prefill: hosted TC FlashAttention kernel must be warmed outside "
@@ -433,7 +453,7 @@ def hosted_lowp_attention_kernel(op_name: str):
     prog_name = f"attn_lowp_dyn_{digest}"
     cat_dir = hosted.store().root / "dyn_catalogs"
     cat_path = cat_dir / f"{prog_name}.py"
-    eff_target = hosted.resolve_target(None)
+    eff_target = resolve_target(None, fallback=None, sm10_family=True, device_arch_fn=_hosted_live_device_arch)
     k = (prog_name, str(cat_path), eff_target)
     with hosted._lock:
         already = hosted._KERNELS.get(k)

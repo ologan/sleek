@@ -16,15 +16,18 @@ class QFmt:
     EMAX = {"Float8E4M3FN": 448, "Float8E5M2": 57344, "Float4E2M1FN": 6}
 
     def __init__(self, codes, scales, rule: str = "", norm_const: str = "", norm_const_var: str = ""):
+        self.elem, self.scale, self.vec = codes.vtype.dtype.cutlass, scales.vtype.dtype.cutlass, scales.vtype.vec
         sf_layout = getattr(scales, "sf_layout", "cutlass_128x4")
-        if sf_layout != "cutlass_128x4":
+        is_nvfp4_vec16 = (self.elem == "Float4E2M1FN" and self.scale == "Float8E4M3FN" and self.vec == 16)
+        ok_sf_layouts = ("cutlass_128x4", "sm103_8x4x4") if is_nvfp4_vec16 else ("cutlass_128x4",)
+        if sf_layout not in ok_sf_layouts:
+            ok_lbl = " or ".join(repr(x) for x in ok_sf_layouts)
             raise EmitError(
                 "E-QUANT-SCALES",
-                f"QFmt does not support scale layout {sf_layout!r} ('cutlass_128x4' only)",
+                f"QFmt does not support scale layout {sf_layout!r} ({ok_lbl} only)",
                 None,
-                "use cutlass_128x4 scales for GEMM epilogue quantisers",
+                f"use {ok_lbl} scales for GEMM epilogue quantisers",
             )
-        self.elem, self.scale, self.vec = codes.vtype.dtype.cutlass, scales.vtype.dtype.cutlass, scales.vtype.vec
         self.emax = self.EMAX[self.elem]
         self.bits = codes.vtype.dtype.width
         self.row = scales.along == codes.vtype.shape[1]

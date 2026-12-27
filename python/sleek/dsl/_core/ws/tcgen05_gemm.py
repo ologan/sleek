@@ -53,6 +53,17 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
     # Per-CTA operand bytes (dense BF16 = 2 B/elem; block-scaled FP8 = 1 B, FP4 = 0.5 B + scale bytes)
     pop = g.product_op()
     is_blockscaled = bool(pop.scales)
+    is_sm103_k96 = (plan.get("mma_op") == "tcgen05.SM103MmaMXF4NVF4Op")
+    if is_sm103_k96 and (cluster_m, cluster_n) != (cta_group, 1):
+        from ..base import EmitError
+        raise EmitError(
+            "E-SHAPE",
+            f"{g.name}: tcgen05.SM103MmaMXF4NVF4Op does not support multicast clusters "
+            f"(got cluster_shape=({cluster_m}, {cluster_n}, 1) for cta_group={cta_group})",
+            None,
+            f"use tcgen05.cluster_shape_mn=({cta_group}, 1)",
+        )
+    sf_stages = int(plan.get("tcgen05.sf_stages", 4)) if is_sm103_k96 else 0
     a_bits = g.values[pop.a].vtype.dtype.width
     b_bits = g.values[pop.b].vtype.dtype.width
     if plan.get("mma_op") == "tcgen05.MmaMXF8F6F4Op":
@@ -60,24 +71,36 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         b_bits = max(b_bits, 8)
     cta_m = mma_m // cta_group
     cta_n = mma_n
-    if is_blockscaled:
+    if is_sm103_k96:
+        # SM103 Ultra FP4 circular buffers: AB uses 256-K boxes (128 B/row), SF uses independent 192-K chunks (12 B/row)
+        a_bytes_cta = cta_m * 128
+        b_bytes_cta = (mma_n // cta_group) * 128
+        sfa_bytes_cta = cta_m * 12
+        sfb_bytes_cta = cta_n * 12
+        ab_stage_bytes = a_bytes_cta + b_bytes_cta
+        sf_stage_bytes = sfa_bytes_cta + sfb_bytes_cta
+    elif is_blockscaled:
         sf_vec = int(plan["sf_vec"])
         a_bytes_cta = (cta_m * tile_k * a_bits) // 8
         b_bytes_cta = ((mma_n // cta_group) * tile_k * b_bits) // 8
         sfa_bytes_cta = cta_m * (tile_k // sf_vec)
         sfb_bytes_cta = cta_n * (tile_k // sf_vec)  # SFB uses CtaGroup.ONE (full N per CTA)
         ab_stage_bytes = a_bytes_cta + b_bytes_cta + sfa_bytes_cta + sfb_bytes_cta
+        sf_stage_bytes = 0
     else:
         a_bytes_cta = cta_m * tile_k * 2
         b_bytes_cta = (mma_n // cta_group) * tile_k * 2
         sfa_bytes_cta = 0
         sfb_bytes_cta = 0
         ab_stage_bytes = a_bytes_cta + b_bytes_cta
-    use_tma_store = bool(plan.get("tcgen05.use_tma_store", True))
+        sf_stage_bytes = 0
     main_stores = [op for op in g.ops if isinstance(op, StoreOp) and not op.dest.endswith("_mirror")]
     normal_stores = [op for op in main_stores if not op.pair_mode]
-    expand_pair_stores = [op for op in main_stores if op.pair_mode == "expand"]
-    compact_pair_stores = [op for op in main_stores if op.pair_mode == "compact"]
+    use_tma_store = bool(plan.get("tcgen05.use_tma_store", bool(normal_stores))) and bool(normal_stores)
+    pair_stores = [op for op in main_stores if op.pair_mode]
+    expand_pair_stores = [op for op in pair_stores if op.pair_mode == "expand"]
+    compact_pair_stores = [op for op in pair_stores if op.pair_mode == "compact"]
+    normal_quants = [op for op in g.ops if isinstance(op, QuantiseOp) and op.is_gemm_sink and not op.pair_mode]
     compact_quants = [op for op in g.ops if isinstance(op, QuantiseOp) and op.is_gemm_sink and op.pair_mode == "compact"]
     quant_tma_store = bool(plan.get("tcgen05.quant_tma_store", False))
     tma_quants = (
@@ -104,7 +127,11 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         not use_tma_store
         and not normal_stores
         and bool(expand_pair_stores)
+        and not compact_pair_stores
+        and all(op.pair_mode == "expand" for op in pair_stores)
         and bool(expand_pair_in_names)
+        and not normal_quants
+        and not compact_quants
         and not is_blockscaled
         and cta_m == 128
     )
@@ -112,7 +139,10 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         not use_tma_store
         and not normal_stores
         and bool(compact_pair_stores)
+        and not expand_pair_stores
+        and all(op.pair_mode == "compact" for op in pair_stores)
         and bool(compact_quants)
+        and not normal_quants
         and cta_m == 128
         and cta_n % 64 == 0
     )
@@ -136,15 +166,22 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
     elif use_expand_pair_tma:
         epi_bytes = (len(expand_pair_stores) + len(expand_pair_in_names)) * 2 * 128 * 64 * 2
     elif use_compact_pair_tma:
-        epi_bytes = len(compact_pair_stores) * 2 * 128 * 32 * 2 + len(compact_quants) * 2 * 128 * 32 * 1
-    else:
-        epi_bytes = sum(
-            2 * epi_m * epi_n * max(1, g.values[en].vtype.dtype.width // 8)
-            for en in tma_epi_names if en in g.values
+        epi_bytes = (
+            sum(2 * 128 * 32 * max(2, g.values[op.dest].vtype.dtype.width // 8) for op in compact_pair_stores)
+            + len(compact_quants) * 2 * 128 * 32 * 1
         )
+    else:
+        epi_bytes = 0
+    epi_bytes += sum(
+        2 * epi_m * epi_n * max(1, g.values[en].vtype.dtype.width // 8)
+        for en in tma_epi_names if en in g.values
+    )
     if tma_quants:
         epi_bytes += len(tma_quants) * 2 * 128 * 32 * 1
-    smem_bytes = ab_stages * ab_stage_bytes + epi_bytes + 512
+    if is_sm103_k96:
+        smem_bytes = ab_stages * ab_stage_bytes + sf_stages * sf_stage_bytes + epi_bytes + 2048
+    else:
+        smem_bytes = ab_stages * ab_stage_bytes + epi_bytes + 512
 
     roles: list[Tcgen05Role] = [
         Tcgen05Role("epilogue", "epilogue", warps=4, regs=regs_epi, cta_scope="all", warp_offset=0),
@@ -176,7 +213,10 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
     mcast_m = cluster_m // cta_group
     mcast_n = cluster_n
     channels: list[Tcgen05Channel] = []
-    if split_ab:
+    if is_sm103_k96:
+        channels.append(Tcgen05Channel("ab", "tma_to_mma", "tma", ("mma",), ab_stages, "cluster", ab_stage_bytes, cta_group, resource="sAB", mcast_peers=(mcast_m + mcast_n - 1)))
+        channels.append(Tcgen05Channel("sf", "tma_to_mma", "tma", ("mma",), sf_stages, "cluster", sf_stage_bytes, cta_group, resource="sSF", mcast_peers=(mcast_m + mcast_n - 1)))
+    elif split_ab:
         channels.append(Tcgen05Channel("a", "tma_to_mma", "tma_a", ("mma",), ab_stages, "cluster", a_bytes_cta + sfa_bytes_cta, cta_group, resource="sA", mcast_peers=mcast_n))
         channels.append(Tcgen05Channel("b", "tma_to_mma", "tma_b", ("mma",), ab_stages, "cluster", b_bytes_cta + sfb_bytes_cta, cta_group, resource="sB", mcast_peers=mcast_m))
     else:
@@ -288,7 +328,43 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         (SchedStep("tmem_copy", target="a", dest="tSFA"), SchedStep("tmem_copy", target="b", dest="tSFB"))
         if is_blockscaled else ()
     )
-    if split_ab:
+    if is_sm103_k96:
+        # Lockstep SM103 768-K super-tile schedule (3 AB boxes, 4 SF chunks, 8 K=96 MMAs across 4 disjoint TMEM SF slots)
+        mma_k = (
+            # Box0 + SF0 -> S2T slot 0 -> kb 0, 1 -> release SF0
+            SchedStep("wait", "ab"),
+            SchedStep("wait", "sf"),
+            SchedStep("tmem_copy", target="sf", dest="tSFA"),
+            SchedStep("tmem_copy", target="sf", dest="tSFB"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("release", "sf"),
+            # Box1 + SF1 -> S2T slot 1 -> kb 2 -> release Box0 -> kb 3 -> release SF1
+            SchedStep("wait", "ab"),
+            SchedStep("wait", "sf"),
+            SchedStep("tmem_copy", target="sf", dest="tSFA"),
+            SchedStep("tmem_copy", target="sf", dest="tSFB"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("release", "ab"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("release", "sf"),
+            # SF2 -> S2T slot 2 -> kb 4 -> wait Box2 -> kb 5 -> release Box1 -> release SF2
+            SchedStep("wait", "sf"),
+            SchedStep("tmem_copy", target="sf", dest="tSFA"),
+            SchedStep("tmem_copy", target="sf", dest="tSFB"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("wait", "ab"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("release", "ab"),
+            SchedStep("release", "sf"),
+            # SF3 -> S2T slot 3 -> kb 6, 7 -> release Box2 -> release SF3
+            SchedStep("wait", "sf"),
+            SchedStep("tmem_copy", target="sf", dest="tSFA"),
+            SchedStep("tmem_copy", target="sf", dest="tSFB"),
+            SchedStep("issue_mma", sources=("ab", "sf"), dest="acc"),
+            SchedStep("release", "ab"),
+            SchedStep("release", "sf"),
+        )
+    elif split_ab:
         mma_k = (
             SchedStep("wait", "a"),
             SchedStep("wait", "b"),
@@ -313,7 +389,29 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         tail=(SchedStep("tail_drain", "acc"),) + tail_sync + (SchedStep("tmem_dealloc", "tAcc"),) + post_dealloc + pdl_l,
     ))
     # Loader schedule(s)
-    if split_ab:
+    if is_sm103_k96:
+        ab_box_steps = (
+            SchedStep("acquire", "ab"),
+            SchedStep("issue_tma", "ab", bytes=a_bytes_cta, operand="a"),
+            SchedStep("issue_tma", "ab", bytes=b_bytes_cta, operand="b"),
+            SchedStep("commit", "ab"),
+        )
+        sf_chunk_steps = (
+            SchedStep("acquire", "sf"),
+            SchedStep("issue_tma", "sf", bytes=sfa_bytes_cta, operand="a_sf"),
+            SchedStep("issue_tma", "sf", bytes=sfb_bytes_cta, operand="b_sf"),
+            SchedStep("commit", "sf"),
+        )
+        schedules.append(RoleSchedule(
+            role="tma",
+            prologue=pro_sync,
+            per_tile=clc_wait,
+            # Deadlock-free order: (AB Box0, SF0) -> (AB Box1, SF1) -> (SF2) -> (AB Box2, SF3)
+            per_k=ab_box_steps + sf_chunk_steps + ab_box_steps + sf_chunk_steps + sf_chunk_steps + ab_box_steps + sf_chunk_steps,
+            per_tile_epilogue=clc_rel,
+            tail=(SchedStep("tail_drain", "ab"), SchedStep("tail_drain", "sf")) + tail_sync + post_dealloc + pdl_l,
+        ))
+    elif split_ab:
         sfa_step = (SchedStep("issue_tma", "a", bytes=sfa_bytes_cta, operand="a_sf"),) if is_blockscaled else ()
         sfb_step = (SchedStep("issue_tma", "b", bytes=sfb_bytes_cta, operand="b_sf"),) if is_blockscaled else ()
         schedules.append(RoleSchedule(
@@ -381,7 +479,7 @@ def build_tcgen05_gemm_spec(prog, plan) -> Tcgen05Spec:
         use_clc=use_clc,
         use_pdl=use_pdl,
         allocator_role="mma",
-        meta=(("split_ab", split_ab),),
+        meta=(("split_ab", split_ab), ("sm103_k96", True), ("sf_stages", sf_stages)) if is_sm103_k96 else (("split_ab", split_ab),),
     )
 
 

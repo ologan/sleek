@@ -60,14 +60,17 @@ _COMPILED_LOCK = threading.RLock()
 _COMPILED_CACHE: dict[tuple[Any, ...], Any] = {}
 _HOSTED_LOCK = threading.RLock()
 _HOSTED_CACHE: dict[tuple[str, str], Any] = {}
+_LAST_LIVE_DEVICE_ARCH: str | None = None
 
 
 def clear_dsl_op_cache() -> None:
     """Clear in-process compiled DSL kernel and hosted kernel caches."""
+    global _LAST_LIVE_DEVICE_ARCH
     with _COMPILED_LOCK:
         _COMPILED_CACHE.clear()
     with _HOSTED_LOCK:
         _HOSTED_CACHE.clear()
+        _LAST_LIVE_DEVICE_ARCH = None
 
 
 def _check_cuda_contig(name: str, t: Any, expected_dt: str | tuple[str, ...], fn: str) -> str:
@@ -131,11 +134,86 @@ def _try_hosted_kernel(name: str, htgt: str) -> Any | None:
             return _HOSTED_CACHE[ckey]
         try:
             kern = hosted.kernel(name, target=htgt)
-        except (SystemExit, FileNotFoundError, OSError, RuntimeError, LookupError, ImportError):
+        except (
+            hosted.UnverifiedError,
+            SystemExit,
+            FileNotFoundError,
+            OSError,
+            RuntimeError,
+            LookupError,
+            ImportError,
+        ):
             _HOSTED_CACHE[ckey] = None
             return None
         _HOSTED_CACHE[ckey] = kern
         return kern
+
+
+def _hosted_live_device_arch() -> str | None:
+    """Return active CUDA device arch using cached eager result during CUDA Graph capture (0 driver queries)."""
+    global _LAST_LIVE_DEVICE_ARCH
+    if _capture.depth > 0:
+        with _HOSTED_LOCK:
+            return _LAST_LIVE_DEVICE_ARCH
+    from ..dsl._verify import records as _rec
+
+    arch = _rec.active_device_arch()
+    with _HOSTED_LOCK:
+        _LAST_LIVE_DEVICE_ARCH = arch
+    return arch
+
+
+def _hosted_target_chain(
+    raw_target: str | None,
+    *,
+    resolve_fn: Callable[[Any], str | None] | None = None,
+) -> tuple[str, ...]:
+    """Return ordered hosted lookup targets walking ``htgt -> TARGETS[t].parent``."""
+    from ..dsl._core.base import TARGETS
+
+    if resolve_fn is not None:
+        htgt = resolve_fn(raw_target)
+    else:
+        htgt = resolve_target(
+            raw_target,
+            fallback=None,
+            prefer_arch_specific=True,
+            sm10_family=False,
+            device_arch_fn=_hosted_live_device_arch,
+        )
+    chain: list[str] = []
+    cur: str | None = str(htgt) if htgt else None
+    seen: set[str] = set()
+    while cur and cur not in seen:
+        seen.add(cur)
+        chain.append(cur)
+        t_obj = TARGETS.get(cur)
+        cur = t_obj.parent if t_obj is not None else None
+    return tuple(chain)
+
+
+def _try_hosted_tc_kernel(
+    name: str,
+    raw_target: str | None,
+    *,
+    lookup_fn: Callable[[str, str], Any | None] | None = None,
+    resolve_fn: Callable[[Any], str | None] | None = None,
+) -> Any | None:
+    """Resolve a hosted Tensor-Core kernel along ``htgt -> TARGETS[t].parent``.
+
+    Tries arch-specific targets first (e.g. ``sm_103a -> sm_103f -> sm_100f``,
+    ``sm_100a -> sm_100f``, ``sm_121a -> sm_120a``) and catches ``UnverifiedError``
+    so live B300 silicon falls through cleanly if parent baselines only verify B200.
+    """
+    fn = _try_hosted_kernel if lookup_fn is None else lookup_fn
+    for cand_tgt in _hosted_target_chain(raw_target, resolve_fn=resolve_fn):
+        try:
+            hk = fn(name, cand_tgt)
+        except hosted.UnverifiedError:
+            continue
+        if hk is not None:
+            return hk
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -708,9 +786,7 @@ def _try_splitk_bf16_gemm(
     # Defer to hosted bf16_gemm only in the large-M/wide-N compute-bound prefill regime.
     hosted_m_thresh = 256 if is_sm10x_target(eff_target) else 513
     if M >= hosted_m_thresh and N >= 2048 and (M % 16) == 0 and (N % 64) == 0:
-        htgt = hosted.resolve_target(raw_target)
-        hosted_lookup_tgt = "sm_100f" if htgt == "sm_100a" else htgt
-        if hosted_lookup_tgt in ("sm_120a", "sm_100f") and _try_hosted_kernel("bf16_gemm", hosted_lookup_tgt) is not None:
+        if _try_hosted_tc_kernel("bf16_gemm", raw_target) is not None:
             return False
 
     sk = splitk.choose_split_k(M, N, K, precision="bf16", target=eff_target)
@@ -827,14 +903,11 @@ def linear_bf16(
             return out
 
         if M >= 16 and (M % 16) == 0 and N >= 1024 and K >= 64 and (N % 64) == 0 and (K % 64) == 0:
-            htgt = hosted.resolve_target(target)
-            hosted_lookup_tgt = "sm_100f" if htgt == "sm_100a" else htgt
-            if hosted_lookup_tgt in ("sm_120a", "sm_100f"):
-                hk = _try_hosted_kernel("bf16_gemm", hosted_lookup_tgt)
-                if hk is not None:
-                    hk(a=x, b=w, c=out, stream=eff_stream)
-                    _apply_post_epilogue()
-                    return out
+            hk = _try_hosted_tc_kernel("bf16_gemm", target)
+            if hk is not None:
+                hk(a=x, b=w, c=out, stream=eff_stream)
+                _apply_post_epilogue()
+                return out
 
     return bf16_gemv_dsl(
         x,

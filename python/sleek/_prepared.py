@@ -25,7 +25,7 @@ from . import _capture, _native
 __all__ = ["PreparedCall"]
 
 _KDL_CUDA = 2
-_TESTED = "apache-tvm-ffi 0.1.14.post1"
+_TESTED = "apache-tvm-ffi 0.1.16"
 _hook = None
 
 

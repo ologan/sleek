@@ -24,6 +24,7 @@ __all__ = [
     "MXFP8_FLAT",
     "MXFP4",
     "NVFP4",
+    "NVFP4_SM103",
     "NVFP4_RNE",
     "NVFP4_MODELOPT",
     "FP8_BLOCK_1X128",
@@ -547,7 +548,11 @@ class BlockScaled:
             )
         if self.rounding != "rn_satfinite":
             missing.append(f"rounding {self.rounding!r} ('rn_satfinite' only)")
-        ok_layouts = ("cutlass_128x4",) if role == "input" else ("cutlass_128x4", "flat_2d")
+        is_nvfp4_vec16 = (self.elem == dt.e2m1 and self.scale == dt.e4m3 and self.block == 16)
+        if role == "input":
+            ok_layouts = ("cutlass_128x4", "sm103_8x4x4") if is_nvfp4_vec16 else ("cutlass_128x4",)
+        else:
+            ok_layouts = ("cutlass_128x4", "sm103_8x4x4", "flat_2d") if is_nvfp4_vec16 else ("cutlass_128x4", "flat_2d")
         if self.layout not in ok_layouts:
             missing.append(f"scale layout {self.layout!r} ({ok_layouts} only)")
         built = self.OPERANDS if role == "input" else self.OUTPUTS
@@ -638,6 +643,7 @@ MX8_E5M2 = BlockScaled(dt.e5m2, scale=dt.e8m0, block=32, name="MX8_E5M2")
 MXFP8_E5M2 = MX8_E5M2
 MXFP4 = BlockScaled(dt.e2m1, scale=dt.e8m0, block=32, name="MXFP4")
 NVFP4 = BlockScaled(dt.e2m1, scale=dt.e4m3, block=16, rule="nv", name="NVFP4")
+NVFP4_SM103 = replace(NVFP4, layout="sm103_8x4x4", name="NVFP4_SM103")
 NVFP4_RNE = BlockScaled(dt.e2m1, scale=dt.e4m3, block=16, rule="nv_rne", name="NVFP4_RNE")
 
 # CuTe-aligned flat & blockwise presets

@@ -173,6 +173,9 @@ def _unswizzle_cutlass_128x4_u8(sf_flat: np.ndarray, mn: int, groups: int) -> np
 
 def test_cute49_scale_factor_layouts_in_cute_jit_cpu(tmp_path: Path) -> None:
     """Verify cutlass_128x4 and sm103_8x4x4 offsets & 3-D batch stride inside live @cute.jit (isolated subprocess)."""
+    import importlib.util
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("cutlass not installed")
     script = """
 import dataclasses, json
 import cutlass
@@ -230,6 +233,9 @@ print("CUTE49_LAYOUT_OK")
 def test_cute49_unpack_scale_factors_torch_parity() -> None:
     """Verify BlockScaled.scale_offset & BlockScaledTensor.padded_scale_shape match CuTe unpack_scale_factors."""
     torch = pytest.importorskip("torch")
+    import importlib.util
+    if importlib.util.find_spec("cutlass") is None:
+        pytest.skip("cutlass not installed")
     from cutlass.utils.gemm.tensor_utils import unpack_scale_factors
 
     for bs, vec, mn, k, L in (

@@ -7,6 +7,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-27
+
+### Added
+
+- **B300 Native Ultra FP4 (`SM103MmaMXF4NVF4Op`, `K = 96`, `NVFP4_SM103`) & First-Class `sm_100a`/`sm_103a` Targets (`sleek.dsl`, `sleek.quant`, `sleek.ptx`, `sleek.models`):**
+  - Added native Blackwell Ultra (`sm_103a`) `block_scale::block16` `K = 96` (`4×` scale factor IDs, `sm103_8x4x4` layout, `tcgen05.sf_stages` circular pipeline) across `sleek.dsl` (`NVFP4_SM103` preset, `plan/sm10x_gemm.py`, `ws/tcgen05_gemm.py`, `emit/sm10x/gemm.py`, epilogue quantiser), verified with `0 B` spills, `0` `LDL`/`STL`, and `UTCMMA`/`UTCCP` SASS audits on 1-CTA (`128×128`, `128×256`) and 2-CTA (`256×128`, `256×256`) tiles.
+  - Promoted `sm_100a` and `sm_103a` to first-class arch-specific targets across `sleek.ptx`, `sleek.hosted`, `sleek.models`, and AOT target lists while preserving `sm_100f`/`sm_103f` portable fallback chains and zero capture-time driver queries (`_hosted_live_device_arch`).
+- **High-SM-Count Blackwell Inference Fast Paths (`sleek.ssm`, `sleek.quant`):**
+  - Added `bv_tile = 16` forward state recurrence (`make_delta_state_recurrence_kernel`, `_select_state_rec_bv_tile`) in `sleek.ssm` (`GDN`/`GDP` and autograd lowering), doubling CTA count (`96 -> 192` at `Hv = 48, Dv = 64`) to saturate high-SM Blackwell GPUs (`148–170+` SMs) with `+11%–+14.5%` kernel speedup, `0 B` spills across all 6 Blackwell targets, and 0-bit exact parity vs. `bv_tile = 32`.
+  - Added `L1::no_allocate` streaming weight loads (`ld.global.nc.L1::no_allocate[.L2::256B].v4.b32`) across `MXFP8`, `NVFP4`, and fused `multi_linear` GEMVs in `sleek.quant._cute_gemv`, delivering `+5.3%–+9.2%` latency reduction (`89%–96%` DRAM SOL) while keeping activations L1-cached (`0 B` spills, 0-bit exact parity).
+  - Added single-launch NVFP4 `amax` fast path (`sleek_nvfp4_amax_part_s1_*`, `nvfp4_amax_use_single_cta`, `1.26×–1.89×` faster on decode/small-M activations) with versioned AOT export names preventing stale offline cache collisions and zero-alloc `CUDAGraph` compatibility.
+- **7-Skill Blackwell Agent Skills Toolkit (`sleek skills`, `.agents/skills/`):**
+  - Published the full 7-skill Blackwell Agent Skills toolkit (including `sleek-quickstart` onboarding) bundled into `ologan-sleek` wheels (`sleek skills list` / `sleek skills install`) and `npx skills add ologan/sleek`.
+
+### Changed
+
+- **Packaging & Wheel CI Hardening:**
+  - Bounded `apache-tvm-ffi>=0.1.16,<0.2` in `pyproject.toml` (avoiding yanked `0.1.14.post1`) and added a `uv pip install --dry-run` pre-release resolver gate plus cross-arch `--python-platform` support in `scripts/test-wheels.sh`.
+  - Guarded all CuTe-dependent CPU unit tests with `pytest.importorskip("cutlass")` across 33 test modules so driver-less / no-`cutlass` wheel CI runs cleanly (`542+` passed, `0` failed).
+
+### Fixed
+
+- Fixed SM103 `tcgen05` planner/ws/emitter cluster validation (rejecting illegal 1-CTA `(2, 1)` multicast clusters and `split_ab=True` on SM103 `K = 96` with `E-PIN`/`E-SHAPE` while preserving 2-CTA `(2, 1)` `mcast_sfb`) and achieved exact 1:1 SMEM budget parity across `plan`, `ws`, and `emit` (including `compact_pair_stores`, `tma_epi_names`, `sQColTmp + sColVec` joint `ctas_per_sm` cap, and `tcgen05_ctas_per_sm_limit` feasibility fields).
+- Fixed capture-time driver-query safety in `sleek.models._dsl_ops._hosted_target_chain(None)` and `sleek.models.attention.hosted_lowp_attention_kernel` (`0` CUDA driver calls when `_capture.depth > 0`).
+- Fixed `tests/autograd/test_r117_hf2026_ops_cpu.py::test_lower_hf2026_dispatch_and_norms_cpu` tuple-index check after `dt_dw` addition in `rms_norm_gated_bwd`.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added

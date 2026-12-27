@@ -748,7 +748,7 @@ def make_nvfp4_modelopt_gemv_kernel(
                         scp = sc_ptr + cutlass.Uint64(n) * cutlass.Uint64(ngrp) + cutlass.Uint64(kidx >> cutlass.Uint32(4))
                         xb_p = x_ptr + ((cutlass.Uint64(m0) * cutlass.Uint64(K) + cutlass.Uint64(kidx)) << cutlass.Uint64(x_shift))
                         while kidx < K:
-                            w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                            w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                             h_sc = op.ld_g_u16(scp, nc=True)
                             f_sc0, f_sc1 = op.e4m3x2_u16_to_f32x2(h_sc)
                             for hi in cutlass.range_constexpr(4):
@@ -869,7 +869,7 @@ def make_nvfp4_modelopt_gemv_kernel(
 
                             if cutlass.const_expr(hoist_nv_w):
                                 # Issue cold GDDR7 weight/scale loads BEFORE cp.async X-staging to overlap DRAM latency
-                                w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp, p_work_u, l2_256b=use_l2)
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_work_u, l2_256b=use_l2)
                                 h_sc = op.ld_g_u16_pred_z(scp, p_work_u, nc=True)
 
                             for stage_i in cutlass.range_constexpr(n_stages):
@@ -894,7 +894,7 @@ def make_nvfp4_modelopt_gemv_kernel(
 
                                 if p_work_b:
                                     if cutlass.const_expr(not hoist_nv_w):
-                                        w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                         h_sc = op.ld_g_u16(scp, nc=True)
                                     if cutlass.const_expr(x_dt == "float32"):
                                         for h_chunk_i in cutlass.range(8, unroll=1):
@@ -1332,7 +1332,7 @@ def make_nvfp4_modelopt_gemv_kernel(
                         xb_p = x_ptr + ((cutlass.Uint64(m0) * cutlass.Uint64(K) + cutlass.Uint64(kidx)) << cutlass.Uint64(x_shift))
                         xstride = cutlass.Uint64(K) << cutlass.Uint64(x_shift)
                         while kidx < K:
-                            w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                            w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                             h_sc = op.ld_g_u16(scp, nc=True)
                             f_sc0, f_sc1 = op.e4m3x2_u16_to_f32x2(h_sc)
                             for hi in cutlass.range_constexpr(4):
@@ -1772,7 +1772,11 @@ def make_mxfp8_gemv_kernel(
 
     @cute.jit
     def _ld_w_sc_pred(wp_a: cutlass.Uint64, scp_a: cutlass.Uint64, pred_u: cutlass.Uint32):
-        w_op = "ld.global.nc.L2::256B.v4.b32" if use_l2 else "ld.global.nc.v4.b32"
+        w_op = (
+            "ld.global.nc.L1::no_allocate.L2::256B.v4.b32"
+            if use_l2
+            else "ld.global.nc.L1::no_allocate.v4.b32"
+        )
         w0, w1, w2, w3 = arch.inline_ptx(
             f"{{ .reg .pred p; setp.ne.u32 p, {{$r1}}, 0; @p {w_op} {{{{$w0}}, {{$w1}}, {{$w2}}, {{$w3}}}}, [{{$r0}}]; }}",
             write_only_types=[cutlass.Uint32, cutlass.Uint32, cutlass.Uint32, cutlass.Uint32],
@@ -1903,7 +1907,7 @@ def make_mxfp8_gemv_kernel(
                             acc0 = _mxfp8_v8_kloop(wp, scp, xb_p, kidx, K)
                         else:
                             while kidx < K:
-                                w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                 sc_u8 = op.ld_g_u8(scp, nc=True)
                                 f_sc = op.ue8m0_to_f32(sc_u8)
                                 f_ld0 = cutlass.Float32(0.0)
@@ -2022,7 +2026,7 @@ def make_mxfp8_gemv_kernel(
 
                             overlap_w = cutlass.const_expr(sw == 32 and wpr == 1)
                             if cutlass.const_expr(not overlap_w):
-                                w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp, p_work_u, l2_256b=use_l2)
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_work_u, l2_256b=use_l2)
                                 sc_u8 = op.ld_g_nc_u8_pred_z(scp, p_work_u)
 
                             for stage_i in cutlass.range_constexpr(n_stages):
@@ -2381,7 +2385,7 @@ def make_mxfp8_gemv_kernel(
                             a0 = _mxfp8_v8_kloop(wp, scp, xb_p, kidx, K)
                         else:
                             while kidx < K:
-                                w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                 sc_u8 = op.ld_g_u8(scp, nc=True)
                                 f_sc = op.ue8m0_to_f32(sc_u8)
                                 ld0 = cutlass.Float32(0.0)
@@ -2938,7 +2942,7 @@ def make_multi_linear_gemv_kernel(
                                         tid, kbase, K, m_rem, x_ptr, xb_p, sx_w, 32, 512, 8, 1, 4, bi_start
                                     )
                                     if cutlass.const_expr(stage_i == 0):
-                                        w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp, p_wu, l2_256b=use_l2)
+                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
                                     arch.cp_async_wait_group(0)
                                     arch.sync_threads()
                                     if p_wb:
@@ -2987,7 +2991,7 @@ def make_multi_linear_gemv_kernel(
                                         tid_k, kbase, K, m_rem, x_ptr, xb_p, sx_w, 64, 1024, 8, 1, 4, bi_start
                                     )
                                     if cutlass.const_expr(stage_i == 0):
-                                        w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp, p_wu, l2_256b=use_l2)
+                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
                                         sc_u8 = op.ld_g_nc_u8_pred_z(scp, p_wu)
                                     arch.cp_async_wait_group(0)
                                     arch.sync_threads()
@@ -3054,7 +3058,7 @@ def make_multi_linear_gemv_kernel(
                                         tid_k, kbase, K, m_rem, x_ptr, xb_p, sx_w, 128, 2048, 8, 1, 4, bi_start
                                     )
                                     if cutlass.const_expr(stage_i == 0):
-                                        w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp, p_wu, l2_256b=use_l2)
+                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
                                         h_sc = op.ld_g_u16_pred_z(scp, p_wu, nc=True)
                                     arch.cp_async_wait_group(0)
                                     arch.sync_threads()
@@ -3093,7 +3097,7 @@ def make_multi_linear_gemv_kernel(
                                 wp = w_base + ((cutlass.Uint64(n) * cutlass.Uint64(K) + cutlass.Uint64(kidx)) << cutlass.Uint64(1))
                                 xb_p = xrow0 + (cutlass.Uint64(kidx) << cutlass.Uint64(1))
                                 while kidx < K:
-                                    w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                    w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                     xr0, xr1, xr2, xr3 = op.ld_g_v4_b32(xb_p)
                                     for wr, xr in ((w0, xr0), (w1, xr1), (w2, xr2), (w3, xr3)):
                                         wa, wb = op.unpack_bf16x2(wr)
@@ -3112,7 +3116,7 @@ def make_multi_linear_gemv_kernel(
                                 scp = sc_base + cutlass.Uint64(n) * cutlass.Uint64(ngrp) + cutlass.Uint64(kidx >> cutlass.Uint32(5))
                                 xb_p = xrow0 + (cutlass.Uint64(kidx) << cutlass.Uint64(1))
                                 while kidx < K:
-                                    w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                    w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                     sc_u8 = op.ld_g_u8(scp, nc=True)
                                     f_sc0 = op.ue8m0_to_f32(sc_u8)
                                     ld0 = cutlass.Float32(0.0)
@@ -3149,7 +3153,7 @@ def make_multi_linear_gemv_kernel(
                                 scp = sc_base + cutlass.Uint64(n) * cutlass.Uint64(ngrp) + cutlass.Uint64(kidx >> cutlass.Uint32(4))
                                 xb_p = xrow0 + (cutlass.Uint64(kidx) << cutlass.Uint64(1))
                                 while kidx < K:
-                                    w0, w1, w2, w3 = op.ld_g_nc_v4(wp, l2_256b=use_l2)
+                                    w0, w1, w2, w3 = op.ld_g_nc_l1na_v4(wp, l2_256b=use_l2)
                                     h_sc = op.ld_g_u16(scp, nc=True)
                                     f_sc0, f_sc1 = op.e4m3x2_u16_to_f32x2(h_sc)
                                     for hi in cutlass.range_constexpr(4):

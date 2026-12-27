@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sleek-ptx"
-version = "0.2.2"
+version = "0.2.3"
 description = "Blackwell PTX static verifier, MCP server & SARIF 2.1.0 CI gate: 26 SLK-* fence, mbarrier, tcgen05, PDL, ISA & spill checks, plus structural fingerprinting"
 readme = "README.md"
 license = "BSD-3-Clause"

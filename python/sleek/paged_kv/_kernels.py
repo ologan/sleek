@@ -23,7 +23,7 @@ from ..ptx import (
 )
 from ._allocator import _BLOCK_SHIFT
 
-PAGED_KV_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f")
+PAGED_KV_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")
 _CUTE_MOD = "sleek.paged_kv._cute_kernels"
 _CUTE_FILE = Path(__file__).resolve().with_name("_cute_kernels.py")
 

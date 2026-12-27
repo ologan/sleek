@@ -665,8 +665,10 @@ def test_validate_fp8_1x128_and_128x128_matrix(monkeypatch: pytest.MonkeyPatch) 
 def test_validate_nvfp4_and_splitk_reduce_matrix() -> None:
     with pytest.raises(NotImplementedError, match="flat_2d"):
         validate_nvfp4_layout("flat_2d")
+    assert validate_nvfp4_layout("cutlass_128x4") == "cutlass_128x4"
+    assert validate_nvfp4_layout("sm103_8x4x4") == "sm103_8x4x4"
     with pytest.raises(ValueError, match="sf_layout"):
-        validate_nvfp4_layout("sm103_8x4x4")
+        validate_nvfp4_layout("unknown_layout")
 
     # Bare fake tensors WITHOUT is_contiguous, dtype, or device (distinct non-overlapping ptrs)
     bx = _BareFakeTensor(0x100000, (16, 64))

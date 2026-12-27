@@ -448,7 +448,9 @@ def build_product_graph(
 
     decl_a = next(d for d in decls if d.name == a_tensor.name)
     decl_b = next(d for d in decls if d.name == b_tensor.name)
-    mma_op = _select_product_mma_op(decl_a, target, matmul_where, decl_b=decl_b)
+    mma_op = _select_product_mma_op(
+        decl_a, target, matmul_where, decl_b=decl_b, k_extent=acc_k.typical, k_dim=acc_k.name,
+    )
     mma_where = matmul_where
 
     tbl: dict[tuple[Any, ...], _expr.Node] = {}

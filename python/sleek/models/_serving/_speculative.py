@@ -23,7 +23,7 @@ from sleek.ptx import resolve_stream, resolve_target, supports_pdl
 
 from ._sampler import _CUTE_KERNELS_MOD, _get_serving_runner, _pdl_tag
 
-SERVING_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f")
+SERVING_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")
 
 
 def _get_spec_prepare_verify_runner(target: str, *, pdl: bool = True):

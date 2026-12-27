@@ -60,7 +60,7 @@ __all__ = [
     "precompile_adapter_kernels",
 ]
 
-ADAPTER_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f")
+ADAPTER_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f", "sm_103a")
 ADAPTER_FORMATS: tuple[str, ...] = ("bf16", "mxfp8", "nvfp4")
 _THIS_MOD = "sleek.models._adapter_cute"
 _THIS_FILE = Path(__file__).resolve()

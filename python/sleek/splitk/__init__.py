@@ -98,7 +98,7 @@ __all__ = [
     "splitk_reduce_scaled",
 ]
 
-SPLITK_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103f", "sm_107f")
+SPLITK_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103a", "sm_103f", "sm_107f")
 _CUTE_MOD = "sleek.splitk._cute"
 _CUTE_FILE = Path(__file__).resolve().with_name("_cute.py")
 

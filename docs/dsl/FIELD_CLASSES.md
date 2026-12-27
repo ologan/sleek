@@ -178,6 +178,7 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `tcgen05.regs_epi` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 3 | 0 | compiled only |
 | `tcgen05.regs_load` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 3 | 0 | compiled only |
 | `tcgen05.regs_mma` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 3 | 0 | compiled only |
+| `tcgen05.sf_stages` | `code` | sm_103a, sm_103f | every value | 0 | 0 | 0 | 0 | 0 | 0 | compiled only (SM103 Ultra FP4 K=96 circular scale-factor pipeline stages) |
 | `tcgen05.sfa_tmem_cols` | `code` | sm_100f | every value | 0 | 0 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.sfb_tmem_cols` | `code` | sm_100f | every value | 0 | 0 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.smem_cap` | `code` | sm_100f | every value | 1 | 3 | 0 | 1 | 2 | 0 | compiled only |

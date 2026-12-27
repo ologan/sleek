@@ -91,6 +91,20 @@ CAPABILITY_TABLE: dict[str, dict] = {
             "sm_107a": True, "sm_107f": True, "sm_110a": True, "sm_110f": True,
         },
     },
+    "tcgen05_mma_sm103_mxf4nvf4_k96_1cta": {
+        "description": "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 with idescE bit 31 (SM103/SM107 Ultra FP4 K=96 1CTA)",
+        "product_assembles": {
+            "sm_100a": False, "sm_103a": True, "sm_100f": False, "sm_103f": True,
+            "sm_107a": True, "sm_107f": True, "sm_110a": False, "sm_110f": False,
+        },
+    },
+    "tcgen05_mma_sm103_mxf4nvf4_k96_2cta": {
+        "description": "tcgen05.mma.cta_group::2.kind::mxf4nvf4.block_scale.block16 with idescE bit 31 (SM103/SM107 Ultra FP4 K=96 2CTA)",
+        "product_assembles": {
+            "sm_100a": False, "sm_103a": True, "sm_100f": False, "sm_103f": True,
+            "sm_107a": True, "sm_107f": True, "sm_110a": False, "sm_110f": False,
+        },
+    },
     "tcgen05_mma_mxf4nvf4_block32_1cta": {
         "description": "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block32 (MXFP4 portable block32 1CTA)",
         "product_assembles": {

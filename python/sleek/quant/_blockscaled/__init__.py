@@ -343,7 +343,15 @@ def get_nvfp4_amax_kernels(
     kw_f, name_f = nvfp4_amax_finalize_spec(tgt, pdl=pdl)
     sp = bool(allow_spill)
     k_part = _get_nvfp4_runner(
-        ("nvfp4_amax_part", tgt, kw_p["in_dtype"], kw_p["rht_mode"], kw_p["pdl"], sp),
+        (
+            "nvfp4_amax_part",
+            tgt,
+            kw_p["in_dtype"],
+            kw_p["rht_mode"],
+            kw_p["pdl"],
+            kw_p["write_sbuf_if_single_cta"],
+            sp,
+        ),
         "make_nvfp4_amax_part",
         kw_p,
         target=tgt,
@@ -490,6 +498,15 @@ def get_nvfp4_quant_weight_2d_kernel(
     )
 
 
+def _supports_single_cta_amax(nk_part: Any) -> bool:
+    """Return True iff ``nk_part`` is a canonical Layer-2 ``nvfp4_amax_part`` with single-CTA sbuf write."""
+    return (
+        isinstance(nk_part, CuteAotLauncher)
+        and isinstance(nk_part.name, str)
+        and nk_part.name.startswith("sleek_nvfp4_amax_part_s1_")
+    )
+
+
 def launch_nvfp4_amax(
     x: Any,
     part_buf: Any,
@@ -506,8 +523,13 @@ def launch_nvfp4_amax(
     stream: Any = None,
     pdl: bool = True,
 ) -> None:
-    """Launch 2-stage deterministic per-tensor amax -> ``s_buf[2] = [s_tensor, inv_s_tensor]``."""
-    from ._nvfp4_cute import nvfp4_amax_grid_x
+    """Launch deterministic per-tensor amax -> ``s_buf[2] = [s_tensor, inv_s_tensor]``.
+
+    Uses a single-CTA fused 1-launch fast path (eliminating ``nvfp4_amax_finalize`` and
+    ``part_buf`` traffic) on small tensors where :func:`nvfp4_amax_use_single_cta` is True,
+    and falls back to 2-stage ``part + finalize`` on larger tensors with 0-bit exact parity.
+    """
+    from ._nvfp4_cute import nvfp4_amax_grid_x, nvfp4_amax_use_single_cta
 
     r, c, numel, mode = validate_nvfp4_amax(
         x,
@@ -519,22 +541,84 @@ def launch_nvfp4_amax(
         in_dtype=in_dtype,
         capturing=(_capture.depth > 0),
     )
-    if part_buf is None or s_buf is None:
+    if s_buf is None:
         raise ValueError("launch_nvfp4_amax: 'part_buf' and 's_buf' must not be None")
-    live_items = [("x", x if numel > 0 else None), ("part_buf", part_buf), ("s_buf", s_buf)]
-    _check_primary_if_device(live_items, "launch_nvfp4_amax")
+    eff_dt = dtype_name(x) if (numel > 0 and x is not None and hasattr(x, "dtype")) else str(in_dtype).strip().lower()
+    aligned_32b = (int(x.data_ptr()) & 31) == 0 if (numel > 0 and x is not None) else True
+    want_single_cta = numel > 0 and nvfp4_amax_use_single_cta(
+        numel,
+        rht_mode=mode,
+        rows=r,
+        cols=c,
+        in_dtype=eff_dt,
+        aligned_32b=aligned_32b,
+    )
+    _check_primary_if_device(
+        [("x", x if numel > 0 else None), ("part_buf", part_buf), ("s_buf", s_buf)],
+        "launch_nvfp4_amax",
+    )
+    if not want_single_cta and part_buf is None:
+        raise ValueError("launch_nvfp4_amax: 'part_buf' and 's_buf' must not be None")
+    if nk_part is None:
+        nk_part, fetched_fin = get_nvfp4_amax_kernels(target, in_dtype=in_dtype, rht_mode=mode, pdl=pdl)
+        if nk_fin is None:
+            nk_fin = fetched_fin
+    use_single_cta = want_single_cta and _supports_single_cta_amax(nk_part)
+    if not use_single_cta:
+        if part_buf is None:
+            raise ValueError("launch_nvfp4_amax: 'part_buf' and 's_buf' must not be None")
+        if nk_fin is None:
+            _, nk_fin = get_nvfp4_amax_kernels(target, in_dtype=in_dtype, rht_mode=mode, pdl=pdl)
+
+    live_items = [
+        ("x", x if numel > 0 else None),
+        ("part_buf", None if use_single_cta else part_buf),
+        ("s_buf", s_buf),
+    ]
     stream_ref = _pick_stream_ref(live_items)
     eff_stream = resolve_stream(ref=stream_ref, stream=stream)
-    if nk_part is None or nk_fin is None:
-        nk_part, nk_fin = get_nvfp4_amax_kernels(target, in_dtype=in_dtype, rht_mode=mode, pdl=pdl)
-    gx = nvfp4_amax_grid_x(numel, rht_mode=mode, rows=r, cols=c)
-    part_ptr = int(part_buf.data_ptr())
     sbuf_ptr = int(s_buf.data_ptr())
     if numel == 0:
+        part_ptr = int(part_buf.data_ptr())
         nk_fin.call(part_ptr, sbuf_ptr, 0, stream=eff_stream, ref=stream_ref, keep_tensors=(part_buf, s_buf))
         _bump_version(s_buf)
         return
     x_ptr = int(x.data_ptr())
+    if use_single_cta:
+        if mode == "none":
+            nk_part.call(
+                x_ptr, sbuf_ptr, numel, 1, stream=eff_stream, ref=stream_ref, keep_tensors=(x, s_buf)
+            )
+        elif mode == "row":
+            nk_part.call(
+                x_ptr,
+                sbuf_ptr,
+                numel // 16,
+                int(sign_mask) & 0xFFFF,
+                1,
+                stream=eff_stream,
+                ref=stream_ref,
+                keep_tensors=(x, s_buf),
+            )
+        else:
+            nk_part.call(
+                x_ptr,
+                sbuf_ptr,
+                r,
+                c,
+                int(sign_mask) & 0xFFFF,
+                1,
+                stream=eff_stream,
+                ref=stream_ref,
+                keep_tensors=(x, s_buf),
+            )
+        _bump_version(s_buf)
+        return
+
+    gx = nvfp4_amax_grid_x(numel, rht_mode=mode, rows=r, cols=c)
+    if _supports_single_cta_amax(nk_part) and gx < 2:
+        raise RuntimeError(f"launch_nvfp4_amax: internal invariant violated (2-stage gx={gx} < 2)")
+    part_ptr = int(part_buf.data_ptr())
     if mode == "none":
         nk_part.call(
             x_ptr, part_ptr, numel, gx, stream=eff_stream, ref=stream_ref, keep_tensors=(x, part_buf)
@@ -1141,16 +1225,18 @@ def _allocate_missing_nvfp4_workspace_and_sbuf(
     *,
     eff_stream: Any,
     fn_name: str,
-) -> tuple[Any, Any, Any, Any]:
+    need_part_buf: bool = True,
+) -> tuple[Any | None, Any, Any, Any]:
     """Allocate missing ``part_buf`` / ``s_buf`` on ``eff_stream`` (failing loud during CUDA Graph capture)."""
-    if part_buf is None or s_buf is None:
+    alloc_part = bool(need_part_buf) and part_buf is None
+    if alloc_part or s_buf is None:
         if _capture.depth > 0:
-            missing = "'workspace'" if part_buf is None else "'s_buf' / 'out.tensor_scale'"
+            missing = "'workspace'" if alloc_part else "'s_buf' / 'out.tensor_scale'"
             raise CaptureError(
                 f"{fn_name}: {missing} must be pre-allocated during CUDA Graph capture for NVFP4"
             )
         with _allocation_stream(x, eff_stream) as foreign_ext:
-            if part_buf is None:
+            if alloc_part:
                 part_buf = alloc_like(x, (256,), dtype="float32")
                 _record_foreign_stream(part_buf, foreign_ext)
             if s_buf is None:
@@ -1158,7 +1244,7 @@ def _allocate_missing_nvfp4_workspace_and_sbuf(
                 _record_foreign_stream(s_buf, foreign_ext)
                 ts_out = s_buf[:1]
                 inv_out = s_buf[1:2]
-    assert part_buf is not None and s_buf is not None and ts_out is not None and inv_out is not None
+    assert (part_buf is not None or not need_part_buf) and s_buf is not None and ts_out is not None and inv_out is not None
     return part_buf, s_buf, ts_out, inv_out
 
 
@@ -1179,7 +1265,7 @@ def _quantize_nvfp4_unified(
     stream: Any,
     cache_dir: str | Path | None = None,
 ) -> BlockScaledTensor | tuple[BlockScaledTensor, BlockScaledTensor]:
-    from ._nvfp4_cute import nvfp4_scale_buffer_bytes
+    from ._nvfp4_cute import nvfp4_amax_use_single_cta, nvfp4_scale_buffer_bytes
 
     fn = "quantize_blockscaled"
     validate_nvfp4_layout(fmt.layout, fn_name=fn)
@@ -1347,8 +1433,28 @@ def _quantize_nvfp4_unified(
             eff_target, in_dtype=in_dt, emit_row=er, emit_col=ec, pdl=use_pdl, cache_dir=cache_dir
         )
 
+        need_part_buf = not (
+            part_buf is None
+            and _capture.depth == 0
+            and _supports_single_cta_amax(nk_ap)
+            and nvfp4_amax_use_single_cta(
+                M * K,
+                rht_mode="none",
+                rows=M,
+                cols=K,
+                in_dtype=in_dt,
+                aligned_32b=((int(x.data_ptr()) & 31) == 0),
+            )
+        )
         part_buf, s_buf, ts_out, inv_out = _allocate_missing_nvfp4_workspace_and_sbuf(
-            x, part_buf, s_buf, ts_out, inv_out, eff_stream=eff_stream, fn_name=fn
+            x,
+            part_buf,
+            s_buf,
+            ts_out,
+            inv_out,
+            eff_stream=eff_stream,
+            fn_name=fn,
+            need_part_buf=need_part_buf,
         )
         code_dt = _alloc_nvfp4_code_dtype(x)
         if (er and out_r is None) or (ec and out_c is None):
@@ -1527,8 +1633,28 @@ def _quantize_nvfp4_unified(
             eff_target, in_dtype=in_dt, use_rht=use_rht, use_sr=use_sr, pdl=use_pdl, cache_dir=cache_dir
         )
 
+    need_part_buf = not (
+        part_buf is None
+        and _capture.depth == 0
+        and _supports_single_cta_amax(nk_ap)
+        and nvfp4_amax_use_single_cta(
+            M * K,
+            rht_mode=rht_mode,
+            rows=M,
+            cols=K,
+            in_dtype=in_dt,
+            aligned_32b=((int(x.data_ptr()) & 31) == 0),
+        )
+    )
     part_buf, s_buf, ts_out, inv_out = _allocate_missing_nvfp4_workspace_and_sbuf(
-        x, part_buf, s_buf, ts_out, inv_out, eff_stream=eff_stream, fn_name=fn
+        x,
+        part_buf,
+        s_buf,
+        ts_out,
+        inv_out,
+        eff_stream=eff_stream,
+        fn_name=fn,
+        need_part_buf=need_part_buf,
     )
     if out is None:
         code_dt = _alloc_nvfp4_code_dtype(x)
@@ -1647,9 +1773,13 @@ def quantize_blockscaled(
         raise NotImplementedError(
             f"{fn}: QuantPolicy.nan_policy={pol.nan_policy!r} is not implemented (only 'propagate')"
         )
-    if fmt.layout == "sm103_8x4x4":
-        raise NotImplementedError(f"{fn}: GPU quantization for layout='sm103_8x4x4' is not implemented")
-    if fmt.layout not in ("cutlass_128x4", "flat_2d"):
+    is_nvfp4_1x16 = (fmt.elem == dt.e2m1 and fmt.scale == dt.e4m3 and fmt.block_shape == (1, 16))
+    if fmt.layout == "sm103_8x4x4" and not is_nvfp4_1x16:
+        raise NotImplementedError(
+            f"{fn}: GPU quantization for layout='sm103_8x4x4' is only supported for NVFP4 (e2m1, e4m3, 1x16), "
+            f"not {fmt.name!r}"
+        )
+    if fmt.layout not in ("cutlass_128x4", "sm103_8x4x4", "flat_2d"):
         raise ValueError(f"{fn}: unsupported BlockScaled layout {fmt.layout!r}")
 
     ndim = len(x.shape)
@@ -1853,6 +1983,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "nvfp4_amax_finalize_spec": ("._nvfp4_cute", "nvfp4_amax_finalize_spec"),
     "nvfp4_amax_grid_x": ("._nvfp4_cute", "nvfp4_amax_grid_x"),
     "nvfp4_amax_part_spec": ("._nvfp4_cute", "nvfp4_amax_part_spec"),
+    "nvfp4_amax_use_single_cta": ("._nvfp4_cute", "nvfp4_amax_use_single_cta"),
     "nvfp4_quant_col_spec": ("._nvfp4_cute", "nvfp4_quant_col_spec"),
     "nvfp4_quant_row_spec": ("._nvfp4_cute", "nvfp4_quant_row_spec"),
     "nvfp4_quant_weight_2d_spec": ("._nvfp4_cute", "nvfp4_quant_weight_2d_spec"),
@@ -1916,6 +2047,7 @@ __all__ = [
     "nvfp4_amax_finalize_spec",
     "nvfp4_amax_grid_x",
     "nvfp4_amax_part_spec",
+    "nvfp4_amax_use_single_cta",
     "nvfp4_quant_col_spec",
     "nvfp4_quant_row_spec",
     "nvfp4_quant_weight_2d_spec",

@@ -27,6 +27,7 @@ _VALID_GDP_DV = (32, 64, 128)
 _VALID_GDP_NH = (1, 2, 3, 4)
 _VALID_GDP_STEP_DK = (32, 64, 128)
 _VALID_GDP_STEP_DV = (16, 32, 64, 128)
+_VALID_STATE_REC_BV_TILES = (16, 32)
 _IO_DTYPES = ("bfloat16", "float16")
 _FP32_OR_BF16 = ("float32", "bfloat16", "float16")
 
@@ -71,6 +72,7 @@ __all__ = [
     "_VALID_GDP_NH",
     "_VALID_GDP_STEP_DK",
     "_VALID_GDP_STEP_DV",
+    "_VALID_STATE_REC_BV_TILES",
     "_bwd_dg_dbeta_aot_spec",
     "_bwd_dk_aot_spec",
     "_bwd_dm_da_aot_spec",
@@ -124,6 +126,7 @@ __all__ = [
     "_pdl_tag",
     "_ptr",
     "_require_int_dim",
+    "_select_state_rec_bv_tile",
     "_state_rec_aot_spec",
     "_tri_inv_aot_spec",
     "_validate_chunk_size",
@@ -135,6 +138,7 @@ __all__ = [
     "_validate_gdp_step_dk",
     "_validate_gdp_step_dv",
     "_validate_io_dtype",
+    "_validate_state_rec_bv_tile",
     "_validate_target",
 ]
 
@@ -217,6 +221,20 @@ def _validate_gdp_nh_val(val: int, fn_name: str) -> int:
     if nh not in _VALID_GDP_NH:
         raise ValueError(f"{fn_name}: n_h must be in {_VALID_GDP_NH}, got {val!r}")
     return nh
+
+
+def _validate_state_rec_bv_tile(val: int, fn_name: str) -> int:
+    bv = _require_int_dim(val, "bv_tile", fn_name)
+    if bv not in _VALID_STATE_REC_BV_TILES:
+        raise ValueError(f"{fn_name}: bv_tile must be in {_VALID_STATE_REC_BV_TILES}, got {val!r}")
+    return bv
+
+
+def _select_state_rec_bv_tile(B: int, Hv: int, DV: int) -> int:
+    """Select forward state-recurrence V-tile width (16 or 32) deterministically without driver queries."""
+    if DV >= 64 and (B * Hv * (DV // 32)) <= 128:
+        return 16
+    return 32
 
 
 def _gdp_step_k_slices(d_k: int, d_v: int) -> int:
@@ -554,12 +572,15 @@ def _state_rec_aot_spec(
     has_doc_id: bool,
     pad_resets_state: bool,
     pdl: bool,
+    bv_tile: int = 32,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     doc_f = bool(has_doc_id)
     pr = bool(pad_resets_state) and doc_f
     use_pdl = bool(pdl) and supports_pdl(target)
-    name = f"delta_rec_c{C}_k{DK}_v{DV}_nh{nh}{_io_tag(io_dt)}{_doc_tag(doc_f, pr)}{_pdl_tag(use_pdl)}"
+    bv = _validate_state_rec_bv_tile(bv_tile, "_state_rec_aot_spec")
+    bv_tag = "" if bv == 32 else f"_bv{bv}"
+    name = f"delta_rec_c{C}_k{DK}_v{DV}_nh{nh}{bv_tag}{_io_tag(io_dt)}{_doc_tag(doc_f, pr)}{_pdl_tag(use_pdl)}"
     return _make_delta_spec(
         _DELTA_CUTE_MOD,
         "make_delta_state_recurrence_kernel",
@@ -572,6 +593,7 @@ def _state_rec_aot_spec(
             "has_doc_id": doc_f,
             "pad_resets_state": pr,
             "pdl": use_pdl,
+            "bv_tile": bv,
         },
         target=target,
         name=name,
@@ -591,6 +613,7 @@ def _compile_state_rec_aot(
     has_doc_id: bool,
     pad_resets_state: bool,
     pdl: bool,
+    bv_tile: int = 32,
 ):
     return _compile_delta_spec(
         _state_rec_aot_spec(
@@ -603,6 +626,7 @@ def _compile_state_rec_aot(
             has_doc_id=has_doc_id,
             pad_resets_state=pad_resets_state,
             pdl=pdl,
+            bv_tile=bv_tile,
         )
     )
 
@@ -1301,15 +1325,34 @@ def _get_chunk_tx_launcher(
 
 
 def _get_state_rec_launcher(
-    target: str, C: int, DK: int, DV: int, nh: int, io_dt: str, has_doc_id: bool, pad_resets_state: bool, pdl: bool
+    target: str,
+    C: int,
+    DK: int,
+    DV: int,
+    nh: int,
+    io_dt: str,
+    has_doc_id: bool,
+    pad_resets_state: bool,
+    pdl: bool,
+    bv_tile: int = 32,
 ) -> ScalarAotLauncher:
     pr = bool(pad_resets_state) and bool(has_doc_id)
     use_pdl = bool(pdl) and supports_pdl(target)
-    key = ("state_rec", target, C, DK, DV, nh, io_dt, bool(has_doc_id), pr, use_pdl)
+    bv = _validate_state_rec_bv_tile(bv_tile, "_get_state_rec_launcher")
+    key = ("state_rec", target, C, DK, DV, nh, io_dt, bool(has_doc_id), pr, use_pdl, bv)
     return _get_launcher(
         key,
         compile_fn=lambda: _compile_state_rec_aot(
-            target, C=C, DK=DK, DV=DV, nh=nh, io_dt=io_dt, has_doc_id=has_doc_id, pad_resets_state=pr, pdl=use_pdl
+            target,
+            C=C,
+            DK=DK,
+            DV=DV,
+            nh=nh,
+            io_dt=io_dt,
+            has_doc_id=has_doc_id,
+            pad_resets_state=pr,
+            pdl=use_pdl,
+            bv_tile=bv,
         ),
         arg_types=_ARG_STATE_REC,
         name="delta_state_recurrence",

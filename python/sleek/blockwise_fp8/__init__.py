@@ -92,7 +92,7 @@ __all__ = [
     "quantize_fp8_1x128",
 ]
 
-BLOCKWISE_FP8_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103f", "sm_107f")
+BLOCKWISE_FP8_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103a", "sm_103f", "sm_107f")
 _CUTE_MOD = "sleek.blockwise_fp8._cute"
 _CUTE_FILE = Path(__file__).resolve().with_name("_cute.py")
 

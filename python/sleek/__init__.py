@@ -12,7 +12,7 @@ Importing ``sleek`` loads nothing beyond the standard library: the names below a
 """
 import importlib
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 __all__ = ["Tensor", "dtype", "device", "empty", "empty_like", "zeros", "full", "tensor",
            "from_numpy", "from_dlpack", "compile", "CompiledKernel", "CompiledAttention", "compile_ptx_to_cubin", "explain", "attention", "create_block_mask", "PagedKVCache",
            "MLACache", "mla_paged_decode", "SSDWorkspace", "SSDBwdWorkspace", "mamba2_ssd_chunk_scan",

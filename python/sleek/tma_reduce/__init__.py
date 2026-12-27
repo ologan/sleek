@@ -59,7 +59,7 @@ __all__ = [
     "tma_reduce_add_rows",
 ]
 
-TMA_REDUCE_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103f", "sm_107f")
+TMA_REDUCE_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103a", "sm_103f", "sm_107f")
 _CUTE_MOD = "sleek.tma_reduce._cute"
 _CUTE_FILE = Path(__file__).resolve().with_name("_cute.py")
 

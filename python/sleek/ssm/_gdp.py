@@ -70,11 +70,13 @@ from ._gdn_ptx_common import (
     _get_state_rec_launcher,
     _get_tri_inv_launcher,
     _ptr,
+    _select_state_rec_bv_tile,
     _validate_gdp_dk,
     _validate_gdp_dv,
     _validate_gdp_nh_val,
     _validate_gdp_step_dk,
     _validate_gdp_step_dv,
+    _validate_state_rec_bv_tile,
 )
 from ._gdp_ref import (
     _resolve_gdp_scale_f64,
@@ -160,7 +162,8 @@ def _validate_gdp_dims(
     s_len = T * nh
     nchunks = (s_len + C - 1) // C
     _validate_grid_x(B * nchunks * Hv * max(DK // 64, max(1, DV // 64)), "chunk_grid", fn_name)
-    _validate_grid_x(B * Hv * (DV // 32), "state_grid", fn_name)
+    bv_tile = _select_state_rec_bv_tile(B, Hv, DV)
+    _validate_grid_x(B * Hv * (DV // bv_tile), "state_grid", fn_name)
     return B, T, Hk, Hv, DK, DV, nh, C, nchunks
 
 
@@ -669,6 +672,7 @@ def _resolve_gdp_fwd_intermediates_launchers(
     b_dt: str,
     has_doc: bool,
     use_pdl: bool,
+    bv_tile: int = 32,
 ) -> tuple[Any, Any, Any, Any, Any, Any]:
     return (
         _get_chunk_cumsum_launcher(eff_target, C, nh, g_dt, b_dt, has_doc, False, use_pdl),
@@ -676,7 +680,7 @@ def _resolve_gdp_fwd_intermediates_launchers(
         _get_tri_inv_launcher(eff_target, C, use_pdl),
         _get_chunk_tx_launcher(eff_target, C, DK, "w", nh, io_dt, has_doc, False, use_pdl),
         _get_chunk_tx_launcher(eff_target, C, DV, "u", nh, io_dt, has_doc, False, use_pdl),
-        _get_state_rec_launcher(eff_target, C, DK, DV, nh, io_dt, has_doc, False, use_pdl),
+        _get_state_rec_launcher(eff_target, C, DK, DV, nh, io_dt, has_doc, False, use_pdl, bv_tile=bv_tile),
     )
 
 
@@ -705,12 +709,18 @@ def _launch_gdp_fwd_intermediates(
     eff_target: str,
     stream_h: int,
     use_pdl: bool,
+    bv_tile: int | None = None,
     launchers: tuple[Any, Any, Any, Any, Any, Any] | None = None,
 ) -> None:
     has_doc = doc_id is not None
+    eff_bv = (
+        _select_state_rec_bv_tile(B, Hv, DV)
+        if bv_tile is None
+        else _validate_state_rec_bv_tile(bv_tile, "_launch_gdp_fwd_intermediates")
+    )
     if launchers is None:
         launchers = _resolve_gdp_fwd_intermediates_launchers(
-            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl
+            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl, bv_tile=eff_bv
         )
     l_cumsum, l_chunk_a, l_tri_inv, l_tx_w, l_tx_u, l_state_rec = launchers
     doc_p = _ptr(doc_id)
@@ -810,7 +820,7 @@ def _launch_gdp_fwd_intermediates(
         keep_tensors=(workspace.t_mat, v, workspace.beta_eff, workspace.u_corr, doc_id),
     )
 
-    # Stage 5: BV=32 FP32 register-resident state recurrence
+    # Stage 5: BV=16/32 FP32 register-resident state recurrence
     l_state_rec.launch(
         stream_h,
         k_p,
@@ -826,7 +836,7 @@ def _launch_gdp_fwd_intermediates(
         Hv,
         gqa,
         nchunks,
-        B * Hv * (DV // 32),
+        B * Hv * (DV // eff_bv),
         keep_tensors=(
             k,
             workspace.g_cumsum,
@@ -989,8 +999,9 @@ def gated_deltaproduct_chunk_scan(
             )
 
         # Resolve ALL stage launchers upfront before Stage 1 launches (atomic CaptureError on cold miss).
+        rec_bv = _select_state_rec_bv_tile(B, Hv, DV)
         fwd_launchers = _resolve_gdp_fwd_intermediates_launchers(
-            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl
+            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl, bv_tile=rec_bv
         )
         l_out = _get_chunk_out_launcher(eff_target, C, DK, DV, nh, io_dt, has_doc, False, use_pdl)
 
@@ -1019,6 +1030,7 @@ def gated_deltaproduct_chunk_scan(
             eff_target=eff_target,
             stream_h=stream_h,
             use_pdl=use_pdl,
+            bv_tile=rec_bv,
             launchers=fwd_launchers,
         )
 
@@ -1247,9 +1259,10 @@ def gated_deltaproduct_chunk_scan_bwd(
         db_dt = dtype_name(bwd_workspace.dbeta)
 
         # Resolve ALL required launchers upfront before Stage 1 launches (atomic CaptureError on cold miss).
+        rec_bv = _select_state_rec_bv_tile(B, Hv, DV)
         fwd_launchers = (
             _resolve_gdp_fwd_intermediates_launchers(
-                eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl
+                eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl, bv_tile=rec_bv
             )
             if recompute_fwd
             else None
@@ -1293,6 +1306,7 @@ def gated_deltaproduct_chunk_scan_bwd(
                 eff_target=eff_target,
                 stream_h=stream_h,
                 use_pdl=use_pdl,
+                bv_tile=rec_bv,
                 launchers=fwd_launchers,
             )
 

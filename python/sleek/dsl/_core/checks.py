@@ -65,7 +65,12 @@ def check_program(prog, tgt):
         raise EmitError("E-SCALES", f"{mma.op} on {da}/{db} operands needs E8M0 scale tiles in the "
                         "operand channel", mma.channel.where,
                         INTERNAL_FIX)
-    if feature == "warp_mma_blockscaled" or mma.op in ("tcgen05.MmaMXF8F6F4Op", "tcgen05.MmaMXF4Op", "tcgen05.MmaMXF4NVF4Op"):
+    if feature == "warp_mma_blockscaled" or mma.op in (
+        "tcgen05.MmaMXF8F6F4Op",
+        "tcgen05.MmaMXF4Op",
+        "tcgen05.MmaMXF4NVF4Op",
+        "tcgen05.SM103MmaMXF4NVF4Op",
+    ):
         if len(mma.scales) != 2:
             raise EmitError("E-SCALES", f"{mma.op} needs its scale tiles: scales=(SFA tile, SFB tile)",
                             mma.where, INTERNAL_FIX)
@@ -161,10 +166,13 @@ def check_program(prog, tgt):
                             f"{q.codes.name}", q.where,
                             INTERNAL_FIX)
         sf_layout = getattr(q.scales, "sf_layout", "cutlass_128x4")
-        if sf_layout != "cutlass_128x4":
+        is_nvfp4_vec16 = (q.codes.dtype == dt.e2m1 and q.scales.dtype == dt.e4m3 and q.scales.vec == 16)
+        ok_sf_layouts = ("cutlass_128x4", "sm103_8x4x4") if is_nvfp4_vec16 else ("cutlass_128x4",)
+        if sf_layout not in ok_sf_layouts:
+            ok_lbl = " or ".join(repr(x) for x in ok_sf_layouts)
             raise EmitError("E-QUANT-SCALES", f"quantiser scales {q.scales.name} have layout {sf_layout!r}; "
-                            "GEMM epilogue quantisers support 'cutlass_128x4' scales only", q.scales.where,
-                            "use cutlass_128x4 scales (drop .flat()) for GEMM epilogue outputs")
+                            f"GEMM epilogue quantisers support {ok_lbl} scales only", q.scales.where,
+                            f"use {ok_lbl} scales (drop .flat()) for GEMM epilogue outputs")
         ok_vec = (16,) if q.scales.dtype == dt.e4m3 else (32,)
         if q.scales.along not in q.codes.dims or q.scales.vec not in ok_vec:
             raise EmitError("E-QUANT-SCALES", f"scales along {q.scales.along!r} every "

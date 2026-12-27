@@ -148,6 +148,8 @@ def _select_product_mma_op(
     where: Where | None,
     *,
     decl_b: TensorDecl | None = None,
+    k_extent: int | None = None,
+    k_dim: str | None = None,
 ) -> str:
     tgt = TARGETS.get(target)
     if decl_a.kind == "block":
@@ -159,6 +161,23 @@ def _select_product_mma_op(
                 return "tcgen05.MmaMXF8F6F4Op"
             if decl_a.bs_scale == dt.e8m0:
                 return "tcgen05.MmaMXF4Op"
+            eff_k_dim = k_dim if k_dim else (decl_a.dims[-1] if decl_a.dims else "")
+            a_k_major = (decl_a.contiguous == eff_k_dim) if eff_k_dim else True
+            b_k_major = True if decl_b is None else ((decl_b.contiguous == eff_k_dim) if eff_k_dim else True)
+            explicit_sm103_layout = (
+                decl_a.bs_layout == "sm103_8x4x4"
+                or (decl_b is not None and decl_b.bs_layout == "sm103_8x4x4")
+            )
+            static_k_mult96 = (k_extent is not None and k_extent > 0 and (k_extent % 96) == 0)
+            if (
+                tgt.has("tcgen05_mma_sm103_mxf4nvf4_k96_1cta")
+                and decl_a.bs_scale == dt.e4m3
+                and decl_a.bs_block == 16
+                and a_k_major
+                and b_k_major
+                and (explicit_sm103_layout or static_k_mult96)
+            ):
+                return "tcgen05.SM103MmaMXF4NVF4Op"
             return "tcgen05.MmaMXF4NVF4Op"
         if both_fp4:
             return "MmaMXF4Op" if decl_a.bs_scale == dt.e8m0 else "MmaMXF4NVF4Op"
@@ -551,11 +570,15 @@ class ProgramGraph:
         if self.has_product:
             decl_by_name = {d.name: d for d in self.decls}
             updated: list[MacroOp] = []
+            k_ext = self.dim_typical("K")
+            k_dn = self.dim_name("K")
             for op in self.ops:
                 if isinstance(op, ProductOp) and op.a in decl_by_name:
                     new_mma = _select_product_mma_op(
                         decl_by_name[op.a], target, self.node_where[f"op:{op.op_id}"],
                         decl_b=decl_by_name[op.b],
+                        k_extent=k_ext,
+                        k_dim=k_dn,
                     )
                     updated.append(dataclasses.replace(op, mma_op=new_mma))
                 else:

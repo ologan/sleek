@@ -823,6 +823,7 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
         gated_deltanet_chunk_scan as _gdn_fwd,
         gated_deltanet_chunk_scan_bwd as _gdn_bwd,
     )
+    from ...ssm._gdn_ptx_common import _select_state_rec_bv_tile
 
     bname = meta["block_name"]
     phase_mode = meta.get("phase_mode", "both")
@@ -1092,6 +1093,7 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
                     io_dtype=io_dt,
                     has_doc_id=has_doc,
                     pdl=use_pdl,
+                    bv_tile=_select_state_rec_bv_tile(B, H, DV),
                 ),
                 gdn_aot_spec(
                     "chunk_output",
@@ -1297,6 +1299,7 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
                             io_dtype=io_dt,
                             has_doc_id=has_doc,
                             pdl=use_pdl,
+                            bv_tile=_select_state_rec_bv_tile(B, H, DV),
                         ),
                     ]
                 )
@@ -1421,6 +1424,7 @@ def _lower_gated_deltaproduct_chunk_scan(
 ):
     from ...ssm import gdp_aot_spec
     from ...ssm._fwd import _FP32_OR_BF16, _IO_DTYPES, _validate_f32_or_bf16
+    from ...ssm._gdn_ptx_common import _select_state_rec_bv_tile
     from ...ssm._gdp import (
         GDPBwdWorkspace,
         GDPWorkspace,
@@ -1712,6 +1716,7 @@ def _lower_gated_deltaproduct_chunk_scan(
                     io_dtype=io_dt,
                     has_doc_id=has_doc,
                     pdl=use_pdl,
+                    bv_tile=_select_state_rec_bv_tile(B, Hv, DV),
                 ),
                 gdp_aot_spec(
                     "chunk_output",
@@ -1940,6 +1945,7 @@ def _lower_gated_deltaproduct_chunk_scan(
                             io_dtype=io_dt,
                             has_doc_id=has_doc,
                             pdl=use_pdl,
+                            bv_tile=_select_state_rec_bv_tile(B, Hv, DV),
                         ),
                     ]
                 )

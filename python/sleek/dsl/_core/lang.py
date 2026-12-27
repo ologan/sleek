@@ -24,6 +24,7 @@ from .blockscaled import (
     NVFP4,
     NVFP4_MODELOPT,
     NVFP4_RNE,
+    NVFP4_SM103,
     BlockScaled,
     QuantPolicy,
 )
@@ -32,7 +33,7 @@ from .blockscaled import (
 __all__ = [
     "Program", "BF16", "F16", "F32", "E4M3", "E5M2", "E2M1", "I32", "U32", "U16", "U8", "I64",
     "MX8", "MXFP8_E4M3", "MX8_E5M2", "MXFP8_E5M2", "MXFP8_FLAT", "MXFP4",
-    "NVFP4", "NVFP4_RNE", "NVFP4_MODELOPT", "FP8_BLOCK_1X128", "FP8_BLOCK_128X128",
+    "NVFP4", "NVFP4_SM103", "NVFP4_RNE", "NVFP4_MODELOPT", "FP8_BLOCK_1X128", "FP8_BLOCK_128X128",
     "BlockScaled", "QuantPolicy",
     "round_to", "f32", "cast", "erf", "absf", "dt", "ex",
 ]

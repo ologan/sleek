@@ -132,6 +132,46 @@ def nvfp4_amax_grid_x(
     return max(1, min(256, (n + 2047) // 2048))
 
 
+def nvfp4_amax_use_single_cta(
+    numel: int,
+    *,
+    rht_mode: str = "none",
+    rows: int = 0,
+    cols: int = 0,
+    in_dtype: str = "bfloat16",
+    aligned_32b: bool = True,
+) -> bool:
+    """Return True iff single-CTA fused ``nvfp4_amax`` beats 2-stage ``part + finalize``.
+
+    Always True when ``numel > 0`` and ``nvfp4_amax_grid_x == 1`` so a single-CTA-capable
+    ``nvfp4_amax_part`` is never launched with ``grid_x == 1`` into ``part_buf``. Extends
+    single-CTA fusion across small tensors up to the empirically measured RTX 5070 Ti
+    crossover (eliminating ``nvfp4_amax_finalize`` launch and ``part_buf`` traffic with
+    0-bit exact parity):
+      - ``rht_mode == "none"`` (32B aligned): ``<= 32 KiB`` (``<= 16384`` 16-bit, ``<= 8192`` FP32)
+      - ``rht_mode == "row"``: ``<= 4096`` 16-bit, ``<= 2048`` FP32
+      - ``rht_mode == "col"``: ``<= 2`` strips (16-bit), ``<= 1`` strip (FP32)
+    """
+    n = _strict_int("numel", numel)
+    r = _strict_int("rows", rows)
+    c = _strict_int("cols", cols)
+    if n <= 0:
+        return False
+    dt = _check_in_dtype(in_dtype, "nvfp4_amax_use_single_cta")
+    mode = str(rht_mode).strip().lower()
+    if mode not in NVFP4_VALID_RHT_MODES:
+        raise ValueError(f"Unsupported rht_mode {rht_mode!r}; expected one of {NVFP4_VALID_RHT_MODES}")
+    is_f32 = dt == "float32"
+    if mode == "col":
+        n_strips = (r // 16) * ((c + 127) // 128)
+        return n_strips <= (1 if is_f32 else 2)
+    if mode == "row":
+        return n <= (2048 if is_f32 else 4096)
+    if not bool(aligned_32b):
+        return n <= 2048
+    return n <= (8192 if is_f32 else 16384)
+
+
 def nvfp4_amax_dual_grid(
     rows: int,
     cols: int,
@@ -153,7 +193,13 @@ def nvfp4_amax_dual_grid(
     return (gx_m, gy_k)
 
 
-def nvfp4_amax_part_spec(target: str, in_dtype: str = "bfloat16", rht_mode: str = "none", pdl: bool = True):
+def nvfp4_amax_part_spec(
+    target: str,
+    in_dtype: str = "bfloat16",
+    rht_mode: str = "none",
+    pdl: bool = True,
+    write_sbuf_if_single_cta: bool = True,
+):
     dt = _check_in_dtype(in_dtype, "nvfp4_amax_part")
     mode = str(rht_mode).strip().lower()
     if mode not in NVFP4_VALID_RHT_MODES:
@@ -161,9 +207,18 @@ def nvfp4_amax_part_spec(target: str, in_dtype: str = "bfloat16", rht_mode: str 
     has_pdl, use_f32x2 = _target_caps(target)
     use_pdl = bool(pdl) and has_pdl
     use_l2 = _use_l2_256b(target)
+    s1 = bool(write_sbuf_if_single_cta)
     pdl_tag = "_pdl" if use_pdl else ""
-    name = f"sleek_nvfp4_amax_part_{dt}_{mode}{pdl_tag}"
-    return {"in_dtype": dt, "rht_mode": mode, "use_f32x2": use_f32x2, "pdl": use_pdl, "use_l2": use_l2}, name
+    s1_tag = "_s1" if s1 else ""
+    name = f"sleek_nvfp4_amax_part{s1_tag}_{dt}_{mode}{pdl_tag}"
+    return {
+        "in_dtype": dt,
+        "rht_mode": mode,
+        "use_f32x2": use_f32x2,
+        "pdl": use_pdl,
+        "use_l2": use_l2,
+        "write_sbuf_if_single_cta": s1,
+    }, name
 
 
 def nvfp4_amax_finalize_spec(target: str, pdl: bool = True):
@@ -1378,8 +1433,17 @@ def make_nvfp4_amax_part(
     use_f32x2: bool = True,
     pdl: bool = True,
     use_l2: bool = False,
+    write_sbuf_if_single_cta: bool = False,
 ):
-    """CuTe DSL factory for Stage-1 deterministic per-tensor amax reduction (``none``/``row``/``col``)."""
+    """CuTe DSL factory for Stage-1 deterministic per-tensor amax reduction (``none``/``row``/``col``).
+
+    Defaults to ``write_sbuf_if_single_cta=False`` for backwards-compatible 2-stage ABI
+    (always writing partial ``f32`` amax to ``p_part[cta]``). When ``write_sbuf_if_single_cta=True``
+    and launched with ``grid_x == 1``, CTA 0 converts the reduced amax via ``sbuf_from_amax`` and
+    writes ``[s_tensor, inv_s_tensor]`` directly to ``p_part`` (expected to point to the
+    8B-aligned 2-float32 ``s_buf``), eliminating the Stage-2 ``nvfp4_amax_finalize`` launch with
+    0-bit exact parity and zero extra AOT kernels.
+    """
     dt = str(in_dtype).strip().lower()
     mode = str(rht_mode).strip().lower()
     if dt not in _NVFP4_IN_DTYPES:
@@ -1396,6 +1460,7 @@ def make_nvfp4_amax_part(
     use_pdl = bool(pdl)
     l2 = bool(use_l2)
     f32x2 = bool(use_f32x2)
+    single_cta_sbuf = bool(write_sbuf_if_single_cta)
     esh = _elem_shift(dt)
 
     if mode == "none":
@@ -1475,7 +1540,14 @@ def make_nvfp4_amax_part(
 
             cta_max = op.cta_max_reduce_256(acc, tid, sm_base)
             if tid == cutlass.Uint32(0):
-                op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+                if cutlass.const_expr(single_cta_sbuf):
+                    if grid == cutlass.Uint32(1):
+                        s_out, inv_out = op.sbuf_from_amax(cta_max)
+                        op.st_g_v2_f32(p_part, s_out, inv_out)
+                    else:
+                        op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+                else:
+                    op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
 
             if cutlass.const_expr(use_pdl):
                 ao.griddepcontrol_launch_dependents()
@@ -1548,7 +1620,14 @@ def make_nvfp4_amax_part(
 
             cta_max = op.cta_max_reduce_256(acc, tid, sm_base)
             if tid == cutlass.Uint32(0):
-                op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+                if cutlass.const_expr(single_cta_sbuf):
+                    if grid == cutlass.Uint32(1):
+                        s_out, inv_out = op.sbuf_from_amax(cta_max)
+                        op.st_g_v2_f32(p_part, s_out, inv_out)
+                    else:
+                        op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+                else:
+                    op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
 
             if cutlass.const_expr(use_pdl):
                 ao.griddepcontrol_launch_dependents()
@@ -1742,7 +1821,14 @@ def make_nvfp4_amax_part(
 
         cta_max = op.cta_max_reduce_256(acc, tid, smax_base)
         if tid == cutlass.Uint32(0):
-            op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+            if cutlass.const_expr(single_cta_sbuf):
+                if grid == cutlass.Uint32(1):
+                    s_out, inv_out = op.sbuf_from_amax(cta_max)
+                    op.st_g_v2_f32(p_part, s_out, inv_out)
+                else:
+                    op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
+            else:
+                op.st_g_f32(p_part + (cutlass.Uint64(cta) << cutlass.Uint64(2)), cta_max)
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_launch_dependents()
@@ -3007,6 +3093,7 @@ __all__ = [
     "nvfp4_amax_finalize_spec",
     "nvfp4_amax_grid_x",
     "nvfp4_amax_part_spec",
+    "nvfp4_amax_use_single_cta",
     "nvfp4_quant_col_spec",
     "nvfp4_quant_row_spec",
     "nvfp4_quant_weight_2d_spec",

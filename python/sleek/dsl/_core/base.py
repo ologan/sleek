@@ -328,6 +328,7 @@ MMA_OPS = {
     "tcgen05.MmaMXF8F6F4Op": ({dt.e4m3, dt.e5m2, dt.e2m1}, dt.f32, (128, 128, 32), "tcgen05"),
     "tcgen05.MmaMXF4Op": ({dt.e2m1}, dt.f32, (128, 128, 64), "tcgen05"),
     "tcgen05.MmaMXF4NVF4Op": ({dt.e2m1}, dt.f32, (128, 128, 64), "tcgen05"),
+    "tcgen05.SM103MmaMXF4NVF4Op": ({dt.e2m1}, dt.f32, (128, 128, 96), "tcgen05_mma_sm103_mxf4nvf4_k96_1cta"),
 }
 
 
