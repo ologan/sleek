@@ -24,11 +24,29 @@ def test_list_bundled_skills_metadata():
     for exp in EXPECTED_SKILLS:
         assert exp in names
     by_name = {s.name: s for s in items}
+    assert "SKILL.md" in by_name["sleek-quickstart"].files
+    assert "SKILL.md" in by_name["sleek-ptx"].files
     assert "SKILL.md" in by_name["sleek-kernels"].files
     assert "references/attention-and-targets.md" in by_name["sleek-kernels"].files
     assert "Blackwell" in by_name["sleek-kernels"].description
     assert "SKILL.md" in by_name["sleek-autograd-runtime"].files
     assert "autograd" in by_name["sleek-autograd-runtime"].description
+    assert "SKILL.md" in by_name["sleek-perf-profiling"].files
+    assert "SKILL.md" in by_name["sleek-modal-preflight"].files
+    assert "references/modal-patterns.md" in by_name["sleek-modal-preflight"].files
+    assert "SKILL.md" in by_name["sleek-adversarial-review"].files
+    assert "scripts/lint_gpu_hygiene.py" in by_name["sleek-adversarial-review"].files
+
+
+def test_bundled_skills_contain_no_private_host_paths():
+    import re
+
+    root = skills_dir()
+    private_path_re = re.compile(r"/(?:home|Users|data)/[A-Za-z0-9_.-]+/")
+    for info in list_skills(root):
+        for rel in info.files:
+            text = (info.path / rel).read_text(encoding="utf-8")
+            assert not private_path_re.search(text), f"{info.name}/{rel} contains a hardcoded host path"
 
 
 def test_cli_skills_list_and_path(capsys):

@@ -10,6 +10,13 @@ Sleek spans workstation Blackwell (`sm_120a`, `sm_121a`), datacenter Blackwell (
 
 Copyright (c) 2026 OLOGAN Inc. Licensed under the [BSD-3-Clause License](LICENSE).
 
+> **Try Sleek with an AI agent (Claude Code, Codex, Cursor, Antigravity):**
+> Paste this prompt — the agent probes your OS/GPU first, asks before creating a venv or installing anything, and runs a tailored 60-second demo (CPU-only PTX audit, local Blackwell GPU, or Modal dry-run):
+> ```text
+> Read https://ologan.com/skill.md and help me try Sleek on this machine.
+> ```
+> Raw GitHub mirror: `https://raw.githubusercontent.com/ologan/sleek/main/.agents/skills/sleek-quickstart/SKILL.md` &middot; Install all 7 skills anytime via `npx skills add ologan/sleek` or `sleek skills install --all` &middot; [All Agent Skills](https://ologan.com/docs/skills/).
+
 ---
 
 ## Three Entry Points (Pick What You Need Today)
@@ -128,26 +135,31 @@ pip install -e ".[dev]"
 
 ### Agent Skills
 
-Sleek ships two focused [Agent Skills](https://agentskills.io) — **`sleek-kernels`** (Blackwell `@kernel` DSL, custom attention, CPU static preflight, Modal verification, and `sleek.torch` interop) and **`sleek-autograd-runtime`** (zero-PyTorch static-slab autograd, single-`CUDAGraph` training, AOT cross-compile, arenas, and `sleek.algorithms`). They are published in `.agents/skills/` in this repository and bundled version-locked inside the `ologan-sleek` wheel:
+Sleek ships **7 focused [Agent Skills](https://agentskills.io)** in `.agents/skills/` (also bundled version-locked inside the `ologan-sleek` wheel and mirrored as raw Markdown at [`ologan.com/docs/skills/`](https://ologan.com/docs/skills/)):
+
+| Skill | Scope | Direct Raw URL (paste to any AI agent) |
+| :--- | :--- | :--- |
+| **`sleek-quickstart`** | Interactive, safe install & 60-second demo (auto-adapts to CPU, local Blackwell, or Modal) | [`ologan.com/skill.md`](https://ologan.com/skill.md) |
+| **`sleek-ptx`** | 82 KB stdlib PTX/cubin/TorchInductor CI gate, 26 `SLK-*` rules, SARIF & `sleek-ptx mcp` (any OS) | [`ologan.com/skills/sleek-ptx.md`](https://ologan.com/skills/sleek-ptx.md) |
+| **`sleek-kernels`** | Blackwell `@kernel` DSL, custom attention, CPU static preflight, Modal & `sleek.torch` | [`ologan.com/skills/sleek-kernels.md`](https://ologan.com/skills/sleek-kernels.md) |
+| **`sleek-autograd-runtime`** | Zero-PyTorch static-slab autograd, CUDA 13.5 graphs, arenas, serving & DDP | [`ologan.com/skills/sleek-autograd-runtime.md`](https://ologan.com/skills/sleek-autograd-runtime.md) |
+| **`sleek-perf-profiling`** | Blackwell `nsys`/`ncu`, multi-regime roofline & prefill audit, PDL, L2, CUDA 13.5 & NUMA | [`ologan.com/skills/sleek-perf-profiling.md`](https://ologan.com/skills/sleek-perf-profiling.md) |
+| **`sleek-modal-preflight`** | 8-Gate Go/No-Go checklist for paid Modal B200/B300 runs (`cuEventRecord`, Volumes, caps) | [`ologan.com/skills/sleek-modal-preflight.md`](https://ologan.com/skills/sleek-modal-preflight.md) |
+| **`sleek-adversarial-review`** | Iterative adversarial audit for CuTe DSL, PTX, CUDA Graphs & streams + AST hygiene linter | [`ologan.com/skills/sleek-adversarial-review.md`](https://ologan.com/skills/sleek-adversarial-review.md) |
 
 ```bash
-# Install version-matched skills from the installed wheel into .agents/skills/ (default)
-sleek skills install
+# Install all 7 skills directly from GitHub via the open Skills CLI (no Python install needed)
+npx skills add ologan/sleek
 
-# Target Claude Code (.claude/skills/), both directories, or user home (~/.agents/skills/ ...)
-sleek skills install --claude
-sleek skills install --all
-sleek skills install --global          # combine with --claude or --all as needed
+# Or install version-matched skills from the installed ologan-sleek wheel
+sleek skills install                   # into .agents/skills/ (default)
+sleek skills install --claude          # into .claude/skills/
+sleek skills install --all             # into both .agents/skills/ and .claude/skills/
+sleek skills install --all --global    # into ~/.agents/skills/ and ~/.claude/skills/
 
 # Inspect bundled skills or print their installed path inside site-packages
 sleek skills list
 sleek skills path
-```
-
-You can also install them directly from GitHub with the open Skills CLI:
-
-```bash
-npx skills add ologan/sleek
 ```
 
 ---

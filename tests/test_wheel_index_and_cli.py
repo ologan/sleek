@@ -39,8 +39,16 @@ def test_build_wheel_index_from_dir_and_audit(tmp_path: Path):
         zf.writestr("sleek/__main__.py", "def main(): return 0\n")
         zf.writestr("sleek/_native.abi3.so", b"\x7fELF")
         zf.writestr("sleek/_dsl_data/catalog.py", "PROGRAMS = {}\n")
-        zf.writestr("sleek/_dsl_data/skills/sleek-kernels/SKILL.md", "---\nname: sleek-kernels\n---\n")
-        zf.writestr("sleek/_dsl_data/skills/sleek-autograd-runtime/SKILL.md", "---\nname: sleek-autograd-runtime\n---\n")
+        for sk in (
+            "sleek-quickstart",
+            "sleek-ptx",
+            "sleek-kernels",
+            "sleek-autograd-runtime",
+            "sleek-perf-profiling",
+            "sleek-modal-preflight",
+            "sleek-adversarial-review",
+        ):
+            zf.writestr(f"sleek/_dsl_data/skills/{sk}/SKILL.md", f"---\nname: {sk}\n---\n")
         for i in range(105):
             zf.writestr(f"sleek/_dsl_data/baselines/sm_100f/p{i}.json", "{}\n")
 
@@ -348,8 +356,13 @@ def test_cli_version_doctor_json_explain_error_and_init_autograd(tmp_path: Path)
     j_doc = json.loads(p_doc.stdout)
     assert j_doc["ok"] is True
     assert j_doc["target"] is None
+    assert "sleek-quickstart" in j_doc["skills"]
+    assert "sleek-ptx" in j_doc["skills"]
     assert "sleek-kernels" in j_doc["skills"]
     assert "sleek-autograd-runtime" in j_doc["skills"]
+    assert "sleek-perf-profiling" in j_doc["skills"]
+    assert "sleek-modal-preflight" in j_doc["skills"]
+    assert "sleek-adversarial-review" in j_doc["skills"]
 
     p_bad = subprocess.run(
         [sys.executable, "-m", "sleek", "explain", "definitely_not_a_real_program_xyz"],

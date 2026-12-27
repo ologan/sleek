@@ -52,8 +52,9 @@ run_one_python() {
         "/tmp/$py/bin/sleek" explain bf16_gemm --target sm_100f >/dev/null
         "/tmp/$py/bin/sleek" skills list >/dev/null
         "/tmp/$py/bin/sleek" skills install --dest "/tmp/skills-$py" >/dev/null
-        test -f "/tmp/skills-$py/sleek-kernels/SKILL.md"
-        test -f "/tmp/skills-$py/sleek-autograd-runtime/SKILL.md"
+        for sk in sleek-quickstart sleek-ptx sleek-kernels sleek-autograd-runtime sleek-perf-profiling sleek-modal-preflight sleek-adversarial-review; do
+            test -f "/tmp/skills-$py/$sk/SKILL.md"
+        done
         "/tmp/$py/bin/sleek-ptx" --version >/dev/null
         "/tmp/$py/bin/sleek-ptx" --help >/dev/null
         if [ "$jobs" -gt 1 ]; then

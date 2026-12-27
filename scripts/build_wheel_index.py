@@ -243,7 +243,15 @@ def audit_wheel(wheel_path: Path) -> list[str]:
             errors.append(f"{wheel_path.name}: missing bundled `sleek/_dsl_data/catalog.py` (run stage_dsl_data.py)")
         if len(dsl_files) < 100:
             errors.append(f"{wheel_path.name}: expected >=100 bundled `_dsl_data/` files, found {len(dsl_files)}")
-        for skill_name in ("sleek-kernels", "sleek-autograd-runtime"):
+        for skill_name in (
+            "sleek-quickstart",
+            "sleek-ptx",
+            "sleek-kernels",
+            "sleek-autograd-runtime",
+            "sleek-perf-profiling",
+            "sleek-modal-preflight",
+            "sleek-adversarial-review",
+        ):
             skill_entry = f"sleek/_dsl_data/skills/{skill_name}/SKILL.md"
             if skill_entry not in names:
                 errors.append(

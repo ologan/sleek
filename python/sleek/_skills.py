@@ -8,7 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-EXPECTED_SKILLS: tuple[str, ...] = ("sleek-kernels", "sleek-autograd-runtime")
+EXPECTED_SKILLS: tuple[str, ...] = (
+    "sleek-quickstart",
+    "sleek-ptx",
+    "sleek-kernels",
+    "sleek-autograd-runtime",
+    "sleek-perf-profiling",
+    "sleek-modal-preflight",
+    "sleek-adversarial-review",
+)
 _IGNORED_NAMES: frozenset[str] = frozenset({"__pycache__", ".DS_Store", ".pytest_cache"})
 
 
