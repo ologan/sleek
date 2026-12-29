@@ -3,17 +3,40 @@
 """Smoke tests for Sleek v0.3.0 CLI subcommands, version lockstep, and stdlib-only ``import sleek``."""
 from __future__ import annotations
 
+import importlib.metadata
+import re
 import subprocess
 import sys
 
 import pytest
 
+_PEP440_VERSION_RE = re.compile(
+    r"^([0-9]+)\.([0-9]+)\.[0-9]+(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[0-9A-Za-z._-]+)?$"
+)
+
+
+def _parse_major_minor(version: str) -> tuple[int, int]:
+    """Parse ``(major, minor)`` from a PEP 440 version string using stdlib only."""
+    if not isinstance(version, str) or not version:
+        raise ValueError(f"Expected non-empty version string, got {version!r}")
+    match = _PEP440_VERSION_RE.fullmatch(version)
+    if match is None:
+        raise ValueError(f"Invalid PEP 440 version string: {version!r}")
+    return int(match.group(1)), int(match.group(2))
+
 
 def test_import_sleek_loads_stdlib_only():
     code = (
-        "import sys, sleek\n"
-        "assert sleek.__version__ == '0.3.0', sleek.__version__\n"
-        "bad = sorted(m for m in sys.modules if m.split('.')[0] in ('torch', 'numpy', 'cutlass', 'cuda', 'sleek_ptx'))\n"
+        "import re, sys, sleek\n"
+        "ver = sleek.__version__\n"
+        "assert isinstance(ver, str) and ver, repr(ver)\n"
+        f"match = re.fullmatch({_PEP440_VERSION_RE.pattern!r}, ver)\n"
+        "assert match is not None, ver\n"
+        "assert (int(match.group(1)), int(match.group(2))) >= (0, 3), ver\n"
+        "bad = sorted(\n"
+        "    m for m in sys.modules\n"
+        "    if m.split('.')[0] in ('torch', 'numpy', 'cutlass', 'cuda', 'sleek_ptx', 'packaging')\n"
+        ")\n"
         "assert not bad, bad\n"
         "print('ok')\n"
     )
@@ -24,9 +47,28 @@ def test_import_sleek_loads_stdlib_only():
 def test_v030_version_lockstep():
     import sleek
     import sleek_ptx
+    from sleek import _native
 
-    assert sleek.__version__ == "0.3.0"
-    assert sleek_ptx.__version__ == "0.3.0"
+    native_pep440 = _native.__version__.replace("-dev.", ".dev")
+    assert (
+        sleek.__version__
+        == sleek_ptx.__version__
+        == importlib.metadata.version("ologan-sleek")
+        == importlib.metadata.version("sleek-ptx")
+        == native_pep440
+    )
+    assert _parse_major_minor(sleek.__version__) >= (0, 3), sleek.__version__
+
+
+def test_version_parser_accepts_release_and_dev_stamps():
+    assert _parse_major_minor("0.3.0") == (0, 3)
+    assert _parse_major_minor("0.3.1.dev202612290154") == (0, 3)
+    assert _parse_major_minor("0.3.1.dev202612290154") >= (0, 3)
+    assert _parse_major_minor("1.0.0") >= (0, 3)
+    assert _parse_major_minor("0.2.9") < (0, 3)
+    for bad in ("", "0.3", "0.3.1-dev.202612290154", "0.3.0\n", "not-a-version"):
+        with pytest.raises(ValueError):
+            _parse_major_minor(bad)
 
 
 @pytest.mark.parametrize(
