@@ -29,7 +29,7 @@ from sleek.ssm import (
     precompile_ssm_kernels,
 )
 from sleek.ssm._delta_cute import make_delta_state_recurrence_kernel
-from sleek.ssm._gdn_ptx_common import _compile_state_rec_aot, _select_state_rec_bv_tile
+from sleek.ssm._gdn_cute_common import _compile_state_rec_aot, _select_state_rec_bv_tile
 
 _ALL_6_TARGETS = ("sm_120a", "sm_100a", "sm_100f", "sm_103a", "sm_103f", "sm_107f")
 
@@ -178,12 +178,19 @@ def test_state_rec_bv_tile_validation_and_aot_specs():
             gdp_aot_spec("state_recurrence", "sm_120a", d_v=64, bv_tile=bad_ty)  # type: ignore[arg-type]
 
 
-def test_autograd_lower_emits_matching_bv_tile_for_offline_precompile():
-    """Verify ``autograd._lower.ssm`` enqueues the exact ``bv_tile`` selected at runtime."""
+def test_autograd_lower_emits_matching_bv_tile_for_offline_precompile(monkeypatch):
+    """Verify ``autograd._lower.ssm`` enqueues the exact ``bv_tile`` selected at runtime with zero live compiles."""
+    import sleek._aot as _aot
     import sleek.autograd as ag
     from sleek.autograd._gpu import plan_step_gpu_slabs
     from sleek.autograd._gpu_kernels import _KernelCache
     from sleek.autograd._lower import _OP_HANDLERS, _GpuLowerState
+
+    def _forbid_compile(*_args, **_kwargs):
+        raise AssertionError("precompile_only lowering unexpectedly triggered live AOT compilation")
+
+    monkeypatch.setattr(_aot, "compile_program_aot", _forbid_compile)
+    monkeypatch.setattr(_aot, "compile_cute_factory_aot", _forbid_compile)
 
     class _StubQueue:
         def __init__(self) -> None:
@@ -219,7 +226,7 @@ def test_autograd_lower_emits_matching_bv_tile_for_offline_precompile():
                 sg=sg,
                 cache=_KernelCache(target="sm_120a", allow_spill=False),
                 device="cuda",
-                precompile_only=False,
+                precompile_only=True,
                 compile_queue=q_stub,
             )
             _OP_HANDLERS["gated_deltaproduct_chunk_scan"](
@@ -264,7 +271,7 @@ def test_autograd_lower_emits_matching_bv_tile_for_offline_precompile():
                 sg=sg,
                 cache=_KernelCache(target="sm_120a", allow_spill=False),
                 device="cuda",
-                precompile_only=False,
+                precompile_only=True,
                 compile_queue=q_stub,
             )
             _OP_HANDLERS["gated_deltanet_chunk_scan"](

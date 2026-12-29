@@ -1,5 +1,130 @@
 {
- "bag": "683c037886404d2e",
+ "alternates": [
+  {
+   "bag": "683c037886404d2e",
+   "class": "bound",
+   "deterministic": true,
+   "lint": {
+    "control_lint": "fail",
+    "fence_and_warp_sync": 2,
+    "fenced": 2,
+    "lint": "pass",
+    "releases": 2
+   },
+   "norm": "938c3ec1b05a4652",
+   "numeric_hash": "91cb612c48cfa19d",
+   "plan": "88f0067746a47a27",
+   "probes": [
+    {
+     "input_digest": "5b5bacb68edbf85dac0f55a6",
+     "output_digest": "aa6544d8599c7f334fd7a70a",
+     "seed": 983852056,
+     "shapes": {
+      "K": 256,
+      "M": 256,
+      "N": 256
+     }
+    }
+   ],
+   "program": "mx8_rope",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)",
+    "date": "2026-12-15 18:01",
+    "detail": [
+     {
+      "bound_stats": {
+       "compared": 785154,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "d": 0
+       },
+       "total": 786432,
+       "total_by_output": {
+        "d": 786432
+       },
+       "unbounded": 1278,
+       "unbounded_by_output": {
+        "d": 1278
+       }
+      },
+      "diff": {
+       "bound: over": {
+        "d": 0
+       }
+      },
+      "mnk": [
+       1024,
+       768,
+       512
+      ],
+      "pass": true
+     },
+     {
+      "bound_stats": {
+       "compared": 12569231,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "d": 0
+       },
+       "total": 12582912,
+       "total_by_output": {
+        "d": 12582912
+       },
+       "unbounded": 13681,
+       "unbounded_by_output": {
+        "d": 13681
+       }
+      },
+      "diff": {
+       "bound: over": {
+        "d": 0
+       }
+      },
+      "mnk": [
+       4096,
+       3072,
+       768
+      ],
+      "pass": true
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261215-175654.log",
+    "matched_nonfinite_by_output": {
+     "d": 0
+    },
+    "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)",
+    "pass": true,
+    "source": "cca615b060685dfa",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cuda_version": "13.2",
+     "cutlass_dsl": "4.9.0",
+     "numpy": "2.5.3",
+     "nvidia_driver": "620.85.02",
+     "ptxas": "13.2/13.2.51",
+     "python": "3.14.10"
+    },
+    "unbounded_by_output": {
+     "d": 14959
+    }
+   },
+   "why": "release stream: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+  }
+ ],
+ "bag": "350af52ab7c567e1",
  "class": "bound",
  "deterministic": true,
  "history": [
@@ -7,9 +132,10 @@
   "2026-12-07 11:16: norm 7901166ebb14462d bag 440d921a2aa6cbf6, plan 68101bab815bd448: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
   "2026-12-08 19:05: norm 3896ab42fb351897 bag 42243da83469f365, plan d5e1cde7dc1c1f32: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
   "2026-12-08 19:38: norm 3896ab42fb351897 bag 42243da83469f365, plan d5e1cde7dc1c1f32: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
-  "rebound: plan d5e1cde7dc1c1f32 -> 88f0067746a47a27, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan d5e1cde7dc1c1f32 -> 88f0067746a47a27, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
   "2026-12-11 14:01: norm 0c3e003095a82374 bag beaa13046c8bb119, plan 88f0067746a47a27: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
-  "2026-12-14 16:41: norm 6b67335f96e40dc3 bag 8c4cd56674cbdfc1, plan 88f0067746a47a27: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)"
+  "2026-12-14 16:41: norm 6b67335f96e40dc3 bag 8c4cd56674cbdfc1, plan 88f0067746a47a27: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)",
+  "2026-12-15 18:01: norm 938c3ec1b05a4652 bag 683c037886404d2e, plan 88f0067746a47a27: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -18,7 +144,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "938c3ec1b05a4652",
+ "norm": "7502e88a3a7baf80",
  "numeric_hash": "91cb612c48cfa19d",
  "plan": "88f0067746a47a27",
  "probes": [
@@ -39,16 +165,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)",
-  "date": "2026-12-15 18:01",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
     "bound_stats": {
@@ -108,25 +234,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261215-175654.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "d": 0
   },
   "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768); unbounded: 14959/13369344 elements (13354385 compared with finite bound)",
   "pass": true,
-  "source": "cca615b060685dfa",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
-   "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   },
   "unbounded_by_output": {
    "d": 14959
   }
  },
- "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

@@ -36,7 +36,7 @@ from ._cute_optim import (
     compile_grad_scaler_tick_aot,
     compile_seed_loss_scale_aot,
 )
-from ._ptx._common import cached_cubin
+from ._kernels._common import cached_cubin
 
 GRAD_SCALER_ARENA_BYTES: int = 32
 
@@ -361,7 +361,7 @@ class GradScaler:
     ) -> None:
         """Seed ``d_loss = *scale`` and optionally reset ``*found_inf = 0`` with zero host syncs.
 
-        On CUDA, launches the 1-thread pure-PTX PDL kernel ``sleek_seed_loss_scale_f32`` so dynamic
+        On CUDA, launches the 1-thread CuTe DSL Layer-2 AOT PDL kernel ``sleek_seed_loss_scale_f32`` so dynamic
         scale updates are picked up directly from device memory inside captured ``CUDAGraph``s and
         ``replay_n`` loops without host synchronization.
         """

@@ -705,7 +705,7 @@ def precompile_fp8_attn_kernels(
     max_workers: int | None = None,
 ) -> list[Any]:
     """Parallel CPU AOT warmup of Blackwell FP8 attention kernels for offline/remote execution."""
-    from .dsl._device.fp8_ptx import precompile_fp8_attention_kernels
+    from .dsl._device.fp8_cute import precompile_fp8_attention_kernels
 
     return precompile_fp8_attention_kernels(
         target,

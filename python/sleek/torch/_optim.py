@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Drop-in ``torch.optim.Optimizer`` classes backed by Sleek's pure-PTX Blackwell kernels.
+"""Drop-in ``torch.optim.Optimizer`` classes backed by Sleek's CuTe DSL Layer-2 AOT Blackwell kernels.
 
 Provides:
-  - ``AdamW``: Masterless BF16-SR / FP32-master decoupled AdamW backed by Sleek's pure-PTX
+  - ``AdamW``: Masterless BF16-SR / FP32-master decoupled AdamW backed by Sleek's CuTe DSL Layer-2 AOT
     ``generate_adamw_bf16_sr_ptx`` + GPU ``tick_u32``, 100% ``torch.cuda.CUDAGraph``-capturable.
 
 Automatically selects ``sm_100a``/``sm_103a`` on datacenter Blackwell (B200/B300) when
@@ -15,12 +15,13 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from ..autograd._kernels._common import load_named_cubin_kernel
 from ..autograd._optim import _make_adamw_kernel
-from ..autograd._sr_ptx import (
+from ..autograd._sr_cute import (
     compile_adamw_bf16_sr_cubin,
     compile_tick_u32_cubin,
 )
-from ..ptx import get_native_kernel, resolve_target
+from ..ptx import resolve_target
 from ._common import _resolve_torch_stream, torch
 
 _OPT_DT_MAP: dict[torch.dtype, str] = {
@@ -171,8 +172,15 @@ class _SleekTorchOptimizer(torch.optim.Optimizer):
         with_clip: bool,
         stream: Any,
     ) -> None:
+        dev = gs["step_buf"].device
+        dev_id = int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
         tk_name, tk_cubin, _, _ = compile_tick_u32_cubin(target, with_clip, self.allow_spill)
-        tk_nk = get_native_kernel("optim", ("tick_u32", target, with_clip), tk_name, tk_cubin)
+        tk_nk = load_named_cubin_kernel(
+            "optim",
+            ("tick_u32", dev_id, target, with_clip, bool(self.allow_spill)),
+            tk_name,
+            tk_cubin,
+        )
         if with_clip:
             assert self.max_grad_norm is not None
             args: list[Any] = [
@@ -261,7 +269,7 @@ class AdamW(_SleekTorchOptimizer):
     """Drop-in ``CUDAGraph``-capturable PyTorch ``AdamW`` supporting masterless BF16-SR and FP32-master modes.
 
     When ``master_weights=False`` and ``stochastic_rounding=True`` (default), updates BF16 weights
-    in-place with Sleek's pure-PTX ``generate_adamw_bf16_sr_ptx`` kernel (8 B/param optimizer state vs
+    in-place with Sleek's CuTe DSL Layer-2 AOT ``generate_adamw_bf16_sr_ptx`` kernel (8 B/param optimizer state vs
     12 B/param FP32-master, auto-activating native hardware ``cvt.rs.bf16x2.f32`` on B200/B300) and
     GPU ``tick_u32`` (zero host syncs, 100% ``torch.cuda.CUDAGraph``-capturable).
     """
@@ -336,12 +344,13 @@ class AdamW(_SleekTorchOptimizer):
                 dt_g = _OPT_DT_MAP[p.grad.dtype] if (p.grad is not None and p.grad.dtype in _OPT_DT_MAP) else dt_p
                 use_master = self.master_weights and dt_p != "float32"
                 if (not use_master) and self.stochastic_rounding and dt_p == "bfloat16":
+                    dev_id = int(p.device.index) if p.device.index is not None else int(torch.cuda.current_device())
                     kname, cubin, _, _ = compile_adamw_bf16_sr_cubin(
                         eff_target, dt_g, self.use_hw_cvt_rs, self.allow_spill
                     )
-                    get_native_kernel(
+                    load_named_cubin_kernel(
                         "optim",
-                        ("adamw_bf16_sr", eff_target, dt_g, self.use_hw_cvt_rs),
+                        ("adamw_bf16_sr", dev_id, eff_target, dt_g, self.use_hw_cvt_rs, bool(self.allow_spill)),
                         kname,
                         cubin,
                     )
@@ -437,12 +446,13 @@ class AdamW(_SleekTorchOptimizer):
                 dt_g = _OPT_DT_MAP[g.dtype]
                 use_master = self.master_weights and dt_p != "float32"
                 if (not use_master) and self.stochastic_rounding and dt_p == "bfloat16":
+                    dev_id = int(p.device.index) if p.device.index is not None else int(torch.cuda.current_device())
                     kname, cubin, _, _ = compile_adamw_bf16_sr_cubin(
                         eff_target, dt_g, self.use_hw_cvt_rs, self.allow_spill
                     )
-                    nk = get_native_kernel(
+                    nk = load_named_cubin_kernel(
                         "optim",
-                        ("adamw_bf16_sr", eff_target, dt_g, self.use_hw_cvt_rs),
+                        ("adamw_bf16_sr", dev_id, eff_target, dt_g, self.use_hw_cvt_rs, bool(self.allow_spill)),
                         kname,
                         cubin,
                     )
@@ -506,6 +516,7 @@ class AdamW(_SleekTorchOptimizer):
                         w_out=w2,
                         m_out=m2,
                         v_out=v2,
+                        stream=raw_stream,
                     )
                 else:
                     k(
@@ -524,6 +535,7 @@ class AdamW(_SleekTorchOptimizer):
                         p_out=p2,
                         m_out=m2,
                         v_out=v2,
+                        stream=raw_stream,
                     )
         return loss
 

@@ -14,17 +14,18 @@ import numpy as np
 from .._dtype import bf16_u16_to_f32
 from ..dsl._core.graph.slabs import SlabPlan
 from ..graph.runner import StepGraphRunner
-from ..ptx import get_native_kernel, resolve_target, supports_pdl
+from ..ptx import resolve_target, supports_pdl
 from ._ddp import StaticDDPBucket, validate_dist_group
 from ._gpu_kernels import _make_accum_add_kernel, _make_accum_scale_kernel, _to_2d
-from ._mt_ptx import (
+from ._kernels._common import load_named_cubin_kernel
+from ._mt_desc import (
     MT_THREADS,
     can_use_mt_descriptors,
     pack_mt_descriptors,
     upload_mt_descriptors,
 )
 from ._optim_base import StaticArenaOptimizer, _optim_device_id
-from ._sr_ptx import (
+from ._sr_cute import (
     compile_loss_accum_f32_cubin,
     compile_mt_grad_accum_f32_cubin,
     compile_mt_grad_scale_f32_cubin,
@@ -977,7 +978,7 @@ class GpuAutogradRunner:
                 pdl=use_pdl,
                 allow_spill=self._allow_spill,
             )
-            nk_acc = get_native_kernel(
+            nk_acc = load_named_cubin_kernel(
                 "autograd",
                 ("mt_grad_accum_f32", eff_target, use_pdl, dev_id),
                 acc_name,
@@ -1043,7 +1044,7 @@ class GpuAutogradRunner:
                 pdl=use_pdl,
                 allow_spill=self._allow_spill,
             )
-            nk_sc = get_native_kernel(
+            nk_sc = load_named_cubin_kernel(
                 "autograd",
                 ("mt_grad_scale_f32", eff_target, use_pdl, dev_id),
                 sc_name,
@@ -1168,7 +1169,7 @@ class GpuAutogradRunner:
             pdl=use_pdl,
             allow_spill=self._allow_spill,
         )
-        nk_la = get_native_kernel(
+        nk_la = load_named_cubin_kernel(
             "autograd",
             ("loss_accum_f32", eff_target, use_pdl, dev_id),
             la_name,
@@ -1225,7 +1226,7 @@ class GpuAutogradRunner:
         """Capture zero-allocation static-arena gradient accumulation into two uploaded ``CUDAGraph``s.
 
         Allocates ONE static 16-byte-aligned FP32 ``Arena`` for accumulated gradients across all
-        trainable parameters, collapses per-tensor ``grad_accum`` into a 1-launch pure-PTX PDL
+        trainable parameters, collapses per-tensor ``grad_accum`` into a 1-launch CuTe DSL Layer-2 AOT PDL
         multi-tensor kernel, folds ``1 / micro_steps`` directly into the optimizer tick/clip scale
         when supported (with a 1-launch MT scale fallback otherwise), accumulates scalar loss on GPU
         with zero per-microstep host syncs, and captures:

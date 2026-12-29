@@ -31,8 +31,36 @@ from .attn_bwd import (
     prepare_attention_fwd_bwd_bundle_item,
     resolve_attention_variant,
 )
-from .budget import PRICES, BudgetExceededError, BudgetLedger, default_ledger_path, estimate_cost_usd
-from .bundle import Bundle, KernelSpec, PipelineSpec, PipelineStageSpec, build_bundle, check_glibc_max
+from .backends import (
+    LocalSubprocessAdapter,
+    ModalAdapter,
+    RemoteBackend,
+    StageHandle,
+    VastAIAdapter,
+    VerdaAdapter,
+    make_backend,
+)
+from .budget import (
+    BACKEND_RATES,
+    PRICES,
+    BudgetExceededError,
+    BudgetLedger,
+    WatchdogTeardown,
+    default_ledger_path,
+    estimate_cost_usd,
+    estimate_job_cost_usd,
+    rate_info,
+)
+from .bundle import (
+    Bundle,
+    KernelSpec,
+    PipelineSpec,
+    PipelineStageSpec,
+    build_bundle,
+    check_glibc_max,
+    verify_bundle_closure,
+)
+from .checkpoint import Checkpointer, CheckpointRecord
 from .executor import (
     DEFAULT_MODAL_MAX_USD,
     Executor,
@@ -40,14 +68,27 @@ from .executor import (
     default_target_for_backend,
     parse_backend_spec,
 )
+from .forecast import (
+    DEVICE_PRESETS,
+    DevicePreset,
+    ForecastReport,
+    KernelForecastStats,
+    analyze_ptx_stats,
+    forecast_run,
+    resolve_device_preset,
+)
+from .job import JobResult, JobSpec, run
 from .local import LocalBackend
 from .modal_backend import ModalBackend, find_runtime_lib
 from .preflight import (
     PreflightError,
     PreflightResult,
+    ReplayResult,
     VerdictCache,
+    build_ptxas_stripped_path,
     default_verdict_cache_dir,
     preflight_artifact,
+    replay_bundle,
 )
 from .runner import HardwareInfo, KernelVerdict, Verdict, run_bundle_watched
 from .templates import scaffold_kernel_file
@@ -61,8 +102,11 @@ from .tune import (
     default_tune_cache_dir,
     resolve_tuned_pins,
 )
+from .verify import CrossTargetVerifyResult, verify_cross_target
 
 __all__ = [
+    "BACKEND_RATES",
+    "DEVICE_PRESETS",
     "PRICES",
     "DEFAULT_MODAL_MAX_USD",
     "AotArtifact",
@@ -72,25 +116,43 @@ __all__ = [
     "BudgetExceededError",
     "BudgetLedger",
     "Bundle",
+    "CheckpointRecord",
+    "Checkpointer",
+    "CrossTargetVerifyResult",
+    "DevicePreset",
     "Executor",
+    "ForecastReport",
     "HardwareInfo",
+    "JobResult",
+    "JobSpec",
+    "KernelForecastStats",
     "KernelSpec",
     "KernelVerdict",
     "LocalBackend",
+    "LocalSubprocessAdapter",
+    "ModalAdapter",
     "ModalBackend",
     "PipelineSpec",
     "PipelineStageSpec",
     "PreflightError",
     "PreflightResult",
+    "RemoteBackend",
+    "ReplayResult",
     "Session",
+    "StageHandle",
     "TuneCache",
+    "VastAIAdapter",
+    "VerdaAdapter",
     "Verdict",
     "VerdictCache",
+    "WatchdogTeardown",
+    "analyze_ptx_stats",
     "autotune_attention_bwd",
     "autotune_program",
     "build_bundle",
     "build_bundle_from_artifacts",
     "build_program_bundle",
+    "build_ptxas_stripped_path",
     "check_glibc_max",
     "compile_attention_bwd_aot",
     "compile_program_aot",
@@ -102,16 +164,25 @@ __all__ = [
     "default_tune_cache_dir",
     "default_verdict_cache_dir",
     "estimate_cost_usd",
+    "estimate_job_cost_usd",
     "find_runtime_lib",
+    "forecast_run",
     "list_aot_cache",
+    "make_backend",
     "parse_backend_spec",
     "parse_program_spec",
     "preflight_artifact",
     "preflight_attention_bwd",
     "prepare_attention_fwd_bwd_bundle_item",
     "prune_aot_cache",
+    "rate_info",
+    "replay_bundle",
     "resolve_attention_variant",
+    "resolve_device_preset",
     "resolve_tuned_pins",
+    "run",
     "run_bundle_watched",
     "scaffold_kernel_file",
+    "verify_bundle_closure",
+    "verify_cross_target",
 ]

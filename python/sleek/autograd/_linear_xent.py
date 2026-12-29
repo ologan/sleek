@@ -39,7 +39,7 @@ from ..ptx import (
     supports_pdl,
     supports_v8_256b,
 )
-from ._ptx._common import cached_cubin
+from ._kernels._common import cached_cubin
 
 _DEFAULT_SCRATCH_BYTES = 64 << 20  # 64 MiB target scratch for [B_c, V] BF16 (e.g. B_c=256 at V=128K)
 

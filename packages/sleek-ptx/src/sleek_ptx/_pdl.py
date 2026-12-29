@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 
 from ._cfg import _forward, blocks_of
-from ._parse import functions, instructions, opcode
+from ._parse import instructions, opcode, split_functions
 
 PDL_WAIT = re.compile(r"^griddepcontrol\.wait\b")
 PDL_LAUNCH = re.compile(r"^griddepcontrol\.launch_dependents\b")
@@ -50,34 +50,40 @@ def lint_pdl(ins, blocks, preds):
         return {"active": True, "waits": waits, "launches": launches, "violations": [], "drain_violations": []}
 
     block_starts = {s0 for s0, _ in blocks}
-    seen_launch = False
     stopped_block = False
 
-    def pdl_step(waited, i, rep):
-        nonlocal seen_launch, stopped_block
+    def pdl_step(st, i, rep):
+        nonlocal stopped_block
+        waited, launched = st
         if rep is not None and i in block_starts:
-            seen_launch = False
             stopped_block = False
         _, kind, stmt = ins[i]
         if kind != "ins":
-            return waited
+            return st
         op = opcode(stmt)[0]
-        if not stmt.lstrip().startswith("@") and PDL_WAIT.match(op):
-            if rep is not None and not stopped_block and seen_launch:
-                rep(i, "griddepcontrol.wait appears after griddepcontrol.launch_dependents in same block")
-            return True
+        if PDL_WAIT.match(op):
+            if rep is not None and launched:
+                rep(i, "griddepcontrol.wait appears after griddepcontrol.launch_dependents")
+            if not stmt.lstrip().startswith("@"):
+                return (True, launched)
+            return st
         if PDL_LAUNCH.match(op):
-            if rep is not None and not stopped_block:
-                seen_launch = True
-            return waited
+            return (waited, True)
         if not waited and GLOBAL_READ.match(op):
             if rep is not None and not stopped_block:
                 rep(i, "griddepcontrol.wait before first global memory read in PDL kernel")
                 stopped_block = True
-        return waited
+        return st
 
-    found = _forward(ins, blocks, preds, False, pdl_step, lambda a, b: a and b)
-    violations = [{"line": ins[i][2], "missing": msg} for i, msg in sorted(found)]
+    found = _forward(
+        ins,
+        blocks,
+        preds,
+        (False, False),
+        pdl_step,
+        lambda a, b: (a[0] and b[0], a[1] or b[1]),
+    )
+    violations = [{"index": i, "line": ins[i][2], "missing": msg} for i, msg in sorted(found)]
 
     # SLK-PDL-003: forward may-state (launched_dependents, undrained_bulk_store)
     drain_found: set[tuple[int, str]] = set()
@@ -133,28 +139,44 @@ def pdl_lint_text(text):
     """Static Programmatic Dependent Launch (PDL) summary & ordering linter over raw PTX text.
 
     Returns a dict with ``verdict`` (``"inactive" | "pass" | "fail"``), ``wait_count``,
-    ``launch_count``, ``entry_wait_ok``, and ``violations``.
+    ``launch_count``, ``entry_wait_ok``, ``violations``, ``drain_violations``, and
+    ``inactive_entries``. Fails closed when a module mixes active PDL kernels with inactive
+    ``.entry`` kernels or reports any ``SLK-PDL-003`` drain violation.
     """
     per_fn = []
-    for name, body in functions(text):
+    for kind, name, body in split_functions(text):
         ins = instructions(body)
         blocks, _bid, preds = blocks_of(ins)
-        per_fn.append((name, lint_pdl(ins, blocks, preds)))
-    waits = sum(int(p.get("waits", 0)) for _, p in per_fn)
-    launches = sum(int(p.get("launches", 0)) for _, p in per_fn)
+        per_fn.append((kind, name, lint_pdl(ins, blocks, preds)))
+    waits = sum(int(p.get("waits", 0)) for _, _, p in per_fn)
+    launches = sum(int(p.get("launches", 0)) for _, _, p in per_fn)
     violations = [
         {"function": fn, "line": v["line"], "reason": v["missing"]}
-        for fn, p in per_fn
+        for _, fn, p in per_fn
         for v in p.get("violations", ())
     ]
+    drain_violations = [
+        {"function": fn, "line": v["line"], "reason": v["missing"]}
+        for _, fn, p in per_fn
+        for v in p.get("drain_violations", ())
+    ]
+    entry_fns = [(fn, p) for kind, fn, p in per_fn if kind == "entry"]
+    inactive_entries = [fn for fn, p in entry_fns if not p.get("active", False)]
     if waits == 0 and launches == 0:
         v_str = "inactive"
+        entry_wait_ok = False
     else:
-        v_str = "fail" if violations else "pass"
+        entry_wait_ok = (
+            not inactive_entries
+            and all(p.get("entry_wait_ok", False) for _, _, p in per_fn if p.get("active"))
+        )
+        v_str = "fail" if (violations or drain_violations or inactive_entries) else "pass"
     return {
         "verdict": v_str,
         "wait_count": waits,
         "launch_count": launches,
-        "entry_wait_ok": all(p.get("entry_wait_ok", False) for _, p in per_fn if p.get("active")),
+        "entry_wait_ok": entry_wait_ok,
         "violations": violations,
+        "drain_violations": drain_violations,
+        "inactive_entries": inactive_entries,
     }

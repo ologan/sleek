@@ -24,7 +24,7 @@ import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32
 
-import sleek.kernels as sk
+import sleek._kernel_store as sk
 
 from ._fuse import MAXF, MAXR
 

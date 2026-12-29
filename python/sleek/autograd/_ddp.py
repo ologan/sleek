@@ -31,7 +31,7 @@ from ._cute_w1a_rt import (
     generate_cute_w1a_ptx,
     load_cute_w1a_kernel,
 )
-from ._ptx._common import cached_cubin
+from ._kernels._common import cached_cubin
 
 _DDP_BLOCK_THREADS = 256
 _DT_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2}

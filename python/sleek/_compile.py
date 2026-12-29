@@ -1511,6 +1511,7 @@ def compile(
     applied_tuned_pins: dict[str, Any] | None = None
     if use_tuned:
         from ._aot import resolve_program as _resolve_prog
+        from .dsl._core.base import EmitError as _EmitError
         from .dsl._core.plan.core import make_plan as _mp
         from .dsl._verify.autotune_core import TuneCache
 
@@ -1519,20 +1520,24 @@ def compile(
         elif isinstance(obj, str):
             try:
                 probe_prog, _ = _resolve_prog(obj, catalog=catalog, target=eff_target)
-            except Exception:
+            except (KeyError, FileNotFoundError, ValueError, _EmitError):
                 probe_prog = obj
         else:
             probe_prog = obj
         if hasattr(probe_prog, "graph"):
+            _UNSET = object()
+            old_t = getattr(probe_prog, "target", _UNSET)
+            had_t = old_t is not _UNSET
             try:
-                old_t = getattr(probe_prog, "target", None)
                 probe_prog.target = eff_target
                 core_h = str(_mp(probe_prog)["program.core"])
-            except Exception:
+            except (KeyError, ValueError, _EmitError):
                 core_h = ""
             finally:
-                if old_t is not None:
+                if had_t:
                     probe_prog.target = old_t
+                elif hasattr(probe_prog, "target"):
+                    delattr(probe_prog, "target")
             if core_h:
                 rec = TuneCache(tune_cache_dir).find_best(
                     core_hash=core_h,

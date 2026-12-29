@@ -62,7 +62,7 @@ from ._conv1d import (
     copy_col_slice,
     l2_normalize_strided,
 )
-from ._conv1d_ptx import (
+from ._conv1d_aot import (
     _CUTE_MOD_FILE as _CONV1D_CUTE_FILE,
     _CUTE_MOD_NAME as _CONV1D_CUTE_MOD,
     _bwd_dw_aot_spec,
@@ -101,7 +101,7 @@ from ._gdn import (
     gated_deltanet_step,
     gated_deltanet_step_reference_f64,
 )
-from ._gdn_ptx_common import (
+from ._gdn_cute_common import (
     _bwd_dg_dbeta_aot_spec,
     _bwd_dk_aot_spec,
     _bwd_dm_da_aot_spec,

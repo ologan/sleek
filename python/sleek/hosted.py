@@ -155,7 +155,7 @@ def identity(program, catalog=None, target=None):
 
 def store():
     """Sleek's kernel store's `dsl/` part."""
-    from .kernels import Store, store as kstore
+    from ._kernel_store import Store, store as kstore
     return Store(kstore().root / "dsl")
 
 
@@ -241,9 +241,9 @@ def record_local_verification(program, key, norm, bag, *, target, check_summary=
     p = _local_verified_path(st, norm, bag, target)
     if toolchain is None:
         try:
-            from .kernels import toolchain as _toolchain
+            from ._kernel_store import toolchain as _toolchain
             toolchain = _toolchain()
-        except Exception:
+        except (ImportError, OSError, RuntimeError, ValueError):  # optional toolchain probe metadata
             toolchain = {}
     dev = _rec.active_device_arch() or str(target)
     rec = _rec.make_record(
@@ -546,7 +546,7 @@ def _commit_built_files(
 ):
     """Atomically install built `.o`, `.h`, `.ptx`, `.so` and index entry into `st` (and optionally `by_module`)."""
     from .dsl._verify import records as _rec
-    from .kernels import _fsync_replace, _link
+    from ._kernel_store import _fsync_replace, _link
     for k, v in ident.items():
         if k not in ("program", "source_hash") and k in manifest and manifest[k] != v:
             raise RuntimeError(f"sleek.hosted: {program}: the build's manifest has {k} = {manifest[k]!r}, the "
@@ -771,7 +771,7 @@ def _best_effort_module_key(prog, catalog, ident):
         cat = load_catalog(catalog)
         art = artefacts(prog, lock_dir=locks_of(cat), check_lock=False)
         return _module_cache_key(prog, art, ident)
-    except Exception:
+    except (ImportError, OSError, KeyError, RuntimeError, ValueError, TypeError):
         return None
 
 
@@ -783,7 +783,7 @@ def _ensure_impl(program, catalog=None, target=None):
     from sleek.dsl._core.catalog import load_catalog
     from sleek.dsl._core.paths import locks_of
     from .dsl._verify import records as _rec
-    from .kernels import _link, key_of
+    from ._kernel_store import _link, key_of
     prog, ident = identity(program, catalog, target=target)
     st = store()
     precompiled_only = os.environ.get("SLEEK_PRECOMPILED_ONLY", "").strip() == "1"
@@ -857,7 +857,7 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
     from concurrent.futures import ThreadPoolExecutor
     from importlib.metadata import PackageNotFoundError
 
-    from .kernels import _link, key_of, worker_limit
+    from ._kernel_store import _link, key_of, worker_limit
     names = list(dict.fromkeys(programs))
     if not names:
         return {}
@@ -992,7 +992,7 @@ def main(argv=None):
     from concurrent.futures import ThreadPoolExecutor
 
     from sleek.dsl._core.catalog import load_catalog
-    from .kernels import worker_limit
+    from ._kernel_store import worker_limit
     ap = argparse.ArgumentParser(prog="python -m sleek.hosted")
     ap.add_argument("cmd", choices=("build", "status"))
     ap.add_argument("names", nargs="*")
@@ -1007,7 +1007,8 @@ def main(argv=None):
     if a.cmd == "build":
         try:
             built_map = ensure_many(names, a.catalog, jobs=jobs, target=a.target)
-        except Exception:
+        except Exception as batch_exc:  # noqa: BLE001 — surface batch failure, then report per-program errors
+            print(f"sleek.hosted build: batch failed ({type(batch_exc).__name__}: {batch_exc}); falling back to per-program diagnostics", file=sys.stderr)
             built_map = {}
         bad = 0
         for n in names:
@@ -1027,7 +1028,7 @@ def main(argv=None):
 
     def one(n):
         try:
-            from .kernels import key_of
+            from ._kernel_store import key_of
             _, ident = identity(n, a.catalog, target=a.target)
             key, _ = key_of(_dsl_object, (n,), {}, plan=_content_ident_json(ident))
             st, entry = store(), store().entry(key)

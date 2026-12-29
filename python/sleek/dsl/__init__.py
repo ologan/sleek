@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Typed GEMM + epilogue programs, generated as CuTe DSL kernels for SM120.
+"""Typed Blackwell kernel DSL: programs, provenance planning, Peled-POR schedule verification, and emitters.
 
 The public surface is exactly ``__all__``; every other name lives in an underscored layer package and is
 private.  ``sleek.dsl`` is a placeholder name: the directory name is the one place it is set (all imports
@@ -21,6 +21,7 @@ inside the package are relative; generated text reads it from there).
 Importing ``sleek.dsl`` imports nothing outside the standard library.
 """
 import importlib as _importlib
+import os as _os
 
 _LAZY: dict[str, tuple[str, str | None]] = {
     # the language (layer 3)
@@ -33,9 +34,6 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "Block": ("._core.graph.slabs", "Block"),
     "BufferPlacement": ("._core.graph.slabs", "BufferPlacement"),
     "ScheduledOp": ("._core.graph.slabs", "ScheduledOp"),
-    "SlabPlan": ("._core.graph.slabs", "SlabPlan"),
-    "StepGraph": ("._core.graph.slabs", "StepGraph"),
-    "TensorSpec": ("._core.graph.slabs", "TensorSpec"),
     "BF16": ("._core.lang", "BF16"),
     "E4M3": ("._core.lang", "E4M3"),
     "E5M2": ("._core.lang", "E5M2"),
@@ -68,7 +66,6 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "round_to": ("._core.lang", "round_to"),
     "absmax": ("._core.mathform", "absmax"),
     "dims": ("._core.mathform", "dims"),
-    "kernel": ("._core.mathform", "kernel"),
     "dgelu": ("._core.stdlib", "dgelu"),
     "drelu_sq": ("._core.stdlib", "drelu_sq"),
     "dsilu": ("._core.stdlib", "dsilu"),
@@ -134,10 +131,10 @@ _LAZY: dict[str, tuple[str, str | None]] = {
     "synthesize_attn_bwd_reg_splits": (".synthesize", "synthesize_attn_bwd_reg_splits"),
     "synthesize_program_schedules": (".synthesize", "synthesize_program_schedules"),
     # FP8 attention & tcgen05 blockwise FP8 AOT precompile helpers (loaded lazily on access)
-    "list_fp8_attention_aot_specs": ("._device.fp8_ptx", "list_fp8_attention_aot_specs"),
-    "precompile_fp8_attention_kernels": ("._device.fp8_ptx", "precompile_fp8_attention_kernels"),
-    "list_tcgen05_blockwise_fp8_aot_specs": ("._device.fp8_ptx", "list_tcgen05_blockwise_fp8_aot_specs"),
-    "precompile_tcgen05_blockwise_fp8_kernels": ("._device.fp8_ptx", "precompile_tcgen05_blockwise_fp8_kernels"),
+    "list_fp8_attention_aot_specs": ("._device.fp8_cute", "list_fp8_attention_aot_specs"),
+    "precompile_fp8_attention_kernels": ("._device.fp8_cute", "precompile_fp8_attention_kernels"),
+    "list_tcgen05_blockwise_fp8_aot_specs": ("._device.fp8_cute", "list_tcgen05_blockwise_fp8_aot_specs"),
+    "precompile_tcgen05_blockwise_fp8_kernels": ("._device.fp8_cute", "precompile_tcgen05_blockwise_fp8_kernels"),
     "tcgen05_blockwise_fp8_smem_bytes": ("._core.emit.sm10x.blockwise_fp8", "tcgen05_blockwise_fp8_smem_bytes"),
 }
 
@@ -153,7 +150,7 @@ __all__ = [
     # kernel model (Spec, Instance, declared FP reduction order)
     "OrderSpec", "Spec", "Instance", "order_of", "instance_of",
     # step-graph IR & static slab coloring
-    "TensorSpec", "Block", "ScheduledOp", "BufferPlacement", "SlabPlan", "StepGraph",
+    "Block", "ScheduledOp", "BufferPlacement",
     # public family spec helpers
     "encode_lowp_spec", "encode_tiled_op", "lowp_attention_program",
     # upper layers (imported when called)
@@ -193,6 +190,48 @@ def __getattr__(name: str):
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
+
+def kernel(fn=None, *, lint=None, **kwargs):
+    """Define a typed Sleek DSL kernel (outer L2 wrapper adding opt-in ``lint=`` / ``SLEEK_LINT`` hook)."""
+    from ._core.mathform import kernel as _core_kernel
+
+    mode = lint if lint is not None else _os.environ.get("SLEEK_LINT", "")
+    if mode and str(mode).strip().lower() not in {"0", "false", "off", "none"}:
+        mode_s = str(mode).strip().lower()
+
+        def _check_target(target_fn):
+            import inspect as _inspect
+            import textwrap as _textwrap
+            import warnings as _warnings
+
+            from ..lint import check_source as _check_source
+
+            try:
+                src = _textwrap.dedent(_inspect.getsource(target_fn))
+                src_file = _inspect.getsourcefile(target_fn) or "<kernel>"
+            except (OSError, TypeError):
+                return
+            findings = _check_source(src, filename=src_file, profile="user")
+            if not findings:
+                return
+            msgs = "; ".join(f"{f['rule_id']}:{f.get('line_number')}: {f['message']}" for f in findings)
+            if mode_s == "error":
+                raise ValueError(f"@kernel lint failed for {getattr(target_fn, '__name__', target_fn)}: {msgs}")
+            _warnings.warn(f"@kernel lint: {msgs}", UserWarning, stacklevel=3)
+
+        if fn is not None:
+            _check_target(fn)
+            return _core_kernel(fn, **kwargs)
+        inner = _core_kernel(**kwargs)
+
+        def _wrap(target_fn):
+            _check_target(target_fn)
+            return inner(target_fn)
+
+        return _wrap
+
+    return _core_kernel(fn, **kwargs) if fn is not None else _core_kernel(**kwargs)
 
 
 def build(program, out_dir=None, *, catalog=None, check_lock=True):

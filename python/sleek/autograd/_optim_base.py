@@ -7,7 +7,7 @@ available to external custom optimizers (e.g. quantized / low-bit / second-order
 automatically get:
   - 16-byte-aligned static device scalar arena (``lr``, ``b1p``, ``b2p``, ``inv_bc1``, ``inv_bc2``,
     ``inv_bc2_next``, ``grad_norm``, ``clip_scale``, ``total_sq``, ``param_sq``),
-  - optional device ``uint32`` step counter + pure-PTX 1-thread ``tick_u32`` kernel (zero host syncs),
+  - optional device ``uint32`` step counter + CuTe DSL Layer-2 AOT 1-thread ``tick_u32`` kernel (zero host syncs),
   - fused GPU global L2 gradient-norm reduction & clipping,
   - ``set_lr``, ``grad_norm``, ``reset_step_state``, ``bytes_per_param``, ``locality_domain``,
   - ``CUDAGraph``-safe in-place scalar serialization / restoration, and
@@ -49,7 +49,8 @@ from ._cute_optim import (
     spec_seed_loss_scale_aot,
     spec_tick_u32_aot,
 )
-from ._mt_ptx import (
+from ._kernels._common import cached_cubin
+from ._mt_desc import (
     MT_CHUNK_ELEMS,
     MT_MAX_BLOCKS,
     MT_THREADS,
@@ -57,8 +58,7 @@ from ._mt_ptx import (
     pack_mt_descriptors,
     upload_mt_descriptors,
 )
-from ._ptx._common import cached_cubin
-from ._sr_ptx import compile_tick_u32_cubin
+from ._sr_cute import compile_tick_u32_cubin
 
 MAX_OPTIM_KERNEL_CACHE = 512
 _GLOBAL_OPTIM_CACHE_LOCK = threading.RLock()
@@ -907,7 +907,7 @@ class StaticArenaOptimizer:
         """Pre-bind global L2 gradient norm & ``GradScaler`` Inf/NaN reduction ops into a zero-allocation launch list.
 
         When all gradients are contiguous CUDA ``float32``, ``bfloat16``, or ``float16`` tensors,
-        collapses ``O(num_params)`` per-tensor launches into 2 pure-PTX PDL launches:
+        collapses ``O(num_params)`` per-tensor launches into 2 CuTe DSL Layer-2 AOT PDL launches:
         ``sleek_mt_grad_sumsq_s1`` -> ``sleek_mt_grad_sumsq_s2``.
         """
         clip_ops: list[Any] = []

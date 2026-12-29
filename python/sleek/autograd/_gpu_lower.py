@@ -3,6 +3,18 @@
 """Compatibility facade re-exporting all GPU lowering symbols from ``_lower/`` and ``_ptx/_misc.py``."""
 from __future__ import annotations
 
+from ._kernels._misc import (
+    _SEQ_FP32_OR_BF16,
+    _broadcast_last_ptx,
+    _causal_shift_ptx,
+    _l2_normalize_bwd_ptx,
+    _l2_normalize_fwd_ptx,
+    _reduce_last_ptx,
+    _resize_last_dim_ptx,
+    _seq_check_dt,
+    _seq_elem_shift,
+    _seq_ptx_version,
+)
 from ._lower import (
     _OP_HANDLERS,
     _attn_bwd_sem_shape,
@@ -62,18 +74,6 @@ from ._lower import (
     describe_op_gpu_io,
     lower_op_to_gpu,
     plan_op_gpu_io,
-)
-from ._ptx._misc import (
-    _SEQ_FP32_OR_BF16,
-    _broadcast_last_ptx,
-    _causal_shift_ptx,
-    _l2_normalize_bwd_ptx,
-    _l2_normalize_fwd_ptx,
-    _reduce_last_ptx,
-    _resize_last_dim_ptx,
-    _seq_check_dt,
-    _seq_elem_shift,
-    _seq_ptx_version,
 )
 
 __all__ = [

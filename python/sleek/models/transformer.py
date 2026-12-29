@@ -1044,7 +1044,7 @@ class CausalLM:
         target: str | None = None,
     ):
         """Wrap this ``CausalLM`` in a zero-PyTorch ``ContinuousBatchEngine`` with paged KV & prefix sharing."""
-        from .serving import ContinuousBatchEngine
+        from .serve import ContinuousBatchEngine
 
         return ContinuousBatchEngine(
             self,

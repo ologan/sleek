@@ -308,6 +308,15 @@ def emit_tcgen05_from_spec(
     l2_bytes = int(plan.get("tcgen05.l2_bytes", 126 << 20))
     ctas_per_sm = int(plan.get("tcgen05.ctas_per_sm", 1) or 1)
     is_split_k = bool(pop.split_k)
+    fallback_cluster_raw = plan.get("tcgen05.fallback_cluster_shape_mn", None)
+    tma_cache_policy = plan.get("tcgen05.tma_cache_policy", None)
+    tma_prefetch = bool(plan.get("tcgen05.tma_prefetch", False))
+    _tma_cp_expr = (
+        "cache_policy=cpasync.CacheEvictionPriority_.EVICT_FIRST"
+        if tma_cache_policy == "evict_first"
+        else ("cache_policy=cpasync.CacheEvictionPriority_.EVICT_LAST" if tma_cache_policy == "evict_last" else "")
+    )
+    _tma_cp_kw = f", {_tma_cp_expr}" if _tma_cp_expr else ""
     sk_plan = plan.get("split_k")
     split_k_static = (
         int(sk_plan) if (is_split_k and isinstance(sk_plan, int) and not isinstance(sk_plan, bool)) else None
@@ -591,6 +600,9 @@ def emit_tcgen05_from_spec(
     w(f"USE_2CTA = {use_2cta}")
     w(f"CTA_GROUP_N = {cta_group}")
     w(f"CLUSTER_MNK = ({cluster_m}, {cluster_n}, 1)")
+    if fallback_cluster_raw is not None:
+        fb_m, fb_n = tuple(int(x) for x in fallback_cluster_raw)
+        w(f"FALLBACK_CLUSTER_MNK = cute.experimental.resolve_fallback_cluster_shape(({cluster_m}, {cluster_n}), ({fb_m}, {fb_n}), cta_group_m={cta_group})")
     if is_multicast:
         w(f"IS_CLUSTERED = {is_clustered}")
         w(f"CLUSTER_CTAS = {cluster_ctas}")
@@ -1046,8 +1058,9 @@ def emit_tcgen05_from_spec(
                 + extra_call_args
             )
             pdl_kw = ", use_pdl=True" if spec.use_pdl else ""
+            fb_kw = ", fallback_cluster=FALLBACK_CLUSTER_MNK" if fallback_cluster_raw is not None else ""
             w(f"self.kernel({', '.join(k_call)}).launch(")
-            w(f"    grid=grid_xyz, block=[THREADS_PER_CTA, 1, 1], cluster=CLUSTER_MNK, smem=smem_bytes, stream=stream{pdl_kw},")
+            w(f"    grid=grid_xyz, block=[THREADS_PER_CTA, 1, 1], cluster=CLUSTER_MNK, smem=smem_bytes, stream=stream{pdl_kw}{fb_kw},")
             w(")")
         w("")
 
@@ -1810,14 +1823,24 @@ def emit_tcgen05_from_spec(
                                         w(f"{mbar_var} = {st.target}_pipe.producer_get_barrier({prod_var})")
                                     elif st.op == "issue_tma" and st.operand == "a":
                                         if mcast_a:
-                                            w(f"cute.copy(tma_atom_a, tAgA[(None, k_idx)], tAsA[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}, mcast_mask=a_mcast_mask)")
+                                            w(f"cute.copy(tma_atom_a, tAgA[(None, k_idx)], tAsA[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}, mcast_mask=a_mcast_mask{_tma_cp_kw})")
                                         else:
-                                            w(f"cute.copy(tma_atom_a, tAgA[(None, k_idx)], tAsA[(None, {prod_var}.index)], tma_bar_ptr={mbar_var})")
+                                            w(f"cute.copy(tma_atom_a, tAgA[(None, k_idx)], tAsA[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}{_tma_cp_kw})")
+                                        if tma_prefetch:
+                                            _pf_cond = "k_off + cutlass.Int32(1) < k_len" if is_split_k else "k_idx + cutlass.Int32(1) < k_tiles"
+                                            w(f"if {_pf_cond}:")
+                                            with w.block():
+                                                w("cute.prefetch(tma_atom_a, tAgA[(None, k_idx + cutlass.Int32(1))])")
                                     elif st.op == "issue_tma" and st.operand == "b":
                                         if mcast_b:
-                                            w(f"cute.copy(tma_atom_b, tBgB[(None, k_idx)], tBsB[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}, mcast_mask=b_mcast_mask)")
+                                            w(f"cute.copy(tma_atom_b, tBgB[(None, k_idx)], tBsB[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}, mcast_mask=b_mcast_mask{_tma_cp_kw})")
                                         else:
-                                            w(f"cute.copy(tma_atom_b, tBgB[(None, k_idx)], tBsB[(None, {prod_var}.index)], tma_bar_ptr={mbar_var})")
+                                            w(f"cute.copy(tma_atom_b, tBgB[(None, k_idx)], tBsB[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}{_tma_cp_kw})")
+                                        if tma_prefetch:
+                                            _pf_cond = "k_off + cutlass.Int32(1) < k_len" if is_split_k else "k_idx + cutlass.Int32(1) < k_tiles"
+                                            w(f"if {_pf_cond}:")
+                                            with w.block():
+                                                w("cute.prefetch(tma_atom_b, tBgB[(None, k_idx + cutlass.Int32(1))])")
                                     elif st.op == "issue_tma" and st.operand == "a_sf":
                                         if mcast_a:
                                             w(f"cute.copy(tma_atom_sfa, tAgSFA[(None, k_idx)], tAsSFA[(None, {prod_var}.index)], tma_bar_ptr={mbar_var}, mcast_mask=sfa_mcast_mask)")

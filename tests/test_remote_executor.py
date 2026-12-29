@@ -64,6 +64,7 @@ def _fake_artifact(tmp_path: Path, name: str = "rms_norm_bf16", target: str = "s
         ptx_bag="bag_hash_def",
         lint={"lint": "pass", "control_lint": "fail", "releases": 1, "fenced": 1, "async_free": False},
         max_glibc="GLIBC_2.34",
+        stack_bytes=0,
         compile_s=0.0,
         cached=True,
         dsl_version="4.9.0",

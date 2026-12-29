@@ -39,15 +39,15 @@ pip install sleek-ptx
 
 | Category | Rule IDs | Default Severity | What it checks |
 |---|---|---|---|
-| `fence` | `SLK-FENCE-001`, `SLK-FENCE-003` .. `SLK-FENCE-006` | `error` | `fence.proxy.async` before stage release/refill and bulk TMA stores, plain `cp.async` / 1-D bulk lifecycle, empty-barrier release pairing, `mbarrier.arrive.expect_tx` pairing |
+| `fence` | `SLK-FENCE-001`, `SLK-FENCE-003` .. `SLK-FENCE-006` | `error` | `fence.proxy.async` before stage release/refill and bulk TMA stores, plain `cp.async` / 1-D bulk lifecycle, empty-barrier release pairing, bidirectional SMEM proxy fence, dynamic tensormap proxy fence |
 | `fence` | `SLK-FENCE-002` | `advice` (`error` with `--strict`) | `bar.warp.sync` between `fence.proxy.async` and elected-lane stage release |
-| `counts` | `SLK-COUNT-001`, `SLK-COUNT-002` | `error` | Provable `mbarrier.arrive.expect_tx` byte counts and `mbarrier.init` arrival counts |
-| `tcgen05` | `SLK-TCGEN05-001` .. `004`, `006` .. `011` | `error` | TMEM `alloc`/`relinquish`/`dealloc` pairing, multi-warp sync, `cta_group::{1,2}` & `.cluster` alignment, TMEM column bounds, elected-lane `tcgen05.commit`, epilogue TMA proxy fence, `fence.mbarrier_init.release.cluster`, `wait::st` |
-| `tcgen05` | `SLK-TCGEN05-005` | `advice` (`error` with `--strict`) | `tcgen05.wait::ld` ordering after `tcgen05.ld` (advice by default so compiled FA4 `sm_100a` PTX passes CI; enforced under `--strict`) |
-| `pdl` | `SLK-PDL-001`, `SLK-PDL-002` | `error` | Unpredicated `griddepcontrol.wait` dominating global reads and preceding `griddepcontrol.launch_dependents` |
-| `pdl` | `SLK-PDL-003` | `advice` (`error` with `--strict`) | Missing `griddepcontrol.wait` / `launch_dependents` when `--pdl-expected` is set |
-| `isa` | `SLK-ISA-001` .. `SLK-ISA-003` | `error` / `advice` | Deprecated/non-portable `sm_100` target checks, PTX 9.5 feature vs `.version` mismatches, unguarded `cvt.rs` on `sm_100f`/`sm_120a` |
+| `counts` | `SLK-COUNT-001`, `SLK-COUNT-002`, `SLK-MBAR-001`, `SLK-BAR-001` | `error` | Provable `mbarrier.arrive.expect_tx` byte counts and `mbarrier.init` arrival counts, zero-count/un-elected barrier issue, named barrier thread-count/divergence traps |
+| `tcgen05` | `SLK-TCGEN05-001` .. `004`, `006`, `008`, `009` | `error` | TMEM `alloc`/`relinquish`/`dealloc` pairing, multi-warp sync, `cta_group::{1,2}` & `.cluster` alignment, TMEM column bounds, elected-lane `tcgen05.commit`, epilogue TMA proxy fence, `fence.mbarrier_init.release.cluster`, `wait::st`, TMEM `cp`/MMA WAR hazard |
+| `tcgen05` | `SLK-TCGEN05-005`, `SLK-TCGEN05-007` | `advice` (`error` with `--strict`) | `tcgen05.wait::ld` ordering after `tcgen05.ld` and `tcgen05.fence::{after,before}_thread_sync` around cross-warp TMEM transfer ops |
+| `pdl` | `SLK-PDL-001`, `SLK-PDL-002`, `SLK-PDL-003` | `error` | Unpredicated `griddepcontrol.wait` dominating global reads (`001`), preceding `griddepcontrol.launch_dependents` (`002`), and primary global store drain before `launch_dependents` (`003`) |
+| `isa` | `SLK-ISA-001` | `error` | Blackwell target-family ISA mismatch, cutlass spill hazard, or missing expected PDL under `--pdl-expected` |
 | `spill` | `SLK-SPILL-001` | `error` | Device ELF local-memory stack spill `STACK > --max-stack` (default `0` B) |
+| `agent` | `SLK-AGENT-001`, `SLK-AGENT-002` | `error` (opt-in `--anti-hack`) | Stub/no-op global writes (`001`) and `%clock`/`%globaltimer`-dependent control flow or store predicates (`002`) |
 
 ```console
 $ sleek-ptx check kernel.ptx --strict

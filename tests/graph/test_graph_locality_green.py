@@ -18,8 +18,8 @@ import sleek
 from sleek.arena import Arena, Layout
 from sleek.dsl import arch as dsl_arch
 from sleek.dsl._device import compile as dsl_compile
-from sleek.graph import NativeKernel, ParameterizedGraph
-from sleek.ptx import compile_ptx_to_cubin, resolve_acf_provenance as _resolve_acf_provenance
+from sleek.graph import ParameterizedGraph
+from sleek.ptx import NativeKernel, compile_ptx_to_cubin, resolve_acf_provenance as _resolve_acf_provenance
 
 # ------------------------------------------------------------------------------ PTX 9.5 test kernels
 

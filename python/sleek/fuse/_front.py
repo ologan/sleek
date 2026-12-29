@@ -164,7 +164,7 @@ def names():
 
 
 def catalogs():
-    from ..kernels import store
+    from .._kernel_store import store
     return Path(store().root) / "fuse"
 
 

@@ -48,7 +48,7 @@ from ..ptx import (
     resolve_target,
     supports_pdl,
 )
-from ._conv1d_ptx import (
+from ._conv1d_aot import (
     _BLOCK_D as _BLOCK_D,
     _FP32_BF16_F16 as _FP32_BF16_F16,
     _L2_WARP_DIMS as _L2_WARP_DIMS,

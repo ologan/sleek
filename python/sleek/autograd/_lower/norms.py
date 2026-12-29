@@ -48,7 +48,7 @@ from .._gpu_kernels import (
     _make_rmsnorm_dx,
     _make_rmsnorm_fwd,
 )
-from .._ptx._rmsnorm_gated import (
+from .._kernels._rmsnorm_gated import (
     compile_rms_norm_gated_bwd_cubin,
     compile_rms_norm_gated_fwd_cubin,
     get_rms_norm_gated_bwd_kernels,
@@ -203,7 +203,7 @@ def _can_use_fast_layernorm_fwd_mx8(sx, sw, so, *, sb=None, sr=None, sh=None) ->
 
 
 def _can_use_fast_layernorm_fwd(sx, sw, so, *, sb=None, sr=None, sh=None) -> bool:
-    """Return True iff pure-PTX ``[Add+]LayerNorm`` forward kernel applies."""
+    """Return True iff CuTe DSL Layer-2 AOT ``[Add+]LayerNorm`` forward kernel applies."""
     m, d = int(sx.shape[0]), int(sx.shape[1])
     if not (
         m >= 1

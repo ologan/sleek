@@ -1,5 +1,155 @@
 {
- "bag": "38f49de9bd107355",
+ "alternates": [
+  {
+   "bag": "38f49de9bd107355",
+   "class": "exact-on-product",
+   "deterministic": true,
+   "lint": {
+    "control_lint": "fail",
+    "fence_and_warp_sync": 2,
+    "fenced": 2,
+    "lint": "pass",
+    "releases": 2
+   },
+   "norm": "cf3f3c73be811af6",
+   "numeric_hash": "66b60831d0b3ae87",
+   "plan": "acb93d092c27e725",
+   "probes": [
+    {
+     "input_digest": "5f5595f17531698dd1fa08f2",
+     "output_digest": "a89cf79e7d713d5007bbf6fa",
+     "seed": 1254292423,
+     "shapes": {
+      "K": 256,
+      "L": 2,
+      "M": 256,
+      "N": 256
+     }
+    }
+   ],
+   "program": "batched_mx_affine",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.5",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.5",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.5/13.5.79",
+    "python": "3.14.11"
+   },
+   "verified": {
+    "check": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
+    "date": "2026-12-27 08:59",
+    "detail": [
+     {
+      "L": 3,
+      "diff": {
+       "bound: over": {
+        "c": 0
+       },
+       "exact: differ": {
+        "c": 0
+       }
+      },
+      "mnk": [
+       256,
+       256,
+       256
+      ],
+      "pass": true
+     },
+     {
+      "L": 2,
+      "diff": {
+       "bound: over": {
+        "c": 0
+       },
+       "exact: differ": {
+        "c": 0
+       }
+      },
+      "mnk": [
+       256,
+       256,
+       96
+      ],
+      "pass": true
+     },
+     {
+      "L": 5,
+      "diff": {
+       "bound: over": {
+        "c": 0
+       },
+       "exact: differ": {
+        "c": 0
+       }
+      },
+      "mnk": [
+       384,
+       384,
+       160
+      ],
+      "pass": true
+     },
+     {
+      "L": 1,
+      "diff": {
+       "bound: over": {
+        "c": 0
+       },
+       "exact: differ": {
+        "c": 0
+       }
+      },
+      "mnk": [
+       128,
+       128,
+       128
+      ],
+      "pass": true
+     },
+     {
+      "L": 4,
+      "diff": {
+       "bound: over": {
+        "c": 0
+       },
+       "exact: differ": {
+        "c": 0
+       }
+      },
+      "mnk": [
+       640,
+       640,
+       224
+      ],
+      "pass": true
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261227-085801.log",
+    "matched_nonfinite_by_output": {},
+    "oracle": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
+    "pass": true,
+    "source": "6250b6594eb27db4",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cuda_version": "13.5",
+     "cutlass_dsl": "4.9.0",
+     "numpy": "2.5.5",
+     "nvidia_driver": "620.85.02",
+     "ptxas": "13.5/13.5.79",
+     "python": "3.14.11"
+    }
+   },
+   "why": "CUDA 13.5 (ptxas 13.5.79) + clean-room FastDivmod tile_scheduler sm_120a GPU oracle refresh"
+  }
+ ],
+ "bag": "783ce464967443d2",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
@@ -10,10 +160,11 @@
   "2026-12-08 19:05: norm 6699c5c6ecd5cc51 bag 46d4a4ba499c279f, plan df78da342cb1dcc1: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "2026-12-08 19:38: norm b520065b365c7107 bag f7662121edcd309b, plan 4482150e2b2208ce: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "2026-12-09 11:01: norm 6699c5c6ecd5cc51 bag 46d4a4ba499c279f, plan df78da342cb1dcc1: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "rebound: plan df78da342cb1dcc1 -> 733f2871eb3416eb, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan df78da342cb1dcc1 -> 733f2871eb3416eb, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
   "2026-12-11 14:01: norm d770bc0bd1948068 bag 0715ac91e1ba9d77, plan 733f2871eb3416eb: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "2026-12-14 16:41: norm 16a845c3b317387e bag 0621656812ec1c0e, plan 733f2871eb3416eb: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "2026-12-15 18:01: norm 192fd2a854ad65db bag 78f0d61fb128fc7b, plan 733f2871eb3416eb: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
+  "2026-12-15 18:01: norm 192fd2a854ad65db bag 78f0d61fb128fc7b, plan 733f2871eb3416eb: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
+  "2026-12-27 08:59: norm cf3f3c73be811af6 bag 38f49de9bd107355, plan 733f2871eb3416eb: interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))"
  ],
  "lint": {
   "control_lint": "fail",
@@ -22,7 +173,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "cf3f3c73be811af6",
+ "norm": "b6c27123ffebd51d",
  "numeric_hash": "66b60831d0b3ae87",
  "plan": "acb93d092c27e725",
  "probes": [
@@ -45,15 +196,15 @@
  "toolchain": {
   "cuda_driver": "620.85.02",
   "cuda_version": "13.5",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
   "ptxas": "13.5/13.5.79",
   "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
-  "date": "2026-12-27 08:59",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
     "L": 3,
@@ -142,20 +293,20 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261227-085801.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {},
   "oracle": "interpreter on the one-image twin, every image: exact mode on the sibling's accumulator, every output byte; bound mode: every output within the float64 bound (at L3 256x256x256, L2 200x200x96, L5 384x384x160, L1 128x128x128, L4 640x640x224 (whole tiles where the extents ask: M = 256 for 200))",
   "pass": true,
-  "source": "6250b6594eb27db4",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
    "cuda_version": "13.5",
-   "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
    "nvidia_driver": "620.85.02",
    "ptxas": "13.5/13.5.79",
    "python": "3.14.11"
   }
  },
- "why": "CUDA 13.5 (ptxas 13.5.79) + clean-room FastDivmod tile_scheduler sm_120a GPU oracle refresh"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

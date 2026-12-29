@@ -239,8 +239,8 @@ def filter_legal_candidates(
 
 def inspect_cubin_attrs(so_path: str, header_text: str) -> tuple[int, int, int]:
     """Return ``(max_regs, max_lmem_bytes, max_smem_bytes)`` across all kernels in ``so_path`` via ``libcuda.so.1``."""
+    from ._kernel_store import _runtime_libraries
     from .dsl._verify.autotune import inspect_cubin_attrs as _inspect
-    from .kernels import _runtime_libraries
     return _inspect(so_path, header_text, runtime_libs=tuple(_runtime_libraries()))
 
 

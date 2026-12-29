@@ -696,7 +696,7 @@ def init_multicast_rank_ipc(
 
 
 class MulticastArena:
-    """High-level single-process multi-GPU CUDA VMM Multicast arena + pure-PTX ``multimem`` engine."""
+    """High-level single-process multi-GPU CUDA VMM Multicast arena + allowlisted PTX ``multimem`` engine."""
 
     def __init__(
         self, devices: Sequence[int], nbytes: int, *, target: str | None = None,
@@ -834,7 +834,7 @@ class MulticastArena:
         self, n_elems: int, *, dtype: str = "bfloat16", streams: dict[int, int] | Sequence[int] | None = None,
         with_barrier: bool | None = None, graph_barrier: bool = False, grid_ctas: int | None = None, sync: bool = True,
     ) -> dict[str, int]:
-        """Launch pure-PTX 8.8 1-shot NVSwitch ``multimem`` AllReduce across all devices in the arena."""
+        """Launch allowlisted PTX 8.8 1-shot NVSwitch ``multimem`` AllReduce across all devices in the arena."""
         if self._closed:
             raise RuntimeError("MulticastArena has been closed")
         wb, gb = _resolve_arena_barrier_mode(with_barrier, graph_barrier, "MulticastArena.all_reduce")

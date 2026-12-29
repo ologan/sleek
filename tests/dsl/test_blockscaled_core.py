@@ -44,7 +44,7 @@ from sleek.dsl._oracle import formats as F, interp
 
 
 def test_blockscaled_presets_replace_pickle_and_validation():
-    assert set(dsl._LAZY.keys()) | {"build", "interpret", "verify"} == set(dsl.__all__)
+    assert set(dsl._LAZY.keys()) | {"build", "interpret", "kernel", "verify"} == set(dsl.__all__)
     assert MXFP8_E4M3 is MX8
     assert MXFP8_E5M2 is MX8_E5M2
     assert NVFP4.rule == "nv" and NVFP4.tensor_scale is None

@@ -19,65 +19,10 @@ from _helpers import (
 import sleek
 import sleek.autograd as ag
 import sleek.quant as sq
-from sleek.autograd._sr_ptx import (
+from sleek.autograd._sr_cute import (
     compile_adamw_bf16_sr_cubin,
     compile_tick_u32_cubin,
 )
-
-
-def _build_quant_probe_ptx(target: str) -> str:
-    """Minimal pure-PTX kernel exercising every generic ``sleek.quant`` PTX emitter."""
-    hw_rs = sq.supports_hw_bf16_sr(target)
-    lines: list[str] = [
-        ".version 8.8",
-        f".target {target}",
-        ".address_size 64",
-        "",
-        ".visible .entry sleek_quant_probe(",
-        "    .param .u64 p_in,",
-        "    .param .u64 p_out,",
-        "    .param .u32 p_n,",
-        "    .param .u32 p_seed",
-        ") {",
-        "    .reg .pred %p_ok, %p_cb, %p_b0, %p_b1, %p_b2, %p_b3, %p_fin;",
-        "    .reg .b16 %tmp_h0, %sr_u16, %rn_u16;",
-        "    .reg .u32 %r_tid, %r_cta, %r_ntid, %idx, %n, %seed, %step, %pid, %q_idx, %rng_u0, %tmp_u<4>;",
-        "    .reg .b32 %rs_d, %rs_r;",
-        "    .reg .u64 %rd_in, %rd_out, %tmp_rd0;",
-        "    .reg .f32 %val, %q_lo, %q_hi, %q_mid, %dec, %tmp_f<4>, %cb_l0_<8>, %cb_l1_<4>, %cb_l2_<2>;",
-        "    mov.u32 %r_tid, %tid.x;",
-        "    mov.u32 %r_cta, %ctaid.x;",
-        "    mov.u32 %r_ntid, %ntid.x;",
-        "    mad.lo.u32 %idx, %r_cta, %r_ntid, %r_tid;",
-        "    ld.param.u32 %n, [p_n];",
-        "    setp.lt.u32 %p_ok, %idx, %n;",
-        "    @!%p_ok bra EXIT;",
-        "    ld.param.u64 %rd_in, [p_in];",
-        "    ld.param.u64 %rd_out, [p_out];",
-        "    ld.param.u32 %seed, [p_seed];",
-        "    mov.u32 %step, 1;",
-        "    mov.u32 %pid, 1;",
-    ]
-    sq.emit_ptx_load_elem(lines, "bfloat16", "%rd_in", "%idx", "%val", "%p_ok")
-    sq.emit_ptx_bracket16(lines, sq.NF4_CODEBOOK, "%val", "%q_idx", "%q_lo", "%q_hi")
-    sq.emit_ptx_decode16(lines, sq.NF4_CODEBOOK, "%q_idx", "%dec", "cb")
-    lines.append("    add.f32 %q_mid, %q_lo, %q_hi;")
-    lines.append("    mul.f32 %q_mid, %q_mid, 0f3F000000;")
-    lines.append("    add.f32 %q_mid, %q_mid, %dec;")
-    sq.emit_ptx_lowbias32(lines, "%rng_u0", "%seed", "%step", "%pid", "%idx", "0x00000000")
-    sq.emit_ptx_store_param(
-        lines,
-        "bfloat16",
-        "%rd_out",
-        "%idx",
-        "%q_mid",
-        "%rng_u0",
-        "%p_ok",
-        stochastic_rounding=True,
-        use_hw_cvt_rs=hw_rs,
-    )
-    lines.extend(["EXIT:", "    ret;", "}", ""])
-    return "\n".join(lines)
 
 
 def test_cpu_quant_codebook_caps_prng_and_bf16_sr():
@@ -120,25 +65,23 @@ def test_cpu_quant_codebook_caps_prng_and_bf16_sr():
     assert out_sp[0] == 0.0 and out_sp[1] == 0.0
     assert np.isposinf(out_sp[2]) and np.isneginf(out_sp[3]) and np.isnan(out_sp[4])
 
-    # Generic error message check (no algorithm-specific leakage)
-    with pytest.raises(TypeError, match="Unsupported dtype for PTX load/store"):
-        sq.emit_ptx_load_elem([], "int8", "%rd", "%i", "%f", "%p")
-    with pytest.raises(TypeError, match="Unsupported dtype for PTX load/store"):
-        sq.emit_ptx_store_param([], "int8", "%rd", "%i", "%f", "%r", "%p", stochastic_rounding=True, use_hw_cvt_rs=False)
+    # Deleted dead hand-PTX fragment emitters must stay absent from sleek.quant
+    for removed in (
+        "emit_ptx_lowbias32",
+        "emit_ptx_decode16",
+        "emit_ptx_bracket16",
+        "emit_ptx_bf16_round",
+        "emit_ptx_load_elem",
+        "emit_ptx_store_param",
+    ):
+        assert not hasattr(sq, removed), f"Removed hand-PTX emitter sleek.quant.{removed} still present"
 
 
 @pytest.mark.compile
 def test_cpu_cross_target_zero_spill_quant_and_adamw_sr():
-    """All 5 Blackwell targets compile quant primitives, AdamW-SR, and tick_u32 with 0 B spills; sm_100a/103a emit cvt.rs."""
+    """All 5 Blackwell targets compile CuTe AOT AdamW-SR and tick_u32 with 0 B spills; sm_100a/103a emit cvt.rs."""
     for tgt in ("sm_120a", "sm_100f", "sm_103f", "sm_100a", "sm_103a"):
         expect_hw = tgt in ("sm_100a", "sm_103a")
-
-        ptx_probe = _build_quant_probe_ptx(tgt)
-        cubin_p, stats_p = sleek.compile_ptx_to_cubin(ptx_probe, target=tgt, allow_spill=False)
-        assert len(cubin_p) > 0
-        assert stats_p["stack_bytes"] == 0, f"{tgt} quant_probe: {stats_p}"
-        assert stats_p["spill_stores"] == 0 and stats_p["spill_loads"] == 0
-        assert ("cvt.rs.bf16x2" in ptx_probe) is expect_hw
 
         _, cubin_sr, stats_sr, ptx_sr = compile_adamw_bf16_sr_cubin(tgt, "bfloat16")
         assert len(cubin_sr) > 0
@@ -220,7 +163,8 @@ class _MinimalCustomSGD(ag.StaticArenaOptimizer):
 def test_cpu_adamw_sr_and_custom_static_arena_optimizer_trainer(tmp_path):
     """Verify CPU AdamW-SR, StaticArenaOptimizer subclass factory/instance, plan_memory, and checkpoint resume."""
     assert "StaticArenaOptimizer" in ag.__all__
-    assert "quant" in sleek.__all__
+    import sleek.quant as _sq
+    assert hasattr(_sq, "mxfp8_linear_infer")
 
     rng = np.random.default_rng(123)
     w0 = rng.standard_normal((16, 64)).astype(np.float32) * 0.1

@@ -520,3 +520,200 @@ def cmd_spend(args) -> int:
             f"{r['status']:<7s}  {r['job']}"
         )
     return 0
+
+
+def cmd_remote_preflight(args) -> int:
+    """CLI handler for ``sleek remote preflight --replay <bundle>``."""
+    from sleek.remote.preflight import replay_bundle
+
+    bundle_path = getattr(args, "replay", None) or getattr(args, "bundle", None)
+    if not bundle_path:
+        print("Specify --replay <bundle.tar.gz> for remote preflight replay.", file=sys.stderr)
+        return 2
+    ep = getattr(args, "entrypoint", None)
+    ep_args = tuple(getattr(args, "entrypoint_args", ()) or ())
+    res = replay_bundle(
+        bundle_path,
+        entrypoint=ep,
+        entrypoint_args=ep_args,
+        allow_spill=bool(getattr(args, "allow_spill", False)),
+        allow_lint_fail=bool(getattr(args, "allow_lint_fail", False)),
+        max_stack_bytes=int(getattr(args, "max_stack_bytes", 0)),
+        timeout_s=float(getattr(args, "timeout", 60.0)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res.to_dict(), indent=2))
+    else:
+        print(
+            f"[preflight --replay] bundle={res.bundle_id[:12]} ok={res.ok} "
+            f"closure={res.closure_ok} ptxas_stripped={res.ptxas_stripped} rc={res.entrypoint_rc}"
+        )
+        for err in res.errors:
+            print(f"  ERROR: {err}", file=sys.stderr)
+    return 0 if res.ok else 1
+
+
+def cmd_remote_run(args) -> int:
+    """CLI handler for air-gapped ``sleek run`` script jobs across Modal/Vast.ai/Verda."""
+    from sleek.remote.job import run as run_remote_job
+
+    max_usd = getattr(args, "max_usd", None)
+    if max_usd is None:
+        env_cap = os.environ.get("SLEEK_MODAL_MAX_USD")
+        max_usd = float(env_cap) if env_cap else None
+    res = run_remote_job(
+        args.script,
+        gpu=str(getattr(args, "gpu", "B200")),
+        backend=str(getattr(args, "backend", "modal")),
+        max_usd=max_usd,
+        dry_run_first=not bool(getattr(args, "no_dry_run_first", False)),
+        dry_run_only=bool(getattr(args, "dry_run", False)),
+        timeout_s=float(getattr(args, "timeout", 300.0)),
+        ledger_path=getattr(args, "ledger", None),
+        session_id=getattr(args, "session_id", None),
+        args=tuple(getattr(args, "script_args", ()) or ()),
+        result_paths=tuple(getattr(args, "result", ()) or ()),
+        allow_spill=bool(getattr(args, "allow_spill", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res.to_dict(), indent=2))
+    else:
+        print(
+            f"[remote run] {res.job_name} on {res.backend}:{res.gpu} status={res.status} "
+            f"closure={res.closure_count} est=${res.estimated_cost_usd:.4f} actual=${res.actual_cost_usd:.4f} "
+            f"teardown={res.teardown_called}"
+        )
+        if res.error:
+            print(f"  ERROR: {res.error}", file=sys.stderr)
+    return 0 if res.status in ("ok", "dry_run") else 1
+
+
+def cmd_verify_cross(args) -> int:
+    """CLI handler for ``sleek verify --local sm_120a --remote sm_100f``."""
+    from sleek.remote.verify import verify_cross_target
+
+    dims = _parse_kv_dims(getattr(args, "dims", None))
+    scalars = _parse_kv_scalars(getattr(args, "scalars", None))
+    pins = _parse_pins(getattr(args, "pin", None))
+    res = verify_cross_target(
+        args.program,
+        local_target=str(getattr(args, "local", "sm_120a")),
+        remote_target=str(getattr(args, "remote", "sm_100f")),
+        dims=dims,
+        scalars=scalars,
+        pins=pins,
+        catalog=getattr(args, "catalog", None),
+        cache_dir=getattr(args, "cache_dir", None),
+        use_verdict_cache=not bool(getattr(args, "no_verdict_cache", False)),
+        allow_spill=bool(getattr(args, "allow_spill", False)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res.to_dict(), indent=2))
+    else:
+        hit = " [CACHE HIT]" if res.cache_hit else ""
+        print(
+            f"[verify cross] {res.program} {res.local_target} -> {res.remote_target}: "
+            f"{'PASS' if res.ok else 'FAIL'}{hit} "
+            f"lint=({res.local_fence_lint}, {res.remote_fence_lint}) "
+            f"min=({res.local_min_target}, {res.remote_min_target})"
+        )
+        for err in res.errors:
+            print(f"  ERROR: {err}", file=sys.stderr)
+    return 0 if res.ok else 1
+
+
+def cmd_forecast(args) -> int:
+    """CLI handler for CPU-only ``sleek forecast --to b200``."""
+    from sleek.remote.forecast import forecast_run
+
+    ptx_texts: dict[str, str] = {}
+    for p in getattr(args, "ptx", ()) or ():
+        pp = Path(p)
+        ptx_texts[pp.stem] = pp.read_text(encoding="utf-8", errors="replace")
+    vram_gb = getattr(args, "vram_gb", None)
+    vram_bytes = int(float(vram_gb) * (1024**3)) if vram_gb is not None else None
+    rep = forecast_run(
+        target_device=str(getattr(args, "to", "B200")),
+        backend=str(getattr(args, "backend", "modal")),
+        ptx_texts=ptx_texts or None,
+        total_flops=float(getattr(args, "flops", 0.0) or 0.0),
+        total_bytes=float(getattr(args, "bytes", 0.0) or 0.0),
+        vram_bytes=vram_bytes,
+        model_params=int(getattr(args, "model_params", 0) or 0),
+        seq_len=int(getattr(args, "seq_len", 0) or 0),
+        batch_size=int(getattr(args, "batch_size", 0) or 0),
+        hidden_dim=int(getattr(args, "hidden_dim", 0) or 0),
+        local_step_ms=getattr(args, "local_step_ms", None),
+        local_device=str(getattr(args, "local_device", "RTX5070Ti")),
+        steps=int(getattr(args, "steps", 1) or 1),
+        baseline_step_ms=getattr(args, "baseline_step_ms", None),
+        max_usd=getattr(args, "max_usd", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(rep.to_dict(), indent=2))
+    else:
+        print(rep.format_table())
+    return 0 if (not rep.oom_risk and rep.budget_ok) else 1
+
+
+def cmd_aot(args) -> int:
+    """CLI handler for ``sleek aot {list,warm,status,prune}``."""
+    from sleek import aot
+
+    action = str(getattr(args, "aot_action", None) or "status")
+    if action == "list":
+        entries = [
+            {
+                "name": e.name,
+                "module": e.module,
+                "specs_attr": e.specs_attr,
+                "precompile_attr": e.precompile_attr,
+                "description": e.description,
+            }
+            for e in aot.list_registered()
+        ]
+        if getattr(args, "json", False):
+            print(json.dumps({"count": len(entries), "entries": entries}, indent=2))
+        else:
+            print(f"Registered AOT families ({len(entries)}):")
+            for e in entries:
+                print(f"  {e['name']:<20s} {e['description']}")
+        return 0
+    if action == "warm":
+        targets = getattr(args, "targets", None)
+        tlist = [t.strip() for t in str(targets).split(",") if t.strip()] if targets else None
+        names = getattr(args, "names", None)
+        nlist = [n.strip() for n in str(names).split(",") if n.strip()] if names else None
+        res = aot.warm(
+            targets=tlist,
+            names=nlist,
+            from_record=getattr(args, "from_record", None),
+            cache_dir=getattr(args, "cache_dir", None),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            allow_spill=bool(getattr(args, "allow_spill", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[aot warm] mode={res['mode']} count={res['count']} dry_run={res['dry_run']}")
+        return 0
+    if action == "prune":
+        res = aot.prune(
+            cache_dir=getattr(args, "cache_dir", None),
+            keep_days=getattr(args, "keep_days", None),
+            all_entries=bool(getattr(args, "all", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"[aot prune] removed={res['removed']} remaining={res['remaining']}")
+        return 0
+    st = aot.status(cache_dir=getattr(args, "cache_dir", None), target=getattr(args, "target", None))
+    if getattr(args, "json", False):
+        print(json.dumps(st, indent=2))
+    else:
+        print(
+            f"[aot status] entries={st['count']} total={st['total_bytes'] / 1024:.1f} KiB "
+            f"offline={st['offline']} dir={st['cache_dir']}"
+        )
+    return 0

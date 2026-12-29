@@ -1,34 +1,28 @@
 # Sleek Compiler Architecture
 
 Sleek compiles declarative tensor programs into verified NVIDIA Blackwell CuTe/PTX kernels.
-The compiler core (`python/sleek/dsl/_core/`) is structured as a **strict 5-layer DAG** with zero upward imports and zero third-party runtime dependencies (`cutlass`, `torch`, `numpy` are never imported during planning or code generation).
+The compiler core (`python/sleek/dsl/_core/`) is structured as a **strict 3-tier DAG** with zero upward imports and zero third-party runtime dependencies (`cutlass`, `torch`, `numpy` are never imported during planning or code generation).
 
 ---
 
-## 1. Five-Layer Compiler DAG
+## 1. Three-Tier Compiler DAG
 
-Every module inside `python/sleek/dsl/_core/` lives in exactly one layer. Imports flow strictly downward (`Layer N` may only import `Layer <= N`), enforced continuously by `tests/dsl/test_layers.py`.
+Every module inside `python/sleek/dsl/_core/` is placed in exactly one tier by `CORE_LAYERS` in `tests/dsl/test_layers.py` (the authoritative map; an unplaced module fails the test). Imports flow downward or within a tier, never upward (tier 3 never imports tiers 4/5; tier 4 never imports tier 5). Tiers are numbered 3–5 exactly as in `CORE_LAYERS`.
 
 ```mermaid
 flowchart TD
-    L1["Layer 1: Foundation<br/>base.py (Target, Card, DType, EmitError)"]
-    L2["Layer 2: Frontend & Expressions<br/>expr.py · lang.py · mathform.py · reference.py"]
-    L3["Layer 3: Graph IR & Family Lowering<br/>graph/ · lfam/ · softmax_order.py · coda_reparam.py"]
-    L4["Layer 4: Planning & Formal Schedule Verification<br/>plan/ · ws/ (Tcgen05Spec + Peled POR BFS)"]
-    L5["Layer 5: Target Code Generation & Packaging<br/>emit/ · artefacts.py · explain.py"]
+    T3["Tier 3: Language, Expressions & Graph IR<br/>base.py · blockscaled.py · target_caps.py · expr.py · egraph.py · lang.py · mathform.py · rewrite.py · selection.py · grad.py · checks.py · catalog.py · graph/ · lfam/"]
+    T4["Tier 4: Planning & Formal Schedule Verification<br/>plan/ · ws/ (Tcgen05Spec + Peled POR BFS) · spec.py · arch_ops.py · target_rules.py · evidence.py · reference.py"]
+    T5["Tier 5: Target Code Generation & Packaging<br/>emit/ · artefacts.py · explain.py"]
 
-    L5 --> L4
-    L4 --> L3
-    L3 --> L2
-    L2 --> L1
+    T5 --> T4
+    T4 --> T3
 ```
 
-| Layer | Package / Modules | Responsibility |
+| Tier | Package / Modules | Responsibility |
 |---:|---|---|
-| **1** | `base.py` | Data types (`dt`), Blackwell `Target` capability tree (`sm_100a`, `sm_100f`, `sm_103a`, `sm_103f`, `sm_120a`, `sm_121a`), `Card` descriptors, `EmitError`. |
-| **2** | `expr.py`, `lang.py`, `mathform.py`, `reference.py` | User-facing `@kernel` / `ex.*` tracing frontend, `Dim`/`Tensor`/`Scalar` declarations, math-form desugaring. |
-| **3** | `graph/`, `lfam/`, `softmax_order.py`, `coda_reparam.py` | Immutable `ProgramGraph` IR (`nodes.py`, `program.py`, `lower.py`, `product.py`, `macro.py`, `slabs.py`), family lowering (`lfam/*`), canonical `SoftmaxOrder` contract validation. |
-| **4** | `plan/`, `ws/` | Declarative `PlanSchema` / `PlanField` solver (`plan/schema.py`, `plan/sm10x_gemm.py`, `plan/sm12x_gemm.py`, `plan/attn.py`, `plan/attn_bwd.py`, `plan/families.py`), deterministic schedule/numeric hashing, and formal warp-specialization specs (`ws/spec.py`, `ws/verify.py`, `ws/tcgen05_*.py`) verified by Peled Partial-Order-Reduction (POR) explicit-state BFS. |
+| **3** | `base.py`, `blockscaled.py`, `target_caps.py`, `types.py`, `expr.py`, `expr_emit.py`, `egraph.py`, `softmax_order.py`, `score_mod.py`, `lang.py`, `mathform.py`, `rewrite.py`, `check_table.py`, `stdlib.py`, `grad.py`, `checks.py`, `paths.py`, `catalog.py`, `selection.py`, `coda_reparam.py`, `graph/`, `lfam/` | Data types (`dt`), the Blackwell `Target` capability tree (`sm_100a`, `sm_100f`, `sm_103a`, `sm_103f`, `sm_120a`, `sm_121a`), `Card` descriptors, `EmitError`; the user-facing `@kernel` / `ex.*` tracing frontend and math-form desugaring; the immutable `ProgramGraph` IR (`graph/nodes.py`, `program.py`, `lower.py`, `product.py`, `macro.py`, `slabs.py`), family lowering (`lfam/*`), rewrites, selection and canonical `SoftmaxOrder` contract validation. |
+| **4** | `plan/`, `ws/`, `spec.py`, `arch_ops.py`, `target_rules.py`, `evidence.py`, `reference.py` | Declarative `PlanSchema` / `PlanField` solver (`plan/schema.py`, `plan/sm10x_gemm.py`, `plan/sm12x_gemm.py`, `plan/attn.py`, `plan/attn_bwd.py`, `plan/families.py`), reference constants, deterministic schedule/numeric hashing, and formal warp-specialization specs (`ws/spec.py`, `ws/verify.py`, `ws/tcgen05_*.py`) verified by Peled Partial-Order-Reduction (POR) explicit-state BFS. |
 | **5** | `emit/`, `artefacts.py`, `explain.py` | Self-contained CuTe Python emitters grouped by NVIDIA Blackwell ISA family (`emit/sm10x/`, `emit/sm12x/`, `emit/families/`, `emit/sinks/`), lock enforcement, and human-readable `explain()` reports. |
 
 ---
@@ -63,32 +57,32 @@ flowchart TD
 
 ```text
 python/sleek/dsl/_core/
-├── base.py                     # Layer 1: Target, Card, DType, EmitError
-├── expr.py, lang.py, mathform.py, reference.py   # Layer 2: Frontend
-├── softmax_order.py            # Layer 3: SoftmaxOrder model & contract checks
-├── coda_reparam.py             # Layer 3: CoDA reparameterization passes
-├── graph/                      # Layer 3: ProgramGraph IR
+├── base.py                     # Tier 3: Target, Card, DType, EmitError
+├── expr.py, lang.py, mathform.py   # Tier 3: Frontend (reference.py: Tier 4)
+├── softmax_order.py            # Tier 3: SoftmaxOrder model & contract checks
+├── coda_reparam.py             # Tier 3: CoDA reparameterization passes
+├── graph/                      # Tier 3: ProgramGraph IR
 │   ├── nodes.py                #   IR op nodes (ProductOp, MapOp, ReduceOp, ...)
 │   ├── program.py              #   ProgramGraph container & canonical hashing
 │   ├── lower.py                #   Frontend -> ProgramGraph lowering
 │   ├── product.py, macro.py    #   GEMM/attention macro graph builders
 │   └── slabs.py                #   Multi-op slab composition
-├── lfam/                       # Layer 3: Kernel family declarations & lowering
+├── lfam/                       # Tier 3: Kernel family declarations & lowering
 │   ├── _common.py              #   Shared dim/tensor/scalar IR helpers
 │   ├── registry.py             #   FamilyDecl registry
 │   └── attention.py, grouped_gemm.py, radix_sort.py, ...
-├── plan/                       # Layer 4: Declarative PlanSchema planners
+├── plan/                       # Tier 4: Declarative PlanSchema planners
 │   ├── schema.py               #   PlanField, DefaultRule, ResourceConstraint, FieldEffectDecl
 │   ├── core.py                 #   Plan container, make_plan(), lock/numeric hashing
 │   ├── sm10x_gemm.py           #   SM100/SM103 tcgen05 GEMM & chain schemas
 │   ├── sm12x_gemm.py           #   SM120 warp-MMA GEMM schema
 │   ├── attn.py, attn_bwd.py    #   Attention forward & backward schemas
 │   └── families.py, family_plans.py
-├── ws/                         # Layer 4: Warp-specialization specs & formal verifier
+├── ws/                         # Tier 4: Warp-specialization specs & formal verifier
 │   ├── spec.py                 #   Tcgen05Spec, Tcgen05Role, Tcgen05Channel, TmemResident
 │   ├── verify.py               #   9 static checks + Peled POR explicit-state BFS
 │   └── tcgen05_{gemm,attn,attn_bwd,attn_lowp,grouped,windowed_pointer}.py
-└── emit/                       # Layer 5: CuTe Python emitters
+└── emit/                       # Tier 5: CuTe Python emitters
     ├── arch.py                 #   BlackwellArch -> Sm10xArch/Sm103Arch & Sm12xArch/Sm121Arch
     ├── softmax_helpers.py      #   Shared Blackwell softmax & PTX exp2/pack helpers
     ├── attn_lowp_common.py     #   Shared sm10x/sm12x low-precision attention helpers
@@ -142,10 +136,10 @@ When reading a specific emitter such as `emit/sm10x/attn/ring.py`:
 
 ## 5. How to Add a Kernel Family
 
-1. **Layer 3 — Declare & lower (`lfam/<family>.py`)**: Define a `FamilyDecl`, use `lfam/_common.py` (`add_dim`, `add_tensor`, `add_scalar`) to lower frontend ops into `ProgramGraph`, and register it in `lfam/__init__.py`.
-2. **Layer 4 — Plan (`plan/family_plans.py` or `plan/<family>.py`)**: Declare a `PlanSchema` with explicit `PlanField` domains, `DefaultRule`s, and `ResourceConstraint`s. Classify every new field key in `plan/schema.py::FIELD_EFFECT_DECLS`.
-3. **Layer 4 — Warp-specialization spec (`ws/tcgen05_<family>.py`)** *(for `tcgen05` / multi-role kernels)*: Express roles, TMEM residents, channels, and per-role `SchedStep`s as a `Tcgen05Spec` and add uncapped `spec.verify(stage_cap=None)` + planted-fault unit tests.
-4. **Layer 5 — Emit (`emit/families/<family>.py`, plus `emit/sm10x/` or `emit/sm12x/` as needed)**: Emit self-contained CuTe Python using `arch_for_target(target)` for capability branching and register the `FamilySpec` in `emit/families/registry.py`.
+1. **Tier 3 — Declare & lower (`lfam/<family>.py`)**: Define a `FamilyDecl`, use `lfam/_common.py` (`add_dim`, `add_tensor`, `add_scalar`) to lower frontend ops into `ProgramGraph`, and register it in `lfam/__init__.py`.
+2. **Tier 4 — Plan (`plan/family_plans.py` or `plan/<family>.py`)**: Declare a `PlanSchema` with explicit `PlanField` domains, `DefaultRule`s, and `ResourceConstraint`s. Classify every new field key in `plan/schema.py::FIELD_EFFECT_DECLS`.
+3. **Tier 4 — Warp-specialization spec (`ws/tcgen05_<family>.py`)** *(for `tcgen05` / multi-role kernels)*: Express roles, TMEM residents, channels, and per-role `SchedStep`s as a `Tcgen05Spec` and add uncapped `spec.verify(stage_cap=None)` + planted-fault unit tests.
+4. **Tier 5 — Emit (`emit/families/<family>.py`, plus `emit/sm10x/` or `emit/sm12x/` as needed)**: Emit self-contained CuTe Python using `arch_for_target(target)` for capability branching and register the `FamilySpec` in `emit/families/registry.py`.
 5. **Verify**: Add layer/unit tests (`pytest tests/dsl/test_layers.py`), float64 oracle checks, `fence_lint` PASS/control-FAIL checks, and local or Modal GPU verification (`sleek verify`).
 
 ---

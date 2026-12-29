@@ -208,7 +208,7 @@ def _run_muon_arena_shape_gpu(op: str, f, stream, B: int, small: int, large: int
 def eval_muon_arena_shape_cpu(prog, plan, shape, shape_idx: int, got: dict, *, inputs: dict | None = None):
     """Pure-CPU oracle comparison for one shape of ``muon_arena`` (zero CUDA; safe in spawned workers)."""
     import numpy as np
-    from .._core.emit.families.muon_arena import NEURON_EPS
+    from .._core.emit.families.norm_arena import NEURON_EPS
     from .._oracle.formats import round_bf16
 
     op = plan["muon.op"]

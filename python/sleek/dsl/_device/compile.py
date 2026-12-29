@@ -35,38 +35,59 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
-_TC_SIG: str | None = None
-_CUTLASS_VER: str | None = None
-_PTXAS_VER_RAW: str | None = None
+_TOOLCHAIN_LOCK = threading.Lock()
+_CUTLASS_VER_CACHE: dict[tuple[str, ...], str] = {}
+_TC_SIG_CACHE: dict[tuple[Any, ...], str] = {}
 _CUBIN_CACHE_SCHEMA = 2
 _CUTLASS_SUBSTR_RE = re.compile(r"cutlass", re.IGNORECASE)
 _PTX_ENTRY_RE = re.compile(r"^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z0-9_.$]+)", re.MULTILINE)
 
 
+def clear_toolchain_cache() -> None:
+    """Clear process-local toolchain version/signature caches (including ``ptx.py``)."""
+    from ...ptx import clear_ptxas_version_cache
+
+    with _TOOLCHAIN_LOCK:
+        _CUTLASS_VER_CACHE.clear()
+        _TC_SIG_CACHE.clear()
+    clear_ptxas_version_cache()
+
+
 def _cutlass_dsl_version() -> str:
-    global _CUTLASS_VER
-    if _CUTLASS_VER is not None:
-        return _CUTLASS_VER
+    sp_key = tuple(sys.path)
+    with _TOOLCHAIN_LOCK:
+        cached = _CUTLASS_VER_CACHE.get(sp_key)
+        if cached is not None:
+            return cached
     import importlib.metadata
+
+    ver = "unknown"
     for pkg in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl", "cutlass"):
         try:
-            _CUTLASS_VER = importlib.metadata.version(pkg)
-            return _CUTLASS_VER
+            ver = importlib.metadata.version(pkg)
+            break
         except importlib.metadata.PackageNotFoundError:
             continue
-    _CUTLASS_VER = "unknown"
-    return _CUTLASS_VER
+    with _TOOLCHAIN_LOCK:
+        _CUTLASS_VER_CACHE[sp_key] = ver
+    return ver
+
+
+def _ptxas_stat_key(path: str | None) -> tuple[str, int, int] | None:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        return (os.path.realpath(path), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
 
 
 def _ptxas_version_output() -> str:
-    global _PTXAS_VER_RAW
-    if _PTXAS_VER_RAW is not None:
-        return _PTXAS_VER_RAW
     from ...ptx import parse_ptxas_version
 
     info = parse_ptxas_version()
-    _PTXAS_VER_RAW = info["raw"] if info["found"] and info["raw"] else "unknown"
-    return _PTXAS_VER_RAW
+    return str(info["raw"]) if info["found"] and info["raw"] else "unknown"
 
 
 def _active_acf_provenance() -> tuple[str | None, str]:
@@ -112,12 +133,7 @@ def sanitize_cute_callable(fn: Any, *, prefix: str = "") -> Any:
         set_pref = getattr(obj, "set_name_prefix", None)
         if callable(set_pref):
             eff_prefix = sanitize_kernel_symbol(prefix) if (is_root and prefix) else ""
-            try:
-                set_pref(eff_prefix, remove_cutlass_symbol=True)
-            except TypeError:
-                # Older CuTe DSL without remove_cutlass_symbol kwarg
-                if eff_prefix:
-                    set_pref(eff_prefix)
+            set_pref(eff_prefix, remove_cutlass_symbol=True)
         wrapped = getattr(obj, "__wrapped__", None)
         if wrapped is not None:
             _visit(wrapped, False)
@@ -383,21 +399,30 @@ def _dsl_compile_options(
 
 
 def toolchain_signature() -> str:
-    """Cached compiler toolchain signature (cutlass_dsl + ptxas + optional CompileIQ ACF digest)."""
-    global _TC_SIG
-    if _TC_SIG is None:
-        from ...ptx import parse_ptxas_version
+    """Cached compiler toolchain signature keyed on ``(cutlass_ver, ptxas_stat, acf_tag)``."""
+    from ...ptx import parse_ptxas_version
 
-        parts = []
-        cver = _cutlass_dsl_version()
-        if cver != "unknown":
-            parts.append(f"cutlass={cver}")
-        pv = parse_ptxas_version()
-        if pv["found"] and pv["short"] and pv["short"] != "unknown":
-            parts.append(f"ptxas={pv['short']}")
-        _TC_SIG = "|".join(parts) or "unknown"
+    cver = _cutlass_dsl_version()
+    pv = parse_ptxas_version()
     _, acf_tag = _active_acf_provenance()
-    return f"{_TC_SIG}|acf={acf_tag}" if acf_tag else _TC_SIG
+    stat_key = _ptxas_stat_key(pv.get("path"))
+    cache_key = (cver, stat_key, acf_tag)
+    if stat_key is not None:
+        with _TOOLCHAIN_LOCK:
+            cached = _TC_SIG_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    parts = []
+    if cver != "unknown":
+        parts.append(f"cutlass={cver}")
+    if pv["found"] and pv["short"] and pv["short"] != "unknown":
+        parts.append(f"ptxas={pv['short']}")
+    base = "|".join(parts) or "unknown"
+    sig = f"{base}|acf={acf_tag}" if acf_tag else base
+    if stat_key is not None:
+        with _TOOLCHAIN_LOCK:
+            _TC_SIG_CACHE[cache_key] = sig
+    return sig
 
 
 def cubin_cache_disabled() -> bool:
@@ -754,7 +779,7 @@ def _import_cutlass():
     except ImportError as exc:
         raise ImportError(
             "Sleek kernel compilation requires the optional 'compile' extra. "
-            'Install it with `pip install "ologan-sleek[compile]"` (`nvidia-cutlass-dsl[cu13]==4.9.0`).'
+            'Install it with `pip install "ologan-sleek[compile]"` (`nvidia-cutlass-dsl[cu13]==4.9.1`).'
         ) from exc
     return cutlass, cute
 
@@ -1650,7 +1675,7 @@ def compile_batch(tasks, jobs=1, *, target=None, fresh=False):
 
     # Group tasks by their effective CUDA target so every worker subprocess receives an explicit
     # CUTE_DSL_ARCH before importing cutlass (required when CUDA_VISIBLE_DEVICES="" in a clean env,
-    # where cutlass 4.9.0 would otherwise default to sm_100a regardless of the program's target).
+    # where cutlass 4.9.1 would otherwise default to sm_100a regardless of the program's target).
     groups: OrderedDict[str, list[list]] = OrderedDict()
     cat_cache: dict[str, object] = {}
     for raw in tasks:

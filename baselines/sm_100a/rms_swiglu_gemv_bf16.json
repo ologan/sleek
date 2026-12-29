@@ -1,68 +1,106 @@
 {
- "bag": "17bf883478fce958",
+ "bag": "d83d4fc91baf733b",
+ "class": "bound",
  "deterministic": true,
- "history": [],
+ "history": [
+  "2026-12-11 08:08 UTC: norm b99cd306d2b9abce bag 17bf883478fce958, plan e40a604e6b2df721 (cutlass_dsl=4.9.0.dev1, ptxas=?)"
+ ],
  "lint": {
   "async_free": true,
   "control_lint": "not built",
+  "family": "model_ops",
+  "fence_and_warp_sync": 0,
   "fenced": 0,
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "b99cd306d2b9abce",
+ "norm": "a5d118043ada4b80",
+ "numeric_hash": "2f8579c2438d1c58",
  "plan": "43d55f4bbb291446",
+ "probes": [
+  {
+   "canary_ok": true,
+   "digest_match": true,
+   "input_digest": "cdcb5fe95fea95748090c008",
+   "matched_nonfinite_by_output": {
+    "y": 0
+   },
+   "output_digest": "d6ea9db839f24400145020bf",
+   "seed": 580887436,
+   "shape_tag": "default",
+   "shapes": {
+    "K": 256,
+    "N": 256
+   },
+   "status": "ok"
+  }
+ ],
  "program": "rms_swiglu_gemv_bf16",
- "schema": 2,
+ "same_digest_as": [
+  "sm_120a",
+  "b200"
+ ],
+ "schema": 3,
  "target": "sm_100a",
  "toolchain": {
-  "cutlass_dsl": "4.9.0.dev1",
-  "driver": "13.5",
-  "modal": "1.5.3",
-  "numpy": "2.5.3"
+  "cuda_driver": "13.5",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
+  "nvidia_driver": "580.173.02",
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
-  "check": "sleek.remote oracle PASS on NVIDIA B200 (digest=2c22148810fc5b51, max_abs_err=0.040609, input_digest=497292d9d4615bd3e79dde74)",
-  "date": "2026-12-11 08:08 UTC",
+  "check": "NVIDIA B200 CuTe DSL 4.9.1 bit-exact vs sm_120a (1/1 probes, 2-run det, 0xA5 canary)",
+  "date": "2026-12-28 23:41 UTC",
   "detail": {
+   "canary_ok": true,
+   "deterministic_2run": true,
    "hardware": {
     "cc_major": 10,
     "cc_minor": 0,
-    "container_id": "ta-01M9J22HEKFGBPXCY4QREKRRJR",
+    "clocks_max_sm": "1965",
+    "cuda_driver": "13.5",
     "device_name": "NVIDIA B200",
-    "driver_version": "13.5",
-    "gpu_uuid": "GPU-d53f38ad-faab-abdf-421d-2b5466e76b6a",
     "l2_bytes": 132644864,
-    "modal_version": "",
-    "num_sms": 148,
-    "numpy_version": "2.5.3",
-    "nvidia_smi": "NVIDIA B200, 620.70.06, 183359 MiB"
+    "mem_total_mib": 182632,
+    "numpy_version": "2.6.0",
+    "nvidia_driver": "580.173.02",
+    "power_default_limit_w": "1000.00",
+    "power_limit_w": "1000.00",
+    "python_version": "3.14.11",
+    "resolved_arch": "sm_100a",
+    "sm_count": 148
    },
-   "input_digest": "497292d9d4615bd3e79dde74",
-   "max_abs_err": 0.040609,
-   "median_us": 10.352,
-   "rel_l2_err": 0.002867,
-   "remote_digest": "2c22148810fc5b51"
+   "ptxas": {
+    "regs": 38,
+    "spill_ld": 0,
+    "spill_st": 0,
+    "stack": 0
+   },
+   "shapes_verified": 1,
+   "so_sha256": "655e488e2c7e0ac242daa805a67dbb8cc8db6c42887b245229608790a13658ec"
   },
   "device": "NVIDIA B200",
-  "oracle": "sleek.remote oracle PASS on NVIDIA B200 (digest=2c22148810fc5b51, max_abs_err=0.040609, input_digest=497292d9d4615bd3e79dde74)",
+  "matched_nonfinite_by_output": {
+   "y": 0
+  },
+  "oracle": "NVIDIA B200 CuTe DSL 4.9.1 bit-exact vs sm_120a (1/1 probes, 2-run det, 0xA5 canary)",
   "pass": true,
-  "seeds": [
-   23109
-  ],
-  "shapes": [
-   {
-    "K": 576,
-    "N": 1536,
-    "N2": 3072,
-    "R1": 1
-   }
-  ],
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
-   "cutlass_dsl": "4.9.0.dev1",
-   "driver": "13.5",
-   "modal": "1.5.3",
-   "numpy": "2.5.3"
+   "cuda_driver": "13.5",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "580.173.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   }
  },
- "why": "verified Showcase 2A live sm_100a wheel-installed Modal oracle verification"
+ "verified_on": [
+  "b200"
+ ],
+ "why": "CuTe DSL v4.9.1 (CUDA 13.5 / ptxas 13.5.79) live NVIDIA B200 verification"
 }

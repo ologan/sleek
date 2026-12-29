@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Pure-PTX zero-``nvcc`` CUDA 12.4+/13.5 conditional graph helpers (``IF`` / ``SWITCH`` / ``WHILE``).
+"""Minimal allowlisted driver-JIT PTX (zero-``nvcc``) CUDA 12.4+/13.5 conditional graph helpers (``IF`` / ``SWITCH`` / ``WHILE``).
 
 Uses the CUDA driver JIT's built-in ``.extern .func cudaGraphSetConditional`` binding directly inside
 tiny clean-room PTX kernels loaded via ``NativeKernel`` (``cuModuleLoadData``), requiring zero ``nvcc``

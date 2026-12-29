@@ -190,7 +190,7 @@ def inspect_artifact(
 
     if stack_bytes is not None and max_stack_bytes >= 0 and stack_bytes > max_stack_bytes:
         errors.append(
-            f"local-memory stack spill detected: STACK={stack_bytes} B > limit {max_stack_bytes} B "
+            f"[SLK-SPILL-001] local-memory stack spill detected: STACK={stack_bytes} B > limit {max_stack_bytes} B "
             "(reduces Blackwell throughput; inspect register pressure or pass --allow-spill)"
         )
 
@@ -221,7 +221,7 @@ def inspect_artifact(
         pdl_status = str(pdl_rep["verdict"])
         if pdl_status == "fail":
             errors.append(
-                f"sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches}): "
+                f"[SLK-PDL-001] sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches}): "
                 + "; ".join(v["reason"] for v in pdl_rep["violations"][:3])
             )
     elif isinstance(lint_info, dict) and lint_info:
@@ -233,11 +233,11 @@ def inspect_artifact(
         pdl_launches = int(lint_info.get("pdl_launch_count", 0) or 0)
         pdl_status = str(lint_info.get("pdl_lint", "inactive") or "inactive")
         if pdl_status == "fail":
-            errors.append(f"sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches})")
+            errors.append(f"[SLK-PDL-001] sleek-ptx pdl_lint FAILED (waits={pdl_waits}, launches={pdl_launches})")
 
     if fl_verdict == "fail":
         errors.append(
-            f"sleek-ptx fence_lint FAILED ({fl_fenced}/{fl_rel} async releases fenced); "
+            f"[SLK-FENCE-001] sleek-ptx fence_lint FAILED ({fl_fenced}/{fl_rel} async releases fenced); "
             "fix missing fence.proxy.async / fence_view_async_tmem before launching GPU"
         )
 

@@ -48,7 +48,7 @@ Sleek eliminates both traps automatically inside `crates/sleek-native/src/driver
 
 ### Live Verified Three-GPU Results (RTX 5070 Ti, B200, B300)
 
-Measured via `showcases/10-locality-green-graphs/run.py` on RTX 5070 Ti (`sm_120a`) and Modal B200/B300 (portable `sm_100f` cubins running zero-recompile on both B200 and B300):
+Measured via `showcases/10-locality-green-graphs/run.py` (RTX 5070 Ti) and `scripts/run_r89_modal_b200_b300.py` (`results/modal/r89_cuda135_{b200,b300}.json`, portable `sm_100f` cubins running zero-recompile on both B200 and B300):
 
 | Metric | RTX 5070 Ti (`sm_120a`) | NVIDIA B200 (`sm_100a`) | NVIDIA B300 (`sm_103a`) |
 |---|---|---|---|
@@ -89,4 +89,4 @@ Verified directly against `ptxas V13.5.79` (CUDA 13.5.0) across Blackwell and ne
 - **Human-readable ELF symbols (`cuobjdump --dump-elf-symbols`):** `sleek_ptx.inspect_symbols(path)` and `sleek-ptx symbols FILE` parse CUDA 13.5's human-readable symbol tables (`FUNC GLOBAL DEFAULT ENTRY ...`, reserved SMEM symbols) alongside `sleek-ptx sass --symbols`.
 - **CompileIQ Advanced Controls Files (`--apply-controls`):** Both `compile_ptx_to_cubin(..., acf_path=...)` and `sleek.dsl` (`SLEEK_PTXAS_ACF=/path/to/controls.acf`) pass `--apply-controls=<path>` to `ptxas`. In accordance with Sleek Law #5 (no silent plan drift), missing ACF files fail loudly (`FileNotFoundError`), and the ACF file's SHA-256 digest is folded into both the cubin cache key and `toolchain_signature()`.
 - **MPS Weighted Timeslicing, cgroup-v2 Routing, Confidential Computing, and PCIe P2P:** These are cluster/host-administrator controls configured outside a single Python process. `sleek.cuda.locality_info()` and `sleek doctor` inspect and report active MPS (`CUDA_MPS_PIPE_DIRECTORY`, `CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`), `CUDA_VISIBLE_DEVICES`, hardware locality domains, and `CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_LOCALIZED_MEMORY_SUPPORTED` so users can immediately verify their process's partition state.
-- **Vera Rubin Forward-Readiness:** Sleek's driver constants already track `CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY = 3`, `CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN = 6`, and `sleek-ptx` fingerprints `trace.mark`, `fabric.*`, and `tensormap.query` so multi-die Rubin GPUs drop straight into the exact same `GreenContext` + `fork_join` + `ParameterizedGraph` model.
+- **Vera Rubin Forward-Readiness:** Sleek's driver constants already track `CU_MEM_LOCATION_TYPE_DEVICE_LOCALITY_DOMAIN = 6` (`crates/sleek-native/src/driver/ffi.rs`; a Rubin DSMEM-locality cluster scheduling policy is not wired yet), and `sleek-ptx` fingerprints `trace.mark`, `fabric.*`, and `tensormap.query` so multi-die Rubin GPUs drop straight into the exact same `GreenContext` + `fork_join` + `ParameterizedGraph` model.

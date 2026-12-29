@@ -16,9 +16,8 @@ from .._fast_norms import (
     launch_partial_dw_reduce_v4,
 )
 from .._gpu_kernels import _dsl_type, _KernelCache, _make_colsum_2d, _round_out
-from .._nvfp4_ops import NVFP4_SEED_SALT_DY_COL, NVFP4_SEED_SALT_DY_ROW
-from .._ptx._common import load_native_kernel
-from .._ptx._nvfp4 import (
+from .._kernels._common import load_native_kernel
+from .._kernels._nvfp4 import (
     NVFP4_DEFAULT_SIGN_MASK,
     compile_nvfp4_amax_dual_finalize_cubin,
     compile_nvfp4_amax_dual_part_cubin,
@@ -44,6 +43,7 @@ from .._ptx._nvfp4 import (
     nvfp4_scale_buffer_bytes,
     supports_hw_e2m1_sr,
 )
+from .._nvfp4_ops import NVFP4_SEED_SALT_DY_COL, NVFP4_SEED_SALT_DY_ROW
 from ._common import _bwd_gid_of, _GpuLowerState, _plan_noop, _recomp_gid_of
 from .linear import _choose_dw_split_k, _prepare_fast_colsum
 
@@ -927,7 +927,7 @@ def emit_hoisted_nvfp4_weight_blocks(st: _GpuLowerState, *, plan_only: bool = Fa
 
 
 def _lower_nvfp4_linear(st: _GpuLowerState, meta: dict[str, Any], *, plan_only: bool = False):
-    """Lower ``nvfp4_linear`` onto pure-PTX Blackwell NVFP4 quantizers & K/K ``dscalar`` NVFP4 GEMMs."""
+    """Lower ``nvfp4_linear`` onto CuTe DSL Layer-2 AOT Blackwell NVFP4 quantizers & K/K ``dscalar`` NVFP4 GEMMs."""
     bname = str(meta["block_name"])
     phase_mode = str(meta.get("phase_mode", "both"))
     attrs = meta.get("attrs") or {}

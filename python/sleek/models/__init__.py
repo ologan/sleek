@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import os
 
-from . import attention, hf, layers, server, serving, tp, training
+from . import attention, hf, layers, serve, tp, training
 from .config import TransformerConfig
 from .hf import GenerationConfig, Tokenizer, resolve_hf_model, sample_next_token
-from .server import (
+from .serve import (
     ServerConfig,
     SimpleJsonTokenizer,
     SleekServingServer,
@@ -17,7 +17,7 @@ from .server import (
     create_server_from_pretrained,
     load_serving_tokenizer,
 )
-from .serving import ContinuousBatchEngine, GpuSampler, PagedWorkspace, RequestState
+from .serve import ContinuousBatchEngine, GpuSampler, PagedWorkspace, RequestState
 from .tp import SimulatedTPTeam, TPGroup
 from .transformer import (
     CausalLM,
@@ -59,8 +59,7 @@ __all__ = [
     "load_tokenizer",
     "resolve_hf_model",
     "sample_next_token",
-    "server",
-    "serving",
+    "serve",
     "tp",
     "training",
 ]

@@ -54,7 +54,7 @@ def _nvtx_backend():
         import nvtx  # type: ignore[import-not-found]
 
         return ("py", nvtx.annotate)
-    except Exception:
+    except (ImportError, OSError):
         pass
     for libname in ("libnvToolsExt.so.1", "libnvToolsExt.so"):
         try:
@@ -66,7 +66,7 @@ def _nvtx_backend():
             pop.argtypes = []
             pop.restype = ctypes.c_int
             return ("c", (push, pop))
-        except Exception:
+        except (OSError, AttributeError):
             continue
     return None
 
@@ -489,11 +489,11 @@ class CUDAGraph:
         if int(self.nodes) > 0:
             try:
                 node_types = self.node_summary()
-            except Exception:
+            except (RuntimeError, ValueError):  # best-effort summary on driver versions lacking graph inspection
                 node_types = {}
             try:
                 pdl_edges = sum(1 for e in self.edges() if e["pdl"])
-            except Exception:
+            except (RuntimeError, ValueError):  # best-effort PDL edge count
                 pdl_edges = 0
         return {
             "nodes": int(self.nodes),
@@ -705,12 +705,16 @@ def is_available():
 
 
 @functools.cache
+def _native_device_capability() -> tuple[int, int]:
+    return (_native.device_attribute(75), _native.device_attribute(76))  # COMPUTE_CAPABILITY_MAJOR / _MINOR
+
+
 def get_device_capability(device=None):
     from . import memory_plan
     plan = memory_plan.active()
-    if plan is not None:                     # planning: the plan's device, no CUDA call
+    if plan is not None:                     # planning: the plan's device, no CUDA call; never cache presets
         return (plan.device.major, plan.device.minor)
-    return (_native.device_attribute(75), _native.device_attribute(76))  # COMPUTE_CAPABILITY_MAJOR / _MINOR
+    return _native_device_capability()
 
 
 class _DeviceProperties:
@@ -719,7 +723,7 @@ class _DeviceProperties:
         try:
             val = getter(attr_id)
             return int(val) if val is not None else None
-        except Exception:
+        except (RuntimeError, ValueError, TypeError, KeyError):  # optional driver attribute unsupported on this GPU/driver
             return None
 
     def __init__(self):
@@ -997,6 +1001,9 @@ def time_graph(
     Set ``flush_l2_mb`` (e.g. ``128`` on B200 or ``64`` on RTX 5070 Ti) to flush L2 between timed replays;
     when ``graph_iters`` is ``None``, defaults to ``1`` if ``flush_l2_mb > 0`` (cold-L2 per replay)
     or ``5`` otherwise (amortizing event overhead on sub-10 us kernels).
+
+    Note: for interleaved A/B timing with 95% confidence intervals, device roofline utilisation,
+    and SVG reports, prefer ``sleek.bench.bench(...)`` (Layer 5; ``sleek.cuda`` remains Layer 1).
     """
     n_warm = max(1, int(warmup))
     n_reps = max(1, int(reps))

@@ -8,41 +8,29 @@ Exit status: 0 when every file passed; 1 when ``lint`` or ``check`` failed a fil
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
-import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from ._rules import RULES, get_rule, list_rules
+from ._check import (
+    baseline_keys as _baseline_keys,
+    check_artifact,
+    extract_ptx as _extract_ptx_via_cuobjdump,  # noqa: F401
+    fingerprint_text as _fingerprint_text,  # noqa: F401
+    is_binary_object as _is_binary_object,  # noqa: F401
+    parse_rule_filter as _parse_rule_filter,
+    strip_cuobjdump_ptx_banners as _strip_cuobjdump_ptx_banners,  # noqa: F401
+)
+from ._rules import get_rule, list_rules
 from ._sarif import to_sarif
-from .fence_lint import diagnostics, lint_text, pdl_lint_text, verdict
+from .fence_lint import diagnostics, lint_text, verdict
 from .ptx_fingerprint import bag_diff, fingerprint
 from .sass_stats import inspect_object, inspect_symbols
-
-_BINARY_SUFFIXES = frozenset({".cubin", ".o", ".so", ".fatbin", ".a"})
-_FATBIN_HEADER_RE = re.compile(r"^Fatbin\s+(?:elf|ptx)\s+code:\s*$")
-
-
-def _parse_rule_filter(raw: str | None) -> set[str] | None:
-    if not raw:
-        return None
-    wanted: set[str] = set()
-    for part in raw.split(","):
-        tok = part.strip().upper()
-        if not tok:
-            continue
-        if tok not in RULES:
-            raise ValueError(f"unknown rule ID {tok!r} (run `sleek-ptx rules` to list valid rule IDs)")
-        wanted.add(tok)
-    return wanted or None
 
 
 def _filter_diagnostics(diags: list[dict[str, Any]], wanted: set[str] | None) -> list[dict[str, Any]]:
@@ -236,106 +224,6 @@ def _rules(args):
     return 0
 
 
-def _is_binary_object(path: Path) -> bool:
-    if path.suffix.lower() in _BINARY_SUFFIXES:
-        return True
-    if path.suffix.lower() == ".ptx":
-        return False
-    try:
-        head = path.read_bytes()[:4]
-    except OSError:
-        return False
-    return head == b"\x7fELF" or head == b"\x50\xed\x55\xba"
-
-
-def _strip_cuobjdump_ptx_banners(raw: str) -> str:
-    """Extract pure PTX body text from ``cuobjdump -ptx`` output (dropping Fatbin banners)."""
-    lines = raw.splitlines()
-    out: list[str] = []
-    in_ptx_header = False
-    in_ptx_body = False
-    in_elf_section = False
-    for ln in lines:
-        s = ln.strip()
-        if _FATBIN_HEADER_RE.match(s):
-            if "ptx" in s.lower():
-                in_ptx_header = True
-                in_ptx_body = False
-                in_elf_section = False
-            else:
-                in_ptx_header = False
-                in_ptx_body = False
-                in_elf_section = True
-            continue
-        if in_elf_section:
-            continue
-        if in_ptx_header:
-            if s.startswith(".version") or s.startswith("//") or s.startswith(".target") or s.startswith(".visible") or s.startswith(".entry"):
-                in_ptx_header = False
-                in_ptx_body = True
-                out.append(ln)
-            continue
-        if in_ptx_body:
-            out.append(ln)
-    if out:
-        return "\n".join(out) + "\n"
-    # Fallback if cuobjdump emitted raw PTX without banners
-    if re.search(r"^\s*\.(?:entry|func|version)\b", raw, re.M):
-        return raw
-    return ""
-
-
-def _extract_ptx_via_cuobjdump(path: Path) -> str:
-    cuobjdump = shutil.which("cuobjdump")
-    if not cuobjdump:
-        raise FileNotFoundError("cuobjdump not found in PATH")
-    proc = subprocess.run(
-        [cuobjdump, "-ptx", str(path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
-        raise RuntimeError(f"cuobjdump -ptx failed for {path}: {err}")
-    return _strip_cuobjdump_ptx_banners(proc.stdout)
-
-
-def _fingerprint_text(ptx_text: str) -> tuple[dict[str, Any], str | None, str | None]:
-    with tempfile.NamedTemporaryFile("w", suffix=".ptx", encoding="utf-8", delete=True) as tmp:
-        tmp.write(ptx_text)
-        tmp.flush()
-        fp = fingerprint(tmp.name)
-    entries = [f for f in fp.values() if f["kind"] == "entry"]
-    if not entries:
-        return fp, None, None
-    if len(entries) == 1:
-        return fp, entries[0]["hash_norm"], entries[0]["hash_bag"]
-    norm = hashlib.sha256("\n".join(sorted(f["hash_norm"] for f in entries)).encode()).hexdigest()[:16]
-    bag = hashlib.sha256("\n".join(sorted(f["hash_bag"] for f in entries)).encode()).hexdigest()[:16]
-    return fp, norm, bag
-
-
-def _baseline_keys(files: list[str]) -> dict[str, str]:
-    counts: dict[str, int] = {}
-    for f in files:
-        nm = Path(f).name
-        counts[nm] = counts.get(nm, 0) + 1
-    return {f: (Path(f).name if counts[Path(f).name] == 1 else f) for f in files}
-
-
-def _lookup_baseline_entry(entries: dict[str, Any], file_path: str, key: str) -> Any:
-    """Look up a baseline entry using exact path first, then unique basename key (never ambiguous basename)."""
-    val = entries.get(file_path)
-    if val is not None:
-        return val
-    if key != file_path:
-        val = entries.get(key)
-        if val is not None:
-            return val
-    return None
-
-
 def _check(args):
     baseline_data: dict[str, Any] | None = None
     if args.baseline:
@@ -366,237 +254,48 @@ def _check(args):
     any_failed = False
 
     for f in target_files:
-        p = Path(f)
-        is_bin = _is_binary_object(p)
-        ptx_text = ""
-        ptx_extracted = False
-        sass_info: dict[str, Any] | None = None
-        file_findings: list[dict[str, Any]] = []
-
-        if is_bin:
-            elf_exc: RuntimeError | None = None
-            try:
-                sass_info = inspect_object(p, with_sass=False)
-            except RuntimeError as exc:
-                if "no embedded CUDA device ELF" in str(exc):
-                    elf_exc = exc
-                    sass_info = None
-                else:
-                    print(f"sleek-ptx check: error: {exc}", file=sys.stderr)
-                    return 2
-            except (FileNotFoundError, subprocess.CalledProcessError, OSError) as exc:
-                print(f"sleek-ptx check: error: {exc}", file=sys.stderr)
-                return 2
-
-            try:
-                ptx_text = _extract_ptx_via_cuobjdump(p)
-                ptx_extracted = bool(ptx_text.strip())
-            except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError, OSError) as exc:
-                print(f"sleek-ptx check: error: {exc}", file=sys.stderr)
-                return 2
-
-            if sass_info is None and not ptx_extracted:
-                err_msg = str(elf_exc) if elf_exc is not None else f"no embedded CUDA device ELF or PTX found in {p}"
-                print(f"sleek-ptx check: error: {err_msg}", file=sys.stderr)
-                return 2
-
-            if sass_info is not None and args.max_stack >= 0:
-                spill_rule = get_rule("SLK-SPILL-001")
-                for cubin in sass_info.get("cubins", []):
-                    for fn in cubin.get("functions", []):
-                        stk = int(fn.get("stack", 0))
-                        if stk > args.max_stack:
-                            file_findings.append({
-                                "rule_id": spill_rule.rule_id,
-                                "severity": "error",
-                                "function": str(fn.get("function", "<unknown>")),
-                                "line": f"REG:{fn.get('reg', 0)} STACK:{stk} LOCAL:{fn.get('local', 0)}",
-                                "line_number": None,
-                                "message": (
-                                    f"local-memory stack spill STACK={stk} B exceeds limit "
-                                    f"max_stack={args.max_stack} B"
-                                ),
-                                "fix": spill_rule.fix,
-                                "source_file": f,
-                            })
-        else:
-            try:
-                ptx_text = p.read_text(encoding="utf-8", errors="replace")
-            except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError, OSError) as exc:
-                print(f"sleek-ptx check: error: {exc}", file=sys.stderr)
-                return 2
-            ptx_extracted = True
-
-        lint_verdict = "not_checked"
-        pdl_verdict = "inactive"
-        norm_hash: str | None = None
-        bag_hash: str | None = None
-        fn_summaries: dict[str, Any] = {}
-
-        if ptx_extracted:
-            reps = lint_text(ptx_text)
-            ptx_diags = diagnostics(
-                reps,
-                require_pdl_entry_wait=args.pdl_entry_wait,
+        try:
+            rep = check_artifact(
+                path=f,
                 strict=args.strict,
-                source_file=f,
-                include_pdl_active=True,
-                severity_mode="ci",
+                max_stack=args.max_stack,
+                pdl_entry_wait=args.pdl_entry_wait,
                 pdl_expected=pdl_expected,
                 anti_hack=anti_hack,
-            )
-            file_findings.extend(ptx_diags)
-            lint_verdict = verdict(
-                reps,
-                require_pdl_entry_wait=args.pdl_entry_wait,
-                strict=args.strict,
-                include_pdl_active=True,
                 severity_mode="ci",
-                pdl_expected=pdl_expected,
-                anti_hack=anti_hack,
+                baseline_entries=(baseline_data["entries"] if baseline_data is not None else None),
+                baseline_name=args.baseline,
+                baseline_key=keys_by_file[f],
             )
-            pdl_rep = pdl_lint_text(ptx_text)
-            pdl_verdict = str(pdl_rep["verdict"])
-            if pdl_verdict == "fail" and lint_verdict != "fail":
-                lint_verdict = "fail"
-            if args.pdl_entry_wait and not reps:
-                pdl_rule = get_rule("SLK-PDL-001")
-                file_findings.append({
-                    "rule_id": pdl_rule.rule_id,
-                    "severity": "error",
-                    "function": p.name,
-                    "line": None,
-                    "line_number": None,
-                    "message": "no PTX functions found to verify --pdl-entry-wait contract",
-                    "fix": pdl_rule.fix,
-                    "source_file": f,
-                })
-                lint_verdict = "fail"
-                pdl_verdict = "fail"
-            if pdl_expected and not reps:
-                isa_rule = get_rule("SLK-ISA-001")
-                file_findings.append({
-                    "rule_id": isa_rule.rule_id,
-                    "severity": "error",
-                    "function": p.name,
-                    "line": None,
-                    "line_number": None,
-                    "message": "no PTX functions found to verify --pdl-expected contract",
-                    "fix": isa_rule.fix,
-                    "source_file": f,
-                })
-                lint_verdict = "fail"
-            fp, norm_hash, bag_hash = _fingerprint_text(ptx_text)
-            fn_summaries = {
-                name: {
-                    "kind": rec["kind"],
-                    "total": rec["total"],
-                    "hash_norm": rec["hash_norm"],
-                    "hash_bag": rec["hash_bag"],
-                }
-                for name, rec in fp.items()
+        except (FileNotFoundError, RuntimeError, subprocess.CalledProcessError, OSError, ValueError) as exc:
+            print(f"sleek-ptx check: error: {exc}", file=sys.stderr)
+            return 2
+
+        if rep["norm"] is not None and rep["bag"] is not None:
+            new_baseline_entries[keys_by_file[f]] = {
+                "norm": rep["norm"],
+                "bag": rep["bag"],
+                "functions": rep["functions"],
             }
-            if norm_hash is not None and bag_hash is not None:
-                new_baseline_entries[keys_by_file[f]] = {
-                    "norm": norm_hash,
-                    "bag": bag_hash,
-                    "functions": fn_summaries,
-                }
-        elif args.pdl_entry_wait:
-            pdl_rule = get_rule("SLK-PDL-001")
-            file_findings.append({
-                "rule_id": pdl_rule.rule_id,
-                "severity": "error",
-                "function": p.name,
-                "line": None,
-                "line_number": None,
-                "message": "no embedded PTX found to verify --pdl-entry-wait contract",
-                "fix": pdl_rule.fix,
-                "source_file": f,
-            })
-        elif pdl_expected:
-            isa_rule = get_rule("SLK-ISA-001")
-            file_findings.append({
-                "rule_id": isa_rule.rule_id,
-                "severity": "error",
-                "function": p.name,
-                "line": None,
-                "line_number": None,
-                "message": "no embedded PTX found to verify --pdl-expected contract",
-                "fix": isa_rule.fix,
-                "source_file": f,
-            })
 
-        baseline_status = "skipped"
-        if baseline_data is not None:
-            entries = baseline_data["entries"]
-            expected = _lookup_baseline_entry(entries, f, keys_by_file[f])
-            if expected is None:
-                baseline_status = "missing"
-                file_findings.append({
-                    "rule_id": "SLK-BASELINE-DRIFT",
-                    "severity": "error",
-                    "function": p.name,
-                    "line": None,
-                    "line_number": None,
-                    "message": f"file {keys_by_file[f]!r} is missing from baseline lockfile {args.baseline}",
-                    "fix": f"Re-generate baseline with `sleek-ptx check --write-baseline {args.baseline} ...` if intentional.",
-                    "source_file": f,
-                })
-            elif norm_hash is None or bag_hash is None:
-                baseline_status = "no_ptx"
-                file_findings.append({
-                    "rule_id": "SLK-BASELINE-DRIFT",
-                    "severity": "error",
-                    "function": p.name,
-                    "line": None,
-                    "line_number": None,
-                    "message": f"no embedded PTX fingerprint available to verify against baseline {args.baseline}",
-                    "fix": "Compile with embedded PTX or pass the .ptx artifact directly.",
-                    "source_file": f,
-                })
-            elif not isinstance(expected, dict) or expected.get("norm") != norm_hash or expected.get("bag") != bag_hash:
-                baseline_status = "drift"
-                exp_norm = expected.get("norm") if isinstance(expected, dict) else None
-                exp_bag = expected.get("bag") if isinstance(expected, dict) else None
-                file_findings.append({
-                    "rule_id": "SLK-BASELINE-DRIFT",
-                    "severity": "error",
-                    "function": p.name,
-                    "line": None,
-                    "line_number": None,
-                    "message": (
-                        f"PTX fingerprint drift: expected (norm={exp_norm}, bag={exp_bag}) "
-                        f"but got (norm={norm_hash}, bag={bag_hash})"
-                    ),
-                    "fix": f"Review PTX diff (`sleek-ptx diff`) or refresh lockfile with `--write-baseline {args.baseline}`.",
-                    "source_file": f,
-                })
-            else:
-                baseline_status = "match"
-
-        err_cnt = sum(1 for d in file_findings if d["severity"] == "error")
-        adv_cnt = sum(1 for d in file_findings if d["severity"] != "error")
-        file_ok = err_cnt == 0
-        any_failed |= not file_ok
-        all_findings.extend(file_findings)
-
+        any_failed |= not rep["ok"]
+        all_findings.extend(rep["findings"])
         file_reports.append({
-            "file": f,
-            "kind": "binary" if is_bin else "ptx",
-            "ok": file_ok,
-            "ptx_extracted": ptx_extracted,
-            "fence_lint": lint_verdict,
-            "pdl_lint": pdl_verdict,
-            "max_reg": sass_info["max_reg"] if sass_info else None,
-            "max_stack": sass_info["max_stack"] if sass_info else None,
-            "max_stack_limit": args.max_stack,
-            "norm": norm_hash,
-            "bag": bag_hash,
-            "baseline_status": baseline_status,
-            "errors": err_cnt,
-            "advice": adv_cnt,
-            "findings": file_findings,
+            "file": rep["file"],
+            "kind": rep["kind"],
+            "ok": rep["ok"],
+            "ptx_extracted": rep["ptx_extracted"],
+            "fence_lint": rep["fence_lint"],
+            "pdl_lint": rep["pdl_lint"],
+            "max_reg": rep["max_reg"],
+            "max_stack": rep["max_stack"],
+            "max_stack_limit": rep["max_stack_limit"],
+            "norm": rep["norm"],
+            "bag": rep["bag"],
+            "baseline_status": rep["baseline_status"],
+            "errors": rep["errors"],
+            "advice": rep["advice"],
+            "findings": rep["findings"],
         })
 
     baseline_written = None

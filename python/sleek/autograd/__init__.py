@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 from ..dsl._core.graph.slabs import CheckpointRegionSummary, LivenessReport, TensorLivenessEntry
 from ._checkpoint import load_checkpoint, save_checkpoint
 from ._compiled import AutogradStep, GradCheckEntry, GradCheckReport
+from ._config import Runtime, optim, schedule, spec
 from ._ddp import NoOpDDPGroup, SimulatedDDPRank, SimulatedDDPTeam, StaticDDPBucket
 from ._gdp_ops import gated_deltaproduct_chunk_scan
 from ._gpu import GpuAutogradRunner
@@ -96,7 +97,7 @@ from ._ops import (
 from ._opt import OptimizationRecord
 from ._optim import AdamW
 from ._optim_base import StaticArenaOptimizer
-from ._sr_ptx import compile_adamw_bf16_sr_cubin, compile_tick_u32_cubin
+from ._sr_cute import compile_adamw_bf16_sr_cubin, compile_tick_u32_cubin
 from ._tracer import (
     Var,
     build_autograd_step,
@@ -123,7 +124,7 @@ def precompile_moe_update_bias(
 ) -> AotArtifact:
     """Precompile and return the Layer-2 CuTe AOT artifact for ``moe_update_bias_``."""
     from ..ptx import resolve_target, supports_pdl
-    from ._ptx._moe import _aot_moe_artifact
+    from ._kernels._moe import _aot_moe_artifact
 
     eff_target = str(resolve_target(target))
     use_pdl = bool(pdl) and supports_pdl(eff_target)
@@ -159,6 +160,10 @@ def value_and_grad(
 
 __all__ = [
     "AutogradStep",
+    "Runtime",
+    "optim",
+    "schedule",
+    "spec",
     "OptimizationRecord",
     "AdamW",
     "GradScaler",

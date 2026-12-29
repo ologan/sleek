@@ -7,6 +7,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Added
+
+- **Unified Zero-PyTorch Static Linter (`sleek lint`, `sleek.lint`, `sleek-ptx`):**
+  - Added `sleek_ptx.{check_artifact,extract_ptx,is_binary_object,fingerprint_text,min_target_for_ptx,classify_ptx_target}` (pure stdlib, eliminating 3× duplicated binary/PTX checking across `sleek-ptx` CLI, MCP, and `sleek verify-port`) and generalized `sleek_ptx.to_sarif()` for non-PTX rule descriptors.
+  - Added Layer-2 `python/sleek/lint/` and `sleek lint` CLI (plus deprecated `sleek audit` alias, `.pre-commit-hooks.yaml`, `.github/actions/sleek-lint/action.yml`, and thinned `lint_gpu_hygiene.py` shim): unites all 26 `sleek-ptx` rules with `SLK-PTX-001..004` (DSL-first raw-PTX/fragment checks), `SLK-PY-001..034` (`SLK-PY-020` private-import error by default in `user`), `SLK-AOT-001..003`, config-driven `SLK-INT-001..010` (`[tool.sleek.lint]` in `pyproject.toml`, ignoring `[tool.ruff]` suppressions), inline `# sleek: ignore[RULE] -- reason`, safe `--fix` autofixes, `text`/`concise`/`json`/`sarif`/`github` reporters, stat-indexed disk cache (`137.8 ms` warm across 478 files vs `6,482 ms` prior AST script — `47×` faster), and opt-in L2 `@kernel(..., lint=...)` / `SLEEK_LINT=1` hook.
+- **Compile-Time Velocity, Unified CAS & Compile Daemon (`sleek._aot`, `sleek._cas`, `sleek._compile_daemon`, `sleek cache`):**
+  - Memoized toolchain/`ptxas --version` signatures (`15.2×` median warm cache-hit speedup: `18.5 ms -> 1.22 ms`), made `nvdisasm -c` SASS disassembly opt-in (`with_sass=True` / `SLEEK_AOT_SASS=1`) while keeping strict non-`bool` `int` `stack_bytes == 0` checks, added normalized symbol-level AST dep hashing (`aot-factory-v2`), replaced unindexed `mtime_ns` offline lookup with atomic pinned `offline_index.json` (`SLEEK_AOT_OFFLINE=1` fails loud on stale/missing keys), and added `SLEEK_AOT_RECORD` JSONL recording.
+  - Added 2-level pure-stdlib CAS (`python/sleek/_cas/`: L1 logical -> L2 `(ptx_norm_sha, ptxas_flags, max_regs, fmad, target, ptxas_ver, ...)` with early cutoff, GC, closure export/import, and pluggable local/Modal/HTTP/S3 tiers), Unix-socket compile daemon `sleekd` (`python/sleek/_compile_daemon/`, honoring `_cpu_budget` and refusing compile when offline), `sleek cache {status,gc,push,pull,export,import}`, usage-driven `warm_aot_cache.py --from-record` (+ `autograd` suite), and portable `sm_100f` target routing (preserving `sm_103f -> sm_103a` for block-scaled ops).
+- **Blackwell Hardware Expansion (`sleek.dsl`, `sleek.splitk`, `crates/sleek-native`):**
+  - MoE / Grouped GEMM: opt-in `grouped_gemm.online_tma_desc` (`SLK-FENCE-006` PASS fenced / FAIL unfenced), `grouped_gemm.tile_schedule='clc'` (Peled-POR `truncated=False`, `0 B` spills), zero-pad `threads=192`/`256`, and fixed `test_dsl_2cta_dgrad_por.py` unfenced-control fence check.
+  - Dense GEMM & Stream-K: `tcgen05.fallback_cluster_shape_mn`, `tma_cache_policy` (`evict_first`/`evict_last`), `tma_prefetch`, and `sleek.splitk.streamk_{bf16,f16}_gemm` (`0 B` spills across `sm_120a`/`sm_100f`/`sm_103f`, refuses `deterministic=True`).
+  - Added `CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY = 3` in `crates/sleek-native/src/driver/ffi.rs` and forward alias `tcgen05.attn_softmax_v2` -> canonical `tcgen05.attn_ptx_softmax` (`0` lock/baseline churn).
+- **Researcher Ergonomics, Remote Jobs & Forensics (`sleek.{kernel,ops,memory,aot,remote,bench,check,probe,bisect}`):**
+  - Added L1 `sleek.memory` (`Workspace` protocol, `preset`, `plan`, `MemoryPlan` text/SVG, `sleek mem show`), L2 `sleek.aot` facade (`register`, `warm`, `record`, `status`, `prune`, `sleek aot`), C1–C5 `sleek.remote` (`preflight --replay`, `flock`'d Ledger v2 with mandatory `max_usd`, air-gapped `run` across Modal/Vast.ai/Verda adapters, async-signal-safe `Checkpointer`, cross-target `verify`), and CPU-only `sleek forecast --to B200`.
+  - Added L5 `sleek.bench` (interleaved A/B + 95% CI + roofline + SVG), torch-free `sleek.check` (ULP/bitwise/rel-L2 + edge probes; PyTorch adapter in `sleek.torch._check`), graph-capturable `sleek.probe` (CuTe AOT `0 B` spills, 256-thread butterfly `amax`, 16-bin log2 histogram), bit-exact `sleek.bisect` (prefix-SHA-256 binary search for first divergent DAG node), `sleek.graph.{capture,while_,if_}`, and fail-closed `ParameterizedGraph(..., upgrade_pdl="auto")`.
+  - Added root `AGENTS.md` engineering contract and `tests/test_domain_agnostic.py`.
+
+### Changed
+
+- **Cleaner Public API & Module Layout (`v0.3.0` breaking cleanup):**
+  - Slimmed top-level `sleek.__all__` (`90 -> 57`: core primitives, 23 subpackages/surfaces, 5 errors, 19 dtypes — stdlib-only lazy import preserved). Moved 27 model-family/primitive ops under L3 `sleek.ops.*` alongside CuTe DSL AOT `sleek.ops.{cast,copy_strided,gather_rows}`.
+  - Split `sleek.ptx.py` into L2 `sleek.target` + `sleek.ptx/` package (including typed `Sig`/`In`/`Out`/`typed_ptx` helper over `NativeKernel`), introduced unified L5 `sleek.kernel/` facade (fixing `_compile.py` error swallow & `Program.target` mutation), merged `models/{server,_server,serving,_serving}` -> `models/serve/`, retired `sleek/kernels.py` & `sleek/kernel_handle.py`, and kept `StepGraph`/`SlabPlan`/`TensorSpec` solely in `sleek.graph`.
+  - Grouped `sleek.autograd.Trainer` kwargs (`batch=`, `optimizer=`, `schedule=`, `runtime=`, `device=mem.preset(...)`, implementing `Workspace`).
+  - Renamed domain-specific internal modules (`dion_bank`/`muon_arena`/`anvil_bank`/`warpspeed`/`coda_reparam`/`_hf2026_ops`) to domain-agnostic names (`376/376` catalog hashes unchanged) and cleaned stale `"pure-PTX"` labels & `*_ptx` CuTe-output module names (WP1–WP3; `sm_120a` AdamW parity `0.9969×`/`0.9988×`).
+  - Updated `docs/{DESIGN-PRINCIPLES,ARCHITECTURE,GUARANTEES,guidelines}.md`, `docs/dsl/*.md`, and added `docs/v030_migration_ledger.json`.
+- **CUTLASS / CuTe DSL `4.9.1` Toolchain Upgrade (`nvidia-cutlass-dsl[cu13]==4.9.1`):**
+  - Upgraded the pinned `nvidia-cutlass-dsl[cu13]` dependency from `4.9.0` to `4.9.1` across `pyproject.toml`, `uv.lock`, `python/sleek/dsl/_core/target_caps.py`, `scripts/test-wheels.sh`, docs, and bundled skills.
+  - Verified `0` capability diffs across `sm_100a`/`sm_103a`/`sm_100f`/`sm_103f`, `1,154/1,154` Layer-2 AOT specs warmed with `0 B` spills, `108/108` shifted `sm_120a` C5 baselines re-verified on live RTX 5070 Ti (`108/108` bit-exact probe digests vs. `4.9.0`, prior `4.9.0` records preserved under `alternates`, `375/375` `sm_120a` baselines green), and `176 B -> 0 B` stack elimination on `sm_100f` `coda_swiglu_fwd` (`704 B -> 432 B` on `sm_120a` `coda_down_partial_rms_mx8`) plus SM107 15-bit SMEM v2 descriptor masks (`16328 -> 32712`) and redundant `.param` pruning.
+
+### Removed
+
+- Deleted dead hand-PTX fragment emitters from `sleek.quant._common` (`emit_ptx_*`, `emit_ue8m0_to_f32`, `emit_*_decode_pair`, `emit_smem_bf16_row_dot`) and their `sleek.quant` re-exports (WP2).
+
+### Fixed
+
+- Fixed `SLEEK_AOT_OFFLINE=1` silent stale-`mtime_ns` kernel hit hazard (`_aot.py`), `tests/models/test_fused_adapter_gpu.py` target count (`72 -> 90`), and `tests/dsl/test_dsl_2cta_dgrad_por.py` unfenced 2-CTA control check.
+
 ## [0.2.3] - 2026-12-27
 
 ### Added

@@ -73,8 +73,8 @@ def _choose_dw_split_k(
 ) -> int:
     """Return wave-optimal Split-K slice count ``S in [1, 8]`` for MN-major ``dW`` GEMMs.
 
-    Sizes against ``target_clusters = num_sms // cta_group`` using ``sleek.ptx.resolve_sm_count``
-    (e.g., 74 2-CTA clusters on B200, 80 on B300/sm_107, 64 on sm_110, 70 1-CTA tiles on RTX 5070 Ti)
+    Sizes against ``target_clusters = num_sms // cta_group`` using ``sleek.target.resolve_sm_count``
+    (e.g., 74 2-CTA clusters on B200/B300/sm_107, 24 on sm_110, 70 1-CTA tiles on RTX 5070 Ti)
     so every selected split-K stays within 1 wave with zero tail-wave quantization penalty and exact
     parity between ``Trainer.plan_memory()`` and ``compile_step_gpu()``.
     """

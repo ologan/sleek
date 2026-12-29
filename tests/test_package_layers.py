@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import ast
 import os
-import re
 from pathlib import Path
 
 import pytest
+
+from sleek.lint import source_contains_raw_ptx_entry as _source_contains_raw_ptx_entry
 
 PKG_ROOT = Path(__file__).resolve().parent.parent / "python" / "sleek"
 
@@ -53,12 +54,17 @@ LAYER_OF = {
     "_tensor": 1,
     "arena": 1,
     "io": 1,
+    "memory": 1,
     "numa": 1,
     "timing": 1,
     # Layer 2: compile / DSL / host / shared PTX runtime
     "__init__": 2,
     "_aot": 2,
+    "aot": 2,
+    "_cas": 2,
+    "_compile_daemon": 2,
     "ptx": 2,
+    "target": 2,
     "quant": 2,
     "dist": 2,
     "_tensor_checks": 2,
@@ -66,14 +72,14 @@ LAYER_OF = {
     "_kernel_audit": 2,
     "_kernel_precompile": 2,
     "_prepared": 2,
-    "kernels": 2,
     "runlog": 2,
     "dsl": 2,
     "graph": 2,
     "hosted": 2,
     "_hosted_launch": 2,
-    "kernel_handle": 2,
-    # Layer 3: independent feature libraries (no cross-imports)
+    "lint": 2,
+    # Layer 3: independent feature libraries (no cross-imports; `ops` is the L3 umbrella)
+    "ops": 3,
     "algorithms": 3,
     "blockwise_fp8": 3,
     "fuse": 3,
@@ -87,11 +93,17 @@ LAYER_OF = {
     "models": 4,
     "remote": 4,
     "testing": 4,
-    # Layer 5: compiled execution, attention & autograd
+    # Layer 5: compiled execution, kernel front door, attention & autograd
+    "kernel": 5,
     "_compile": 5,
     "autograd": 5,
     "_attention": 5,
     "_attn_fp8": 5,
+    "bench": 5,
+    "check": 5,
+    "probe": 5,
+    "_probe_cute": 5,
+    "bisect": 5,
     # Layer 6: top-level user surfaces (PyTorch interop & CLI)
     "torch": 6,
     "_cli": 6,
@@ -154,8 +166,8 @@ def test_package_imports_respect_layered_dag(top: str, rel: str, path: Path):
         if target == top or target not in LAYER_OF:
             continue
         dst_layer = LAYER_OF[target]
-        # Layer 3 feature libraries must not cross-import each other.
-        if src_layer == 3 and dst_layer == 3:
+        # Layer 3 feature libraries must not cross-import each other (`ops` is the L3 umbrella re-export).
+        if src_layer == 3 and dst_layer == 3 and top != "ops":
             pytest.fail(f"python/sleek/{rel}:{lineno}: Layer 3 cross-import {top!r} -> {target!r} is forbidden")
         # Layer 4 modules (autotune, models, remote, testing) must not cross-import each other.
         if src_layer == 4 and dst_layer == 4:
@@ -184,255 +196,6 @@ RAW_PTX_ENTRY_ALLOWLIST: frozenset[str] = frozenset({
     "dist/_ptx.py",
     "remote/_cuda_driver.py",
 })
-
-_RAW_PTX_ENTRY_RE = re.compile(
-    r"(?m)^\s*(?:(?:\.visible|_X)\s+)?\.entry\s+(?:[A-Za-z_$][\w$]*|%[sb]|%\([^)]+\)[sb]|\{[^{}]*\})\s*\("
-)
-_RAW_PTX_VERSION_RE = re.compile(r"(?m)^\s*\.version\s+\d+\.\d+")
-_FORMAT_PLACEHOLDER_RE = re.compile(r"\{[^{}]*\}")
-_PCT_PLACEHOLDER_RE = re.compile(r"%(?:\([^)]+\))?[#0\- +]?(?:\d+|\*)?(?:\.(?:\d+|\*))?[hlL]?[diouxXeEfFgGcrsaSb]")
-
-
-def _docstring_node_ids(tree: ast.AST) -> set[int]:
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if (
-                isinstance(first, ast.Expr)
-                and isinstance(first.value, ast.Constant)
-                and isinstance(first.value.value, str)
-            ):
-                ids.add(id(first.value))
-    return ids
-
-
-def _const_str_or_bytes(node: ast.AST, doc_ids: set[int]) -> str | None:
-    if isinstance(node, ast.Constant):
-        if id(node) in doc_ids:
-            return None
-        val = node.value
-        if isinstance(val, str):
-            return val
-        if isinstance(val, bytes):
-            return val.decode("utf-8", errors="replace")
-    return None
-
-
-def _fold_string_expr(
-    node: ast.AST,
-    doc_ids: set[int],
-    str_env: dict[str, str] | None = None,
-    list_env: dict[str, list[str]] | None = None,
-) -> str | None:
-    """Evaluate string/bytes literals, f-strings, `+`/`%`, `.format`/`.join`/`.strip`/`dedent`, and simple bindings."""
-    lit = _const_str_or_bytes(node, doc_ids)
-    if lit is not None:
-        return lit
-    if isinstance(node, ast.Name) and str_env is not None and node.id in str_env:
-        return str_env[node.id]
-    if isinstance(node, ast.JoinedStr):
-        parts: list[str] = []
-        for v in node.values:
-            if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                parts.append(v.value)
-            elif isinstance(v, ast.FormattedValue):
-                sub = _fold_string_expr(v.value, doc_ids, str_env, list_env)
-                parts.append(sub if sub is not None else "_X")
-            else:
-                parts.append("_X")
-        return "".join(parts)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _fold_string_expr(node.left, doc_ids, str_env, list_env)
-        right = _fold_string_expr(node.right, doc_ids, str_env, list_env)
-        if left is None and right is None:
-            return None
-        return (left if left is not None else "_X") + (right if right is not None else "_X")
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-        tmpl = _fold_string_expr(node.left, doc_ids, str_env, list_env)
-        if tmpl is not None:
-            return _PCT_PLACEHOLDER_RE.sub("_X", tmpl.replace("%%", "%"))
-    if isinstance(node, ast.Call):
-        if isinstance(node.func, ast.Attribute):
-            attr = node.func.attr
-            if attr == "join" and len(node.args) == 1 and not node.keywords:
-                sep = _fold_string_expr(node.func.value, doc_ids, str_env, list_env)
-                if sep is not None:
-                    arg0 = node.args[0]
-                    if isinstance(arg0, (ast.List, ast.Tuple)):
-                        items = [
-                            sub if (sub := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                            for elt in arg0.elts
-                        ]
-                        return sep.join(items)
-                    if isinstance(arg0, ast.Name) and list_env is not None and arg0.id in list_env:
-                        return sep.join(list_env[arg0.id])
-                    if (
-                        isinstance(arg0, ast.GeneratorExp)
-                        and len(arg0.generators) == 1
-                        and isinstance(arg0.generators[0].iter, (ast.List, ast.Tuple))
-                    ):
-                        items = [
-                            sub if (sub := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                            for elt in arg0.generators[0].iter.elts
-                        ]
-                        return sep.join(items)
-            elif attr in ("format", "format_map"):
-                tmpl = _fold_string_expr(node.func.value, doc_ids, str_env, list_env)
-                if tmpl is not None:
-                    return _FORMAT_PLACEHOLDER_RE.sub("_X", tmpl.replace("{{", "{").replace("}}", "}"))
-            elif attr in ("strip", "lstrip", "rstrip", "encode", "decode"):
-                return _fold_string_expr(node.func.value, doc_ids, str_env, list_env)
-            elif attr == "dedent" and len(node.args) == 1:
-                return _fold_string_expr(node.args[0], doc_ids, str_env, list_env)
-        elif isinstance(node.func, ast.Name) and node.func.id == "dedent" and len(node.args) == 1:
-            return _fold_string_expr(node.args[0], doc_ids, str_env, list_env)
-    return None
-
-
-def _text_matches_raw_ptx(text: str | None) -> bool:
-    return text is not None and bool(_RAW_PTX_ENTRY_RE.search(text) or _RAW_PTX_VERSION_RE.search(text))
-
-
-def _walk_exprs_no_nested_stmts(node: ast.AST):
-    """Yield expression/pattern nodes belonging directly to ``node``, without descending into child ``ast.stmt`` bodies."""
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.stmt):
-            continue
-        if isinstance(child, ast.ExceptHandler):
-            if child.type is not None:
-                yield child.type
-                yield from _walk_exprs_no_nested_stmts(child.type)
-            continue
-        if isinstance(child, ast.match_case):
-            if child.guard is not None:
-                yield child.guard
-                yield from _walk_exprs_no_nested_stmts(child.guard)
-            continue
-        yield child
-        yield from _walk_exprs_no_nested_stmts(child)
-
-
-def _scan_stmt_block(
-    stmts: list[ast.stmt],
-    doc_ids: set[int],
-    str_env: dict[str, str],
-    list_env: dict[str, list[str]],
-) -> bool:
-    for stmt in stmts:
-        for sub in _walk_exprs_no_nested_stmts(stmt):
-            if _text_matches_raw_ptx(_fold_string_expr(sub, doc_ids, str_env, list_env)):
-                return True
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            name = stmt.targets[0].id
-            if isinstance(stmt.value, (ast.List, ast.Tuple)):
-                list_env[name] = [
-                    v if (v := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                    for elt in stmt.value.elts
-                ]
-                str_env.pop(name, None)
-            else:
-                val = _fold_string_expr(stmt.value, doc_ids, str_env, list_env)
-                if val is not None:
-                    str_env[name] = val
-                    list_env.pop(name, None)
-                else:
-                    str_env.pop(name, None)
-                    list_env.pop(name, None)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            name = stmt.target.id
-            if isinstance(stmt.value, (ast.List, ast.Tuple)):
-                list_env[name] = [
-                    v if (v := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                    for elt in stmt.value.elts
-                ]
-                str_env.pop(name, None)
-            else:
-                val = _fold_string_expr(stmt.value, doc_ids, str_env, list_env)
-                if val is not None:
-                    str_env[name] = val
-                    list_env.pop(name, None)
-                else:
-                    str_env.pop(name, None)
-                    list_env.pop(name, None)
-        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
-            name = stmt.target.id
-            if name in list_env and isinstance(stmt.value, (ast.List, ast.Tuple)):
-                list_env[name].extend(
-                    v if (v := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                    for elt in stmt.value.elts
-                )
-            elif name in list_env and isinstance(stmt.value, ast.Name) and stmt.value.id in list_env:
-                list_env[name].extend(list_env[stmt.value.id])
-            else:
-                rhs = _fold_string_expr(stmt.value, doc_ids, str_env, list_env)
-                if rhs is not None:
-                    str_env[name] = str_env.get(name, "") + rhs
-                    if _text_matches_raw_ptx(str_env[name]):
-                        return True
-        elif (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Attribute)
-            and isinstance(stmt.value.func.value, ast.Name)
-            and stmt.value.func.value.id in list_env
-            and len(stmt.value.args) == 1
-        ):
-            name = stmt.value.func.value.id
-            attr = stmt.value.func.attr
-            arg0 = stmt.value.args[0]
-            if attr == "append":
-                v = _fold_string_expr(arg0, doc_ids, str_env, list_env)
-                list_env[name].append(v if v is not None else "_X")
-            elif attr == "extend":
-                if isinstance(arg0, (ast.List, ast.Tuple)):
-                    list_env[name].extend(
-                        v if (v := _fold_string_expr(elt, doc_ids, str_env, list_env)) is not None else "_X"
-                        for elt in arg0.elts
-                    )
-                elif isinstance(arg0, ast.Name) and arg0.id in list_env:
-                    list_env[name].extend(list_env[arg0.id])
-
-        # True Python scopes fork env so inner local assignments don't leak out,
-        # while control-flow blocks (if/for/while/with/try/try*/match) mutate in place.
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            child_str = dict(str_env)
-            child_list = {k: list(v) for k, v in list_env.items()}
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for arg in (
-                    *stmt.args.posonlyargs,
-                    *stmt.args.args,
-                    *stmt.args.kwonlyargs,
-                    *([stmt.args.vararg] if stmt.args.vararg else []),
-                    *([stmt.args.kwarg] if stmt.args.kwarg else []),
-                ):
-                    child_str.pop(arg.arg, None)
-                    child_list.pop(arg.arg, None)
-            if _scan_stmt_block(stmt.body, doc_ids, child_str, child_list):
-                return True
-            continue
-
-        for child_body_attr in ("body", "orelse", "finalbody"):
-            child = getattr(stmt, child_body_attr, None)
-            if isinstance(child, list) and child and isinstance(child[0], ast.stmt):
-                if _scan_stmt_block(child, doc_ids, str_env, list_env):
-                    return True
-        if isinstance(stmt, (ast.Try, ast.TryStar)):
-            for h in stmt.handlers:
-                if _scan_stmt_block(h.body, doc_ids, str_env, list_env):
-                    return True
-        elif isinstance(stmt, ast.Match):
-            for case in stmt.cases:
-                if _scan_stmt_block(case.body, doc_ids, str_env, list_env):
-                    return True
-    return False
-
-
-def _source_contains_raw_ptx_entry(source: str, filename: str = "<string>") -> bool:
-    tree = ast.parse(source, filename=filename)
-    doc_ids = _docstring_node_ids(tree)
-    return _scan_stmt_block(tree.body, doc_ids, {}, {})
-
 
 def _file_contains_raw_ptx_entry(path: Path) -> bool:
     return _source_contains_raw_ptx_entry(path.read_text(encoding="utf-8"), filename=str(path))

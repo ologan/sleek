@@ -20,7 +20,7 @@ class LocalBackend:
     def _resolve_libs(self) -> list[str]:
         if self.runtime_libs is not None:
             return list(self.runtime_libs)
-        from ..kernels import _runtime_libraries
+        from .._kernel_store import _runtime_libraries
         return list(_runtime_libraries())
 
     def run(self, bundle: Bundle, *, job: str = "local", timeout_s: float = 30.0) -> Verdict:

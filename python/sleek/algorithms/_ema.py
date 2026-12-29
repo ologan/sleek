@@ -811,7 +811,7 @@ def gated_ema_scan(
     stream: Any = None,
     pdl: bool = True,
 ):
-    """Run pure-PTX segmented causal 1st-order gated EMA scan: ``h[t] = (1 - p[t]) * h[t-1] + p[t] * x[t]``.
+    """Run CuTe DSL Layer-2 AOT segmented causal 1st-order gated EMA scan: ``h[t] = (1 - p[t]) * h[t-1] + p[t] * x[t]``.
 
     Arguments:
       - ``x``: ``[B, T, D]`` (``float32`` or ``bfloat16``) CUDA tensor.
@@ -957,7 +957,7 @@ def gated_ema_scan_bwd(
     stream: Any = None,
     pdl: bool = True,
 ) -> tuple[Any, Any, Any]:
-    """Run exact deterministic pure-PTX reverse-scan backward for ``gated_ema_scan``.
+    """Run exact deterministic CuTe DSL Layer-2 AOT reverse-scan backward for ``gated_ema_scan``.
 
     Returns ``(dx, dp, d_initial_state)`` where ``d_initial_state`` is ``float32[B, D]`` if
     ``initial_state`` or ``d_initial_state`` is provided, else ``None``.
@@ -1163,7 +1163,7 @@ def gated_ema_step(
     target: str | None = None,
     stream: Any = None,
 ):
-    """Run O(1) pure-PTX recurrent decode step updating FP32 ``state[B, D]`` in-place.
+    """Run O(1) CuTe DSL Layer-2 AOT recurrent decode step updating FP32 ``state[B, D]`` in-place.
 
     Updates ``state[b, d] = (1 - p) * h_prev + p * x_t[b, d]`` where ``h_prev = 0`` if
     ``reset_flag[b] != 0`` else ``state[b, d]``. If ``out`` is provided, writes ``h_new``

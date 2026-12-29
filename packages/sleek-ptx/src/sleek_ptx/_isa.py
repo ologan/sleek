@@ -10,7 +10,7 @@ import re
 
 from ._cfg import _succs, blocks_of
 from ._counts import _guard
-from ._parse import TRYWAIT, opcode, operands
+from ._parse import TRYWAIT, opcode, operands, strip_comments
 
 TARGET_RE = re.compile(r"^\s*\.target\s+(sm_(\d+)([a-z]?))\b", flags=re.M)
 TCGEN05_ANY = re.compile(r"^tcgen05\.")
@@ -38,7 +38,8 @@ _COMPUTE_OR_LOAD_OP = re.compile(
 
 def parse_target(text: str) -> tuple[str | None, int | None, str]:
     """Return ``(target_str, sm_num, suffix)`` parsed from the first ``.target sm_*`` directive."""
-    m = TARGET_RE.search(text)
+    clean = strip_comments(text) if ("/*" in text or "//" in text) else text
+    m = TARGET_RE.search(clean)
     if not m:
         return None, None, ""
     return m.group(1), int(m.group(2)), m.group(3)

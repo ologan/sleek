@@ -234,7 +234,10 @@ class Tensor:
         shape = _infer(tuple(_int(s) for s in shape), self._numel)
         st = _view_strides(self.shape, self._strides, shape)
         if st is None:
-            raise RuntimeError(f"view of shape {shape} is not possible for strides {self._strides}; use a copy")
+            raise RuntimeError(
+                f"view of shape {shape} is not possible for strides {self._strides}. "
+                "Fix: call sleek.ops.copy_strided(x) or x.contiguous() first"
+            )
         return self._view(shape, st)
 
     def _view_dtype(self, dt):
@@ -262,7 +265,10 @@ class Tensor:
         if st is not None:
             return self._view(shape, st)
         if self.is_cuda:
-            raise NoKernelError("reshape would copy a device tensor (no strided-copy kernel); make it contiguous first")
+            raise NoKernelError(
+                "reshape would copy a device tensor (no implicit strided-copy kernel). "
+                "Fix: call sleek.ops.copy_strided(x) or x.contiguous() first"
+            )
         arr = np.ascontiguousarray(self._np).reshape(shape)
         return Tensor._host(_Base(None, arr), arr, self.dtype)
 
@@ -341,7 +347,10 @@ class Tensor:
         if not isinstance(idx, tuple):
             idx = (idx,)
         if any(isinstance(i, (Tensor, list, np.ndarray, type(True))) for i in idx):
-            raise NoKernelError("advanced indexing (gather) is not provided; use basic slices")
+            raise NoKernelError(
+                "advanced indexing (gather) has no implicit kernel",
+                hint="use basic slices or call sleek.ops.gather_rows(x, indices)",
+            )
         n_ell = sum(1 for i in idx if i is Ellipsis)
         if n_ell > 1:
             raise IndexError("an index can only have a single ellipsis")
@@ -424,8 +433,10 @@ class Tensor:
             if self.is_cuda or dev is CUDA:
                 if not self.is_cuda and dev is CUDA:
                     return self.to(dtype=dt).to(CUDA, non_blocking=non_blocking)
-                raise NoKernelError(f"dtype conversion {self.dtype.name} -> {dt.name} on the device has no kernel; "
-                                    "convert on the host (NumPy) and copy")
+                raise NoKernelError(
+                    f"dtype conversion {self.dtype.name} -> {dt.name} on the device has no implicit kernel. "
+                    f"Fix: call sleek.ops.cast(x, sleek.{dt.name}) or convert on the host via x.cpu().to(sleek.{dt.name})"
+                )
             arr = _host_convert(self._np, self.dtype, dt)
             return Tensor._host(_Base(None, arr), arr, dt)
         out = empty(self.shape, dtype=dt, device=dev)
@@ -440,19 +451,30 @@ class Tensor:
 
     def pin_memory(self):
         if self.is_cuda:
-            raise RuntimeError("cannot pin a CUDA tensor")
+            raise RuntimeError(
+                "cannot pin a CUDA tensor. Fix: call x.cpu().pin_memory() on a host tensor instead"
+            )
         if self._is_pinned():
             return self
         out = empty(self.shape, dtype=self.dtype, device=CPU, pin_memory=True)
         out._np[...] = self._np
         return out
 
-    def numpy(self, force=False):
+    def numpy(self, force=False, *, dtype=None):
         if self.is_cuda:
             if not force:
-                raise TypeError("can't convert a CUDA tensor to NumPy: copy it to the host first (cpu())")
-            return self.cpu()._np
-        return self._np
+                raise TypeError(
+                    "can't convert a CUDA tensor to NumPy. Fix: copy it to the host first with x.cpu().numpy()"
+                )
+            arr = self.cpu()._np
+        else:
+            arr = self._np
+        if dtype is None:
+            return arr
+        if self.dtype.name == "bfloat16":
+            from ._dtype import bf16_u16_to_f32
+            return bf16_u16_to_f32(arr).astype(dtype, copy=False)
+        return arr.astype(dtype, copy=False)
 
     def tolist(self):
         return _values(self.cpu()._np, self.dtype).tolist()
@@ -738,22 +760,31 @@ def empty_like(t, dtype=None, device=None, pin_memory=False, address_pinned=Fals
 
 def from_numpy(arr):
     if not isinstance(arr, np.ndarray):
-        raise TypeError("from_numpy needs a NumPy array")
+        raise TypeError("from_numpy needs a NumPy array. Fix: convert via np.asarray(x) first")
     dt = from_numpy_dtype(arr.dtype)
     return Tensor._host(_Base(None, arr), arr, dt)
 
 
 def tensor(data, dtype=None, device=None):
     if isinstance(data, Tensor):
-        raise TypeError("tensor(Tensor): use clone() or to()")
-    arr = np.array(data, dtype=None if dtype is None else dtype.np)
+        raise TypeError("tensor(Tensor): refusing implicit copy. Fix: use x.clone() or x.to(device=...)")
     if dtype is None:
+        arr = np.array(data)
         if arr.dtype == np.float64:
             arr = arr.astype(np.float32)
         dt = from_numpy_dtype(arr.dtype)
+    elif not dtype.native:
+        if dtype.name == "bfloat16":
+            from ._dtype import f32_to_bf16_u16
+            arr = f32_to_bf16_u16(np.asarray(data, dtype=np.float32))
+            dt = dtype
+        else:
+            raise TypeError(
+                f"tensor(): {dtype.name} has no NumPy type; encode raw bits explicitly "
+                f"(e.g. via sleek.quant or a uint8 view)"
+            )
     else:
-        if not dtype.native:
-            raise TypeError(f"tensor(): {dtype.name} has no NumPy type; build the bits explicitly")
+        arr = np.array(data, dtype=dtype.np)
         dt = dtype
     t = Tensor._host(_Base(None, arr), arr, dt)
     return t.to(parse_device(device)) if device is not None else t
@@ -884,8 +915,10 @@ def _copy(dst, src, non_blocking):
         return
     if dst.dtype is not src.dtype:
         if dst.is_cuda or src.is_cuda:
-            raise NoKernelError(f"copy_ {src.dtype.name} -> {dst.dtype.name} with a device tensor needs a conversion "
-                                "kernel; convert on the host (NumPy) and copy")
+            raise NoKernelError(
+                f"copy_ {src.dtype.name} -> {dst.dtype.name} with a device tensor has no implicit conversion kernel. "
+                f"Fix: call sleek.ops.cast(src, sleek.{dst.dtype.name}, out=dst) or convert on host with NumPy"
+            )
         dst._np[...] = _host_convert(src._np, src.dtype, dst.dtype)
         return
     if not dst.is_cuda and not src.is_cuda:
@@ -933,9 +966,11 @@ def _copy(dst, src, non_blocking):
         _native.memcpy2d(dst._ptr, a[2], (not dst.is_cuda) and pageable, src._ptr, b[2],
                          (not src.is_cuda) and pageable, a[1], a[0], sync)
         return
-    raise NoKernelError(f"copy_ between layouts {tuple(src._strides)} -> {tuple(dst._strides)} (shape "
-                        f"{tuple(dst.shape)}) on the device needs a strided-copy kernel; only contiguous and "
-                        "2-D pitched copies are provided")
+    raise NoKernelError(
+        f"copy_ between layouts {tuple(src._strides)} -> {tuple(dst._strides)} (shape {tuple(dst.shape)}) "
+        f"on the device has no implicit strided-copy kernel (only contiguous and 2-D pitched copies are built in). "
+        f"Fix: call sleek.ops.copy_strided(src, out=dst)"
+    )
 
 
 def _bits(value, dt):

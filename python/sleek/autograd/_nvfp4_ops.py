@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Blackwell NVFP4 linear autograd op (`ag.nvfp4_linear`) and bit-exact CPU NumPy NVFP4 codecs.
 
-Matches the pure-PTX Blackwell quantizers in ``sleek.autograd._ptx._nvfp4`` bit-for-bit:
+Matches the CuTe DSL Layer-2 AOT Blackwell quantizers in ``sleek.autograd._kernels._nvfp4`` bit-for-bit:
   - Per-tensor two-level scale ``s_tensor = fl32(amax / 2688.0)`` (``1.0`` when ``< 2^-116``; ``NaN`` if non-finite).
   - Block-16 unsigned ``E4M3FN`` (``UE4M3``) microscales encoded with exact RTN (``cvt.rn.satfinite.e4m3x2.f32``)
     and packed in CUTLASS ``128x4`` blocked layout (tail rows & tail groups zero-padded to ``0x00``).
@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from ..quant import NVFP4_CODEBOOK, lowbias32_np
-from ._ptx._nvfp4 import (
+from ._kernels._nvfp4 import (
     NVFP4_DEFAULT_SIGN_MASK,
     NVFP4_E2M1_MAX,
     NVFP4_MIN_S_TENSOR,

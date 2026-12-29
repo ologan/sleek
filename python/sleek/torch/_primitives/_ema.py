@@ -726,7 +726,7 @@ def gated_ema_scan(
     final_state_out: torch.Tensor | None = None,
     target: str | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Differentiable Blackwell pure-PTX segmented causal 1st-order gated EMA scan.
+    """Differentiable Blackwell CuTe DSL Layer-2 AOT segmented causal 1st-order gated EMA scan.
 
     Computes exact FP32 recurrence ``h[b, t, d] = (1 - p) * h_prev + p * x[b, t, d]`` without
     ``log(1 - p)`` or ``exp`` (exact at ``p = 0.0`` and ``p = 1.0``). Safe for ``loss.backward()``,
@@ -889,7 +889,7 @@ def gated_ema_scan_bwd(
     bwd_workspace: EMABwdWorkspace | None = None,
     target: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Deterministic pure-PTX reverse-scan backward for ``gated_ema_scan``.
+    """Deterministic CuTe DSL Layer-2 AOT reverse-scan backward for ``gated_ema_scan``.
 
     Matches core ``sleek.algorithms._ema.gated_ema_scan_bwd(dh, x, p, h, ...)`` and returns
     ``(dx, dp, d_initial_state)`` where ``d_initial_state`` is ``float32[B, D]`` when

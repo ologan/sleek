@@ -14,7 +14,7 @@ from ...ptx import (
     supports_pdl,
 )
 from .._gpu_kernels import _make_cast_2d, _to_2d
-from .._ptx._misc import (
+from .._kernels._misc import (
     _L2_NORM_WARP_DIMS,
     _broadcast_last_ptx,
     _causal_shift_ptx,

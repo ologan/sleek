@@ -26,9 +26,10 @@ from pathlib import Path
 import numpy as np
 
 import sleek
-from sleek import compile_ptx_to_cubin
+from sleek.ptx import compile_ptx_to_cubin
 from sleek.arena import Arena, Layout
-from sleek.graph import NativeKernel, ParameterizedGraph
+from sleek.graph import ParameterizedGraph
+from sleek.ptx import NativeKernel
 
 
 def _target_arch() -> str:

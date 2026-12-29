@@ -28,7 +28,7 @@ Sleek installs two command-line tools:
 | `sleek spend [--ledger PATH] [--max-usd 0.50] [--recent 10] [--json]` | Summarize cumulative Modal GPU spend, per-GPU breakdown, and remaining cap from `$SLEEK_HOME/modal_ledger.md`. |
 | `sleek serve MODEL_DIR [--host 127.0.0.1] [--port 8000] [--weights-dtype bf16\|nvfp4\|nf4] [--dual-die] [--api-key KEY]` | Start the zero-PyTorch, pure-stdlib OpenAI-compatible SSE serving server (`GET /health`, `GET /v1/models`, `GET /metrics`, `POST /v1/completions`, `POST /v1/chat/completions`) backed by `ContinuousBatchEngine` and single-`CUDAGraph` paged decode. |
 | `sleek synthesize FAMILY [--target sm_100f\|sm_103f\|sm_107f] [--json]` | Run the 4-stage offline schedule synthesizer (resource-conservation pruning, uncapped Peled-POR, CPU `ptxas` `0 B` spill + `sleek-ptx` gate + `ptx_norm` dedup, optional silicon timing). |
-| `sleek skills [list\|path\|install] [--claude\|--all] [--global] [--dest DIR] [--skill NAME] [--force] [--dry-run] [--json]` | List, locate, or install Sleek's bundled Agent Skills (`sleek-kernels`, `sleek-autograd-runtime`) into `.agents/skills/` (default), `.claude/skills/`, or both. |
+| `sleek skills [list\|path\|install] [--claude\|--all] [--global] [--dest DIR] [--skill NAME] [--force] [--dry-run] [--json]` | List, locate, or install Sleek's 7 bundled Agent Skills (`sleek-quickstart`, `sleek-ptx`, `sleek-kernels`, `sleek-autograd-runtime`, `sleek-perf-profiling`, `sleek-modal-preflight`, `sleek-adversarial-review`) into `.agents/skills/` (default), `.claude/skills/`, or both. |
 
 ### Environment Variables
 

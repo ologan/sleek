@@ -1206,6 +1206,14 @@ def plan_sm120_gemm(g, core, pop, tgt, pins, card_key, card_name):
                         "Blackwell Programmatic Dependent Launch (use_pdl=True, griddepcontrol_wait before TMA/epilogue global "
                         "reads, griddepcontrol_launch_dependents after the persistent tile loop)"),
         )),
+        PlanField("tma_cache_policy", legal=ChoiceSet((None, "evict_first", "evict_last")), omit_when_unpinned=True, rules=(
+            DefaultRule("sm120_tma_cache_policy_none", lambda _f: True, None, "derived",
+                        "optional L2 TMA eviction hint (cpasync.CacheEvictionPriority_) passed to A/B TMA loads"),
+        )),
+        PlanField("tma_prefetch", legal=BoolDomain(), omit_when_unpinned=True, rules=(
+            DefaultRule("sm120_tma_prefetch_default", lambda _f: True, False, "derived",
+                        "optional lookahead cute.prefetch on A/B TMA tiles inside the producer K-loop"),
+        )),
         PlanField(
             "partial_tiles",
             legal=BoolDomain(),

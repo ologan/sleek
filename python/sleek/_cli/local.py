@@ -406,7 +406,7 @@ def _run_inspection(args, *, label: str) -> int:
     target_arg = args.target or ""
     p_cand = Path(spec)
     art = None
-    if p_cand.is_file() and p_cand.suffix in (".ptx", ".cubin", ".o", ".so"):
+    if p_cand.is_file() and p_cand.suffix.lower() in (".ptx", ".cubin", ".o", ".so", ".fatbin"):
         rep = inspect_artifact(
             p_cand,
             target=target_arg,

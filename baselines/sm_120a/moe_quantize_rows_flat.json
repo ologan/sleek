@@ -1,9 +1,105 @@
 {
- "bag": "986a4e94c3d4a057",
+ "alternates": [
+  {
+   "bag": "986a4e94c3d4a057",
+   "class": "exact",
+   "deterministic": true,
+   "lint": {
+    "async_free": true,
+    "control_lint": "not built",
+    "family": "map",
+    "fence_and_warp_sync": 0,
+    "fenced": 0,
+    "lint": "vacuous",
+    "releases": 0
+   },
+   "norm": "334aace49f52ce0b",
+   "numeric_hash": "8b6d0be8fb1e219e",
+   "plan": "c1e8d448ed6f83c6",
+   "probes": [
+    {
+     "input_digest": "c352d79d67ee341b33117c44",
+     "output_digest": "8e3526dbcec368a11906b28e",
+     "seed": 567422220,
+     "shapes": {
+      "C": 256,
+      "R": 64
+     }
+    }
+   ],
+   "program": "moe_quantize_rows_flat",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0.dev1",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "date": "2026-12-09 14:17",
+    "detail": [
+     {
+      "diff": {
+       "bound: over": {
+        "q": 0
+       },
+       "exact: differ": {
+        "q": 0,
+        "q_sf": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       1001,
+       768
+      ]
+     },
+     {
+      "diff": {
+       "bound: over": {
+        "q": 0
+       },
+       "exact: differ": {
+        "q": 0,
+        "q_sf": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       4096,
+       3072
+      ]
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261209-141731.log",
+    "matched_nonfinite_by_output": {
+     "q": 0
+    },
+    "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "pass": true,
+    "source": "0d3809d4402c48a3",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cutlass_dsl": "4.9.0.dev1",
+     "ptxas": "13.2/13.2.51"
+    }
+   },
+   "why": "verified stream: on-device flat-2D-scale MXFP8 row quantizer for single-graph MoE"
+  }
+ ],
+ "bag": "ada0ed835249cb38",
  "class": "exact",
  "deterministic": true,
  "history": [
-  "rebound: plan 64680f69c42edf38 -> c1e8d448ed6f83c6, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+  "rebound: plan 64680f69c42edf38 -> c1e8d448ed6f83c6, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-09 14:17: norm 334aace49f52ce0b bag 986a4e94c3d4a057, plan c1e8d448ed6f83c6: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)"
  ],
  "lint": {
   "async_free": true,
@@ -14,7 +110,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "334aace49f52ce0b",
+ "norm": "c7ac2e87c79e9d78",
  "numeric_hash": "8b6d0be8fb1e219e",
  "plan": "c1e8d448ed6f83c6",
  "probes": [
@@ -34,18 +130,36 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0.dev1",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "date": "2026-12-09 14:17",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
+    "bound_stats": {
+     "compared": 768768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "q": 0
+     },
+     "sparse_shares": {
+      "q": 0.0026041666666666665
+     },
+     "total": 768768,
+     "total_by_output": {
+      "q": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "q": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "q": 0
@@ -62,6 +176,24 @@
     ]
    },
    {
+    "bound_stats": {
+     "compared": 12582912,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "q": 0
+     },
+     "sparse_shares": {
+      "q": 0.0006510416666666666
+     },
+     "total": 12582912,
+     "total_by_output": {
+      "q": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "q": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "q": 0
@@ -79,18 +211,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261209-141731.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "q": 0
   },
   "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
   "pass": true,
-  "source": "0d3809d4402c48a3",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cutlass_dsl": "4.9.0.dev1",
-   "ptxas": "13.2/13.2.51"
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
+  },
+  "unbounded_by_output": {
+   "q": 0
   }
  },
- "why": "verified release: on-device flat-2D-scale MXFP8 row quantizer for single-graph MoE"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

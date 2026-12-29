@@ -93,7 +93,7 @@ def _emit_vark_tail_zero(w, *, mx8: bool, bN: int) -> None:
     w("cute.arch.fence_proxy('async.shared', space='cta')")
 
 
-def _emit_sf_loader(w, *, mode: str, bN: int, k_chunks: int = 1, pad_u8: int = 127, use_2cta: bool = False) -> None:
+def _emit_sf_loader(w, *, mode: str, bN: int, k_chunks: int = 1, pad_u8: int = 127, use_2cta: bool = False, use_clc: bool = False) -> None:
     """Emit dedicated 64-thread (warps 6..7) flat-2D scale loader for MXFP8 / MXFP4 / NVFP4."""
     pad_u32 = (pad_u8 << 24) | (pad_u8 << 16) | (pad_u8 << 8) | pad_u8
     sfa_u32_stride = 128 * k_chunks
@@ -120,8 +120,15 @@ def _emit_sf_loader(w, *, mode: str, bN: int, k_chunks: int = 1, pad_u8: int = 1
             w(f"nr_sf_b2 = cute.make_rmem_tensor(({k_chunks},), cutlass.Uint32)")
             w(f"nr_sf_b3 = cute.make_rmem_tensor(({k_chunks},), cutlass.Uint32)")
     w("sf_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)")
-    w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
-    w("while tile_id < total_tiles:")
+    if use_clc:
+        w("sf_rcons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 2)")
+        w("ring.consumer_wait(sf_rcons)")
+        w("tile_id = ring_s[0, sf_rcons.index]")
+        w("t_valid = ring_s[1, sf_rcons.index]")
+        w("while t_valid != cutlass.Int32(0):")
+    else:
+        w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
+        w("while tile_id < total_tiles:")
     with w.block():
         _emit_tile_decode(w, mode=mode, swizzle=w._gg_swizzle)
         if mode == "var_m":
@@ -455,7 +462,16 @@ def _emit_sf_loader(w, *, mode: str, bN: int, k_chunks: int = 1, pad_u8: int = 1
                     w("cute.arch.fence_proxy('async.shared', space='cta')")
                     w("sf_pipe.producer_commit(sf_prod)")
                     w("sf_prod.advance()")
-        w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+        if use_clc:
+            w("ring.consumer_release(sf_rcons)")
+            w("sf_rcons.advance()")
+            w("ring.consumer_wait(sf_rcons)")
+            w("tile_id = ring_s[0, sf_rcons.index]")
+            w("t_valid = ring_s[1, sf_rcons.index]")
+        else:
+            w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+    if use_clc:
+        w("ring.consumer_release(sf_rcons)")
     w("sf_pipe.producer_tail(sf_prod)")
 
 
@@ -503,8 +519,11 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
     tmem_cols = int(plan["grouped_gemm.tmem_cols"])
     swizzle = int(plan["grouped_gemm.swizzle"])
     use_pdl = spec.pdl_enabled
+    use_clc = spec.use_clc
+    use_online_tma = bool(plan.get("grouped_gemm.online_tma_desc", False))
     max_ctas = plan["grouped_gemm.max_ctas"]
-    threads = spec.total_threads  # 288
+    threads = spec.total_threads  # 288 default; 192 (BF16) or 256 (BS) zero-padding opt-in
+    clc_cons_threads = 256 if is_bs else 192
     w._gg_swizzle = swizzle
 
     elem_t = (
@@ -530,6 +549,8 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
     if is_bs:
         w("import cutlass.utils.blockscaled_layout as bsl")
     w("from cutlass.cute.nvgpu import cpasync, tcgen05")
+    if use_clc:
+        w("from sleek.dsl._device.tile_scheduler import TileGrid, TileScheduler")
     w("")
     w(f"bM, bN, bK = {bM}, {bN}, {bK}")
     w(f"STAGES = {stages}")
@@ -565,6 +586,10 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
             if is_bs:
                 sig += ", tiled_mma_sfb: cute.TiledMma"
         sig += ", tx_bytes: cutlass.Constexpr"
+        if use_clc:
+            sig += ", tile_sched_params: TileGrid"
+        if use_online_tma:
+            sig += ", a_gmem: cute.Tensor, tma_desc_ws: cute.Tensor"
         w(f"def k_grouped({sig}):")
         with w.block():
             w("tidx, _, _ = cute.arch.thread_idx()")
@@ -615,6 +640,13 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                 w("tmem_buf: cutlass.Int32")
                 if use_2cta:
                     w("tmem_dealloc_mbar: cute.struct.MemRange[cutlass.Int64, 1]")
+                if use_clc:
+                    w("clc_bar: cute.struct.MemRange[cutlass.Int64, 1]")
+                    w("ring_bars: cute.struct.MemRange[cutlass.Int64, 4]")
+                    w("clc_resp: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]")
+                    w("ring_data: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]")
+                if use_online_tma:
+                    w("sTmaDescA: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 16], 128]")
                 w(f"sA: cute.struct.Align[cute.struct.MemRange[{elem_t}, cute.cosize(a_smem_layout.outer)], 128]")
                 w(f"sB: cute.struct.Align[cute.struct.MemRange[{elem_t}, cute.cosize(b_smem_layout.outer)], 128]")
                 if is_bs:
@@ -692,7 +724,24 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
             w(f"    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, {128 * cta_group}),")
             w("    cta_layout_vmnk=cta_layout, defer_sync=True,")
             w(")")
-            w("cute.arch.mbarrier_init_fence()")
+            if use_clc:
+                w("ring = pipeline.PipelineAsync.create(")
+                w("    barrier_storage=storage.ring_bars.data_ptr(), num_stages=2,")
+                w("    producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 32),")
+                w(f"    consumer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, {clc_cons_threads}),")
+                w("    defer_sync=True,")
+                w(")")
+                w("ring_s = cute.make_tensor(storage.ring_data.data_ptr(), cute.make_layout((2, 2)))")
+                w("clc_bar = storage.clc_bar.data_ptr()")
+                w("clc_resp = storage.clc_resp.data_ptr()")
+                w("if warp_id == cutlass.Int32(8):")
+                with w.block():
+                    w("with cute.arch.elect_one():")
+                    with w.block():
+                        w("cute.arch.mbarrier_init(clc_bar, 1)")
+            w("if cutlass.const_expr(not allow_racy):")
+            with w.block():
+                w("cute.arch.mbarrier_init_fence()")
             if use_2cta:
                 w("cute.arch.cluster_arrive_relaxed()")
                 w("cute.arch.cluster_wait()")
@@ -729,12 +778,29 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                     w("    cute.group_modes(sB, 0, 3), cute.group_modes(tCgB_all, 0, 3),")
                     w(")")
                 w("ab_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, STAGES)")
-                w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
-                w("while tile_id < total_tiles:")
+                if use_online_tma:
+                    w("s_desc_a = storage.sTmaDescA.data_ptr()")
+                    w("g_desc_a = cute.make_ptr(cutlass.Int64, tma_desc_ws.iterator.toint() + cutlass.Int64(bidx) * cutlass.Int64(128), cutlass.AddressSpace.gmem, assumed_align=128)")
+                    w("cpasync.copy_tensormap(tma_atom_a, s_desc_a)")
+                if use_clc:
+                    w("tma_rcons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 2)")
+                    w("ring.consumer_wait(tma_rcons)")
+                    w("tile_id = ring_s[0, tma_rcons.index]")
+                    w("t_valid = ring_s[1, tma_rcons.index]")
+                    w("while t_valid != cutlass.Int32(0):")
+                else:
+                    w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
+                    w("while tile_id < total_tiles:")
                 with w.block():
                     _emit_tile_decode(w, mode=mode, swizzle=swizzle)
                     w("if k_tiles > cutlass.Int32(0):")
                     with w.block():
+                        if use_online_tma:
+                            w("cpasync.update_tma_descriptor(tma_atom_a, a_gmem, s_desc_a)")
+                            w("if cutlass.const_expr(not allow_racy):")
+                            with w.block():
+                                w("cpasync.cp_fence_tma_desc_release(g_desc_a, s_desc_a)")
+                                w("cpasync.fence_tma_desc_acquire(g_desc_a)")
                         if mode in ("var_m", "var_m_nn"):
                             w("mA_off = cute.domain_offset((m_start + row0, cutlass.Int32(0)), mA_tma)")
                             w("gA_k = cute.local_tile(mA_off, (bM, bK), (cutlass.Int32(0), None))")
@@ -766,14 +832,59 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                             w("cute.copy(tma_atom_a, tAgA[(None, k_idx)], tAsA[(None, ab_prod.index)], tma_bar_ptr=mbar_ab)")
                             w("cute.copy(tma_atom_b, tBgB[(None, k_idx)], tBsB[(None, ab_prod.index)], tma_bar_ptr=mbar_ab)")
                             w("ab_prod.advance()")
-                    w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                    if use_clc:
+                        w("ring.consumer_release(tma_rcons)")
+                        w("tma_rcons.advance()")
+                        w("ring.consumer_wait(tma_rcons)")
+                        w("tile_id = ring_s[0, tma_rcons.index]")
+                        w("t_valid = ring_s[1, tma_rcons.index]")
+                    else:
+                        w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                if use_clc:
+                    w("ring.consumer_release(tma_rcons)")
                 w("ab_pipe.producer_tail(ab_prod)")
             w("")
             if is_bs:
                 # ---- Role 2: Dedicated 64-thread Block-Scaled Scale Loader (warps 6..7)
                 w("elif (warp_id == cutlass.Int32(6)) | (warp_id == cutlass.Int32(7)):")
                 with w.block():
-                    _emit_sf_loader(w, mode=mode, bN=bN, k_chunks=k_chunks, pad_u8=sf_pad_u8, use_2cta=use_2cta)
+                    _emit_sf_loader(w, mode=mode, bN=bN, k_chunks=k_chunks, pad_u8=sf_pad_u8, use_2cta=use_2cta, use_clc=use_clc)
+                w("")
+            if use_clc:
+                w("elif warp_id == cutlass.Int32(8):")
+                with w.block():
+                    w("tsched = TileScheduler.create(tile_sched_params, cute.arch.block_idx(), cute.arch.grid_dim(), clc_resp)")
+                    w("r_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, 2)")
+                    w("clc_phase = cutlass.Int32(0)")
+                    w("s_lane = cute.arch.lane_idx()")
+                    w("cur_tid = bidx")
+                    w("cur_val = cur_tid < total_tiles")
+                    w("while cur_val:")
+                    with w.block():
+                        w("ring.producer_acquire(r_prod)")
+                        w("if s_lane == cutlass.Int32(0):")
+                        with w.block():
+                            w("ring_s[0, r_prod.index] = cur_tid")
+                            w("ring_s[1, r_prod.index] = cutlass.Int32(1)")
+                        w("ring.producer_commit(r_prod)")
+                        w("r_prod.advance()")
+                        w("with cute.arch.elect_one():")
+                        with w.block():
+                            w("cute.arch.mbarrier_arrive_and_expect_tx(clc_bar, 16)")
+                            w("cute.arch.issue_clc_query(clc_bar, clc_resp)")
+                        w("cute.arch.mbarrier_wait(clc_bar, clc_phase)")
+                        w("clc_phase = clc_phase ^ cutlass.Int32(1)")
+                        w("nxt = tsched.tile_from_response(clc_resp)")
+                        w("cur_tid = nxt.coord[0]")
+                        w("cur_val = nxt.valid & (cur_tid < total_tiles)")
+                    w("ring.producer_acquire(r_prod)")
+                    w("if s_lane == cutlass.Int32(0):")
+                    with w.block():
+                        w("ring_s[0, r_prod.index] = cutlass.Int32(0)")
+                        w("ring_s[1, r_prod.index] = cutlass.Int32(0)")
+                    w("ring.producer_commit(r_prod)")
+                    w("r_prod.advance()")
+                    w("ring.producer_tail(r_prod)")
                 w("")
             # ---- Role 3: MMA Warp (warp 4, 32 threads; leader CTA only when use_2cta)
             w("elif (warp_id == cutlass.Int32(4)) & is_leader:" if use_2cta else "elif warp_id == cutlass.Int32(4):")
@@ -814,8 +925,15 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                 if is_bs:
                     w("sf_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, STAGES)")
                 w("acc_prod = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, ACC_STAGES)")
-                w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
-                w("while tile_id < total_tiles:")
+                if use_clc:
+                    w("mma_rcons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 2)")
+                    w("ring.consumer_wait(mma_rcons)")
+                    w("tile_id = ring_s[0, mma_rcons.index]")
+                    w("t_valid = ring_s[1, mma_rcons.index]")
+                    w("while t_valid != cutlass.Int32(0):")
+                else:
+                    w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
+                    w("while tile_id < total_tiles:")
                 with w.block():
                     _emit_tile_decode(w, mode=mode, swizzle=swizzle)
                     w("if k_tiles > cutlass.Int32(0):")
@@ -851,7 +969,16 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                                 w("sf_cons.advance()")
                         w("acc_pipe.producer_commit(acc_prod)")
                         w("acc_prod.advance()")
-                    w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                    if use_clc:
+                        w("ring.consumer_release(mma_rcons)")
+                        w("mma_rcons.advance()")
+                        w("ring.consumer_wait(mma_rcons)")
+                        w("tile_id = ring_s[0, mma_rcons.index]")
+                        w("t_valid = ring_s[1, mma_rcons.index]")
+                    else:
+                        w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                if use_clc:
+                    w("ring.consumer_release(mma_rcons)")
                 w("acc_pipe.producer_tail(acc_prod)")
             w("")
             # ---- Role 4: Epilogue Warps (warps 0..3, 128 threads)
@@ -876,8 +1003,15 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                 if has_pre:
                     w("pre_base = pre.iterator.toint()")
                 w("acc_cons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, ACC_STAGES)")
-                w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
-                w("while tile_id < total_tiles:")
+                if use_clc:
+                    w("epi_rcons = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, 2)")
+                    w("ring.consumer_wait(epi_rcons)")
+                    w("tile_id = ring_s[0, epi_rcons.index]")
+                    w("t_valid = ring_s[1, epi_rcons.index]")
+                    w("while t_valid != cutlass.Int32(0):")
+                else:
+                    w("tile_id = cluster_id" if use_2cta else "tile_id = bidx")
+                    w("while tile_id < total_tiles:")
                 with w.block():
                     _emit_tile_decode(w, mode=mode, swizzle=swizzle)
                     if mode in ("var_m", "var_m_nn"):
@@ -960,7 +1094,16 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                                         w("if rr < row_lim:")
                                         with w.block():
                                             _emit_epilogue_store_row(w, act=act, has_pre=has_pre, y_name=y_name)
-                    w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                    if use_clc:
+                        w("ring.consumer_release(epi_rcons)")
+                        w("epi_rcons.advance()")
+                        w("ring.consumer_wait(epi_rcons)")
+                        w("tile_id = ring_s[0, epi_rcons.index]")
+                        w("t_valid = ring_s[1, epi_rcons.index]")
+                    else:
+                        w("tile_id = tile_id + num_clusters" if use_2cta else "tile_id = tile_id + gdim")
+                if use_clc:
+                    w("ring.consumer_release(epi_rcons)")
             w("")
             w("cute.arch.sync_threads()")
             w("tmem.free(tmem_ptr)")
@@ -971,7 +1114,11 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                 w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")
-        w(f"def host({params_str}, max_active_clusters: cutlass.Int32, stream: cuda.CUstream):")
+        host_sig = f"{params_str}, max_active_clusters: cutlass.Int32"
+        if use_online_tma:
+            host_sig += ", tma_desc_ws: cute.Tensor"
+        host_sig += ", stream: cuda.CUstream"
+        w(f"def host({host_sig}):")
         with w.block():
             cg_tok = "tcgen05.CtaGroup.TWO" if use_2cta else "tcgen05.CtaGroup.ONE"
             cl_tok = "(2, 1, 1)" if use_2cta else "(1, 1, 1)"
@@ -1045,9 +1192,16 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                         if is_bs:
                             call_args += ", tiled_mma_sfb"
                     call_args += ", tx_bytes"
+                    if use_clc:
+                        w("tile_sched_params = TileGrid((max_tiles, cutlass.Int32(1), cutlass.Int32(1)), (1, 1, 1))")
+                        call_args += ", tile_sched_params"
+                    if use_online_tma:
+                        call_args += ", a, tma_desc_ws"
                     pdl_arg = ", use_pdl=True" if use_pdl else ""
                     if use_2cta:
                         w(f"k_grouped({call_args}).launch(grid=[n_ctas * cutlass.Int32(2), 1, 1], block=[{threads}, 1, 1], cluster=(2, 1, 1), stream=stream{pdl_arg})")
+                    elif use_clc:
+                        w(f"k_grouped({call_args}).launch(grid=[max_tiles, 1, 1], block=[{threads}, 1, 1], cluster=(1, 1, 1), stream=stream{pdl_arg})")
                     else:
                         w(f"k_grouped({call_args}).launch(grid=[n_ctas, 1, 1], block=[{threads}, 1, 1], cluster=(1, 1, 1), stream=stream{pdl_arg})")
             else:
@@ -1071,6 +1225,11 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                     if is_bs:
                         call_args += ", sfa_smem_layout, sfb_smem_layout"
                     call_args += ", tx_bytes"
+                    if use_clc:
+                        w("tile_sched_params = TileGrid((max_tiles, cutlass.Int32(1), cutlass.Int32(1)), (1, 1, 1))")
+                        call_args += ", tile_sched_params"
+                    if use_online_tma:
+                        call_args += ", a_2d, tma_desc_ws"
                     pdl_arg = ", use_pdl=True" if use_pdl else ""
                     w("tk_tma = cutlass.max(TK, cutlass.Int32(1))")
                     w("a_addr = cutlass.select_(TK > cutlass.Int32(0), a.iterator.toint(), " + y_name + ".iterator.toint())")
@@ -1085,7 +1244,10 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                     w("tma_atom_b, tma_tensor_b = cute.nvgpu.make_tiled_tma_atom_B(")
                     w("    tma_op_b, b_2d, b_smem_one, (bM, bN, bK), tiled_mma, cta_layout_vmnk.shape")
                     w(")")
-                    w(f"k_grouped({call_args}).launch(grid=[n_ctas, 1, 1], block=[{threads}, 1, 1], cluster=(1, 1, 1), stream=stream{pdl_arg})")
+                    if use_clc:
+                        w(f"k_grouped({call_args}).launch(grid=[max_tiles, 1, 1], block=[{threads}, 1, 1], cluster=(1, 1, 1), stream=stream{pdl_arg})")
+                    else:
+                        w(f"k_grouped({call_args}).launch(grid=[n_ctas, 1, 1], block=[{threads}, 1, 1], cluster=(1, 1, 1), stream=stream{pdl_arg})")
         w("")
         w("return host")
     w("")

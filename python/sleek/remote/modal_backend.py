@@ -57,7 +57,7 @@ def find_runtime_lib(explicit: str | Path | None = None) -> Path:
 
     # 2. Fallback to sleek.kernels cached toolchain record when available
     try:
-        from ..kernels import _runtime_libraries
+        from .._kernel_store import _runtime_libraries
         for p_str in _runtime_libraries():
             if p_str and Path(p_str).is_file():
                 return Path(p_str)

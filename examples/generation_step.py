@@ -16,7 +16,7 @@ import functools
 import numpy as np
 
 import sleek
-import sleek.kernels
+import sleek._kernel_store
 
 V = 256         # columns of the toy "logits"
 K_MAX = 64      # capacity of the generated-token buffer
@@ -70,9 +70,9 @@ def kernels():
     def fake(dt, n):
         return cute.runtime.make_fake_tensor(dt, (n,), stride=(1,), assumed_align=4)
 
-    lg = sleek.kernels.compile(Logits(), fake(Int32, 1), fake(Int32, 1), fake(Float32, V), Int32(0), stream,
+    lg = sleek._kernel_store.compile(Logits(), fake(Int32, 1), fake(Int32, 1), fake(Float32, V), Int32(0), stream,
                                options="--enable-tvm-ffi")
-    pk = sleek.kernels.compile(Pick(), fake(Float32, V), fake(Int32, 1), fake(Int32, 1), fake(Int32, K_MAX), stream,
+    pk = sleek._kernel_store.compile(Pick(), fake(Float32, V), fake(Int32, 1), fake(Int32, 1), fake(Int32, K_MAX), stream,
                                options="--enable-tvm-ffi")
     return lg, pk
 

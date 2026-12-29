@@ -14,8 +14,8 @@ from .._gpu_kernels import (
     _make_embed_fwd,
     _to_2d,
 )
-from .._ptx._common import load_native_kernel
-from .._ptx._layout import (
+from .._kernels._common import load_native_kernel
+from .._kernels._layout import (
     _LAYOUT_DTYPES,
     compile_qkv_split_transpose_bwd_cubin,
     compile_qkv_split_transpose_fwd_cubin,
@@ -30,8 +30,8 @@ from .._ptx._layout import (
     launch_qkv_split_transpose_fwd,
     launch_transpose_4d_12,
 )
-from .._ptx._reduce import compile_partial_dw_reduce_cubin
-from .._ptx._rope import (
+from .._kernels._reduce import compile_partial_dw_reduce_cubin
+from .._kernels._rope import (
     _QK_NORMS,
     _ROPE_DTYPES,
     compile_qk_norm_rope_bwd_cubin,

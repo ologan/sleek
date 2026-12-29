@@ -393,7 +393,7 @@ def plan_staged_if_graph(
 class IfGraphRunner:
     """Single-launch CUDA 12.4+/13.5 ``IF`` conditional runner wrapping a captured ``CUDAGraph``.
 
-    Builds ONE flat parent graph with a 1-thread pure-PTX controller node (``sleek_set_cond_i32``
+    Builds ONE flat parent graph with a 1-thread allowlisted driver-JIT PTX controller node (``sleek_set_cond_i32``
     or ``sleek_set_cond_and_i32`` when ``flag_b`` is given) feeding a ``CU_GRAPH_COND_TYPE_IF``
     node wrapping ``body_graph``. Zero host syncs and zero ``MEMCPY`` nodes.
     """

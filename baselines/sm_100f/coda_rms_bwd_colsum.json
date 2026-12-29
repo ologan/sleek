@@ -1,5 +1,169 @@
 {
- "bag": "c3b7cb20f9f64bb7",
+ "alternates": [
+  {
+   "bag": "c3b7cb20f9f64bb7",
+   "class": "bound",
+   "deterministic": true,
+   "lint": {
+    "async_free": false,
+    "control_lint": "fail",
+    "family": "gemm",
+    "fence_and_warp_sync": 8,
+    "fenced": 8,
+    "lint": "pass",
+    "releases": 8,
+    "tcgen05": {
+     "active": true,
+     "allocs": 1,
+     "commits": 4,
+     "deallocs": 1,
+     "expected_ptx_match": true,
+     "fence_proxy_async": 24,
+     "relinquish": 1,
+     "tma_stores": 8,
+     "tmem_load": 8,
+     "tmem_store": 0,
+     "violations": 0,
+     "wait_ld": 8,
+     "wait_st": 0
+    }
+   },
+   "norm": "65c9affb8489e910",
+   "numeric_hash": "33289558217aa176",
+   "plan": "af6f84ffdef66846",
+   "probes": [
+    {
+     "canary_ok": true,
+     "digest_match": false,
+     "input_digest": "e5d33686db31e8249cfe01ff",
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "output_digest": "0db46b7abbf8f89b876117fe",
+     "seed": 1424184970,
+     "shape_tag": "default_256x256x256",
+     "shapes": {
+      "K": 256,
+      "M": 256,
+      "N": 256
+     },
+     "status": "ok"
+    },
+    {
+     "canary_ok": true,
+     "digest_match": false,
+     "input_digest": "c0915ff31baad913c3e2fde8",
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "output_digest": "b74b9152f85c83050ae884f6",
+     "seed": 31132,
+     "shape_tag": "rect_384x512x256",
+     "shapes": {
+      "K": 256,
+      "M": 384,
+      "N": 512
+     },
+     "status": "ok"
+    },
+    {
+     "canary_ok": true,
+     "digest_match": false,
+     "input_digest": "a3f421bbf4c0263c4f548574",
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "output_digest": "9770d66bbe09d6389adf627e",
+     "seed": 31133,
+     "shape_tag": "deepk_512x256x512",
+     "shapes": {
+      "K": 512,
+      "M": 512,
+      "N": 256
+     },
+     "status": "ok"
+    },
+    {
+     "canary_ok": true,
+     "digest_match": false,
+     "input_digest": "fb1f04fe75868a04b3acd6a5",
+     "matched_nonfinite_by_output": {
+      "dgamma_part": 0,
+      "dx": 0
+     },
+     "output_digest": "4eb17e333bbb4b7f9a985dd9",
+     "seed": 31134,
+     "shape_tag": "nonpow2_384x384x384",
+     "shapes": {
+      "K": 384,
+      "M": 384,
+      "N": 384
+     },
+     "status": "ok"
+    }
+   ],
+   "program": "coda_rms_bwd_colsum",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_100f",
+   "toolchain": {
+    "cuda_driver": "620.70.10",
+    "cuda_version": "13.5",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.70.10",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "Modal NVIDIA B200 release-L2 bound-verified (4/4 shapes, 0xA5 canary)",
+    "date": "2026-12-16 04:01 UTC",
+    "detail": {
+     "canary_ok": true,
+     "hardware": {
+      "clocks_max_sm": "1965",
+      "device_name": "NVIDIA B200",
+      "gpu_uuid": "GPU-a2cc1b58-50e0-73bf-b319-523e65967945",
+      "mem_total_mib": 183359,
+      "memory_total": "183359 MiB",
+      "numpy_version": "2.2.6",
+      "nvidia_driver": "620.70.10",
+      "nvml_ok": true,
+      "power_limit": "1000.00"
+     },
+     "ptxas": {
+      "regs": 134,
+      "spill_ld": 0,
+      "spill_st": 0,
+      "stack": 0
+     },
+     "results_file": "results/modal/r35_launch_l2_reference_b200.json",
+     "shapes_verified": 4
+    },
+    "device": "NVIDIA B200",
+    "matched_nonfinite_by_output": {
+     "dgamma_part": 0,
+     "dx": 0
+    },
+    "oracle": "Modal NVIDIA B200 release-L2 bound-verified (4/4 shapes, 0xA5 canary)",
+    "pass": true,
+    "source": "7c0030309bb867796eb94aa226d75170377f2daf",
+    "toolchain": {
+     "cuda_driver": "620.70.10",
+     "cuda_version": "13.5",
+     "cutlass_dsl": "4.9.0"
+    }
+   },
+   "verified_on": [
+    "b200"
+   ],
+   "why": "verified Launch release-L2 stream sm_100f verification on NVIDIA B200 (4/4 shapes; r35_launch_l2_reference_b200.json)"
+  }
+ ],
+ "bag": "a5727bf29fa634ef",
  "class": "bound",
  "deterministic": true,
  "history": [
@@ -9,19 +173,19 @@
    "date": "2026-12-15 16:52 UTC",
    "norm": "196d00b89298d385",
    "plan": "af6f84ffdef66846",
-   "reason": "superseded by verified verified-L2 B200 release verified"
-  }
+   "reason": "superseded by verified release-L2 B200 stream verified"
+  },
+  "2026-12-16 04:01 UTC: norm 65c9affb8489e910 bag c3b7cb20f9f64bb7, plan af6f84ffdef66846 (cutlass_dsl=4.9.0, ptxas=13.2/13.2.51)"
  ],
  "lint": {
-  "async_free": false,
   "control_lint": "fail",
-  "family": "gemm",
   "fence_and_warp_sync": 8,
   "fenced": 8,
   "lint": "pass",
   "releases": 8,
   "tcgen05": {
    "active": true,
+   "advice": 3,
    "allocs": 1,
    "commits": 4,
    "deallocs": 1,
@@ -36,7 +200,7 @@
    "wait_st": 0
   }
  },
- "norm": "65c9affb8489e910",
+ "norm": "f60e5656c25b86d0",
  "numeric_hash": "33289558217aa176",
  "plan": "af6f84ffdef66846",
  "probes": [
@@ -57,115 +221,74 @@
     "N": 256
    },
    "status": "ok"
-  },
-  {
-   "canary_ok": true,
-   "digest_match": false,
-   "input_digest": "c0915ff31baad913c3e2fde8",
-   "matched_nonfinite_by_output": {
-    "dgamma_part": 0,
-    "dx": 0
-   },
-   "output_digest": "b74b9152f85c83050ae884f6",
-   "seed": 31132,
-   "shape_tag": "rect_384x512x256",
-   "shapes": {
-    "K": 256,
-    "M": 384,
-    "N": 512
-   },
-   "status": "ok"
-  },
-  {
-   "canary_ok": true,
-   "digest_match": false,
-   "input_digest": "a3f421bbf4c0263c4f548574",
-   "matched_nonfinite_by_output": {
-    "dgamma_part": 0,
-    "dx": 0
-   },
-   "output_digest": "9770d66bbe09d6389adf627e",
-   "seed": 31133,
-   "shape_tag": "deepk_512x256x512",
-   "shapes": {
-    "K": 512,
-    "M": 512,
-    "N": 256
-   },
-   "status": "ok"
-  },
-  {
-   "canary_ok": true,
-   "digest_match": false,
-   "input_digest": "fb1f04fe75868a04b3acd6a5",
-   "matched_nonfinite_by_output": {
-    "dgamma_part": 0,
-    "dx": 0
-   },
-   "output_digest": "4eb17e333bbb4b7f9a985dd9",
-   "seed": 31134,
-   "shape_tag": "nonpow2_384x384x384",
-   "shapes": {
-    "K": 384,
-    "M": 384,
-    "N": 384
-   },
-   "status": "ok"
   }
  ],
  "program": "coda_rms_bwd_colsum",
- "same_digest_as": [],
+ "same_digest_as": [
+  "b200"
+ ],
  "schema": 3,
  "target": "sm_100f",
  "toolchain": {
-  "cuda_driver": "620.70.10",
+  "cuda_driver": "13.5",
   "cuda_version": "13.5",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
-  "nvidia_driver": "620.70.10",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
+  "nvidia_driver": "580.173.02",
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
-  "check": "Modal NVIDIA B200 verified-L2 bound-verified (4/4 shapes, 0xA5 canary)",
-  "date": "2026-12-16 04:01 UTC",
+  "check": "NVIDIA B200 CuTe DSL 4.9.1 FP64 GEMM bound oracle (over=0, unbounded=0) (1/1 probes; 4.9.0 B200 bit-exact, 2-run det, 0xA5 canary)",
+  "date": "2026-12-28 23:41 UTC",
   "detail": {
    "canary_ok": true,
+   "deterministic_2run": true,
    "hardware": {
+    "cc_major": 10,
+    "cc_minor": 0,
     "clocks_max_sm": "1965",
+    "cuda_driver": "13.5",
     "device_name": "NVIDIA B200",
-    "gpu_uuid": "GPU-a2cc1b58-50e0-73bf-b319-523e65967945",
-    "mem_total_mib": 183359,
-    "memory_total": "183359 MiB",
-    "numpy_version": "2.2.6",
-    "nvidia_driver": "620.70.10",
-    "nvml_ok": true,
-    "power_limit": "1000.00"
+    "l2_bytes": 132644864,
+    "mem_total_mib": 182632,
+    "numpy_version": "2.6.0",
+    "nvidia_driver": "580.173.02",
+    "power_default_limit_w": "1000.00",
+    "power_limit_w": "1000.00",
+    "python_version": "3.14.11",
+    "resolved_arch": "sm_100a",
+    "sm_count": 148
    },
    "ptxas": {
-    "regs": 134,
+    "regs": 133,
     "spill_ld": 0,
     "spill_st": 0,
     "stack": 0
    },
-   "shapes_verified": 4
+   "shapes_verified": 1,
+   "so_sha256": "c3691d920dbf7390000f5ea4398fb1b45ddf5b7431cf63d7515c6bd1368ab8aa"
   },
   "device": "NVIDIA B200",
   "matched_nonfinite_by_output": {
    "dgamma_part": 0,
    "dx": 0
   },
-  "oracle": "Modal NVIDIA B200 verified-L2 bound-verified (4/4 shapes, 0xA5 canary)",
+  "oracle": "NVIDIA B200 CuTe DSL 4.9.1 FP64 GEMM bound oracle (over=0, unbounded=0) (1/1 probes; 4.9.0 B200 bit-exact, 2-run det, 0xA5 canary)",
   "pass": true,
-  "source": "7c0030309bb867796eb94aa226d75170377f2daf",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
-   "cuda_driver": "620.70.10",
+   "cuda_driver": "13.5",
    "cuda_version": "13.5",
-   "cutlass_dsl": "4.9.0"
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "580.173.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   }
  },
  "verified_on": [
   "b200"
  ],
- "why": "verified Launch verified-L2 release sm_100f verification on NVIDIA B200 (4/4 shapes; r35_launch_l2_external_b200.json)"
+ "why": "CuTe DSL v4.9.1 (CUDA 13.5 / ptxas 13.5.79) live NVIDIA B200 verification"
 }

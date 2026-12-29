@@ -114,7 +114,7 @@ class PagedKVCache:
 
     Stores ``k_cache`` and ``v_cache`` in contiguous NHD paged layout
     ``(num_blocks, block_size, num_kv_heads, head_dim)`` with optional CUDA 13.5 ``locality_domain``
-    co-location and zero-spill pure-PTX scatter/RoPE/prefill/decode kernels.
+    co-location and zero-spill CuTe DSL Layer-2 AOT scatter/RoPE/prefill/decode kernels.
     """
 
     BlockAllocator = BlockAllocator

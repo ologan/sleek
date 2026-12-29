@@ -14,7 +14,7 @@ from .._gpu_kernels import (
     _make_unary_fwd,
     _to_2d,
 )
-from .._ptx._gated_act import (
+from .._kernels._gated_act import (
     compile_geglu_bwd_cubin,
     compile_geglu_fwd_cubin,
     compile_geglu_fwd_mx8,
@@ -46,7 +46,7 @@ from .._ptx._gated_act import (
     launch_swiglu_packed_fwd,
     launch_swiglu_packed_fwd_mx8,
 )
-from .._ptx._gelu import (
+from .._kernels._gelu import (
     compile_gelu_tanh_bwd_cubin,
     compile_gelu_tanh_fwd_cubin,
     compile_gelu_tanh_fwd_mx8_cubin,

@@ -356,6 +356,7 @@ def test_nvfp4_amax_offline_abi_isolation_and_legacy_default_cpu(
             "target": "sm_120a",
             "stack_bytes": 0,
             "regs": 32,
+            "cache_key": dir_name.removeprefix(f"{export_nm}_"),
         }
         (edir / "aot_meta.json").write_text(json.dumps(meta), encoding="utf-8")
         (edir / f"{export_nm}.so").write_bytes(b"\x7fELF")
@@ -406,10 +407,56 @@ def test_nvfp4_amax_offline_abi_isolation_and_legacy_default_cpu(
         )
 
     # (c) Authentic v0.2.3 _s1_ entry WITH write_sbuf_if_single_cta=True matches offline cleanly
+    # once pinned in offline_index.json (P0-4 removes unindexed mtime fallback).
     _write_cache_entry(
         "sleek_nvfp4_amax_part_s1_bfloat16_none_pdl_feedface87654321",
         name_s1,
         fk_s1,
+    )
+    from sleek._aot import (
+        _canonical_json,
+        _factory_logical_key,
+        _normalized_source_sha256,
+        _resolve_ast_deps,
+        pin_offline_index,
+    )
+
+    nvfp4_bytes = Path(_NVFP4_FILE).read_bytes()
+    nvfp4_mod_sha = _normalized_source_sha256(nvfp4_bytes, filename=str(_NVFP4_FILE))
+    _, nvfp4_deps_sha = _resolve_ast_deps(str(_NVFP4_FILE), root_bytes=nvfp4_bytes)
+    lk_s1 = _factory_logical_key(
+        name=name_s1,
+        mod_name=_NVFP4_MOD,
+        qualname="make_nvfp4_amax_part",
+        factory_kwargs_json=_canonical_json(fk_s1),
+        arg_specs_json="null",
+        target="sm_120a",
+        max_regs=None,
+        min_blocks_per_mp=None,
+        nofma=False,
+        frontend_next=True,
+    )
+    pin_offline_index(
+        cache_dir,
+        "sm_120a",
+        {
+            lk_s1: {
+                "kind": "cute_factory",
+                "name": name_s1,
+                "mod_name": _NVFP4_MOD,
+                "qualname": "make_nvfp4_amax_part",
+                "cache_key": "feedface87654321",
+                "entry_dir": "sleek_nvfp4_amax_part_s1_bfloat16_none_pdl_feedface87654321",
+                "mod_sha256": nvfp4_mod_sha,
+                "deps_sha256": nvfp4_deps_sha,
+                "max_regs": None,
+                "effective_max_regs": None,
+                "min_blocks_per_mp": None,
+                "nofma": False,
+                "frontend_next": True,
+                "stack_bytes": 0,
+            }
+        },
     )
     art = compile_cute_factory_aot(
         _NVFP4_MOD,

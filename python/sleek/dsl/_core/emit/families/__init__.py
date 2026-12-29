@@ -12,17 +12,17 @@ Split into clean per-family modules:
 """
 from __future__ import annotations
 
-from . import anvil_bank as _anvil_bank
+from . import rail_bank as _rail_bank
 from . import attention as _attention
 from . import batched_topk as _batched_topk
 from . import bykey as _bykey
-from . import dion_bank as _dion_bank
+from . import select_bank as _select_bank
 from . import doc_bounds as _doc_bounds
 from . import dual_quantize as _dual_quantize
 from . import grouped_gemm as _grouped_gemm
 from . import health_scan as _health_scan
 from . import model_ops as _model_ops
-from . import muon_arena as _muon_arena
+from . import norm_arena as _norm_arena
 from . import rope as _rope
 from . import transpose as _transpose
 from . import windowed_pointer as _windowed_pointer

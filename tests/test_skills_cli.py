@@ -28,25 +28,53 @@ def test_list_bundled_skills_metadata():
     assert "SKILL.md" in by_name["sleek-ptx"].files
     assert "SKILL.md" in by_name["sleek-kernels"].files
     assert "references/attention-and-targets.md" in by_name["sleek-kernels"].files
+    assert "references/specialized-modules.md" in by_name["sleek-kernels"].files
     assert "Blackwell" in by_name["sleek-kernels"].description
     assert "SKILL.md" in by_name["sleek-autograd-runtime"].files
+    assert "references/api-catalog.md" in by_name["sleek-autograd-runtime"].files
     assert "autograd" in by_name["sleek-autograd-runtime"].description
     assert "SKILL.md" in by_name["sleek-perf-profiling"].files
+    assert "references/blackwell-checklist.md" in by_name["sleek-perf-profiling"].files
     assert "SKILL.md" in by_name["sleek-modal-preflight"].files
     assert "references/modal-patterns.md" in by_name["sleek-modal-preflight"].files
     assert "SKILL.md" in by_name["sleek-adversarial-review"].files
     assert "scripts/lint_gpu_hygiene.py" in by_name["sleek-adversarial-review"].files
+    assert "references/catalog-kernels-ptx.md" in by_name["sleek-adversarial-review"].files
+    assert "references/catalog-graphs-streams.md" in by_name["sleek-adversarial-review"].files
+    assert "references/catalog-aot-packaging.md" in by_name["sleek-adversarial-review"].files
 
 
-def test_bundled_skills_contain_no_private_host_paths():
+def test_bundled_skills_contain_no_private_host_paths_or_broken_links():
     import re
 
     root = skills_dir()
-    private_path_re = re.compile(r"/(?:home|Users|data)/[A-Za-z0-9_.-]+/")
+    private_path_re = re.compile(
+        r"/(?:home|Users)/[A-Za-z0-9_.-]+\b"
+        r"|/data/(?:agent|alecco|sleek)\b"
+        r"|\b(?:LEDGER_SM100|LEDGER_VASTAI|sleek-studies|internal-[a-z0-9-]+)\b"
+    )
+    md_link_re = re.compile(r"\]\(([^)\s]+)\)")
     for info in list_skills(root):
+        sdir_resolved = info.path.resolve()
         for rel in info.files:
-            text = (info.path / rel).read_text(encoding="utf-8")
-            assert not private_path_re.search(text), f"{info.name}/{rel} contains a hardcoded host path"
+            fpath = info.path / rel
+            text = fpath.read_text(encoding="utf-8")
+            assert not private_path_re.search(text), f"{info.name}/{rel} contains a private host path or internal reference"
+            if fpath.suffix == ".md":
+                for match in md_link_re.finditer(text):
+                    raw_url = match.group(1)
+                    if raw_url.startswith(("http://", "https://", "mailto:", "file://", "#")):
+                        continue
+                    url_no_frag = raw_url.split("#", 1)[0]
+                    if not url_no_frag:
+                        continue
+                    if rel == "SKILL.md" and url_no_frag.startswith(("references/", "scripts/")):
+                        raise AssertionError(f"{info.name}/SKILL.md companion link {raw_url!r} must start with './'")
+                    if rel != "SKILL.md" and url_no_frag.endswith("SKILL.md"):
+                        raise AssertionError(f"{info.name}/{rel} must not link back to SKILL.md ({raw_url!r})")
+                    target = (fpath.parent / url_no_frag).resolve()
+                    target.relative_to(sdir_resolved)
+                    assert target.is_file(), f"{info.name}/{rel} references missing companion {raw_url!r}"
 
 
 def test_cli_skills_list_and_path(capsys):

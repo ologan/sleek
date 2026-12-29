@@ -727,7 +727,14 @@ def test_ast_transitive_deps_all_cute_files_bounded_and_fast():
     from sleek import _aot
 
     pkg_root = Path(_aot.__file__).resolve().parent
-    cute_files = sorted(pkg_root.rglob("*cute*.py"))
+    cute_files = [
+        cf
+        for cf in sorted(pkg_root.rglob("*cute*.py"))
+        # Pure 3-backend dispatcher facade (renamed from fp8_ptx.py); never passed as mod_file.
+        # Its 3 real CuTe factories (_blockwise_fp8_sm10x_cute, _fp8_attn_sm10x_cute,
+        # _fp8_attn_sm12x_cute) are all still checked directly below.
+        if cf.relative_to(pkg_root).as_posix() != "dsl/_device/fp8_cute.py"
+    ]
     assert len(cute_files) >= 34, f"expected >= 34 *cute*.py files, found {len(cute_files)}"
 
     # Cold pass: verify dep count cap, no __init__.py, no pruned host/compiler modules
@@ -758,8 +765,9 @@ def test_ast_transitive_deps_all_cute_files_bounded_and_fast():
         Path("/proc/1/cmdline").is_file()
         and "qemu" in Path("/proc/1/cmdline").read_bytes().decode("utf-8", errors="ignore").lower()
     )
-    warm_all_limit_ms = 1500.0 if under_qemu else 50.0
-    warm_one_limit_ms = 100.0 if under_qemu else 5.0
+    under_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+    warm_all_limit_ms = 1500.0 if under_qemu else (250.0 if under_ci else 50.0)
+    warm_one_limit_ms = 100.0 if under_qemu else (25.0 if under_ci else 5.0)
 
     t0 = time.perf_counter()
     for cf in cute_files:
@@ -782,12 +790,12 @@ def test_ast_transitive_deps_all_cute_files_bounded_and_fast():
 
 
 def test_ast_deps_external_file_cycles_and_zero_dep_cache_key_compat(tmp_path: Path):
-    """External files skip relative imports cleanly, cycles terminate, missing dep_files fail loud, and 0-dep keys keep v1 compat."""
+    """External files skip relative imports cleanly, cycles terminate, missing dep_files fail loud, and 0-dep keys use v2 normalized AST without deps_sha256."""
     import hashlib
 
     from sleek import _aot
 
-    # 1. Zero-dep standalone factory preserves exact aot-factory-v1 cache key (no deps_sha256 key in payload)
+    # 1. Zero-dep standalone factory uses aot-factory-v2 normalized AST key (no deps_sha256 key in payload)
     standalone = tmp_path / "standalone_fac.py"
     standalone.write_text("def make_k():\n    return None\n", encoding="utf-8")
     deps0, sha0 = _aot._resolve_ast_deps(standalone)
@@ -795,8 +803,8 @@ def test_ast_deps_external_file_cycles_and_zero_dep_cache_key_compat(tmp_path: P
 
     raw = standalone.read_bytes()
     expected_payload = {
-        "schema": "aot-factory-v1",
-        "mod_sha256": hashlib.sha256(raw).hexdigest(),
+        "schema": "aot-factory-v2",
+        "mod_sha256": _aot._normalized_source_sha256(raw, filename="make_k.py"),
         "qualname": "make_k",
         "factory_kwargs_json": "{}",
         "arg_specs_json": "null",
@@ -807,8 +815,8 @@ def test_ast_deps_external_file_cycles_and_zero_dep_cache_key_compat(tmp_path: P
         "cutlass_ver": "4.9.0",
         "ptxas_ver": "13.5",
     }
-    want_v1 = hashlib.sha256(_aot._canonical_json(expected_payload).encode("utf-8")).hexdigest()[:24]
-    got_v1 = _aot._cute_factory_aot_cache_key(
+    want_v2 = hashlib.sha256(_aot._canonical_json(expected_payload).encode("utf-8")).hexdigest()[:24]
+    got_v2 = _aot._cute_factory_aot_cache_key(
         mod_source_bytes=raw,
         qualname="make_k",
         factory_kwargs_json="{}",
@@ -820,7 +828,22 @@ def test_ast_deps_external_file_cycles_and_zero_dep_cache_key_compat(tmp_path: P
         ptxas_ver="13.5",
         frontend_next=True,
     )
-    assert got_v1 == want_v1
+    assert got_v2 == want_v2
+    # Comment/docstring-only edits MUST preserve the exact v2 cache key.
+    raw_doc = b'"""Docstring edit."""\ndef make_k():\n    # comment\n    return None\n'
+    got_v2_doc = _aot._cute_factory_aot_cache_key(
+        mod_source_bytes=raw_doc,
+        qualname="make_k",
+        factory_kwargs_json="{}",
+        arg_specs_json="null",
+        target="sm_120a",
+        max_regs=None,
+        nofma=False,
+        cutlass_ver="4.9.0",
+        ptxas_ver="13.5",
+        frontend_next=True,
+    )
+    assert got_v2_doc == want_v2
     got_with_deps = _aot._cute_factory_aot_cache_key(
         mod_source_bytes=raw,
         qualname="make_k",
@@ -834,7 +857,7 @@ def test_ast_deps_external_file_cycles_and_zero_dep_cache_key_compat(tmp_path: P
         frontend_next=True,
         deps_sha256="ab" * 32,
     )
-    assert got_with_deps != want_v1
+    assert got_with_deps != want_v2
 
     # 2. External file outside python/sleek/ skips relative imports while resolving absolute sleek.* imports
     ext_file = tmp_path / "external_fac.py"
@@ -2489,6 +2512,7 @@ def test_spill_free_fallback_ladder_cache_isolation_offline_and_capture(
 
     # Non-dict JSON in concrete entry aot_meta.json also falls back cleanly to rebuild
     compiled_budgets.clear()
+    budget_table[80] = (76, 0)  # restore after step 6 poisoned bool test
     concrete_meta_p = art80.so_path.parent / "aot_meta.json"
     concrete_meta_p.write_text("[]", encoding="utf-8")
     art80_rebuilt = compile_cute_factory_aot(

@@ -1,5 +1,235 @@
 {
- "bag": "80c7190e80ac20f2",
+ "alternates": [
+  {
+   "bag": "80c7190e80ac20f2",
+   "class": "contract",
+   "contracts": [
+    "fast_exp"
+   ],
+   "deterministic": true,
+   "domain": {
+    "hi": 80.0,
+    "kind": "bounded_interval",
+    "lo": -80.0,
+    "max_rel_err": 0.0002
+   },
+   "lint": {
+    "async_free": true,
+    "control_lint": "not built",
+    "family": "map",
+    "fence_and_warp_sync": 0,
+    "fenced": 0,
+    "lint": "vacuous",
+    "releases": 0
+   },
+   "norm": "0fce3ab3bbf6cbe4",
+   "numeric_hash": "43ead2e488027a15",
+   "plan": "0f1f35cd528feca7",
+   "probe_classes": {
+    "in_domain_adversarial": {
+     "diff_bits_vs_uncontracted": 13348238,
+     "non_exact_witness": true,
+     "pass": true
+    },
+    "in_domain_random": {
+     "n": 13351680,
+     "pass": true
+    },
+    "out_of_domain_discrimination": {
+     "device_outputs": [
+      "nan",
+      "nan",
+      "inf",
+      "0.0"
+     ],
+     "inputs": [
+      "inf",
+      "-inf",
+      "90.0",
+      "-90.0"
+     ],
+     "measured_on_device": true,
+     "pass": true
+    }
+   },
+   "probes": [
+    {
+     "input_digest": "17bd93474b470c5d352eebcc",
+     "output_digest": "41bdc32caaaa616de3867ff0",
+     "seed": 860045656,
+     "shapes": {
+      "C": 256,
+      "R": 64
+     }
+    }
+   ],
+   "program": "map_fast_exp",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "contract (fast_exp): statement 1 exact vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (rows x columns at 1001x768, 4096x3072)",
+    "date": "2026-12-13 01:57",
+    "detail": [
+     {
+      "contract_meta": {
+       "contracts": [
+        "fast_exp"
+       ],
+       "domain": {
+        "hi": 80.0,
+        "kind": "bounded_interval",
+        "lo": -80.0,
+        "max_rel_err": 0.0002
+       },
+       "probe_classes": {
+        "in_domain_adversarial": {
+         "diff_bits_vs_uncontracted": 768578,
+         "non_exact_witness": true,
+         "pass": true
+        },
+        "in_domain_random": {
+         "n": 768768,
+         "pass": true
+        },
+        "out_of_domain_discrimination": {
+         "device_outputs": [
+          "nan",
+          "nan",
+          "inf",
+          "0.0"
+         ],
+         "inputs": [
+          "inf",
+          "-inf",
+          "90.0",
+          "-90.0"
+         ],
+         "measured_on_device": true,
+         "pass": true
+        }
+       },
+       "verified_statements": {
+        "vs_contract_oracle": {
+         "bit_diffs": 0,
+         "pass": true
+        },
+        "vs_uncontracted_f64": {
+         "max_rel_err": 0.00010666555620599895,
+         "pass": true
+        }
+       }
+      },
+      "diff": {
+       "contract: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       1001,
+       768
+      ]
+     },
+     {
+      "contract_meta": {
+       "contracts": [
+        "fast_exp"
+       ],
+       "domain": {
+        "hi": 80.0,
+        "kind": "bounded_interval",
+        "lo": -80.0,
+        "max_rel_err": 0.0002
+       },
+       "probe_classes": {
+        "in_domain_adversarial": {
+         "diff_bits_vs_uncontracted": 12579660,
+         "non_exact_witness": true,
+         "pass": true
+        },
+        "in_domain_random": {
+         "n": 12582912,
+         "pass": true
+        },
+        "out_of_domain_discrimination": {
+         "device_outputs": [
+          "nan",
+          "nan",
+          "inf",
+          "0.0"
+         ],
+         "inputs": [
+          "inf",
+          "-inf",
+          "90.0",
+          "-90.0"
+         ],
+         "measured_on_device": true,
+         "pass": true
+        }
+       },
+       "verified_statements": {
+        "vs_contract_oracle": {
+         "bit_diffs": 0,
+         "pass": true
+        },
+        "vs_uncontracted_f64": {
+         "max_rel_err": 0.00010673008209665742,
+         "pass": true
+        }
+       }
+      },
+      "diff": {
+       "contract: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       4096,
+       3072
+      ]
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261213-015746.log",
+    "matched_nonfinite_by_output": {
+     "out": 0
+    },
+    "oracle": "contract(fast_exp)",
+    "pass": true,
+    "source": "446ac9c481bc1095",
+    "why": "Step 3 (release \u00a77.3): drop unused max_abs_err from fast_exp contract domain"
+   },
+   "verified_statements": {
+    "vs_contract_oracle": {
+     "bit_diffs": 0,
+     "pass": true
+    },
+    "vs_uncontracted_f64": {
+     "max_rel_err": 0.00010673008209665742,
+     "pass": true
+    }
+   }
+  }
+ ],
+ "bag": "71d2385c8c7a1475",
  "class": "contract",
  "contracts": [
   "fast_exp"
@@ -13,7 +243,8 @@
  },
  "history": [
   "2026-12-12 23:27: norm 0fce3ab3bbf6cbe4 bag 80c7190e80ac20f2, plan 0f1f35cd528feca7: contract (fast_exp): statement 1 exact vs rewritten program (0 bit diffs); statement 2 within declared error vs float64 original on declared domain; OOD witness recorded (rows x columns at 1001x768, 4096x3072)",
-  "2026-12-13 00:29: norm 0fce3ab3bbf6cbe4 bag 80c7190e80ac20f2, plan 0f1f35cd528feca7: contract (fast_exp): statement 1 exact vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (rows x columns at 1001x768, 4096x3072)"
+  "2026-12-13 00:29: norm 0fce3ab3bbf6cbe4 bag 80c7190e80ac20f2, plan 0f1f35cd528feca7: contract (fast_exp): statement 1 exact vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (rows x columns at 1001x768, 4096x3072)",
+  "2026-12-13 01:57: norm 0fce3ab3bbf6cbe4 bag 80c7190e80ac20f2, plan 0f1f35cd528feca7: contract (fast_exp): statement 1 exact vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (rows x columns at 1001x768, 4096x3072)"
  ],
  "lint": {
   "async_free": true,
@@ -24,7 +255,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "0fce3ab3bbf6cbe4",
+ "norm": "d0d19205f8cfed63",
  "numeric_hash": "43ead2e488027a15",
  "plan": "0f1f35cd528feca7",
  "probe_classes": {
@@ -68,22 +299,40 @@
  "program": "map_fast_exp",
  "same_digest_as": [],
  "schema": 3,
- "source": "446ac9c481bc1095",
+ "source": "a8c9b7711c4b70a6",
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "contract (fast_exp): statement 1 exact vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (rows x columns at 1001x768, 4096x3072)",
-  "date": "2026-12-13 01:57",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
+    "bound_stats": {
+     "compared": 768768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "sparse_shares": {
+      "out": 0.0
+     },
+     "total": 768768,
+     "total_by_output": {
+      "out": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
     "contract_meta": {
      "contracts": [
       "fast_exp"
@@ -147,6 +396,24 @@
     ]
    },
    {
+    "bound_stats": {
+     "compared": 12582912,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "sparse_shares": {
+      "out": 0.0
+     },
+     "total": 12582912,
+     "total_by_output": {
+      "out": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
     "contract_meta": {
      "contracts": [
       "fast_exp"
@@ -211,14 +478,12 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261213-015746.log",
-  "matched_nonfinite_by_output": {
-   "out": 0
-  },
+  "log": "baselines/runs/verify_20261228-235407.log",
+  "matched_nonfinite_by_output": {},
   "oracle": "contract(fast_exp)",
   "pass": true,
-  "source": "446ac9c481bc1095",
-  "why": "Step 3 (verified \u00a77.3): drop unused max_abs_err from fast_exp contract domain"
+  "source": "a8c9b7711c4b70a6",
+  "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
  },
  "verified_statements": {
   "vs_contract_oracle": {

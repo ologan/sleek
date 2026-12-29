@@ -25,7 +25,7 @@ Provides:
   - Fused Blackwell drop-in ops (``rms_norm``, ``add_rms_norm``, ``swiglu``, ``cross_entropy``,
     ``linear_cross_entropy``): cached-stat / chunked forward & single-pass backward, zero graph breaks.
   - ``CUDAGraph``-capturable Blackwell optimizer (``AdamW``): masterless BF16-SR / FP32-master
-    with pure-PTX GPU ``tick_u32`` (zero host syncs), global L2 grad-norm clipping, and automatic
+    with CuTe DSL Layer-2 AOT GPU ``tick_u32`` (zero host syncs), global L2 grad-norm clipping, and automatic
     hardware ``cvt.rs.bf16x2.f32`` on datacenter Blackwell (B200/B300).
   - ``sleek.torch.wrap_kernel(...)``: wrap any ``@sleek.dsl.kernel`` or ``CompiledKernel`` as a
     differentiable ``torch.library.custom_op`` in one line.

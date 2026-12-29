@@ -589,7 +589,7 @@ def causal_conv1d(
     out: torch.Tensor | None = None,
     target: str | None = None,
 ) -> torch.Tensor:
-    """Differentiable Blackwell pure-PTX channel-last ``[B, T, D]`` causal depthwise 1-D convolution.
+    """Differentiable Blackwell CuTe DSL Layer-2 AOT channel-last ``[B, T, D]`` causal depthwise 1-D convolution.
 
     Supports ``K in {2, 3, 4}``, ``float32`` / ``bfloat16`` inputs, optional fused SiLU, and
     optional ``doc_id: int32[B, T]`` document isolation (``< 0`` masked to 0). Safe for
@@ -673,7 +673,7 @@ def causal_conv1d_bwd(
     bwd_workspace: Conv1dBwdWorkspace | None = None,
     target: str | None = None,
 ) -> dict[str, torch.Tensor | None]:
-    """Deterministic pure-PTX analytic backward for ``causal_conv1d``.
+    """Deterministic CuTe DSL Layer-2 AOT analytic backward for ``causal_conv1d``.
 
     Returns ``{"dx": dx, "dw": dw, "dbias": dbias}`` matching core ``sleek.ssm._conv1d.causal_conv1d_bwd``
     (``dbias`` is ``None`` when ``bias is None``). Supports optional pre-allocated

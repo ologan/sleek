@@ -12,8 +12,8 @@ from _helpers import has_cuda, to_bf16_cuda
 
 import sleek
 import sleek.autograd as ag
-from sleek.graph import NativeKernel, ParameterizedGraph
-from sleek.ptx import compile_ptx_to_cubin, resolve_target
+from sleek.graph import ParameterizedGraph
+from sleek.ptx import NativeKernel, compile_ptx_to_cubin, resolve_target
 
 
 def _assert_valid_perfetto_json(path) -> dict:

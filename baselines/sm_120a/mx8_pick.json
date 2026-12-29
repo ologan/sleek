@@ -1,14 +1,158 @@
 {
- "bag": "83ff57c213bd380d",
+ "alternates": [
+  {
+   "bag": "83ff57c213bd380d",
+   "class": "exact-on-product",
+   "deterministic": true,
+   "lint": {
+    "control_lint": "fail",
+    "fence_and_warp_sync": 2,
+    "fenced": 2,
+    "lint": "pass",
+    "releases": 2
+   },
+   "norm": "972810f443dd89ac",
+   "numeric_hash": "1e743792b30f7840",
+   "plan": "899840a1ae132898",
+   "probes": [
+    {
+     "input_digest": "edb64b47ac6b260a77a98381",
+     "output_digest": "349748fe96cf388950a9f354",
+     "seed": 474664157,
+     "shapes": {
+      "K": 256,
+      "M": 256,
+      "N": 256
+     }
+    }
+   ],
+   "program": "mx8_pick",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+    "date": "2026-12-15 18:01",
+    "detail": [
+     {
+      "bound_stats": {
+       "compared": 787456,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "d": 0,
+        "target_logit": 0
+       },
+       "total": 787456,
+       "total_by_output": {
+        "d": 786432,
+        "target_logit": 1024
+       },
+       "unbounded": 0,
+       "unbounded_by_output": {
+        "d": 0,
+        "target_logit": 0
+       }
+      },
+      "diff": {
+       "bound: over": {
+        "d": 0,
+        "target_logit": 0
+       },
+       "exact: differ": {
+        "d": 0,
+        "target_logit": 0
+       }
+      },
+      "mnk": [
+       1024,
+       768,
+       512
+      ],
+      "pass": true
+     },
+     {
+      "bound_stats": {
+       "compared": 12587008,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "d": 0,
+        "target_logit": 0
+       },
+       "total": 12587008,
+       "total_by_output": {
+        "d": 12582912,
+        "target_logit": 4096
+       },
+       "unbounded": 0,
+       "unbounded_by_output": {
+        "d": 0,
+        "target_logit": 0
+       }
+      },
+      "diff": {
+       "bound: over": {
+        "d": 0,
+        "target_logit": 0
+       },
+       "exact: differ": {
+        "d": 0,
+        "target_logit": 0
+       }
+      },
+      "mnk": [
+       4096,
+       3072,
+       768
+      ],
+      "pass": true
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261215-175654.log",
+    "matched_nonfinite_by_output": {
+     "d": 0,
+     "target_logit": 0
+    },
+    "oracle": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+    "pass": true,
+    "source": "cca615b060685dfa",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cuda_version": "13.2",
+     "cutlass_dsl": "4.9.0",
+     "numpy": "2.5.3",
+     "nvidia_driver": "620.85.02",
+     "ptxas": "13.2/13.2.51",
+     "python": "3.14.10"
+    },
+    "unbounded_by_output": {
+     "d": 0,
+     "target_logit": 0
+    }
+   },
+   "why": "release stream: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+  }
+ ],
+ "bag": "d113db15dfbcc077",
  "class": "exact-on-product",
  "deterministic": true,
  "history": [
   "2026-12-05 08:48: norm 97381662d9fe2064 bag f5cde8a90b9679e3, plan 167b6daae50d0bed: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
   "2026-12-08 19:05: norm 7e27bf132fbb5a11 bag 466f615f10f58b5b, plan 44132e2f03357483: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
   "2026-12-08 19:38: norm 7e27bf132fbb5a11 bag 466f615f10f58b5b, plan 44132e2f03357483: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
-  "rebound: plan 44132e2f03357483 -> 899840a1ae132898, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)",
+  "rebound: plan 44132e2f03357483 -> 899840a1ae132898, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
   "2026-12-11 14:01: norm 78eb606dcdbdcaab bag 7378e18bf48b2653, plan 899840a1ae132898: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
-  "2026-12-14 16:41: norm aa6d229f82c4b5b8 bag 764c7ecf8de1769c, plan 899840a1ae132898: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
+  "2026-12-14 16:41: norm aa6d229f82c4b5b8 bag 764c7ecf8de1769c, plan 899840a1ae132898: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
+  "2026-12-15 18:01: norm 972810f443dd89ac bag 83ff57c213bd380d, plan 899840a1ae132898: interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -17,7 +161,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "972810f443dd89ac",
+ "norm": "6cc998f8016e9cc8",
  "numeric_hash": "1e743792b30f7840",
  "plan": "899840a1ae132898",
  "probes": [
@@ -38,16 +182,16 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
-  "date": "2026-12-15 18:01",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
     "bound_stats": {
@@ -123,27 +267,27 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261215-175654.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "d": 0,
    "target_logit": 0
   },
   "oracle": "interpreter, exact mode on the sibling's accumulator: every output bit for bit; interpreter, bound mode: every output within the float64 bound (at 1024x768x512, 4096x3072x768)",
   "pass": true,
-  "source": "cca615b060685dfa",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
-   "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
    "nvidia_driver": "620.85.02",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   },
   "unbounded_by_output": {
    "d": 0,
    "target_logit": 0
   }
  },
- "why": "verified release: clean-room gemm_skeleton.py spill fix (make_warp_uniform wg, single-div skip_tile, hoisted sched_lane)"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

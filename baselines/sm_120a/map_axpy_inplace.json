@@ -1,10 +1,101 @@
 {
- "bag": "c171cf672730c505",
+ "alternates": [
+  {
+   "bag": "c171cf672730c505",
+   "class": "bound",
+   "deterministic": true,
+   "lint": {
+    "async_free": true,
+    "control_lint": "not built",
+    "family": "map",
+    "fence_and_warp_sync": 0,
+    "fenced": 0,
+    "lint": "vacuous",
+    "releases": 0
+   },
+   "norm": "d119083ba15d2e9f",
+   "numeric_hash": "069202097cecefed",
+   "plan": "4dccb0f9b27eaa8c",
+   "probes": [
+    {
+     "input_digest": "6c9536f230e013f8bda4e340",
+     "output_digest": "f4e0af2184ee17906c457e2e",
+     "seed": 1623402012,
+     "shapes": {
+      "C": 256,
+      "R": 64
+     }
+    }
+   ],
+   "program": "map_axpy_inplace",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0.dev1",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "date": "2026-12-06 11:31",
+    "detail": [
+     {
+      "diff": {
+       "bound: over": {
+        "p": 0,
+        "w_out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       1001,
+       768
+      ]
+     },
+     {
+      "diff": {
+       "bound: over": {
+        "p": 0,
+        "w_out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       4096,
+       3072
+      ]
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261206-112604.log",
+    "matched_nonfinite_by_output": {
+     "p": 0,
+     "w_out": 0
+    },
+    "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "pass": true,
+    "source": "996ebb00e71bfbfe",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cutlass_dsl": "4.9.0.dev1",
+     "ptxas": "13.2/13.2.51"
+    }
+   },
+   "why": "W1: the learning rate is a device scalar (read when the kernel runs); in-place map with a BF16 shadow, the optimizer's shape"
+  }
+ ],
+ "bag": "19a5e949c3b5156e",
  "class": "bound",
  "deterministic": true,
  "history": [
   "2026-12-06 11:20: norm 5b5cd5d48f192fd2 bag da0ea315a6ad6acf, plan f415d58dea059187: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "rebound: plan 8af8ed612ab2be40 -> 4dccb0f9b27eaa8c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+  "rebound: plan 8af8ed612ab2be40 -> 4dccb0f9b27eaa8c, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-06 11:31: norm d119083ba15d2e9f bag c171cf672730c505, plan 4dccb0f9b27eaa8c: interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)"
  ],
  "lint": {
   "async_free": true,
@@ -15,7 +106,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "d119083ba15d2e9f",
+ "norm": "a10075d4ffde371a",
  "numeric_hash": "069202097cecefed",
  "plan": "4dccb0f9b27eaa8c",
  "probes": [
@@ -35,18 +126,40 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0.dev1",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "date": "2026-12-06 11:31",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
+    "bound_stats": {
+     "compared": 1537536,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "p": 0,
+      "w_out": 0
+     },
+     "sparse_shares": {
+      "p": 0.0026041666666666665,
+      "w_out": 0.0026041666666666665
+     },
+     "total": 1537536,
+     "total_by_output": {
+      "p": 768768,
+      "w_out": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "p": 0,
+      "w_out": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "p": 0,
@@ -60,6 +173,28 @@
     ]
    },
    {
+    "bound_stats": {
+     "compared": 25165824,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "p": 0,
+      "w_out": 0
+     },
+     "sparse_shares": {
+      "p": 0.0006510416666666666,
+      "w_out": 0.0006510416666666666
+     },
+     "total": 25165824,
+     "total_by_output": {
+      "p": 12582912,
+      "w_out": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "p": 0,
+      "w_out": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "p": 0,
@@ -74,19 +209,27 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261206-112604.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "p": 0,
    "w_out": 0
   },
   "oracle": "interpreter, exact mode not applicable (a product feeding a sum (may be contracted into fma)); interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
   "pass": true,
-  "source": "996ebb00e71bfbfe",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cutlass_dsl": "4.9.0.dev1",
-   "ptxas": "13.2/13.2.51"
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
+  },
+  "unbounded_by_output": {
+   "p": 0,
+   "w_out": 0
   }
  },
- "why": "W1: the learning rate is a device scalar (read when the kernel runs); in-place map with a BF16 shadow, the optimizer's shape"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

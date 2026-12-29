@@ -1603,8 +1603,8 @@ def rope_cos_sin(seq_len: int, head_dim: int, *, theta: float = 10000.0) -> tupl
     return np.cos(angles).astype(np.float32), np.sin(angles).astype(np.float32)
 
 
+from ._gated_ops import geglu, geglu_packed, rms_norm_gated  # noqa: E402, F401
 from ._gdn_ops import gated_deltanet_chunk_scan  # noqa: E402, F401
-from ._hf2026_ops import geglu, geglu_packed, rms_norm_gated  # noqa: E402, F401
 from ._moe_ops import (  # noqa: E402, F401
     grouped_linear,
     moe_load_balance_loss,
@@ -1662,7 +1662,7 @@ def mamba2_ssd_chunk_scan(
 ) -> Var:
     """Differentiable Mamba-2 Structured State Space Duality (SSD) chunked scan inside ``sleek.autograd``.
 
-    Backed by pure-PTX 8.8/9.5 Blackwell ``sleek.ssm.{mamba2_ssd_chunk_scan, mamba2_ssd_chunk_scan_bwd}``
+    Backed by CuTe DSL Layer-2 AOT Blackwell ``sleek.ssm.{mamba2_ssd_chunk_scan, mamba2_ssd_chunk_scan_bwd}``
     on GPU (0 B spills, 0-bit deterministic, static-slab workspaces) and exact ``float64`` unchunked
     sequential recurrence oracle on CPU for tracing & ``check_grad``.
 

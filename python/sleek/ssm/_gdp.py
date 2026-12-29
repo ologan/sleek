@@ -46,7 +46,7 @@ from ._fwd import (
     _validate_io_dtype,
 )
 from ._gdn import _make_allocator
-from ._gdn_ptx_common import (
+from ._gdn_cute_common import (
     _VALID_GDP_DK as _VALID_GDP_DK,
     _VALID_GDP_DV as _VALID_GDP_DV,
     _VALID_GDP_NH as _VALID_GDP_NH,

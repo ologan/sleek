@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Shared CUDA tensor validation, aliasing, stream-binding, and capture-guard helpers.
 
-Centralizes the common host-side runtime checks used across pure-PTX Blackwell kernel
+Centralizes the common host-side runtime checks used across Blackwell kernel
 modules (``sleek.ssm``, ``sleek.splitk``, ``sleek.algorithms._ema``,
 ``sleek.algorithms._segment``) with zero ``import torch`` dependency and zero
 module-level mutable state.
@@ -97,31 +97,49 @@ def _check_same_cuda_device(items: tuple[tuple[str, Any], ...] | list[tuple[str,
 
 
 def _tensor_byte_range(t: Any) -> tuple[int, int]:
+    """Return conservative ``[lo, hi)`` byte span covering strided views (empty ``(0, 0)`` if 0-numel)."""
     if type(t) is _SleekTensor:
-        nbytes = t._numel * t.dtype.itemsize
-        if nbytes <= 0:
+        if t._numel <= 0:
             return (0, 0)
-        start = t._ptr
-        return (start, start + nbytes)
-    numel_fn = getattr(t, "numel", None)
-    if callable(numel_fn):
-        n_el = int(numel_fn())
+        eb = int(t.dtype.itemsize)
+        shape = t.shape
+        strides = t._strides
+        base = int(t._ptr)
+        n_el = int(t._numel)
     else:
-        n_el = 1
-        for d in t.shape:
-            n_el *= int(d)
-    es_fn = getattr(t, "element_size", None)
-    if callable(es_fn):
-        eb = int(es_fn())
-    else:
-        from . import _dtype
+        shape = tuple(int(d) for d in getattr(t, "shape", ()))
+        numel_fn = getattr(t, "numel", None)
+        if callable(numel_fn):
+            n_el = int(numel_fn())
+        else:
+            n_el = 1
+            for d in shape:
+                n_el *= int(d)
+        if n_el <= 0:
+            return (0, 0)
+        es_fn = getattr(t, "element_size", None)
+        if callable(es_fn):
+            eb = int(es_fn())
+        else:
+            from . import _dtype
 
-        eb = int(_dtype.by_name(dtype_name(t)).itemsize)
-    nbytes = n_el * eb
-    if nbytes <= 0:
-        return (0, 0)
-    start = int(t.data_ptr())
-    return (start, start + nbytes)
+            eb = int(_dtype.by_name(dtype_name(t)).itemsize)
+        base = int(t.data_ptr())
+        strides_fn = getattr(t, "stride", None)
+        strides = tuple(int(s) for s in strides_fn()) if callable(strides_fn) else None
+
+    if shape and strides is not None and len(strides) == len(shape):
+        lo_off = 0
+        hi_off = 0
+        for d, s in zip(shape, strides, strict=True):
+            if d > 1:
+                delta = (d - 1) * s
+                if delta < 0:
+                    lo_off += delta
+                else:
+                    hi_off += delta
+        return (base + lo_off * eb, base + (hi_off + 1) * eb)
+    return (base, base + n_el * eb)
 
 
 def _ranges_overlap(a: Any, b: Any) -> bool:

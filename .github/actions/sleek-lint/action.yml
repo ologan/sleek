@@ -1,0 +1,56 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+name: Sleek Lint
+description: Run sleek lint (Python/DSL + PTX/CUBIN + AOT) and optionally upload SARIF 2.1.0 results.
+inputs:
+  paths:
+    description: Space-separated files or directories to lint
+    required: false
+    default: "."
+  profile:
+    description: Lint profile (user, strict, or internal)
+    required: false
+    default: "user"
+  strict:
+    description: Escalate advice and warnings to errors
+    required: false
+    default: "false"
+  sarif-file:
+    description: Optional SARIF output path for GitHub Code Scanning upload
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Run sleek lint (GitHub annotations)
+      shell: bash
+      env:
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_PATHS: ${{ inputs.paths }}
+      run: |
+        ARGS=(--profile "$INPUT_PROFILE" --format github)
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        read -r -a PATH_ARGS <<< "$INPUT_PATHS"
+        sleek lint "${ARGS[@]}" "${PATH_ARGS[@]}"
+    - name: Emit SARIF report
+      if: ${{ always() && inputs.sarif-file != '' }}
+      shell: bash
+      env:
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        ARGS=(--profile "$INPUT_PROFILE" --format sarif)
+        if [ "$INPUT_STRICT" = "true" ]; then
+          ARGS+=(--strict)
+        fi
+        read -r -a PATH_ARGS <<< "$INPUT_PATHS"
+        rc=0
+        sleek lint "${ARGS[@]}" "${PATH_ARGS[@]}" > "$INPUT_SARIF_FILE" || rc=$?
+        if [ "$rc" -ge 2 ]; then
+          exit "$rc"
+        fi

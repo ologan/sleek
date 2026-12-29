@@ -75,7 +75,7 @@ class DecodeWhileRunner:
     """Single-launch CUDA 12.4+/13.5 ``WHILE`` autoregressive decode loop with exact device-side EOS stopping.
 
     Wraps a captured single-step decode ``CUDAGraph`` inside a CUDA ``WHILE`` conditional node alongside
-    a 1-thread pure-PTX EOS/step-budget checker. Executes up to ``max_steps`` decode steps in ONE single
+    a 1-thread allowlisted driver-JIT PTX EOS/step-budget checker. Executes up to ``max_steps`` decode steps in ONE single
     ``cuGraphLaunch`` with zero host-device syncs during generation and zero wasted overshoot tokens past EOS.
     """
 
@@ -471,7 +471,7 @@ class BudgetedWhileRunner:
     """Single-launch CUDA 12.4+/13.5 ``WHILE`` loop with a GPU-side variable-stride progress budget.
 
     Wraps any captured ``step_graph`` that writes its per-round progress increment into ``delta``
-    (1-element ``int32`` device tensor). Pure-PTX ``sleek_while_budget_step`` accumulates
+    (1-element ``int32`` device tensor). Allowlisted driver-JIT PTX ``sleek_while_budget_step`` accumulates
     ``*progress += max(0, *delta)``, tracks total rounds and accumulated delta on GPU, and halts
     immediately once ``*progress >= *budget``, ``rounds_left == 0``, or ``stop_flag != 0`` —
     zero host syncs across variable-stride rounds.

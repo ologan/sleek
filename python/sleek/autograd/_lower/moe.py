@@ -13,7 +13,7 @@ from ...ptx import (
     supports_pdl,
 )
 from .._gpu_kernels import _KernelCache, _make_cast_2d
-from .._ptx._moe import (
+from .._kernels._moe import (
     _MOE_FLOAT_DTYPES,
     moe_b_hist,
     moe_block_hist_ptx,

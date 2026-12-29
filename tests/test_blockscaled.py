@@ -970,7 +970,7 @@ def test_adversarial_v1_s5_unified_stream_and_keeps_cpu(monkeypatch: pytest.Monk
     from types import SimpleNamespace
 
     import sleek._native as native_mod
-    import sleek.autograd._ptx._nvfp4 as nvfp4_facade
+    import sleek.autograd._kernels._nvfp4 as nvfp4_facade
     import sleek.blockwise_fp8 as bf8_mod
     import sleek.quant as q_mod
     import sleek.quant._blockscaled as bs_mod

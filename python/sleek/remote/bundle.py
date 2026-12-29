@@ -816,3 +816,96 @@ def build_bundle(
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _is_safe_rel_path(member_name: str) -> bool:
+    """Reject absolute paths, NUL bytes, drive prefixes, and ``..`` traversal segments in tar archives."""
+    if not member_name or "\x00" in member_name or member_name.startswith(("/", "\\")):
+        return False
+    norm = member_name.replace("\\", "/")
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        return False
+    parts = norm.split("/")
+    return all(p not in ("", "..") for p in parts)
+
+
+def verify_bundle_closure(bundle_or_path: Bundle | str | Path | bytes) -> dict[str, Any]:
+    """Validate ``bundle.json`` manifest closure and safe member paths inside a bundle archive."""
+    if isinstance(bundle_or_path, Bundle):
+        raw = bundle_or_path.archive_bytes
+        expected_id = bundle_or_path.bundle_id
+    elif isinstance(bundle_or_path, (bytes, bytearray)):
+        raw = bytes(bundle_or_path)
+        expected_id = hashlib.sha256(raw).hexdigest()
+    else:
+        p = Path(bundle_or_path)
+        raw = p.read_bytes()
+        expected_id = hashlib.sha256(raw).hexdigest()
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    unsafe_members: list[str] = []
+    missing_refs: list[str] = []
+    meta: dict[str, Any] = {}
+
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:*") as tf:
+        members = tf.getmembers()
+        names: set[str] = set()
+        for m in members:
+            nm = m.name.lstrip("./") if m.name.startswith("./") else m.name
+            if not _is_safe_rel_path(nm):
+                unsafe_members.append(m.name)
+            if m.issym() or m.islnk():
+                errors.append(f"Bundle contains forbidden link member: {m.name}")
+            names.add(nm)
+
+        if unsafe_members:
+            errors.append(f"Bundle contains unsafe tar member path(s): {unsafe_members}")
+
+        if "bundle.json" not in names:
+            errors.append("Bundle missing bundle.json")
+        else:
+            bj_member = next(m for m in members if (m.name.lstrip("./") if m.name.startswith("./") else m.name) == "bundle.json")
+            bj_fh = tf.extractfile(bj_member)
+            if bj_fh is None:
+                errors.append("bundle.json is unreadable")
+            else:
+                meta = json.loads(bj_fh.read().decode("utf-8"))
+
+    kernels = meta.get("kernels") if isinstance(meta, dict) else None
+    if meta and not isinstance(kernels, list):
+        errors.append("bundle.json 'kernels' field must be a list")
+        kernels = []
+    for k in (kernels or []):
+        kname = str(k.get("name", "<unknown>"))
+        if k.get("kind") == "pipeline" and isinstance(k.get("pipeline"), dict):
+            for st in k["pipeline"].get("stages", []):
+                for field_nm in ("so_rel", "header_rel"):
+                    rel = str(st.get(field_nm) or "")
+                    if not rel or rel not in names:
+                        missing_refs.append(f"{kname}:{st.get('name', '?')}:{field_nm}={rel}")
+        else:
+            for field_nm in ("so_rel", "header_rel", "manifest_rel"):
+                rel = str(k.get(field_nm) or "")
+                if not rel or rel not in names:
+                    missing_refs.append(f"{kname}:{field_nm}={rel}")
+            for opt_nm in ("inputs_rel", "expected_rel"):
+                rel = str(k.get(opt_nm) or "")
+                if rel and rel not in names:
+                    missing_refs.append(f"{kname}:{opt_nm}={rel}")
+
+    if missing_refs:
+        errors.append(f"Bundle manifest closure broken; missing archive members: {missing_refs}")
+
+    return {
+        "ok": len(errors) == 0,
+        "bundle_id": expected_id,
+        "schema": str(meta.get("schema", "")) if isinstance(meta, dict) else "",
+        "target": str(meta.get("target", "")) if isinstance(meta, dict) else "",
+        "kernel_count": len(kernels or []),
+        "member_count": len(names),
+        "unsafe_members": unsafe_members,
+        "missing_refs": missing_refs,
+        "errors": errors,
+        "warnings": warnings,
+    }

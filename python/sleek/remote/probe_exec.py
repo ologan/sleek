@@ -133,7 +133,7 @@ class _CandidateBuildKernel:
         from pathlib import Path
 
         from .. import hosted
-        from ..kernels import _link
+        from .._kernel_store import _link
 
         bdir = Path(build_dir)
         obj_p = bdir / f"{name}.o"

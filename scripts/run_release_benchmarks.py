@@ -115,9 +115,10 @@ def _time_cuda_graph_us(fn, *, warmup: int = 8, reps: int = 30, graph_iters: int
     return round(float(rep.median_us), 2)
 
 
-def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[dict[str, Any]]:
-    """Torch-free local benchmarks for Sleek's pure-PTX 8.8/9.5 Blackwell primitives."""
+def _bench_local_cute_aot_ops(*, warmup: int, reps: int, dev_arch: str) -> list[dict[str, Any]]:
+    """Torch-free local benchmarks for Sleek's CuTe DSL Layer-2 AOT Blackwell primitives."""
     import sleek
+    import sleek.quant
 
     rows: list[dict[str, Any]] = []
     rng = np.random.default_rng(102)
@@ -131,10 +132,10 @@ def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[
     C_ssm = sleek.from_numpy((rng.standard_normal((B_s, T_s, G_s, N_s)) * 0.2).astype(np.float32)).to(sleek.bfloat16).to("cuda")
     D_s = sleek.from_numpy(rng.standard_normal((H_s,)).astype(np.float32)).to("cuda")
     z_s = sleek.from_numpy((rng.standard_normal((B_s, T_s, H_s, P_s)) * 0.2).astype(np.float32)).to(sleek.bfloat16).to("cuda")
-    ws_ssd = sleek.SSDWorkspace.allocate(B_s, T_s, H_s, G_s, P_s, N_s, chunk_size=C_s, ref=x_s)
+    ws_ssd = sleek.ops.SSDWorkspace.allocate(B_s, T_s, H_s, G_s, P_s, N_s, chunk_size=C_s, ref=x_s)
     out_ssd = sleek.empty((B_s, T_s, H_s, P_s), dtype=sleek.bfloat16, device="cuda")
     us = _time_cuda_graph_us(
-        lambda: sleek.mamba2_ssd_chunk_scan(
+        lambda: sleek.ops.mamba2_ssd_chunk_scan(
             x_s, dt_s, A_s, B_ssm, C_ssm, chunk_size=C_s, D=D_s, z=z_s, out=out_ssd, workspace=ws_ssd, target=dev_arch
         ),
         warmup=warmup,
@@ -153,12 +154,12 @@ def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[
     Ms, Ns, Ks = 8, 1024, 16384
     a_sk = sleek.from_numpy((rng.standard_normal((Ms, Ks)) * 0.05).astype(np.float32)).to(sleek.bfloat16).to("cuda")
     b_sk = sleek.from_numpy((rng.standard_normal((Ns, Ks)) * 0.05).astype(np.float32)).to(sleek.bfloat16).to("cuda")
-    sk_auto = sleek.choose_split_k(Ms, Ns, Ks, precision="bf16", target=dev_arch)
-    ws_sk = sleek.SplitKWorkspace.allocate(Ms, Ns, sk_auto, ref=a_sk)
+    sk_auto = sleek.ops.choose_split_k(Ms, Ns, Ks, precision="bf16", target=dev_arch)
+    ws_sk = sleek.ops.SplitKWorkspace.allocate(Ms, Ns, sk_auto, ref=a_sk)
     out_sk = sleek.empty((Ms, Ns), dtype=sleek.bfloat16, device="cuda")
     for mode in ("deterministic", "tma_reduce"):
         us = _time_cuda_graph_us(
-            lambda _m=mode: sleek.splitk_bf16_gemm(
+            lambda _m=mode: sleek.ops.splitk_bf16_gemm(
                 a_sk, b_sk, split_k=sk_auto, mode=_m, out=out_sk, workspace=ws_sk, target=dev_arch
             ),
             warmup=warmup,
@@ -177,11 +178,11 @@ def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[
     Mf, Nf, Kf = 2048, 2048, 2048
     a_bf = sleek.from_numpy((rng.standard_normal((Mf, Kf)) * 0.1).astype(np.float32)).to(sleek.bfloat16).to("cuda")
     b_bf = sleek.from_numpy((rng.standard_normal((Nf, Kf)) * 0.1).astype(np.float32)).to(sleek.bfloat16).to("cuda")
-    a_fp8, sa = sleek.quantize_fp8_1x128(a_bf, target=dev_arch)
-    b_fp8, sb = sleek.quantize_fp8_128x128(b_bf, target=dev_arch)
+    a_fp8, sa = sleek.ops.quantize_fp8_1x128(a_bf, target=dev_arch)
+    b_fp8, sb = sleek.ops.quantize_fp8_128x128(b_bf, target=dev_arch)
     c_fp8 = sleek.empty((Mf, Nf), dtype=sleek.bfloat16, device="cuda")
     us = _time_cuda_graph_us(
-        lambda: sleek.fp8_blockwise_gemm(a_fp8, sa, b_fp8, sb, out=c_fp8, target=dev_arch),
+        lambda: sleek.ops.fp8_blockwise_gemm(a_fp8, sa, b_fp8, sb, out=c_fp8, target=dev_arch),
         warmup=warmup,
         reps=reps,
     )
@@ -194,12 +195,12 @@ def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[
         "repro": "python scripts/run_release_benchmarks.py",
     })
 
-    a_skf, sa_skf = sleek.quantize_fp8_1x128(a_sk, target=dev_arch)
-    b_skf, sb_skf = sleek.quantize_fp8_128x128(b_sk, target=dev_arch)
-    sk_fp8 = sleek.choose_split_k(Ms, Ns, Ks, precision="fp8", target=dev_arch)
-    ws_skf = sleek.SplitKWorkspace.allocate(Ms, Ns, sk_fp8, ref=sa_skf)
+    a_skf, sa_skf = sleek.ops.quantize_fp8_1x128(a_sk, target=dev_arch)
+    b_skf, sb_skf = sleek.ops.quantize_fp8_128x128(b_sk, target=dev_arch)
+    sk_fp8 = sleek.ops.choose_split_k(Ms, Ns, Ks, precision="fp8", target=dev_arch)
+    ws_skf = sleek.ops.SplitKWorkspace.allocate(Ms, Ns, sk_fp8, ref=sa_skf)
     us = _time_cuda_graph_us(
-        lambda: sleek.splitk_fp8_blockwise_gemm(
+        lambda: sleek.ops.splitk_fp8_blockwise_gemm(
             a_skf, sa_skf, b_skf, sb_skf, split_k=sk_fp8, mode="deterministic", out=out_sk, workspace=ws_skf, target=dev_arch
         ),
         warmup=warmup,
@@ -227,7 +228,7 @@ def _bench_local_pure_ptx_ops(*, warmup: int, reps: int, dev_arch: str) -> list[
     kv_lens = sleek.from_numpy(np.full((Bm,), Lm, dtype=np.int32)).to("cuda")
     out_mla = sleek.empty((Bm, Hm, Dl), dtype=sleek.bfloat16, device="cuda")
     us = _time_cuda_graph_us(
-        lambda: sleek.mla_paged_decode(
+        lambda: sleek.ops.mla_paged_decode(
             q_nope, q_pe, ckv, kpe, page_table=page_table, kv_lens=kv_lens, out=out_mla, target=dev_arch
         ),
         warmup=warmup,
@@ -564,8 +565,8 @@ def _bench_local_gpu(*, quick: bool = False) -> dict[str, Any]:
         "repro": "python scripts/run_release_benchmarks.py",
     })
 
-    # 6. Pure-PTX Blackwell primitives (torch-free)
-    pure_ptx_rows = _bench_local_pure_ptx_ops(warmup=warmup, reps=reps, dev_arch=dev_arch)
+    # 6. CuTe DSL Layer-2 AOT Blackwell primitives (torch-free)
+    cute_aot_rows = _bench_local_cute_aot_ops(warmup=warmup, reps=reps, dev_arch=dev_arch)
 
     return {
         "gpu": dev_name,
@@ -576,7 +577,7 @@ def _bench_local_gpu(*, quick: bool = False) -> dict[str, Any]:
         "autograd": ag_rows,
         "models_inference": model_rows,
         "parameterized_graphs": pg_rows,
-        "pure_ptx_ops": pure_ptx_rows,
+        "cute_aot_ops": cute_aot_rows,
     }
 
 
@@ -633,7 +634,7 @@ def _committed_datacenter_records() -> list[dict[str, Any]]:
             "repro": "sleek bench attn_prefill_tc_gqa_b128_d128 --backend modal:B200 --max-usd 0.25",
         },
         {
-            "workload": "Mamba-2 SSD Chunk-Scan Fwd+Bwd & Recurrent Decode (Pure-PTX)",
+            "workload": "Mamba-2 SSD Chunk-Scan Fwd+Bwd & Recurrent Decode (CuTe AOT)",
             "gpu": "B200 / B300 (sm_100f)",
             "metric": "15.27M tok/s fwd · 3.17M tok/s fwd+bwd · 4,980 GB/s decode (B300)",
             "reference": "27/27 gradient digests 3-way bit-exact RTX 5070 Ti == B200 == B300",
@@ -647,7 +648,7 @@ def _committed_datacenter_records() -> list[dict[str, Any]]:
             "repro": "python scripts/run_release_benchmarks.py --with-torch",
         },
         {
-            "workload": "DeepSeek Absorbed Paged MLA Decode (BF16, Pure-PTX)",
+            "workload": "DeepSeek Absorbed Paged MLA Decode (BF16, CuTe AOT)",
             "gpu": "B200 / B300 (sm_100f)",
             "metric": "3,223 GB/s (B200) · 3,332 GB/s (B300)",
             "reference": "21.3x–85.3x KV compression, 0-alloc CUDAGraph replay",
@@ -939,7 +940,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
     rows.append(_bench_lce())
     torch.cuda.empty_cache()
 
-    # 6. Pure-PTX Differentiable Mamba-2 SSD chunk_scan fwd+bwd (BF16)
+    # 6. CuTe AOT Differentiable Mamba-2 SSD chunk_scan fwd+bwd (BF16)
     def _bench_mamba2_ssd() -> dict[str, Any]:
         Bs, Ts, Hs, Ps, Ns, Gs, Cs = 2, 1024, 32, 64, 64, 1, 64
         xs = torch.randn((Bs, Ts, Hs, Ps), device=dev, dtype=torch.bfloat16, requires_grad=True)
@@ -968,7 +969,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
         pt_ssm_us = _time_torch_us(_run_pt_ssm, graph_iters=2)
         sl_ssm_us = _time_torch_us(_run_sl_ssm, graph_iters=2)
         return {
-            "workload": "Mamba-2 SSD chunk_scan fwd+bwd (Pure-PTX, BF16)",
+            "workload": "Mamba-2 SSD chunk_scan fwd+bwd (CuTe AOT, BF16)",
             "shape": f"B={Bs}, T={Ts}, H={Hs}, P={Ps}, N={Ns}, C={Cs}",
             "sleek_us": sl_ssm_us,
             "pytorch_eager_us": pt_ssm_us,
@@ -978,7 +979,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
     rows.append(_bench_mamba2_ssd())
     torch.cuda.empty_cache()
 
-    # 7 & 8. Pure-PTX Split-K BF16 & DeepSeek FP8 Blockwise GEMM (decode M=8, N=1024, K=16384)
+    # 7 & 8. CuTe AOT Split-K BF16 & DeepSeek FP8 Blockwise GEMM (decode M=8, N=1024, K=16384)
     def _bench_splitk() -> list[dict[str, Any]]:
         Msk, Nsk, Ksk = 8, 1024, 16384
         a_sk = torch.randn((Msk, Ksk), device=dev, dtype=torch.bfloat16)
@@ -1006,21 +1007,21 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
             )
         return [
             {
-                "workload": "Split-K BF16 GEMM deterministic (Pure-PTX decode)",
+                "workload": "Split-K BF16 GEMM deterministic (CuTe AOT decode)",
                 "shape": f"M={Msk}, N={Nsk}, K={Ksk}",
                 "sleek_us": sl_sk_det_us,
                 "pytorch_eager_us": pt_sk_us,
                 "speedup_vs_eager": round(pt_sk_us / max(sl_sk_det_us, 1e-6), 2),
             },
             {
-                "workload": "Split-K BF16 GEMM 2-D TMA reduce-store (Pure-PTX decode)",
+                "workload": "Split-K BF16 GEMM 2-D TMA reduce-store (CuTe AOT decode)",
                 "shape": f"M={Msk}, N={Nsk}, K={Ksk}",
                 "sleek_us": sl_sk_tma_us,
                 "pytorch_eager_us": pt_sk_us,
                 "speedup_vs_eager": round(pt_sk_us / max(sl_sk_tma_us, 1e-6), 2),
             },
             {
-                "workload": "Split-K FP8 Blockwise GEMM 1x128 x 128x128 (Pure-PTX decode)",
+                "workload": "Split-K FP8 Blockwise GEMM 1x128 x 128x128 (CuTe AOT decode)",
                 "shape": f"M={Msk}, N={Nsk}, K={Ksk}",
                 "sleek_us": sl_skf_us,
                 "pytorch_eager_us": pt_skf_us,
@@ -1031,7 +1032,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
     rows.extend(_bench_splitk())
     torch.cuda.empty_cache()
 
-    # 9. Pure-PTX DeepSeek FP8 Blockwise Dense GEMM (M=2048, N=2048, K=2048)
+    # 9. CuTe AOT DeepSeek FP8 Blockwise Dense GEMM (M=2048, N=2048, K=2048)
     def _bench_fp8_dense() -> dict[str, Any]:
         Mfp, Nfp, Kfp = 2048, 2048, 2048
         with torch.no_grad():
@@ -1042,7 +1043,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
             pt_fp8_us = _time_torch_us(lambda: _pytorch_dequant_fp8_blockwise(a_fp8, sa, b_fp8, sb))
             sl_fp8_us = _time_torch_us(lambda: st.fp8_blockwise_gemm(a_fp8, sa, b_fp8, sb))
         return {
-            "workload": "FP8 Blockwise GEMM 1x128 x 128x128 (Pure-PTX)",
+            "workload": "FP8 Blockwise GEMM 1x128 x 128x128 (CuTe AOT)",
             "shape": f"{Mfp}x{Nfp}x{Kfp}",
             "sleek_us": sl_fp8_us,
             "pytorch_eager_us": pt_fp8_us,
@@ -1052,7 +1053,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
     rows.append(_bench_fp8_dense())
     torch.cuda.empty_cache()
 
-    # 10. Pure-PTX DeepSeek Absorbed Paged MLA Decode (B=8, H=32, L=1024, D_lat=512, D_rope=64)
+    # 10. CuTe AOT DeepSeek Absorbed Paged MLA Decode (B=8, H=32, L=1024, D_lat=512, D_rope=64)
     def _bench_mla() -> dict[str, Any]:
         Bm, Hm, Lm, Dl, Dr, bsz = 8, 32, 1024, 512, 64, 16
         n_blks_seq = Lm // bsz
@@ -1080,7 +1081,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
                 lambda: st.mla_paged_decode(q_nope, q_pe, ckv, kpe, page_table, kv_lens, scale=mla_scale)
             )
         return {
-            "workload": "MLA Absorbed Paged Decode (Pure-PTX, BF16)",
+            "workload": "MLA Absorbed Paged Decode (CuTe AOT, BF16)",
             "shape": f"B={Bm}, H={Hm}, L={Lm}, D_lat={Dl}, D_rope={Dr}",
             "sleek_us": sl_mla_us,
             "pytorch_eager_us": pt_mla_us,
@@ -1090,7 +1091,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
     rows.append(_bench_mla())
     torch.cuda.empty_cache()
 
-    # 11. Pure-PTX W4A16 NVFP4 Weight-Only Decode Linear (B=4, K=4096, N=4096, gs=64)
+    # 11. CuTe AOT W4A16 NVFP4 Weight-Only Decode Linear (B=4, K=4096, N=4096, gs=64)
     def _bench_w4a16() -> dict[str, Any]:
         Bw, Kw, Nw = 4, 4096, 4096
         with torch.no_grad():
@@ -1104,7 +1105,7 @@ def _bench_pytorch_head_to_head(*, quick: bool = False) -> dict[str, Any]:
             pt_w4_us = _time_torch_us(lambda: F.linear(x_w4, w_bf16))
             sl_w4_us = _time_torch_us(lambda: st.w4a16_linear(x_w4, w_q, w_sc, fmt="nvfp4", group_size=64))
         return {
-            "workload": "W4A16 NVFP4 Linear decode (Pure-PTX, gs=64)",
+            "workload": "W4A16 NVFP4 Linear decode (CuTe AOT, gs=64)",
             "shape": f"B={Bw}, K={Kw}, N={Nw}",
             "sleek_us": sl_w4_us,
             "pytorch_eager_us": pt_w4_us,
@@ -1314,7 +1315,7 @@ def _dry_run_summary(sleek_ver: str, out_path: Path, wheel_dir: str | None, with
             "wheel_sleek_ptx_kb": wheel_ptx_kb,
             "source": wheel_src,
         },
-        "planned_local_pure_ptx_ops": [
+        "planned_local_cute_aot_ops": [
             "sleek.ssm.mamba2_ssd_chunk_scan",
             "sleek.splitk.splitk_bf16_gemm (deterministic + tma_reduce)",
             "sleek.blockwise_fp8.fp8_blockwise_gemm",
@@ -1441,8 +1442,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  Flex: {r['name']} -> {r['median_us']} us ({r['effective_tflops']} eff TF/s, regs={r['regs']}, stk={r['stack_bytes']}B)")
     for r in local_gpu["autograd"]:
         print(f"  AG:   {r['name']} -> {r['median_us']} us (slab={r['slab_kib']} KiB)")
-    for r in local_gpu.get("pure_ptx_ops", []):
-        print(f"  PTX:  {r['name']} -> {r['median_us']} us ({r['metric']})")
+    cute_ops = local_gpu["cute_aot_ops"] if "cute_aot_ops" in local_gpu else local_gpu.get("pure_ptx_ops", [])
+    for r in cute_ops:
+        print(f"  AOT:  {r['name']} -> {r['median_us']} us ({r['metric']})")
     for r in local_gpu["models_inference"]:
         print(f"  LM:   {r['model']} -> prefill(512)={r['prefill_512_ms']}ms ({r['prefill_tok_s']:,.0f} tok/s), decode={r['decode_tok_s']} tok/s")
     if pt_h2h is not None:

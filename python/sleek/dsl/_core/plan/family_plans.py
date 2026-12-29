@@ -365,7 +365,17 @@ def _schema_fields_grouped_gemm(facts):
              if is_fp4 else
              "PipelineUmmaAsync TMEM accumulator ring depth overlapping epilogue stores with next tile MMA (1 for 2-CTA 256x256)")
         )
+        if is_fp4 and mode == "var_k":
+            from ..base import EmitError
+            raise EmitError(
+                "E-LAYOUT",
+                f"grouped_gemm precision={prec!r} does not support mode='var_k' on tcgen05 "
+                "(hardware MmaMXF4Op/MmaMXF4NVF4Op require K-major operands; transpose inputs or use bf16/mxfp8)",
+                None,
+                "use bf16 or mxfp8 precision for mode='var_k', or transpose inputs to var_m",
+            )
         cta_group_legal = ChoiceSet((1, 2)) if mode in ("var_m", "var_m_nn") else ChoiceSet((1,))
+        threads_legal = ChoiceSet((256, 288)) if (prec in ("mxfp8", "mxfp4", "nvfp4")) else ChoiceSet((192, 288))
         return (
             PlanField("mma_op", legal=ChoiceSet((mma_op,)), pinnable=False, rules=(DefaultRule(
                 "gg_tcgen05_mma_op", lambda _f: True, mma_op, "derived",
@@ -465,10 +475,56 @@ def _schema_fields_grouped_gemm(facts):
                 "gg_pdl", lambda _f: True, False, "derived",
                 "Blackwell Programmatic Dependent Launch (PDL); opt-in via pin",
             ),)),
-            PlanField("grouped_gemm.threads", legal=ChoiceSet((288,)), pinnable=False, rules=(DefaultRule(
-                "gg_tcgen05_threads", lambda _f: True, 288, "derived",
-                "9 warps (4 epilogue + 1 MMA + 4 cp.async loader)",
-            ),)),
+            PlanField(
+                "grouped_gemm.tile_schedule",
+                inputs=("grouped_gemm.cta_group",),
+                omit_when_unpinned=True,
+                legal=ChoiceSet(("static", "clc")),
+                legal_hint="pin grouped_gemm.tile_schedule to 'static' (default) or 'clc' (hardware Cluster Launch Control, cta_group=1, threads=288)",
+                extra_check=lambda v, _f, r: (
+                    "grouped_gemm.tile_schedule='clc' currently requires grouped_gemm.cta_group=1"
+                    if (v == "clc" and int(r["grouped_gemm.cta_group"]) != 1) else None
+                ),
+                rules=(DefaultRule(
+                    "gg_tile_schedule_static", lambda _f: True, "static", "derived",
+                    "static persistent SM-resident loop or opt-in hardware Cluster Launch Control ('clc', warp 8 scheduler)",
+                ),),
+            ),
+            PlanField(
+                "grouped_gemm.online_tma_desc",
+                inputs=("grouped_gemm.tile_schedule", "grouped_gemm.cta_group"),
+                omit_when_unpinned=True,
+                legal=BoolDomain(),
+                legal_hint="pin grouped_gemm.online_tma_desc to True/False (requires tile_schedule='static' and cta_group=1)",
+                extra_check=lambda v, _f, r: (
+                    "grouped_gemm.online_tma_desc=True is incompatible with tile_schedule='clc' "
+                    "(tma_desc_ws has [max_ctas, 16] i64 capacity, but CLC launches grid=[max_tiles,1,1] causing OOB)"
+                    if (v and r.get("grouped_gemm.tile_schedule") == "clc") else (
+                        "grouped_gemm.online_tma_desc=True is incompatible with cta_group=2 "
+                        "(tma_desc_ws has [max_ctas, 16] i64 capacity, but cta_group=2 launches grid=[2*n_ctas,1,1] causing OOB)"
+                        if (v and int(r.get("grouped_gemm.cta_group", 1)) == 2) else None
+                    )
+                ),
+                rules=(DefaultRule(
+                    "gg_online_tma_desc_off", lambda _f: True, False, "derived",
+                    "opt-in device-side tensormap.replace + cp_fenceproxy + acquire (adds tma_desc_ws: [max_ctas, 16] i64; "
+                    "note: CuTe 4.9.0 atom_set_value rejects Python Pointer for tma_desc_ptr=, so cute.copy still reads .param descriptor)",
+                ),),
+            ),
+            PlanField(
+                "grouped_gemm.threads",
+                inputs=("grouped_gemm.tile_schedule",),
+                legal=threads_legal,
+                pinnable=True,
+                extra_check=lambda v, _f, r: (
+                    "grouped_gemm.tile_schedule='clc' requires grouped_gemm.threads=288 (warp 8 = CLC scheduler)"
+                    if (r.get("grouped_gemm.tile_schedule") == "clc" and int(v) != 288) else None
+                ),
+                rules=(DefaultRule(
+                    "gg_tcgen05_threads", lambda _f: True, 288, "derived",
+                    "9 warps default (288); opt-in zero-padding 192 (BF16: 6 warps) or 256 (block-scaled: 8 warps) when tile_schedule='static'",
+                ),),
+            ),
             PlanField("grouped_gemm.max_groups", legal=Unbounded("pos_int"), rules=(DefaultRule(
                 "gg_max_groups", lambda _f: True, MAX_GROUPS, "derived",
                 "SMEM offsets/tile-prefix-sum capacity (up to 256 experts)",
@@ -477,7 +533,7 @@ def _schema_fields_grouped_gemm(facts):
                 "gg_max_ctas", lambda _f: True, "launch", "derived",
                 "persistent SM-resident CTAs = launch-time max_active_clusters (device SM count, never compiled in)",
             ),)),
-            PlanField("threads", inputs=("grouped_gemm.threads",), legal=ChoiceSet((288,)), pinnable=False, rules=(DefaultRule(
+            PlanField("threads", inputs=("grouped_gemm.threads",), legal=threads_legal, pinnable=False, rules=(DefaultRule(
                 "gg_threads_alias", lambda _f: True, lambda _f, r: r["grouped_gemm.threads"], "derived", "grouped_gemm.threads",
             ),)),
             PlanField("grid", legal=Unbounded("str"), rules=(DefaultRule(

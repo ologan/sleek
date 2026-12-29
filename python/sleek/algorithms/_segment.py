@@ -485,7 +485,7 @@ def prefix_chunk_indices(
     stream: Any = None,
     target: str | None = None,
 ) -> ChunkIndices:
-    """Compute ragged per-batch chunk indices and segment metadata in one pure-PTX kernel."""
+    """Compute ragged per-batch chunk indices and segment metadata in one CuTe DSL Layer-2 AOT kernel."""
     fn = "prefix_chunk_indices"
     if len(boundary_mask.shape) != 2:
         raise ValueError(f"{fn}: boundary_mask must be 2-D [B, L], got {tuple(boundary_mask.shape)}")

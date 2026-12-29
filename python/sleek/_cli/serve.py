@@ -95,7 +95,7 @@ def _format_startup_banner(base_url: str, info: dict[str, Any], *, has_api_key: 
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from sleek.models.server import create_server_from_pretrained
+    from sleek.models.serve import create_server_from_pretrained
 
     try:
         server, startup_info = create_server_from_pretrained(

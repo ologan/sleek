@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Compatibility facade re-exporting Unified CuTe DSL (Layer-2 AOT) Blackwell autograd kernels from ``sleek.autograd._ptx``.
+"""Compatibility facade re-exporting Unified CuTe DSL (Layer-2 AOT) Blackwell autograd kernels from ``sleek.autograd._kernels``.
 
-All implementations now live in the cohesive :mod:`sleek.autograd._ptx` subpackage:
+All implementations now live in the cohesive :mod:`sleek.autograd._kernels` subpackage:
 - ``_common.py``: shared target/SM queries (delegating to ``sleek.ptx``) and cubin LRU cache registry
 - ``_mx8.py``: Row-MX8 (E4M3 + UE8M0 128x4) buffer sizing and width validation supporting arbitrary ``D >= 32, D % 32 == 0`` (incl. ``D > 4096``)
 - ``_rmsnorm.py``: ``[Add+]RMSNorm`` fwd, fwd+MX8, and R110-parity bwd
@@ -21,14 +21,14 @@ import os
 from collections import namedtuple
 from typing import Any
 
-from ._ptx._colsum import (
+from ._kernels._colsum import (
     compile_colsum_part_cubin,
     fast_colsum_gx,
     generate_colsum_part_ptx,
     get_fast_colsum_kernels,
     launch_fast_colsum_2d,
 )
-from ._ptx._common import (
+from ._kernels._common import (
     _TARGET_DEFAULT_SMS,
     FAST_NORM_MAX_CTAS,
     _ln_ptx_version,
@@ -49,7 +49,7 @@ from ._ptx._common import (
     resolve_target,
     supports_v8_256b,
 )
-from ._ptx._gelu import (
+from ._kernels._gelu import (
     _gelu_vec_width,
     compile_geglu_bwd_cubin,
     compile_geglu_fwd_cubin,
@@ -112,7 +112,7 @@ from ._ptx._gelu import (
     launch_swiglu_packed_fwd,
     launch_swiglu_packed_fwd_mx8,
 )
-from ._ptx._layernorm import (
+from ._kernels._layernorm import (
     _LN_BWD_MODES,
     _LN_FWD_MODES,
     _ln_bwd_block_x,
@@ -131,7 +131,7 @@ from ._ptx._layernorm import (
     layernorm_bwd_mode,
     layernorm_fwd_mode,
 )
-from ._ptx._layout import (
+from ._kernels._layout import (
     _emit_copy_or_cast_scalar,
     _emit_copy_or_cast_vec,
     _emit_copy_or_cast_vec8,
@@ -151,8 +151,8 @@ from ._ptx._layout import (
     launch_qkv_split_transpose_fwd,
     launch_transpose_4d_12,
 )
-from ._ptx._mx8 import mx8_scale_buffer_bytes
-from ._ptx._reduce import (
+from ._kernels._mx8 import mx8_scale_buffer_bytes
+from ._kernels._reduce import (
     compile_partial_dw_reduce_cubin,
     compile_partial_dw_reduce_v4_cubin,
     compile_xent_bwd_vec4_cubin,
@@ -164,7 +164,7 @@ from ._ptx._reduce import (
     launch_fast_xent_bwd_vec4,
     launch_partial_dw_reduce_v4,
 )
-from ._ptx._rmsnorm import (
+from ._kernels._rmsnorm import (
     _FWD_MULTIROW_MODES,
     _MULTIROW_MODES,
     _RMS_BWD_MODES,
@@ -207,7 +207,7 @@ _CacheInfo = namedtuple("_CacheInfo", ("hits", "misses", "maxsize", "currsize"))
 
 
 class _PtxCubinCacheBridge:
-    """Expose ``sleek.autograd._ptx`` cubin LRU caches to ``_gpu_kernels.clear_autograd_kernel_cache()``."""
+    """Expose ``sleek.autograd._kernels`` cubin LRU caches to ``_gpu_kernels.clear_autograd_kernel_cache()``."""
 
     @staticmethod
     def cache_info() -> Any:

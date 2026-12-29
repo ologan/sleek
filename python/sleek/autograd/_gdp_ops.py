@@ -4,7 +4,7 @@
 
 Provides exact ``float64`` NumPy unchunked recurrence reference forward/backward rules
 for tracing & ``check_grad``, and traces ``"gated_deltaproduct_chunk_scan"`` ops lowered
-to pure-PTX 8.8/9.5 Blackwell kernels in ``sleek.autograd._lower.ssm``.
+to CuTe DSL Layer-2 AOT Blackwell kernels in ``sleek.autograd._lower.ssm``.
 """
 from __future__ import annotations
 
@@ -42,7 +42,7 @@ def gated_deltaproduct_chunk_scan(
 ) -> Var | tuple[Var, Var]:
     """Differentiable chunkwise Gated DeltaProduct scan inside ``sleek.autograd``.
 
-    Backed by pure-PTX 8.8/9.5 Blackwell ``sleek.ssm.{gated_deltaproduct_chunk_scan,
+    Backed by CuTe DSL Layer-2 AOT Blackwell ``sleek.ssm.{gated_deltaproduct_chunk_scan,
     gated_deltaproduct_chunk_scan_bwd}`` on GPU (0 B spills, 0-bit deterministic, static-slab
     workspaces, hardware PDL) and exact unchunked ``float64`` sequential recurrence oracle
     on CPU for tracing and ``check_grad``.

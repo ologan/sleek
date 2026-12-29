@@ -71,6 +71,10 @@ __all__ = [
     "dsl_ptx_for",
     "list_aot_cache",
     "prune_aot_cache",
+    "clear_toolchain_cache",
+    "offline_index_path",
+    "pin_offline_index",
+    "resolve_portable_target",
 ]
 
 _DYNAMIC_WORKER_ENV_KEYS = (
@@ -101,24 +105,53 @@ def _is_offline_mode() -> tuple[bool, str]:
     return False, ""
 
 
+_TC_LOCK = threading.Lock()
+_CUTLASS_VER_CACHE: dict[tuple[str, ...], str] = {}
+_TC_INFO_CACHE: dict[tuple[Any, ...], tuple[str, str, str, str]] = {}
+
+_AOT_RECORD_LOCK = threading.Lock()
+_OFFLINE_INDEX_SCHEMA = "sleek.aot.offline_index.v1"
+_AOT_RECORD_SCHEMA = "sleek.aot.record.v1"
+
+
+def clear_toolchain_cache() -> None:
+    """Clear process-local toolchain version/signature caches (for tests or toolchain changes)."""
+    from .ptx import clear_ptxas_version_cache
+
+    with _TC_LOCK:
+        _CUTLASS_VER_CACHE.clear()
+        _TC_INFO_CACHE.clear()
+    clear_ptxas_version_cache()
+    comp_mod = sys.modules.get("sleek.dsl._device.compile")
+    clear_fn = getattr(comp_mod, "clear_toolchain_cache", None) if comp_mod is not None else None
+    if callable(clear_fn):
+        clear_fn()
+
+
 def _cutlass_ver_no_import() -> str:
-    """Read installed ``nvidia-cutlass-dsl`` version via metadata without importing ``cutlass``."""
+    """Read installed ``nvidia-cutlass-dsl`` version via metadata (memoized per ``sys.path`` + dir mtime)."""
+    sp_sig: list[tuple[str, int]] = []
+    for p in sys.path:
+        try:
+            mt = int(os.stat(p or ".").st_mtime_ns)
+        except OSError:
+            mt = -1
+        sp_sig.append((p, mt))
+    sp_key = tuple(sp_sig)
+    with _TC_LOCK:
+        cached = _CUTLASS_VER_CACHE.get(sp_key)
+        if cached is not None:
+            return cached
+    ver = "unknown"
     for pkg in ("nvidia-cutlass-dsl", "nvidia_cutlass_dsl", "cutlass"):
         try:
-            return importlib.metadata.version(pkg)
+            ver = importlib.metadata.version(pkg)
+            break
         except importlib.metadata.PackageNotFoundError:
             continue
-    return "unknown"
-
-
-def _ptxas_ver_str() -> str:
-    """Read ``ptxas --version`` summary without importing ``cutlass``."""
-    from .ptx import parse_ptxas_version
-
-    info = parse_ptxas_version()
-    if info.get("found") and info.get("raw"):
-        return str(info["raw"])
-    return "unknown"
+    with _TC_LOCK:
+        _CUTLASS_VER_CACHE[sp_key] = ver
+    return ver
 
 
 def _acf_tag_no_import() -> str:
@@ -129,20 +162,334 @@ def _acf_tag_no_import() -> str:
     return full_sha[:12] if full_sha else ""
 
 
-def _toolchain_sig_no_import() -> str:
-    """Compute compiler toolchain signature without importing ``cutlass``."""
+def _toolchain_info_no_import() -> tuple[str, str, str, str]:
+    """Return ``(cutlass_ver, ptxas_ver_raw, toolchain_sig, acf_tag)`` memoized on live binary/env keys."""
     from .ptx import parse_ptxas_version
 
-    parts: list[str] = []
     cver = _cutlass_ver_no_import()
+    pv = parse_ptxas_version()
+    acf_tag = _acf_tag_no_import()
+    p_path = pv.get("path")
+    stat_key: tuple[str, int, int] | None = None
+    if p_path:
+        try:
+            st = os.stat(p_path)
+            stat_key = (os.path.realpath(p_path), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            stat_key = None
+    cache_key = (cver, stat_key, acf_tag)
+    if stat_key is not None:
+        with _TC_LOCK:
+            cached = _TC_INFO_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    pver = str(pv["raw"]) if pv.get("found") and pv.get("raw") else "unknown"
+    parts: list[str] = []
     if cver != "unknown":
         parts.append(f"cutlass={cver}")
-    pv = parse_ptxas_version()
     if pv.get("found") and pv.get("short") and pv["short"] != "unknown":
         parts.append(f"ptxas={pv['short']}")
     base = "|".join(parts) or "unknown"
-    acf_tag = _acf_tag_no_import()
-    return f"{base}|acf={acf_tag}" if acf_tag else base
+    tc_sig = f"{base}|acf={acf_tag}" if acf_tag else base
+    info = (cver, pver, tc_sig, acf_tag)
+    if stat_key is not None:
+        with _TC_LOCK:
+            _TC_INFO_CACHE[cache_key] = info
+    return info
+
+
+def _ptxas_ver_str() -> str:
+    """Read ``ptxas --version`` summary without importing ``cutlass`` (memoized)."""
+    return _toolchain_info_no_import()[1]
+
+
+def _toolchain_sig_no_import() -> str:
+    """Compute compiler toolchain signature without importing ``cutlass`` (memoized)."""
+    return _toolchain_info_no_import()[2]
+
+
+def _resolve_with_sass(with_sass: bool | None) -> bool:
+    """Return True iff full ``nvdisasm`` SASS disassembly is requested (default False)."""
+    if with_sass is not None:
+        return bool(with_sass)
+    return os.environ.get("SLEEK_AOT_SASS", "").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_portable_target(
+    ptx_text: str,
+    *,
+    requested_target: str | None = None,
+    block_scaled: bool | None = None,
+) -> str:
+    """Route ``ptx_text`` to its minimum compatible Blackwell SM target via ``sleek_ptx``.
+
+    Defaults portable datacenter PTX to ``sm_100f`` and strictly preserves ``sm_103f -> sm_103a``
+    (and ``sm_107f -> sm_107a``, ``sm_110f -> sm_110a``) block-scaled resolution.
+    """
+    from sleek_ptx import min_target_for_ptx
+
+    return str(
+        min_target_for_ptx(
+            ptx_text,
+            requested_target=requested_target,
+            block_scaled=block_scaled,
+        )
+    )
+
+
+def _cas_mirror_entry(
+    *,
+    logical_key: str,
+    kind: str,
+    name: str,
+    target: str,
+    meta: Mapping[str, Any],
+    so_path: Path,
+    hdr_path: Path,
+    man_path: Path,
+    ptx_path: Path | None,
+    max_regs: int | None,
+    nofma: bool,
+    min_blocks_per_mp: int | None,
+    acf_sha: str = "",
+) -> None:
+    """Mirror a published AOT entry into the unified 2-level CAS (no-op when disabled)."""
+    try:
+        from ._cas import CasStore, cas_enabled, level2_key, ptx_norm_sha256
+
+        if not cas_enabled():
+            return
+        sb = meta.get("stack_bytes")
+        if not (isinstance(sb, int) and not isinstance(sb, bool)):
+            return
+        p_sha = ""
+        if ptx_path is not None and ptx_path.is_file():
+            p_sha = ptx_norm_sha256(ptx_path.read_text(encoding="utf-8", errors="replace"))
+        else:
+            p_sha = str(meta.get("ptx_norm") or "")
+        if not p_sha:
+            return
+        tc_sig = str(meta.get("toolchain_sig") or "")
+        ptxas_ver = tc_sig.split("ptxas=", 1)[1].split("|", 1)[0] if "ptxas=" in tc_sig else "unknown"
+        flags: list[str] = []
+        if nofma:
+            flags.append("--fmad=false")
+        if max_regs is not None:
+            flags.append(f"--maxrregcount={int(max_regs)}")
+        k2 = level2_key(
+            ptx_norm_sha=p_sha,
+            ptxas_flags=flags,
+            max_regs=max_regs,
+            fmad=not bool(nofma),
+            target=target,
+            ptxas_ver=ptxas_ver,
+            acf_sha=acf_sha,
+            min_blocks_per_mp=min_blocks_per_mp,
+        )
+        files: dict[str, Path] = {"so": so_path, "h": hdr_path, "manifest": man_path}
+        if ptx_path is not None and ptx_path.is_file():
+            files["ptx"] = ptx_path
+        cs = CasStore()
+        cs.put_l2(
+            k2,
+            blob_files=files,
+            target=target,
+            ptx_norm_sha=p_sha,
+            regs=meta.get("regs"),
+            stack_bytes=sb,
+            ptxas_flags=flags,
+            max_regs=max_regs,
+            fmad=not bool(nofma),
+            ptxas_ver=ptxas_ver,
+            acf_sha=acf_sha,
+            min_blocks_per_mp=min_blocks_per_mp,
+            lint=meta.get("lint") if isinstance(meta.get("lint"), Mapping) else None,
+            max_glibc=str(meta.get("max_glibc") or ""),
+        )
+        cs.put_l1(
+            logical_key,
+            ptx_norm_sha=p_sha,
+            l2_key=k2,
+            target=target,
+            kind=kind,
+            name=name,
+            meta={"cache_key": meta.get("cache_key", "")},
+        )
+    except Exception:
+        pass
+
+
+def _record_aot_event(record: Mapping[str, Any]) -> None:
+    """Append one JSONL record to ``SLEEK_AOT_RECORD`` when set (zero overhead when unset)."""
+    rec_path = os.environ.get("SLEEK_AOT_RECORD", "").strip()
+    if not rec_path:
+        return
+    payload = dict(record)
+    payload.setdefault("schema", _AOT_RECORD_SCHEMA)
+    line = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    p = Path(rec_path).expanduser()
+    with _AOT_RECORD_LOCK:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                view = memoryview(line)
+                written = 0
+                while written < len(view):
+                    written += os.write(fd, view[written:])
+            finally:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+        finally:
+            os.close(fd)
+
+
+def offline_index_path(cache_dir: str | Path | None, target: str) -> Path:
+    """Return path to the pinned offline index file for ``target`` under ``cache_dir``."""
+    root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
+    return root / str(target) / "offline_index.json"
+
+
+_SAFE_ENTRY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _safe_entry_dir(base_dir: Path, name: str, label: str) -> Path:
+    s = str(name)
+    if not s or s in (".", "..") or "\x00" in s or "/" in s or "\\" in s or not _SAFE_ENTRY_RE.match(s):
+        raise ValueError(f"unsafe {label} segment {name!r}")
+    base_res = base_dir.resolve()
+    cand_res = (base_res / s).resolve()
+    if not cand_res.is_relative_to(base_res):
+        raise ValueError(f"{label} escapes {base_res}: {name!r}")
+    return cand_res
+
+
+def _factory_logical_key(
+    *,
+    name: str,
+    mod_name: str,
+    qualname: str,
+    factory_kwargs_json: str,
+    arg_specs_json: str,
+    target: str,
+    max_regs: int | None,
+    min_blocks_per_mp: int | None,
+    nofma: bool,
+    frontend_next: bool,
+    spill_free_candidates: Sequence[int | None] | None = None,
+    acf_tag: str = "",
+    divmod_semantics_mode: str = "",
+    disable_ext_compile: bool = False,
+) -> str:
+    payload: dict[str, Any] = {
+        "kind": "cute_factory",
+        "name": str(name),
+        "mod_name": str(mod_name),
+        "qualname": str(qualname),
+        "factory_kwargs_json": str(factory_kwargs_json),
+        "arg_specs_json": str(arg_specs_json),
+        "target": str(target),
+        "max_regs": int(max_regs) if max_regs is not None else None,
+        "min_blocks_per_mp": int(min_blocks_per_mp) if min_blocks_per_mp is not None else None,
+        "nofma": bool(nofma),
+        "frontend_next": bool(frontend_next),
+    }
+    if spill_free_candidates is not None:
+        payload["spill_free_candidates"] = [int(c) if c is not None else None for c in spill_free_candidates]
+    if acf_tag:
+        payload["acf_tag"] = str(acf_tag)
+    if divmod_semantics_mode:
+        payload["divmod_semantics"] = str(divmod_semantics_mode)
+    if disable_ext_compile:
+        payload["disable_ext_compile"] = True
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
+
+
+def _program_logical_key(
+    *,
+    name: str,
+    target: str,
+    program_hash: str,
+    plan_hash: str,
+    max_regs: int | None,
+    min_blocks_per_mp: int | None,
+    nofma: bool,
+) -> str:
+    payload: dict[str, Any] = {
+        "kind": "program",
+        "name": str(name),
+        "target": str(target),
+        "program_hash": str(program_hash),
+        "plan_hash": str(plan_hash),
+        "max_regs": int(max_regs) if max_regs is not None else None,
+        "min_blocks_per_mp": int(min_blocks_per_mp) if min_blocks_per_mp is not None else None,
+        "nofma": bool(nofma),
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
+
+
+def _load_offline_index(idx_path: Path) -> dict[str, dict[str, Any]]:
+    if not idx_path.is_file():
+        return {}
+    try:
+        doc = json.loads(idx_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("schema") != _OFFLINE_INDEX_SCHEMA:
+        return {}
+    entries = doc.get("entries")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _update_offline_index(root: Path, target: str, logical_key: str, entry: Mapping[str, Any]) -> None:
+    idx_path = root / str(target) / "offline_index.json"
+    with _aot_entry_lock(idx_path.parent / ".offline_index"):
+        entries = _load_offline_index(idx_path)
+        entries[str(logical_key)] = dict(entry)
+        doc = {"schema": _OFFLINE_INDEX_SCHEMA, "target": str(target), "entries": entries}
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = idx_path.parent / f"{idx_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            tmp.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, idx_path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+
+def pin_offline_index(
+    cache_dir: str | Path,
+    target: str,
+    entries: Mapping[str, Mapping[str, Any]],
+) -> Path:
+    """Atomically write/merge a pinned ``offline_index.json`` for ``target`` under ``cache_dir``."""
+    root = Path(cache_dir)
+    idx_path = root / str(target) / "offline_index.json"
+    with _aot_entry_lock(idx_path.parent / ".offline_index"):
+        merged = _load_offline_index(idx_path)
+        for lk, val in entries.items():
+            merged[str(lk)] = dict(val)
+        doc = {"schema": _OFFLINE_INDEX_SCHEMA, "target": str(target), "entries": merged}
+        idx_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = idx_path.parent / f"{idx_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            tmp.write_text(json.dumps(doc, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, idx_path)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+    return idx_path
 
 
 def _sanitize_export_name(raw_name: str) -> str:
@@ -321,7 +668,7 @@ def _resolve_module_source_bytes(mod_name: str, mod_file: str | Path | None = No
 
 
 # ---------------------------------------------------------------------------
-# Pruned, Stat-Memoized AST-Transitive Dependency Hashing
+# Pruned, Stat-Memoized, Normalized & Symbol-Level AST-Transitive Dep Hashing
 # ---------------------------------------------------------------------------
 
 _SLEEK_PKG_ROOT: Path = Path(__file__).resolve().parent
@@ -350,9 +697,84 @@ _AST_DEP_PREFIX_PRUNE: tuple[str, ...] = (
     "sleek.dsl._core.lfam",
 )
 
+# High-blast shared helper modules eligible for sound per-symbol transitive intra-file closure.
+_HIGH_BLAST_SHARED_RELPATHS: frozenset[str] = frozenset(
+    {
+        "dsl/_core/base.py",
+        "dsl/_core/target_caps.py",
+        "dsl/_core/arch_ops.py",
+        "dsl/_core/emit/_ptx_intrinsics.py",
+        "dsl/_device/arch_ops.py",
+    }
+)
+
+_DYNAMIC_GLOBAL_CALLS: frozenset[str] = frozenset(
+    {"exec", "eval", "globals", "locals", "vars", "__import__", "import_module"}
+)
+
 _AST_DEP_STAT_LOCK = threading.Lock()
-# (pkg_root_str, abs_path_str) -> (sha256_hex, direct_dep_paths)
-_AST_DEP_STAT_CACHE: dict[tuple[str, str], tuple[str, tuple[Path, ...]]] = {}
+# (pkg_root_str, abs_path_str) -> (raw_sha256, _ParsedAstDepEntry)
+_AST_DEP_STAT_CACHE: dict[tuple[str, str], tuple[str, Any]] = {}
+# raw_sha256 -> normalized_ast_sha256
+_NORM_SOURCE_SHA_CACHE: dict[str, str] = {}
+
+
+def _is_docstring_stmt(stmt: Any) -> bool:
+    import ast
+
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _strip_docstrings(tree: Any) -> Any:
+    """Strip leading docstrings in place (call only when ``__doc__`` is not referenced)."""
+    import ast
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.body and _is_docstring_stmt(node.body[0]):
+                if len(node.body) > 1:
+                    node.body = node.body[1:]
+                elif isinstance(node, ast.Module):
+                    node.body = []
+                else:
+                    node.body = [ast.Pass()]
+    return tree
+
+
+def _uses_dunder_doc(tree: Any) -> bool:
+    import ast
+
+    return any(isinstance(n, ast.Name) and n.id == "__doc__" for n in ast.walk(tree))
+
+
+def _normalized_source_sha256(raw: bytes, filename: str = "<module>") -> str:
+    """Hash normalized Python AST (comments, whitespace, line numbers, and unused docstrings stripped).
+
+    Falls back cleanly to raw SHA-256 on ``SyntaxError``. Memoized by raw SHA-256.
+    """
+    import ast
+
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    with _AST_DEP_STAT_LOCK:
+        hit = _NORM_SOURCE_SHA_CACHE.get(raw_sha)
+    if hit is not None:
+        return hit
+    try:
+        tree = ast.parse(raw.decode("utf-8", errors="replace"), filename=filename)
+        if not _uses_dunder_doc(tree):
+            _strip_docstrings(tree)
+        norm_sha = hashlib.sha256(
+            ast.dump(tree, annotate_fields=True, include_attributes=False).encode("utf-8")
+        ).hexdigest()
+    except SyntaxError:
+        norm_sha = raw_sha
+    with _AST_DEP_STAT_LOCK:
+        _NORM_SOURCE_SHA_CACHE[raw_sha] = norm_sha
+    return norm_sha
 
 
 def _is_pruned_sleek_mod(mod: str) -> bool:
@@ -364,26 +786,306 @@ def _is_pruned_sleek_mod(mod: str) -> bool:
     return False
 
 
-def _resolve_sleek_mod_to_file(mod: str, pkg_root: Path) -> Path | None:
-    """Map an absolute ``sleek.*`` module name to its ``.py`` path without importing or traversing ``__init__.py``."""
+def _resolve_sleek_mod_to_file(mod: str, pkg_root: Path, *, allow_init: bool = False) -> Path | None:
+    """Map an absolute ``sleek.*`` module name to its ``.py`` path (``__init__.py`` only when ``allow_init=True``)."""
     if not mod or not mod.startswith("sleek.") or _is_pruned_sleek_mod(mod):
         return None
     parts = mod.split(".")[1:]
     if not parts or any(not part or part in (".", "..") for part in parts):
         return None
     cand = pkg_root.joinpath(*parts[:-1], parts[-1] + ".py")
-    if not cand.is_file():
-        return None
-    resolved = cand.resolve()
-    if resolved.name == "__init__.py":
-        return None
-    return resolved
+    if cand.is_file():
+        resolved = cand.resolve()
+        if resolved.name != "__init__.py":
+            return resolved
+    if allow_init:
+        init_cand = pkg_root.joinpath(*parts, "__init__.py")
+        if init_cand.is_file():
+            return init_cand.resolve()
+    return None
 
 
-def _extract_direct_ast_deps(raw: bytes, file_path: Path, pkg_root: Path) -> tuple[Path, ...]:
-    """Parse ``raw`` Python source and return sorted direct ``sleek.*`` dependency file paths."""
+def _is_shared_high_blast_file(path: Path, pkg_root: Path) -> bool:
+    try:
+        rel = path.relative_to(pkg_root).as_posix()
+    except ValueError:
+        return False
+    return rel in _HIGH_BLAST_SHARED_RELPATHS
+
+
+def _ast_import_bindings(
+    node: Any,
+    pkg_parts: list[str] | None,
+    pkg_root: Path,
+    self_path: Path,
+) -> tuple[list[tuple[str, Path, str | None]], dict[str, Path], bool]:
+    """Extract ``(local_name, dep_path, imported_sym_or_None)`` bindings and module aliases."""
     import ast
 
+    sym_bindings: list[tuple[str, Path, str | None]] = []
+    mod_aliases: dict[str, Path] = {}
+    has_star = False
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            resolved = _resolve_sleek_mod_to_file(alias.name, pkg_root)
+            if resolved is not None and resolved != self_path:
+                bound = alias.asname or alias.name.split(".")[0]
+                if alias.asname:
+                    mod_aliases[alias.asname] = resolved
+                elif "." not in alias.name:
+                    mod_aliases[alias.name] = resolved
+                sym_bindings.append((bound, resolved, None))
+    elif isinstance(node, ast.ImportFrom):
+        base: str | None = None
+        if node.level == 0:
+            base = node.module or ""
+            if not (base == "sleek" or base.startswith("sleek.")):
+                return [], {}, False
+        elif pkg_parts is not None:
+            up = node.level - 1
+            if up < len(pkg_parts):
+                parent = ".".join(pkg_parts[: len(pkg_parts) - up])
+                base = f"{parent}.{node.module}" if node.module else parent
+        if base is None:
+            return [], {}, False
+        base_file = _resolve_sleek_mod_to_file(base, pkg_root) if base.startswith("sleek.") else None
+        base_init = (
+            _resolve_sleek_mod_to_file(base, pkg_root, allow_init=True)
+            if (base_file is None and base.startswith("sleek."))
+            else None
+        )
+        if base_file == self_path:
+            base_file = None
+        if base_init == self_path:
+            base_init = None
+        for alias in node.names:
+            if alias.name == "*":
+                has_star = True
+                target_f = base_file if base_file is not None else base_init
+                if target_f is not None:
+                    sym_bindings.append(("*", target_f, None))
+                continue
+            sub_mod = f"{base}.{alias.name}" if base else alias.name
+            sub_file = _resolve_sleek_mod_to_file(sub_mod, pkg_root)
+            if sub_file is not None and sub_file != self_path:
+                local_name = alias.asname or alias.name
+                mod_aliases[local_name] = sub_file
+                sym_bindings.append((local_name, sub_file, None))
+            elif base_file is not None:
+                local_name = alias.asname or alias.name
+                sym_bindings.append((local_name, base_file, alias.name))
+            elif base_init is not None:
+                # Only attribute to package __init__.py when alias is not a subpackage directory.
+                sub_parts = sub_mod.split(".")[1:]
+                subpkg_init = pkg_root.joinpath(*sub_parts, "__init__.py")
+                if not subpkg_init.is_file():
+                    local_name = alias.asname or alias.name
+                    sym_bindings.append((local_name, base_init, alias.name))
+    return sym_bindings, mod_aliases, has_star
+
+
+def _collect_dep_sym_reqs_in_nodes(
+    nodes: Sequence[Any],
+    pkg_parts: list[str] | None,
+    pkg_root: Path,
+    self_path: Path,
+    *,
+    extra_mod_aliases: Mapping[str, Path] | None = None,
+) -> tuple[dict[Path, frozenset[str] | None], bool]:
+    """Collect ``{dep_path: frozenset(used_syms) | None}`` from ``nodes`` (``None`` = whole module)."""
+    import ast
+
+    reqs: dict[Path, set[str] | None] = {}
+    mod_aliases: dict[str, Path] = dict(extra_mod_aliases or {})
+    dyn_aliases: set[str] = set()
+    sys_aliases: set[str] = {"sys"}
+    sys_modules_aliases: set[str] = set()
+    dyn_mod_aliases: set[str] = {"builtins", "importlib"}
+    has_dynamic = False
+
+    def _add_req(dep_p: Path, sym: str | None) -> None:
+        if dep_p == self_path:
+            return
+        if sym is None:
+            reqs[dep_p] = None
+            return
+        cur = reqs.get(dep_p, set())
+        if cur is not None:
+            cur.add(sym)
+            reqs[dep_p] = cur
+
+    def _ensure_dep(dep_p: Path) -> None:
+        if dep_p != self_path and dep_p not in reqs:
+            reqs[dep_p] = set()
+
+    for root_node in nodes:
+        for n in ast.walk(root_node):
+            if isinstance(n, ast.Import):
+                for alias in n.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    if alias.name == "sys":
+                        sys_aliases.add(local)
+                    elif alias.name in ("builtins", "importlib"):
+                        dyn_mod_aliases.add(local)
+            elif isinstance(n, ast.ImportFrom) and n.level == 0:
+                mod = n.module or ""
+                for alias in n.names:
+                    local = alias.asname or alias.name
+                    if alias.name in _DYNAMIC_GLOBAL_CALLS:
+                        dyn_aliases.add(local)
+                    elif mod == "sys" and alias.name == "modules":
+                        sys_modules_aliases.add(local)
+                    elif mod in ("builtins", "importlib") and alias.name == "*":
+                        has_dynamic = True
+
+    # Propagate aliases of sys.modules (e.g. `m = sys.modules; m["sleek.sub"]`).
+    _alias_changed = True
+    while _alias_changed:
+        _alias_changed = False
+        for root_node in nodes:
+            for n in ast.walk(root_node):
+                if isinstance(n, ast.Assign):
+                    val = n.value
+                    tgt_list = n.targets
+                elif isinstance(n, ast.AnnAssign) and n.value is not None:
+                    val = n.value
+                    tgt_list = [n.target]
+                else:
+                    continue
+                is_sys_mods = (isinstance(val, ast.Name) and val.id in sys_modules_aliases) or (
+                    isinstance(val, ast.Attribute)
+                    and val.attr == "modules"
+                    and isinstance(val.value, ast.Name)
+                    and val.value.id in sys_aliases
+                )
+                if not is_sys_mods:
+                    continue
+                for tgt in tgt_list:
+                    if isinstance(tgt, ast.Name) and tgt.id not in sys_modules_aliases:
+                        sys_modules_aliases.add(tgt.id)
+                        _alias_changed = True
+
+    for root_node in nodes:
+        for n in ast.walk(root_node):
+            if isinstance(n, (ast.Import, ast.ImportFrom)):
+                binds, aliases, star = _ast_import_bindings(n, pkg_parts, pkg_root, self_path)
+                if star:
+                    has_dynamic = True
+                for _local, dp, sym in binds:
+                    if sym is None:
+                        _ensure_dep(dp)
+                        if star:
+                            _add_req(dp, None)
+                    else:
+                        _add_req(dp, sym)
+                mod_aliases.update(aliases)
+            elif isinstance(n, ast.Subscript):
+                val = n.value
+                if isinstance(val, ast.Name) and val.id in sys_modules_aliases:
+                    has_dynamic = True
+                elif isinstance(val, ast.Attribute) and val.attr == "modules" and isinstance(val.value, ast.Name) and val.value.id in sys_aliases:
+                    has_dynamic = True
+            elif isinstance(n, ast.Call):
+                fn = n.func
+                if isinstance(fn, ast.Name):
+                    nm: str | None = fn.id
+                    if nm in _DYNAMIC_GLOBAL_CALLS or nm in dyn_aliases:
+                        has_dynamic = True
+                elif isinstance(fn, ast.Attribute):
+                    nm = fn.attr
+                    if nm in _DYNAMIC_GLOBAL_CALLS:
+                        has_dynamic = True
+                    elif isinstance(fn.value, ast.Name) and fn.value.id in dyn_mod_aliases and nm in _DYNAMIC_GLOBAL_CALLS:
+                        has_dynamic = True
+                else:
+                    nm = None
+                if nm in ("getattr", "setattr") and n.args:
+                    a0 = n.args[0]
+                    if isinstance(a0, ast.Name) and (a0.id in mod_aliases or a0.id in sys_modules_aliases):
+                        if a0.id in mod_aliases:
+                            _add_req(mod_aliases[a0.id], None)
+                        else:
+                            has_dynamic = True
+                    elif isinstance(a0, ast.Attribute) and a0.attr == "modules":
+                        has_dynamic = True
+
+    if mod_aliases:
+        attr_value_ids: set[int] = set()
+        for root_node in nodes:
+            for n in ast.walk(root_node):
+                if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name):
+                    dep_p = mod_aliases.get(n.value.id)
+                    if dep_p is not None:
+                        attr_value_ids.add(id(n.value))
+                        _add_req(dep_p, n.attr)
+        for root_node in nodes:
+            for n in ast.walk(root_node):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in mod_aliases:
+                    if id(n) not in attr_value_ids:
+                        _add_req(mod_aliases[n.id], None)
+
+    out: dict[Path, frozenset[str] | None] = {}
+    for dp, val in sorted(reqs.items(), key=lambda kv: kv[0]):
+        if val is None or has_dynamic:
+            out[dp] = None
+        elif val:
+            out[dp] = frozenset(val)
+        else:
+            out[dp] = None
+    return out, has_dynamic
+
+
+def _target_names_of(target: Any) -> list[str]:
+    import ast
+
+    out: list[str] = []
+    if isinstance(target, ast.Name):
+        out.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            out.extend(_target_names_of(elt))
+    elif isinstance(target, ast.Starred):
+        out.extend(_target_names_of(target.value))
+    return out
+
+
+def _has_non_name_target(target: Any) -> bool:
+    import ast
+
+    if isinstance(target, ast.Name):
+        return False
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return any(_has_non_name_target(elt) for elt in target.elts)
+    if isinstance(target, ast.Starred):
+        return _has_non_name_target(target.value)
+    return True
+
+
+@dataclass
+class _ParsedAstDepEntry:
+    raw_sha: str
+    norm_sha: str
+    direct_deps: tuple[Path, ...]
+    direct_sym_reqs: dict[Path, frozenset[str] | None]
+    is_shared_symbol_eligible: bool
+    is_dynamic_full: bool
+    sym_ast_sha: dict[str, str]
+    sym_refs: dict[str, frozenset[str]]
+    sym_dep_reqs: dict[str, dict[Path, frozenset[str] | None]]
+    sym_reexports: dict[str, tuple[Path, str | None]]
+    always_syms: frozenset[str]
+    closure_cache: dict[Any, tuple[str, dict[Path, frozenset[str] | None]]]
+
+
+def _parse_ast_dep_entry(
+    raw: bytes,
+    file_path: Path,
+    pkg_root: Path,
+) -> _ParsedAstDepEntry:
+    """Parse ``raw`` once into normalized AST digest, direct deps, and (if eligible) per-symbol tables."""
+    import ast
+
+    raw_sha = hashlib.sha256(raw).hexdigest()
     try:
         rel = file_path.relative_to(pkg_root)
         pkg_parts: list[str] | None = ["sleek", *rel.parent.parts]
@@ -393,44 +1095,264 @@ def _extract_direct_ast_deps(raw: bytes, file_path: Path, pkg_root: Path) -> tup
     try:
         tree = ast.parse(raw.decode("utf-8", errors="replace"), filename=str(file_path))
     except SyntaxError:
-        return ()
+        return _ParsedAstDepEntry(
+            raw_sha=raw_sha,
+            norm_sha=raw_sha,
+            direct_deps=(),
+            direct_sym_reqs={},
+            is_shared_symbol_eligible=False,
+            is_dynamic_full=True,
+            sym_ast_sha={},
+            sym_refs={},
+            sym_dep_reqs={},
+            sym_reexports={},
+            always_syms=frozenset(),
+            closure_cache={},
+        )
 
-    deps: set[Path] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                resolved = _resolve_sleek_mod_to_file(alias.name, pkg_root)
-                if resolved is not None:
-                    deps.add(resolved)
-        elif isinstance(node, ast.ImportFrom):
-            if node.level == 0:
-                base = node.module or ""
-                if base == "sleek" or base.startswith("sleek."):
-                    for alias in node.names:
-                        if alias.name and alias.name != "*":
-                            resolved = _resolve_sleek_mod_to_file(f"{base}.{alias.name}", pkg_root)
-                            if resolved is not None:
-                                deps.add(resolved)
-                    if base.startswith("sleek."):
-                        resolved = _resolve_sleek_mod_to_file(base, pkg_root)
-                        if resolved is not None:
-                            deps.add(resolved)
-            elif pkg_parts is not None:
-                up = node.level - 1
-                if up < len(pkg_parts):
-                    base = ".".join(pkg_parts[: len(pkg_parts) - up])
-                    full = f"{base}.{node.module}" if node.module else base
-                    for alias in node.names:
-                        if alias.name and alias.name != "*":
-                            resolved = _resolve_sleek_mod_to_file(f"{full}.{alias.name}", pkg_root)
-                            if resolved is not None:
-                                deps.add(resolved)
-                    if node.module:
-                        resolved = _resolve_sleek_mod_to_file(full, pkg_root)
-                        if resolved is not None:
-                            deps.add(resolved)
-    deps.discard(file_path)
-    return tuple(sorted(deps))
+    if not _uses_dunder_doc(tree):
+        _strip_docstrings(tree)
+    norm_sha = hashlib.sha256(
+        ast.dump(tree, annotate_fields=True, include_attributes=False).encode("utf-8")
+    ).hexdigest()
+
+    direct_sym_reqs, has_dynamic = _collect_dep_sym_reqs_in_nodes(
+        [tree], pkg_parts, pkg_root, file_path
+    )
+    direct_deps = tuple(sorted(direct_sym_reqs.keys()))
+
+    eligible = _is_shared_high_blast_file(file_path, pkg_root) and (not has_dynamic)
+    if not eligible:
+        return _ParsedAstDepEntry(
+            raw_sha=raw_sha,
+            norm_sha=norm_sha,
+            direct_deps=direct_deps,
+            direct_sym_reqs=direct_sym_reqs,
+            is_shared_symbol_eligible=False,
+            is_dynamic_full=has_dynamic,
+            sym_ast_sha={},
+            sym_refs={},
+            sym_dep_reqs={},
+            sym_reexports={},
+            always_syms=frozenset(),
+            closure_cache={},
+        )
+
+    sym_nodes: dict[str, list[Any]] = {}
+    sym_reexports: dict[str, tuple[Path, str | None]] = {}
+    top_mod_aliases: dict[str, Path] = {}
+    always_nodes: list[Any] = []
+    dyn_full = False
+
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            binds, aliases, star = _ast_import_bindings(stmt, pkg_parts, pkg_root, file_path)
+            if star:
+                dyn_full = True
+            top_mod_aliases.update(aliases)
+            for local_name, dp, imp_sym in binds:
+                sym_reexports[local_name] = (dp, imp_sym)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            sym_nodes.setdefault(stmt.name, []).append(stmt)
+        elif isinstance(stmt, ast.Assign):
+            names: list[str] = []
+            mixed_non_name = False
+            for t in stmt.targets:
+                names.extend(_target_names_of(t))
+                if _has_non_name_target(t):
+                    mixed_non_name = True
+            if not names or mixed_non_name:
+                always_nodes.append(stmt)
+            for nm in names:
+                sym_nodes.setdefault(nm, []).append(stmt)
+        elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+            names = _target_names_of(stmt.target)
+            if not names or _has_non_name_target(stmt.target):
+                always_nodes.append(stmt)
+            for nm in names:
+                sym_nodes.setdefault(nm, []).append(stmt)
+        elif isinstance(stmt, ast.Pass):
+            continue
+        elif isinstance(stmt, ast.Expr):
+            always_nodes.append(stmt)
+        else:
+            always_nodes.append(stmt)
+            dyn_full = True
+
+    if dyn_full:
+        return _ParsedAstDepEntry(
+            raw_sha=raw_sha,
+            norm_sha=norm_sha,
+            direct_deps=direct_deps,
+            direct_sym_reqs=direct_sym_reqs,
+            is_shared_symbol_eligible=True,
+            is_dynamic_full=True,
+            sym_ast_sha={},
+            sym_refs={},
+            sym_dep_reqs={},
+            sym_reexports={},
+            always_syms=frozenset(),
+            closure_cache={},
+        )
+
+    always_syms: set[str] = set()
+    if always_nodes:
+        sym_nodes["__top__"] = always_nodes
+        always_syms.add("__top__")
+
+    sym_ast_sha: dict[str, str] = {}
+    sym_refs: dict[str, frozenset[str]] = {}
+    sym_dep_reqs: dict[str, dict[Path, frozenset[str] | None]] = {}
+
+    for sym_name, s_nodes in sym_nodes.items():
+        h = hashlib.sha256()
+        refs: set[str] = set()
+        for sn in s_nodes:
+            h.update(ast.dump(sn, annotate_fields=True, include_attributes=False).encode("utf-8"))
+            h.update(b"\n")
+            for sub in ast.walk(sn):
+                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    refs.add(sub.id)
+        sym_ast_sha[sym_name] = h.hexdigest()
+        sym_refs[sym_name] = frozenset(refs)
+
+        local_aliases = {k: v for k, v in top_mod_aliases.items() if k in refs}
+        sub_reqs, sub_dyn = _collect_dep_sym_reqs_in_nodes(
+            s_nodes, pkg_parts, pkg_root, file_path, extra_mod_aliases=local_aliases
+        )
+        merged_reqs: dict[Path, set[str] | None] = {
+            dp: (None if v is None else set(v)) for dp, v in sub_reqs.items()
+        }
+        for ref_name in refs:
+            rx = sym_reexports.get(ref_name)
+            if rx is None:
+                continue
+            dp, imp_sym = rx
+            if dp == file_path:
+                continue
+            if sub_dyn:
+                merged_reqs[dp] = None
+            elif imp_sym is not None:
+                cur = merged_reqs.get(dp, set())
+                if cur is not None:
+                    cur.add(imp_sym)
+                    merged_reqs[dp] = cur
+            elif dp not in merged_reqs:
+                merged_reqs[dp] = None
+        sym_dep_reqs[sym_name] = {
+            dp: (None if v is None else frozenset(v)) for dp, v in sorted(merged_reqs.items(), key=lambda kv: kv[0])
+        }
+
+    return _ParsedAstDepEntry(
+        raw_sha=raw_sha,
+        norm_sha=norm_sha,
+        direct_deps=direct_deps,
+        direct_sym_reqs=direct_sym_reqs,
+        is_shared_symbol_eligible=True,
+        is_dynamic_full=False,
+        sym_ast_sha=sym_ast_sha,
+        sym_refs=sym_refs,
+        sym_dep_reqs=sym_dep_reqs,
+        sym_reexports=sym_reexports,
+        always_syms=frozenset(always_syms),
+        closure_cache={},
+    )
+
+
+def _compute_symbol_closure(
+    entry: _ParsedAstDepEntry,
+    requested_syms: frozenset[str] | None,
+) -> tuple[str, dict[Path, frozenset[str] | None]]:
+    """Return ``(digest_hex, downstream_dep_sym_reqs)`` for ``requested_syms`` on ``entry``."""
+    if (not entry.is_shared_symbol_eligible) or entry.is_dynamic_full or requested_syms is None:
+        return entry.norm_sha, entry.direct_sym_reqs
+
+    ckey = requested_syms
+    with _AST_DEP_STAT_LOCK:
+        hit = entry.closure_cache.get(ckey)
+    if hit is not None:
+        return hit
+
+    closed: set[str] = set()
+    queue: list[str] = sorted(requested_syms | entry.always_syms)
+    downstream: dict[Path, set[str] | None] = {}
+
+    def _merge_down(dp: Path, syms: frozenset[str] | None) -> None:
+        if syms is None:
+            downstream[dp] = None
+            return
+        cur = downstream.get(dp, set())
+        if cur is not None:
+            cur.update(syms)
+            downstream[dp] = cur
+
+    while queue:
+        sym = queue.pop()
+        if sym in closed:
+            continue
+        if sym in entry.sym_ast_sha:
+            closed.add(sym)
+            for dp, syms in entry.sym_dep_reqs.get(sym, {}).items():
+                _merge_down(dp, syms)
+            for ref in entry.sym_refs.get(sym, ()):
+                if ref not in closed and (ref in entry.sym_ast_sha or ref in entry.sym_reexports):
+                    queue.append(ref)
+        elif sym in entry.sym_reexports:
+            closed.add(sym)
+            dp, imp_sym = entry.sym_reexports[sym]
+            _merge_down(dp, None if imp_sym is None else frozenset((imp_sym,)))
+        else:
+            res = (entry.norm_sha, entry.direct_sym_reqs)
+            with _AST_DEP_STAT_LOCK:
+                entry.closure_cache[ckey] = res
+            return res
+
+    h = hashlib.sha256()
+    h.update(b"sym-v1\n")
+    for sym in sorted(closed):
+        h.update(sym.encode("utf-8"))
+        h.update(b"\0")
+        if sym in entry.sym_ast_sha:
+            h.update(entry.sym_ast_sha[sym].encode("ascii"))
+        else:
+            dp, imp_sym = entry.sym_reexports[sym]
+            h.update(f"reexport:{dp.name}:{imp_sym or '*'}".encode("utf-8"))
+        h.update(b"\n")
+    final_down: dict[Path, frozenset[str] | None] = {
+        dp: (None if v is None else frozenset(v)) for dp, v in sorted(downstream.items(), key=lambda kv: kv[0])
+    }
+    res = (h.hexdigest(), final_down)
+    with _AST_DEP_STAT_LOCK:
+        entry.closure_cache[ckey] = res
+    return res
+
+
+def _extract_direct_ast_deps(raw: bytes, file_path: Path, pkg_root: Path) -> tuple[Path, ...]:
+    """Parse ``raw`` Python source and return sorted direct ``sleek.*`` dependency file paths."""
+    return _parse_ast_dep_entry(raw, file_path, pkg_root).direct_deps
+
+
+def _scan_ast_dep_entry(
+    path: Path,
+    *,
+    pkg_root: Path,
+    pkg_root_str: str,
+    raw_bytes: bytes | None = None,
+    already_resolved: bool = False,
+) -> _ParsedAstDepEntry:
+    resolved = path if already_resolved else path.resolve()
+    res_str = str(resolved)
+    ckey = (pkg_root_str, res_str)
+    raw = raw_bytes if raw_bytes is not None else resolved.read_bytes()
+    raw_sha = hashlib.sha256(raw).hexdigest()
+    with _AST_DEP_STAT_LOCK:
+        hit = _AST_DEP_STAT_CACHE.get(ckey)
+        if hit is not None and hit[0] == raw_sha:
+            return hit[1]
+    entry = _parse_ast_dep_entry(raw, resolved, pkg_root)
+    with _AST_DEP_STAT_LOCK:
+        _AST_DEP_STAT_CACHE[ckey] = (raw_sha, entry)
+    return entry
 
 
 def _scan_ast_deps_file(
@@ -441,21 +1363,15 @@ def _scan_ast_deps_file(
     raw_bytes: bytes | None = None,
     already_resolved: bool = False,
 ) -> tuple[str, tuple[Path, ...]]:
-    """Return ``(sha256_hex, direct_dep_paths)`` for ``path`` using a content-SHA256-keyed AST cache."""
-    resolved = path if already_resolved else path.resolve()
-    res_str = str(resolved)
-    ckey = (pkg_root_str, res_str)
-    raw = raw_bytes if raw_bytes is not None else resolved.read_bytes()
-    sha = hashlib.sha256(raw).hexdigest()
-    with _AST_DEP_STAT_LOCK:
-        hit = _AST_DEP_STAT_CACHE.get(ckey)
-        if hit is not None and hit[0] == sha:
-            return hit[0], hit[1]
-
-    direct = _extract_direct_ast_deps(raw, resolved, pkg_root)
-    with _AST_DEP_STAT_LOCK:
-        _AST_DEP_STAT_CACHE[ckey] = (sha, direct)
-    return sha, direct
+    """Return ``(norm_sha256_hex, direct_dep_paths)`` for ``path`` using a content-SHA256-keyed AST cache."""
+    entry = _scan_ast_dep_entry(
+        path,
+        pkg_root=pkg_root,
+        pkg_root_str=pkg_root_str,
+        raw_bytes=raw_bytes,
+        already_resolved=already_resolved,
+    )
+    return entry.norm_sha, entry.direct_deps
 
 
 def _resolve_ast_deps(
@@ -465,10 +1381,13 @@ def _resolve_ast_deps(
     root_bytes: bytes | None = None,
     pkg_root: Path | None = None,
 ) -> tuple[tuple[Path, ...], str]:
-    """Resolve pruned AST-transitive ``sleek.*`` dependencies + explicit ``dep_files`` and hash them.
+    """Resolve pruned, normalized, symbol-level AST-transitive ``sleek.*`` deps + explicit ``dep_files``.
 
-    Returns ``(sorted_dep_paths, deps_sha256)``. When no transitive or explicit dependencies exist,
-    returns ``((), "")`` so zero-dep standalone factories retain exact backward-compatible cache keys.
+    - Comments, whitespace, line numbers, and unused docstrings are stripped via ``ast.dump``.
+    - For the 5 high-blast shared helper modules, hashes only the transitive intra-file closure of
+      referenced top-level symbols (falling back cleanly to the full normalized module hash on any
+      dynamic construct, ``import *``, escaping module alias, unknown symbol, or ``SyntaxError``).
+    - Returns ``((), "")`` when no transitive or explicit dependencies exist.
     """
     eff_root = _SLEEK_PKG_ROOT if pkg_root is None else Path(pkg_root).resolve()
     eff_root_str = str(eff_root)
@@ -486,35 +1405,53 @@ def _resolve_ast_deps(
 
     explicit_set = set(explicit_paths)
     root_p = Path(root_file).expanduser().resolve() if root_file is not None else None
-    visited: dict[Path, str] = {}
+
+    req_syms: dict[Path, set[str] | None] = {}
     parent_of: dict[Path, Path] = {}
     queue: list[Path] = []
 
+    def _enqueue_dep(dp: Path, syms: frozenset[str] | None, parent: Path | None) -> None:
+        if dp == root_p:
+            return
+        if dp.name == "__init__.py" and syms is not None and len(syms) == 0:
+            return
+        if dp not in req_syms:
+            req_syms[dp] = None if syms is None else set(syms)
+            if parent is not None:
+                parent_of[dp] = parent
+            queue.append(dp)
+            return
+        existing = req_syms[dp]
+        if existing is None:
+            return
+        if syms is None:
+            req_syms[dp] = None
+            queue.append(dp)
+        elif not syms.issubset(existing):
+            existing.update(syms)
+            queue.append(dp)
+
     if root_p is not None and root_p.is_file():
-        _root_sha, root_direct = _scan_ast_deps_file(
+        root_entry = _scan_ast_dep_entry(
             root_p,
             pkg_root=eff_root,
             pkg_root_str=eff_root_str,
             raw_bytes=root_bytes,
             already_resolved=True,
         )
-        for d in root_direct:
-            if d == root_p or d.name == "__init__.py" or d in visited:
-                continue
-            visited[d] = ""
-            parent_of[d] = root_p
-            queue.append(d)
+        for d, syms in root_entry.direct_sym_reqs.items():
+            _enqueue_dep(d, syms, root_p)
 
     for dp in explicit_paths:
-        if dp == root_p or dp in visited:
-            continue
-        visited[dp] = ""
-        queue.append(dp)
+        _enqueue_dep(dp, None, None)
 
+    dep_digests: dict[Path, str] = {}
     while queue:
         cur = queue.pop()
+        if cur not in req_syms:
+            continue
         try:
-            cur_sha, direct = _scan_ast_deps_file(
+            cur_entry = _scan_ast_dep_entry(
                 cur,
                 pkg_root=eff_root,
                 pkg_root_str=eff_root_str,
@@ -528,23 +1465,21 @@ def _resolve_ast_deps(
                 par = parent_of.get(cur)
                 if par is not None:
                     _AST_DEP_STAT_CACHE.pop((eff_root_str, str(par)), None)
-            visited.pop(cur, None)
+            req_syms.pop(cur, None)
+            dep_digests.pop(cur, None)
             continue
-        visited[cur] = cur_sha
-        if cur.name == "__init__.py":
-            continue
-        for d in direct:
-            if d == root_p or d.name == "__init__.py" or d in visited:
-                continue
-            visited[d] = ""
-            parent_of[d] = cur
-            queue.append(d)
+        wanted = req_syms[cur]
+        wanted_frozen = None if wanted is None else frozenset(wanted)
+        cur_digest, downstream = _compute_symbol_closure(cur_entry, wanted_frozen)
+        dep_digests[cur] = cur_digest
+        for d, syms in downstream.items():
+            _enqueue_dep(d, syms, cur)
 
-    if not visited:
+    if not dep_digests:
         return (), ""
 
     labeled: list[tuple[tuple[int, str], Path, str]] = []
-    for dep_path, dep_sha in visited.items():
+    for dep_path, dep_sha in dep_digests.items():
         try:
             rel_label = dep_path.relative_to(eff_root).as_posix()
             sort_key = (0, rel_label)
@@ -973,10 +1908,11 @@ _AOT_WORKER_POOL = _AotWorkerPool()
 
 
 def shutdown_aot_worker_pool() -> None:
-    """Terminate all idle persistent AOT compile worker subprocesses and clear AST dependency cache."""
+    """Terminate all idle persistent AOT compile worker subprocesses and clear AST dependency caches."""
     _AOT_WORKER_POOL.shutdown()
     with _AST_DEP_STAT_LOCK:
         _AST_DEP_STAT_CACHE.clear()
+        _NORM_SOURCE_SHA_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1262,37 +2198,202 @@ def _atomic_publish_entry(
         raise
 
 
+def _has_cuobjdump() -> bool:
+    """Return True iff ``cuobjdump`` is discoverable via the exact lookup ``sleek_ptx.sass_stats`` uses."""
+    return bool(shutil.which("cuobjdump"))
+
+
 def _inspect_so_resources(
     so_path: Path,
+    *,
+    with_sass: bool | None = None,
 ) -> tuple[int | None, int | None, dict[str, int] | None, int, int, bool]:
-    """Collect static REG/STACK/SASS stats once on CPU without re-running ``objdump -T``."""
+    """Collect static REG/STACK stats (and opt-in ``nvdisasm`` SASS stats) on CPU.
+
+    I6 invariant: ``with_sass=False`` (the default; opt in via ``with_sass=True`` or
+    ``SLEEK_AOT_SASS=1``) skips the slow ``nvdisasm -c`` disassembly while ALWAYS running
+    ``cuobjdump --dump-resource-usage`` when ``cuobjdump`` is available and validating
+    strict non-``bool`` ``int`` register and stack-byte counts. When ``cuobjdump`` is
+    absent (toolkit-free CPU hosts), embedded CUDA device ELFs are still counted in pure
+    Python while ``regs``/``stack_bytes`` remain ``None`` (healed on hit once ``cuobjdump``
+    is available).
+    """
+    eff_sass = _resolve_with_sass(with_sass)
     try:
         from sleek_ptx import sass_stats as _ss
-
-        try:
-            rep = _ss.inspect_object(so_path, with_sass=True)
-            return (
-                int(rep.get("max_reg", 0)),
-                int(rep.get("max_stack", 0)),
-                {str(k): int(v) for k, v in (rep.get("tracked") or {}).items()} or None,
-                int(rep.get("total_instructions", 0)),
-                int(rep.get("device_elfs", 0)),
-                True,
-            )
-        except FileNotFoundError as exc:
-            if "nvdisasm" in str(exc) and shutil.which("cuobjdump"):
-                rep = _ss.inspect_object(so_path, with_sass=False)
-                return (
-                    int(rep.get("max_reg", 0)),
-                    int(rep.get("max_stack", 0)),
-                    None,
-                    0,
-                    int(rep.get("device_elfs", 0)),
-                    True,
-                )
-            return None, None, None, 0, 0, False
     except Exception:
         return None, None, None, 0, 0, False
+
+    def _strict_int(rep_obj: Mapping[str, Any], field: str) -> int:
+        val = rep_obj.get(field)
+        if not (isinstance(val, int) and not isinstance(val, bool)):
+            raise RuntimeError(
+                f"_inspect_so_resources({so_path}): missing or non-integer {field}={val!r}"
+            )
+        return val
+
+    try:
+        rep = _ss.inspect_object(so_path, with_sass=eff_sass)
+    except FileNotFoundError as exc:
+        if eff_sass and "nvdisasm" in str(exc) and _has_cuobjdump():
+            try:
+                rep = _ss.inspect_object(so_path, with_sass=False)
+            except Exception:
+                return None, None, None, 0, 0, False
+            return (
+                _strict_int(rep, "max_reg"),
+                _strict_int(rep, "max_stack"),
+                None,
+                0,
+                int(rep.get("device_elfs", 0)),
+                False,
+            )
+        if not _has_cuobjdump():
+            try:
+                dev_elfs = len(_ss.extract_device_elfs(so_path))
+            except Exception:
+                dev_elfs = 0
+            return None, None, None, 0, dev_elfs, False
+        return None, None, None, 0, 0, False
+    except Exception:
+        return None, None, None, 0, 0, False
+
+    regs = _strict_int(rep, "max_reg")
+    stack = _strict_int(rep, "max_stack")
+    dev_elfs = int(rep.get("device_elfs", 0))
+    if not eff_sass:
+        return regs, stack, None, 0, dev_elfs, False
+    return (
+        regs,
+        stack,
+        {str(k): int(v) for k, v in (rep.get("tracked") or {}).items()} or None,
+        int(rep.get("total_instructions", 0)),
+        dev_elfs,
+        True,
+    )
+
+
+def _meta_needs_resource_heal(meta_obj: Mapping[str, Any]) -> bool:
+    """Return True if cached metadata lacks valid non-bool integer ``stack_bytes`` or ``device_elfs > 0``."""
+    sb = meta_obj.get("stack_bytes")
+    de = meta_obj.get("device_elfs", 0)
+    return (
+        (not isinstance(sb, int))
+        or isinstance(sb, bool)
+        or (not isinstance(de, int))
+        or isinstance(de, bool)
+        or de <= 0
+    )
+
+
+def _inspect_so_resources_for_publish(
+    so_path: Path,
+    *,
+    with_sass: bool = False,
+    raise_on_invalid: bool = True,
+) -> tuple[int | None, int | None, dict[str, int] | None, int, int, bool]:
+    """Inspect resources for publishing, retrying once on transient failure and refusing poisoned metadata."""
+    has_cuobjdump = _has_cuobjdump()
+    res: tuple[int | None, int | None, dict[str, int] | None, int, int, bool] = (None, None, None, 0, 0, False)
+    for _attempt in range(2):
+        res = (
+            _inspect_so_resources(so_path, with_sass=True)
+            if with_sass
+            else _inspect_so_resources(so_path)
+        )
+        _regs, sb, _ic, _ti, de, _sa = res
+        de_ok = isinstance(de, int) and not isinstance(de, bool) and de > 0
+        sb_ok = isinstance(sb, int) and not isinstance(sb, bool)
+        if de_ok and (sb_ok or (not has_cuobjdump and sb is None)):
+            return res
+    if raise_on_invalid:
+        raise RuntimeError(
+            f"_inspect_so_resources({so_path}): refused to persist poisoned AOT metadata "
+            f"(stack_bytes={res[1]!r}, device_elfs={res[4]!r})"
+        )
+    return res
+
+
+def _heal_meta_resources(
+    meta_obj: dict[str, Any],
+    sf_path: Path,
+    mf_path: Path | None = None,
+    *,
+    with_sass: bool = False,
+    holds_lock: bool = False,
+) -> dict[str, Any]:
+    """Re-inspect ``sf_path`` when cached metadata is poisoned or lacks requested SASS stats."""
+    needs_heal = _meta_needs_resource_heal(meta_obj)
+    needs_sass = bool(with_sass) and not meta_obj.get("sass_available")
+    if not (needs_heal or needs_sass):
+        return meta_obj
+    if not sf_path.is_file():
+        return meta_obj
+    for _attempt in range(2 if needs_heal else 1):
+        r_s, st_s, ic_s, ti_s, de_s, sa_s = (
+            _inspect_so_resources(sf_path, with_sass=True)
+            if with_sass
+            else _inspect_so_resources(sf_path)
+        )
+        valid_res = (
+            isinstance(st_s, int)
+            and not isinstance(st_s, bool)
+            and isinstance(de_s, int)
+            and not isinstance(de_s, bool)
+            and de_s > 0
+        )
+        if valid_res and (not needs_sass or sa_s):
+            patched = dict(meta_obj)
+            patched["regs"] = r_s if isinstance(r_s, int) and not isinstance(r_s, bool) else meta_obj.get("regs")
+            patched["stack_bytes"] = st_s
+            patched["device_elfs"] = de_s
+            if sa_s:
+                patched["insn_counts"] = ic_s
+                patched["total_instructions"] = ti_s
+                patched["sass_available"] = True
+            if needs_heal and mf_path is not None:
+                def _persist_healed(
+                    _r_s: Any = r_s,
+                    _st_s: Any = st_s,
+                    _ic_s: Any = ic_s,
+                    _ti_s: Any = ti_s,
+                    _de_s: Any = de_s,
+                    _sa_s: Any = sa_s,
+                ) -> dict[str, Any]:
+                    cur_obj = meta_obj
+                    if mf_path.is_file():
+                        with contextlib.suppress(OSError, ValueError, TypeError):
+                            disk_obj = json.loads(mf_path.read_text(encoding="utf-8"))
+                            if isinstance(disk_obj, dict):
+                                cur_obj = disk_obj
+                    if _meta_needs_resource_heal(cur_obj) or (bool(with_sass) and not cur_obj.get("sass_available")):
+                        merged = dict(cur_obj)
+                        merged["regs"] = _r_s if isinstance(_r_s, int) and not isinstance(_r_s, bool) else cur_obj.get("regs")
+                        merged["stack_bytes"] = _st_s
+                        merged["device_elfs"] = _de_s
+                        if _sa_s:
+                            merged["insn_counts"] = _ic_s
+                            merged["total_instructions"] = _ti_s
+                            merged["sass_available"] = True
+                        tmp = mf_path.parent / f"{mf_path.name}.heal.{os.getpid()}.{threading.get_ident()}"
+                        try:
+                            tmp.write_text(json.dumps(merged, indent=2, sort_keys=True), encoding="utf-8")
+                            os.replace(tmp, mf_path)
+                        except OSError:
+                            with contextlib.suppress(OSError):
+                                tmp.unlink(missing_ok=True)
+                        return merged
+                    return cur_obj
+
+                if holds_lock:
+                    return _persist_healed()
+                try:
+                    with _aot_entry_lock(mf_path.parent):
+                        return _persist_healed()
+                except OSError:
+                    pass
+            return patched
+    return meta_obj
 
 
 def _materialize_stage_ptx(stage: Path, name: str) -> Path | None:
@@ -1374,9 +2475,10 @@ def _cute_factory_aot_cache_key(
     spill_free_candidates: Sequence[int | None] | None = None,
 ) -> str:
     """Content-addressed cache key for hand-written ``@cute.jit`` factories (zero ``source_hash()`` dependency)."""
+    mod_sha256 = _normalized_source_sha256(mod_source_bytes, filename=f"{qualname}.py")
     payload: dict[str, Any] = {
-        "schema": "aot-factory-v1",
-        "mod_sha256": hashlib.sha256(mod_source_bytes).hexdigest(),
+        "schema": "aot-factory-v2",
+        "mod_sha256": mod_sha256,
         "qualname": str(qualname),
         "factory_kwargs_json": factory_kwargs_json,
         "arg_specs_json": arg_specs_json,
@@ -1488,6 +2590,7 @@ def _compile_external_aot(
     cache_dir: str | Path | None = None,
     fresh: bool = False,
     max_glibc: tuple[int, int] = (2, 39),
+    with_sass: bool | None = None,
 ) -> AotArtifact:
     """Compile an ``ExternalKernel`` on CPU into the content-addressed AOT ``.so`` cache."""
     from .dsl._core.base import default_card_for
@@ -1497,6 +2600,7 @@ def _compile_external_aot(
     t0 = time.perf_counter()
     pname = str(ext.name)
     tc_sig = _toolchain_sig_no_import()
+    eff_with_sass = _resolve_with_sass(with_sass)
     root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
     stage = Path(tempfile.mkdtemp(prefix=f"sleek_ext_aot_{pname}_"))
     try:
@@ -1538,7 +2642,9 @@ def _compile_external_aot(
             )
 
         glibc_str = check_glibc_max(so_src, max_ver=max_glibc)
-        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources(Path(so_src))
+        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources_for_publish(
+            Path(so_src), with_sass=eff_with_sass
+        )
         prog_hash = f"ext:{b.norm[:16]}"
         plan_hash = f"ext:{b.bag[:16]}"
         ckey = _aot_cache_key(pname, target, prog_hash, plan_hash, tc_sig)
@@ -1586,7 +2692,7 @@ def _compile_external_aot(
         with _aot_entry_lock(entry_dir):
             _atomic_publish_entry(entry_dir, tuple(pairs), meta_file, meta)
         elapsed = round(time.perf_counter() - t0, 3)
-        return AotArtifact(
+        art_out = AotArtifact(
             name=pname,
             target=target,
             card=card,
@@ -1613,6 +2719,23 @@ def _compile_external_aot(
             sass_available=sass_avail,
             ptx_path=(ptx_file if ptx_file.is_file() else None),
         )
+        _record_aot_event(
+            {
+                "kind": "external",
+                "name": pname,
+                "target": target,
+                "cache_key": ckey,
+                "entry_dir": entry_dir.name,
+                "so_path": str(so_file),
+                "cached": False,
+                "program_hash": prog_hash,
+                "plan_hash": plan_hash,
+                "toolchain_sig": tc_sig,
+                "regs": regs,
+                "stack_bytes": stack_bytes,
+            }
+        )
+        return art_out
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -1626,6 +2749,7 @@ def compile_program_aot(
     fresh: bool = False,
     max_glibc: tuple[int, int] = (2, 39),
     catalog: str | Path | None = None,
+    with_sass: bool | None = None,
 ) -> AotArtifact:
     """Compile (or fetch from cache) a portable C-ABI ``.so`` artifact for ``prog_or_name`` on CPU.
 
@@ -1633,6 +2757,7 @@ def compile_program_aot(
     (including ``compile.fmad`` and ``compile.max_regs``), ``cutlass`` version, and ``ptxas`` version —
     never invalidated by unrelated ``source_hash()`` changes. Checks disk cache BEFORE touching any
     worker or importing ``cutlass``, and honors ``SLEEK_AOT_OFFLINE=1`` / ``SLEEK_PRECOMPILED_ONLY=1``.
+    Full ``nvdisasm`` SASS disassembly is opt-in (``with_sass=True`` or ``SLEEK_AOT_SASS=1``).
     """
     from .dsl._core.artefacts import artefacts
     from .dsl._core.base import default_card_for, resolve_compile_target
@@ -1643,6 +2768,7 @@ def compile_program_aot(
         divmod_semantics,
     )
 
+    eff_with_sass = _resolve_with_sass(with_sass)
     file_spec = parse_program_spec(prog_or_name) if isinstance(prog_or_name, str) else None
     is_catalog_name = isinstance(prog_or_name, str) and file_spec is None
     requested_target = str(target)
@@ -1654,6 +2780,7 @@ def compile_program_aot(
             cache_dir=cache_dir,
             fresh=fresh,
             max_glibc=max_glibc,
+            with_sass=with_sass,
         )
     target = resolve_compile_target(prog, requested_target)
     if _is_program_obj(prog):
@@ -1676,10 +2803,7 @@ def compile_program_aot(
     min_blocks_per_mp = _validate_min_blocks_per_mp(
         plan.get("compile.min_blocks_per_mp"), context="compile.min_blocks_per_mp"
     )
-    cver = _cutlass_ver_no_import()
-    pver = _ptxas_ver_str()
-    tc_sig = _toolchain_sig_no_import()
-    acf_tag = _acf_tag_no_import()
+    cver, pver, tc_sig, acf_tag = _toolchain_info_no_import()
     eff_divmod = divmod_semantics()
     ext_disabled = cute_ext_compile_disabled()
     ckey = _program_aot_cache_key(
@@ -1696,6 +2820,15 @@ def compile_program_aot(
         acf_tag=acf_tag,
         min_blocks_per_mp=min_blocks_per_mp,
     )
+    prog_logical_key = _program_logical_key(
+        name=pname,
+        target=target,
+        program_hash=prog_hash,
+        plan_hash=plan_hash,
+        max_regs=max_regs,
+        min_blocks_per_mp=min_blocks_per_mp,
+        nofma=nofma,
+    )
 
     root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
     entry_dir = root / target / f"{pname}_{ckey}"
@@ -1705,58 +2838,106 @@ def compile_program_aot(
     man_file = entry_dir / f"{pname}.manifest.json"
     ptx_file = entry_dir / f"{pname}.ptx"
 
+    def _enrich_sass_if_needed(
+        meta_obj: dict[str, Any],
+        sf_path: Path,
+        mf_path: Path | None = None,
+        *,
+        holds_lock: bool = False,
+    ) -> dict[str, Any]:
+        return _heal_meta_resources(meta_obj, sf_path, mf_path, with_sass=eff_with_sass, holds_lock=holds_lock)
+
+    def _record_prog(res_art: AotArtifact) -> AotArtifact:
+        _record_aot_event(
+            {
+                "kind": "program",
+                "name": pname,
+                "target": target,
+                "cache_key": res_art.cache_key,
+                "logical_key": prog_logical_key,
+                "entry_dir": res_art.so_path.parent.name,
+                "so_path": str(res_art.so_path),
+                "cached": bool(res_art.cached),
+                "program_hash": prog_hash,
+                "plan_hash": plan_hash,
+                "toolchain_sig": tc_sig,
+                "max_regs": max_regs,
+                "min_blocks_per_mp": min_blocks_per_mp,
+                "nofma": bool(nofma),
+                "regs": res_art.regs,
+                "stack_bytes": res_art.stack_bytes,
+            }
+        )
+        return res_art
+
     # 1. Fast disk-cache lookup BEFORE touching workers or importing cutlass
     if (not fresh) and meta_file.is_file() and so_file.is_file() and hdr_file.is_file() and man_file.is_file():
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
-        return _artifact_from_meta(
-            meta=meta,
-            name=pname,
-            target=target,
-            program_hash=prog_hash,
-            plan_hash=plan_hash,
-            toolchain_sig=tc_sig,
-            cache_key=ckey,
-            so_path=so_file,
-            header_path=hdr_file,
-            manifest_path=man_file,
-            requested_target=requested_target,
-            ptx_path=(ptx_file if ptx_file.is_file() else None),
+        meta = _enrich_sass_if_needed(json.loads(meta_file.read_text(encoding="utf-8")), so_file, meta_file)
+        return _record_prog(
+            _artifact_from_meta(
+                meta=meta,
+                name=pname,
+                target=target,
+                program_hash=prog_hash,
+                plan_hash=plan_hash,
+                toolchain_sig=tc_sig,
+                cache_key=ckey,
+                so_path=so_file,
+                header_path=hdr_file,
+                manifest_path=man_file,
+                requested_target=requested_target,
+                ptx_path=(ptx_file if ptx_file.is_file() else None),
+            )
         )
 
-    # 2. Offline / precompiled-only guard with relocatable lookup
+    # 2. Offline / precompiled-only guard: exact pinned offline index first, then exact hash match only
     offline, offline_flag = _is_offline_mode()
     if offline:
-        tgt_dir = root / target
-        if tgt_dir.is_dir():
-            for cand_dir in sorted(tgt_dir.glob(f"{pname}_*")):
+        idx_entries = _load_offline_index(offline_index_path(root, target))
+        pinned = idx_entries.get(prog_logical_key)
+        if isinstance(pinned, dict):
+            p_dir_name = str(pinned.get("entry_dir") or "")
+            p_ckey = str(pinned.get("cache_key") or "")
+            if (
+                p_dir_name
+                and pinned.get("program_hash") == prog_hash
+                and pinned.get("plan_hash") == plan_hash
+            ):
+                cand_dir = _safe_entry_dir(root / target, p_dir_name, "offline_index.entry_dir")
                 cm = cand_dir / "aot_meta.json"
                 cs = cand_dir / f"{pname}.so"
                 ch = cand_dir / f"{pname}.h"
                 cf = cand_dir / f"{pname}.manifest.json"
                 cp = cand_dir / f"{pname}.ptx"
-                if not (cm.is_file() and cs.is_file() and ch.is_file() and cf.is_file()):
-                    continue
-                try:
-                    meta = json.loads(cm.read_text(encoding="utf-8"))
-                except (OSError, ValueError, TypeError):
-                    continue
-                if not isinstance(meta, dict):
-                    continue
-                if meta.get("program_hash") == prog_hash and meta.get("plan_hash") == plan_hash:
-                    return _artifact_from_meta(
-                        meta=meta,
-                        name=pname,
-                        target=target,
-                        program_hash=prog_hash,
-                        plan_hash=plan_hash,
-                        toolchain_sig=tc_sig,
-                        cache_key=cand_dir.name.removeprefix(f"{pname}_"),
-                        so_path=cs,
-                        header_path=ch,
-                        manifest_path=cf,
-                        requested_target=requested_target,
-                        ptx_path=(cp if cp.is_file() else None),
-                    )
+                if cm.is_file() and cs.is_file() and ch.is_file() and cf.is_file():
+                    try:
+                        meta = json.loads(cm.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        meta = None
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("target") == target
+                        and meta.get("program_hash") == prog_hash
+                        and meta.get("plan_hash") == plan_hash
+                        and (not p_ckey or meta.get("cache_key") == p_ckey)
+                    ):
+                        meta = _enrich_sass_if_needed(meta, cs, cm)
+                        return _record_prog(
+                            _artifact_from_meta(
+                                meta=meta,
+                                name=pname,
+                                target=target,
+                                program_hash=prog_hash,
+                                plan_hash=plan_hash,
+                                toolchain_sig=tc_sig,
+                                cache_key=str(meta.get("cache_key") or p_ckey),
+                                so_path=cs,
+                                header_path=ch,
+                                manifest_path=cf,
+                                requested_target=requested_target,
+                                ptx_path=(cp if cp.is_file() else None),
+                            )
+                        )
         raise RuntimeError(
             f"{offline_flag}: precompiled AOT artifact not found for name={pname!r}, "
             f"target={target!r}, cache_dir={root} (prog={prog_hash[:12]}, plan={plan_hash[:12]})"
@@ -1789,7 +2970,11 @@ def compile_program_aot(
         so_stage = stage / f"{pname}.so"
         subprocess.run([cc, "-shared", "-o", str(so_stage), str(obj_src)], check=True, capture_output=True)
         glibc_str = check_glibc_max(so_stage, max_ver=max_glibc)
-        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources(so_stage)
+        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources_for_publish(
+            so_stage,
+            with_sass=eff_with_sass,
+            raise_on_invalid=True,
+        )
 
         ptx_m = manifest.get("ptx") or {}
         ptx_norm = str(ptx_m.get("norm") or "")
@@ -1864,30 +3049,69 @@ def compile_program_aot(
             min_blocks_per_mp=meta.get("min_blocks_per_mp"),
         )
 
+    def _publish_prog_index(meta: dict[str, Any]) -> None:
+        _update_offline_index(
+            root,
+            target,
+            prog_logical_key,
+            {
+                "kind": "program",
+                "name": pname,
+                "cache_key": ckey,
+                "entry_dir": entry_dir.name,
+                "program_hash": prog_hash,
+                "plan_hash": plan_hash,
+                "max_regs": max_regs,
+                "min_blocks_per_mp": min_blocks_per_mp,
+                "nofma": bool(nofma),
+                "stack_bytes": meta.get("stack_bytes"),
+            },
+        )
+        _cas_mirror_entry(
+            logical_key=prog_logical_key,
+            kind="program",
+            name=pname,
+            target=target,
+            meta=meta,
+            so_path=so_file,
+            hdr_path=hdr_file,
+            man_path=man_file,
+            ptx_path=(ptx_file if ptx_file.is_file() else None),
+            max_regs=max_regs,
+            nofma=bool(nofma),
+            min_blocks_per_mp=min_blocks_per_mp,
+            acf_sha=acf_tag,
+        )
+
     t0 = time.perf_counter()
     if not fresh:
         with _aot_entry_lock(entry_dir):
             if meta_file.is_file() and so_file.is_file() and hdr_file.is_file() and man_file.is_file():
-                meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                return _artifact_from_meta(
-                    meta=meta,
-                    name=pname,
-                    target=target,
-                    program_hash=prog_hash,
-                    plan_hash=plan_hash,
-                    toolchain_sig=tc_sig,
-                    cache_key=ckey,
-                    so_path=so_file,
-                    header_path=hdr_file,
-                    manifest_path=man_file,
-                    requested_target=requested_target,
-                    ptx_path=(ptx_file if ptx_file.is_file() else None),
+                meta = _enrich_sass_if_needed(
+                    json.loads(meta_file.read_text(encoding="utf-8")), so_file, meta_file, holds_lock=True
+                )
+                return _record_prog(
+                    _artifact_from_meta(
+                        meta=meta,
+                        name=pname,
+                        target=target,
+                        program_hash=prog_hash,
+                        plan_hash=plan_hash,
+                        toolchain_sig=tc_sig,
+                        cache_key=ckey,
+                        so_path=so_file,
+                        header_path=hdr_file,
+                        manifest_path=man_file,
+                        requested_target=requested_target,
+                        ptx_path=(ptx_file if ptx_file.is_file() else None),
+                    )
                 )
             stage = Path(tempfile.mkdtemp(prefix=f"sleek_aot_{pname}_"))
             try:
                 file_pairs, meta = _compile_stage_and_build_meta(stage)
                 _atomic_publish_entry(entry_dir, file_pairs, meta_file, meta)
-                return _finish_fresh_artifact(meta, round(time.perf_counter() - t0, 3))
+                _publish_prog_index(meta)
+                return _record_prog(_finish_fresh_artifact(meta, round(time.perf_counter() - t0, 3)))
             finally:
                 shutil.rmtree(stage, ignore_errors=True)
 
@@ -1896,7 +3120,8 @@ def compile_program_aot(
         file_pairs, meta = _compile_stage_and_build_meta(stage)
         with _aot_entry_lock(entry_dir):
             _atomic_publish_entry(entry_dir, file_pairs, meta_file, meta)
-        return _finish_fresh_artifact(meta, round(time.perf_counter() - t0, 3))
+            _publish_prog_index(meta)
+        return _record_prog(_finish_fresh_artifact(meta, round(time.perf_counter() - t0, 3)))
     finally:
         shutil.rmtree(stage, ignore_errors=True)
 
@@ -1925,6 +3150,7 @@ def compile_cute_factory_aot(
     mod_file: str | Path | None = None,
     dep_files: Sequence[str | Path] | None = None,
     frontend_next: bool = True,
+    with_sass: bool | None = None,
 ) -> AotArtifact:
     """Compile (or fetch from disk cache) a hand-written ``@cute.jit`` factory on CPU via persistent workers.
 
@@ -1962,16 +3188,15 @@ def compile_cute_factory_aot(
     fallback_enabled = (not allow_spill) and len(candidates) > 1
     enforce_verified_zero = (not allow_spill) and require_zero_spill
 
+    eff_with_sass = _resolve_with_sass(with_sass)
     mod_bytes, resolved_mod_file = _resolve_module_source_bytes(mod_name, mod_file=mod_file)
+    mod_norm_sha = _normalized_source_sha256(mod_bytes, filename=resolved_mod_file or f"{qualname}.py")
     _dep_paths, deps_sha256 = _resolve_ast_deps(
         resolved_mod_file,
         dep_files=dep_files,
         root_bytes=mod_bytes,
     )
-    cver = _cutlass_ver_no_import()
-    pver = _ptxas_ver_str()
-    tc_sig = _toolchain_sig_no_import()
-    acf_tag = _acf_tag_no_import()
+    cver, pver, tc_sig, acf_tag = _toolchain_info_no_import()
     eff_divmod = divmod_semantics()
     ext_disabled = cute_ext_compile_disabled()
 
@@ -2000,7 +3225,23 @@ def compile_cute_factory_aot(
         )
 
     init_ckey = _cand_ckey(initial_max_regs)
-    prog_hash = f"factory:{hashlib.sha256(mod_bytes).hexdigest()[:16]}"
+    prog_hash = f"factory:{mod_norm_sha[:16]}"
+    logical_key = _factory_logical_key(
+        name=export_name,
+        mod_name=mod_name,
+        qualname=qualname,
+        factory_kwargs_json=fk_json,
+        arg_specs_json=as_json,
+        target=eff_target,
+        max_regs=initial_max_regs,
+        min_blocks_per_mp=eff_min_blocks,
+        nofma=bool(nofma),
+        frontend_next=bool(frontend_next),
+        spill_free_candidates=(candidates if fallback_enabled else None),
+        acf_tag=acf_tag,
+        divmod_semantics_mode=eff_divmod,
+        disable_ext_compile=ext_disabled,
+    )
 
     root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
     init_dir = root / eff_target / f"{export_name}_{init_ckey}"
@@ -2015,6 +3256,43 @@ def compile_cute_factory_aot(
             edir / f"{export_name}.manifest.json",
             edir / f"{export_name}.ptx",
         )
+
+    def _enrich_factory_sass(
+        meta_obj: dict[str, Any],
+        sf_path: Path,
+        mf_path: Path | None = None,
+        *,
+        holds_lock: bool = False,
+    ) -> dict[str, Any]:
+        return _heal_meta_resources(meta_obj, sf_path, mf_path, with_sass=eff_with_sass, holds_lock=holds_lock)
+
+    def _record_factory(res_art: AotArtifact) -> AotArtifact:
+        _record_aot_event(
+            {
+                "kind": "cute_factory",
+                "name": export_name,
+                "mod_name": mod_name,
+                "qualname": qualname,
+                "factory_kwargs_json": fk_json,
+                "arg_specs_json": as_json,
+                "target": eff_target,
+                "cache_key": res_art.cache_key,
+                "logical_key": logical_key,
+                "entry_dir": res_art.so_path.parent.name,
+                "so_path": str(res_art.so_path),
+                "cached": bool(res_art.cached),
+                "mod_sha256": mod_norm_sha,
+                "deps_sha256": deps_sha256,
+                "max_regs": initial_max_regs,
+                "effective_max_regs": res_art.effective_max_regs,
+                "min_blocks_per_mp": eff_min_blocks,
+                "nofma": bool(nofma),
+                "frontend_next": bool(frontend_next),
+                "regs": res_art.regs,
+                "stack_bytes": res_art.stack_bytes,
+            }
+        )
+        return res_art
 
     def _check_cached_spill(meta_obj: dict[str, Any]) -> None:
         sb = meta_obj.get("stack_bytes")
@@ -2037,6 +3315,7 @@ def compile_cute_factory_aot(
         expected_ckey: str,
         *,
         skip_on_spill: bool,
+        holds_lock: bool = False,
     ) -> AotArtifact | None:
         mf, sf, hf, manf, pf = _entry_paths(edir)
         if not (mf.is_file() and sf.is_file() and hf.is_file() and manf.is_file()):
@@ -2047,24 +3326,27 @@ def compile_cute_factory_aot(
             return None
         if not isinstance(meta, dict):
             return None
+        meta = _enrich_factory_sass(meta, sf, mf, holds_lock=holds_lock)
         if skip_on_spill:
             if not _is_zero_spill(meta.get("stack_bytes")):
                 return None
         else:
             _check_cached_spill(meta)
-        return _artifact_from_meta(
-            meta=meta,
-            name=export_name,
-            target=eff_target,
-            program_hash=str(meta.get("program_hash", prog_hash)),
-            plan_hash=str(meta.get("plan_hash", f"opts:{expected_ckey[:16]}")),
-            toolchain_sig=tc_sig,
-            cache_key=expected_ckey,
-            so_path=sf,
-            header_path=hf,
-            manifest_path=manf,
-            requested_target=eff_target,
-            ptx_path=(pf if pf.is_file() else None),
+        return _record_factory(
+            _artifact_from_meta(
+                meta=meta,
+                name=export_name,
+                target=eff_target,
+                program_hash=str(meta.get("program_hash", prog_hash)),
+                plan_hash=str(meta.get("plan_hash", f"opts:{expected_ckey[:16]}")),
+                toolchain_sig=tc_sig,
+                cache_key=expected_ckey,
+                so_path=sf,
+                header_path=hf,
+                manifest_path=manf,
+                requested_target=eff_target,
+                ptx_path=(pf if pf.is_file() else None),
+            )
         )
 
     # 1. Fast disk-cache hit BEFORE touching workers or importing cutlass
@@ -2084,84 +3366,63 @@ def compile_cute_factory_aot(
             "not cached during CUDA Graph capture; warm up outside sleek.cuda.graph(...) first"
         )
 
-    # 3. Offline / precompiled-only guard with safe relocatable lookup (never spawns workers or retries)
+    # 3. Offline / precompiled-only guard: exact pinned offline_index.json ONLY (never glob or mtime fallback!)
     offline, offline_flag = _is_offline_mode()
     if offline:
-        tgt_dir = root / eff_target
-        if tgt_dir.is_dir():
-            def _cand_sort_key(p: Path) -> tuple[int, str]:
-                cm_p = p / "aot_meta.json"
-                try:
-                    mtime_ns = cm_p.stat().st_mtime_ns
-                except OSError:
-                    try:
-                        mtime_ns = p.stat().st_mtime_ns
-                    except OSError:
-                        mtime_ns = 0
-                return (mtime_ns, p.name)
-
-            matching_entries: list[tuple[Path, dict[str, Any], Path, Path, Path, Path]] = []
-            for cand_dir in sorted(tgt_dir.glob(f"{export_name}_*"), key=_cand_sort_key, reverse=True):
+        idx_path = offline_index_path(root, eff_target)
+        idx_entries = _load_offline_index(idx_path)
+        pinned = idx_entries.get(logical_key)
+        if isinstance(pinned, dict):
+            pinned_mod_sha = str(pinned.get("mod_sha256") or "")
+            pinned_deps_sha = str(pinned.get("deps_sha256") or "")
+            if pinned_mod_sha != mod_norm_sha or pinned_deps_sha != deps_sha256:
+                raise RuntimeError(
+                    f"{offline_flag}: pinned offline_index entry for {export_name!r} ({eff_target}) "
+                    f"in {idx_path} does not match current source/dependency hashes "
+                    f"(expected mod={mod_norm_sha[:12]}/deps={deps_sha256[:12] or 'none'}, "
+                    f"pinned mod={pinned_mod_sha[:12]}/deps={pinned_deps_sha[:12] or 'none'}); "
+                    "refusing to load stale kernel"
+                )
+            p_dir_name = str(pinned.get("entry_dir") or "")
+            p_ckey = str(pinned.get("cache_key") or "")
+            if p_dir_name and p_ckey:
+                cand_dir = _safe_entry_dir(root / eff_target, p_dir_name, "offline_index.entry_dir")
                 cm, cs, ch, cf, cp = _entry_paths(cand_dir)
-                if not (cm.is_file() and cs.is_file() and ch.is_file() and cf.is_file()):
-                    continue
-                try:
-                    meta = json.loads(cm.read_text(encoding="utf-8"))
-                except (OSError, ValueError, TypeError):
-                    continue
-                if not isinstance(meta, dict):
-                    continue
-                meta_fn = meta.get("frontend_next")
-                if (
-                    meta.get("kind") == "cute_factory"
-                    and meta.get("mod_name") == mod_name
-                    and meta.get("qualname") == qualname
-                    and meta.get("factory_kwargs_json") == fk_json
-                    and meta.get("arg_specs_json") == as_json
-                    and meta.get("min_blocks_per_mp") == eff_min_blocks
-                    and bool(meta.get("nofma", False)) == bool(nofma)
-                    and (meta_fn is None or bool(meta_fn) == bool(frontend_next))
-                ):
-                    matching_entries.append((cand_dir, meta, cs, ch, cf, cp))
-
-            if fallback_enabled:
-                for cand_regs in candidates:
-                    for cand_dir, meta, cs, ch, cf, cp in matching_entries:
-                        eff_m = meta.get("effective_max_regs") if "effective_max_regs" in meta else meta.get("max_regs")
-                        if eff_m == cand_regs and _is_zero_spill(meta.get("stack_bytes")):
-                            c_ckey = cand_dir.name.removeprefix(f"{export_name}_")
-                            return _artifact_from_meta(
+                if cm.is_file() and cs.is_file() and ch.is_file() and cf.is_file():
+                    try:
+                        meta = json.loads(cm.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, TypeError):
+                        meta = None
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("target") == eff_target
+                        and meta.get("cache_key") == p_ckey
+                        and meta.get("kind") == "cute_factory"
+                        and meta.get("mod_name") == mod_name
+                        and meta.get("qualname") == qualname
+                        and meta.get("factory_kwargs_json") == fk_json
+                        and meta.get("arg_specs_json") == as_json
+                        and meta.get("min_blocks_per_mp") == eff_min_blocks
+                        and bool(meta.get("nofma", False)) == bool(nofma)
+                        and (meta.get("frontend_next") is None or bool(meta.get("frontend_next")) == bool(frontend_next))
+                    ):
+                        meta = _enrich_factory_sass(meta, cs, cm)
+                        _check_cached_spill(meta)
+                        return _record_factory(
+                            _artifact_from_meta(
                                 meta=meta,
                                 name=export_name,
                                 target=eff_target,
                                 program_hash=str(meta.get("program_hash", prog_hash)),
-                                plan_hash=str(meta.get("plan_hash", f"opts:{c_ckey[:16]}")),
+                                plan_hash=str(meta.get("plan_hash", f"opts:{p_ckey[:16]}")),
                                 toolchain_sig=tc_sig,
-                                cache_key=c_ckey,
+                                cache_key=p_ckey,
                                 so_path=cs,
                                 header_path=ch,
                                 manifest_path=cf,
                                 requested_target=eff_target,
                                 ptx_path=(cp if cp.is_file() else None),
                             )
-            else:
-                for cand_dir, meta, cs, ch, cf, cp in matching_entries:
-                    if meta.get("max_regs") == initial_max_regs:
-                        _check_cached_spill(meta)
-                        c_ckey = cand_dir.name.removeprefix(f"{export_name}_")
-                        return _artifact_from_meta(
-                            meta=meta,
-                            name=export_name,
-                            target=eff_target,
-                            program_hash=str(meta.get("program_hash", prog_hash)),
-                            plan_hash=str(meta.get("plan_hash", f"opts:{c_ckey[:16]}")),
-                            toolchain_sig=tc_sig,
-                            cache_key=c_ckey,
-                            so_path=cs,
-                            header_path=ch,
-                            manifest_path=cf,
-                            requested_target=eff_target,
-                            ptx_path=(cp if cp.is_file() else None),
                         )
         raise RuntimeError(
             f"{offline_flag}: precompiled AOT artifact not found for name={export_name!r}, "
@@ -2234,39 +3495,78 @@ def compile_cute_factory_aot(
             meta["spill_free_fallback_attempts"] = list(fallback_attempts)
         if deps_sha256:
             meta["deps_sha256"] = deps_sha256
+        meta["mod_sha256"] = mod_norm_sha
         return meta
 
     def _finish_fresh(edir: Path, target_ckey: str, meta: dict[str, Any], elapsed_s: float) -> AotArtifact:
         _mf, sf, hf, manf, pf = _entry_paths(edir)
-        return AotArtifact(
+        _update_offline_index(
+            root,
+            eff_target,
+            logical_key,
+            {
+                "kind": "cute_factory",
+                "name": export_name,
+                "mod_name": mod_name,
+                "qualname": qualname,
+                "cache_key": target_ckey,
+                "entry_dir": edir.name,
+                "mod_sha256": mod_norm_sha,
+                "deps_sha256": deps_sha256,
+                "max_regs": initial_max_regs,
+                "effective_max_regs": meta.get("effective_max_regs"),
+                "min_blocks_per_mp": eff_min_blocks,
+                "nofma": bool(nofma),
+                "frontend_next": bool(frontend_next),
+                "stack_bytes": meta.get("stack_bytes"),
+            },
+        )
+        _cas_mirror_entry(
+            logical_key=logical_key,
+            kind="cute_factory",
             name=export_name,
             target=eff_target,
-            card=meta["card"],
-            program_hash=str(meta.get("program_hash", prog_hash)),
-            plan_hash=str(meta.get("plan_hash", f"opts:{target_ckey[:16]}")),
-            toolchain_sig=tc_sig,
-            cache_key=target_ckey,
+            meta=meta,
             so_path=sf,
-            header_path=hf,
-            manifest_path=manf,
-            ptx_norm=meta["ptx_norm"],
-            ptx_bag=meta["ptx_bag"],
-            lint=meta["lint"],
-            max_glibc=meta["max_glibc"],
-            compile_s=elapsed_s,
-            cached=False,
-            dsl_version=meta["dsl_version"],
-            source_hash=meta["source_hash"],
-            regs=meta["regs"],
-            stack_bytes=meta["stack_bytes"],
-            insn_counts=meta["insn_counts"],
-            requested_target="",
-            total_instructions=int(meta.get("total_instructions", 0) or 0),
-            device_elfs=int(meta.get("device_elfs", 0) or 0),
-            sass_available=bool(meta.get("sass_available", False)),
+            hdr_path=hf,
+            man_path=manf,
             ptx_path=(pf if pf.is_file() else None),
-            effective_max_regs=meta.get("effective_max_regs"),
-            min_blocks_per_mp=meta.get("min_blocks_per_mp"),
+            max_regs=meta.get("effective_max_regs"),
+            nofma=bool(nofma),
+            min_blocks_per_mp=eff_min_blocks,
+            acf_sha=acf_tag,
+        )
+        return _record_factory(
+            AotArtifact(
+                name=export_name,
+                target=eff_target,
+                card=meta["card"],
+                program_hash=str(meta.get("program_hash", prog_hash)),
+                plan_hash=str(meta.get("plan_hash", f"opts:{target_ckey[:16]}")),
+                toolchain_sig=tc_sig,
+                cache_key=target_ckey,
+                so_path=sf,
+                header_path=hf,
+                manifest_path=manf,
+                ptx_norm=meta["ptx_norm"],
+                ptx_bag=meta["ptx_bag"],
+                lint=meta["lint"],
+                max_glibc=meta["max_glibc"],
+                compile_s=elapsed_s,
+                cached=False,
+                dsl_version=meta["dsl_version"],
+                source_hash=meta["source_hash"],
+                regs=meta["regs"],
+                stack_bytes=meta["stack_bytes"],
+                insn_counts=meta["insn_counts"],
+                requested_target="",
+                total_instructions=int(meta.get("total_instructions", 0) or 0),
+                device_elfs=int(meta.get("device_elfs", 0) or 0),
+                sass_available=bool(meta.get("sass_available", False)),
+                ptx_path=(pf if pf.is_file() else None),
+                effective_max_regs=meta.get("effective_max_regs"),
+                min_blocks_per_mp=meta.get("min_blocks_per_mp"),
+            )
         )
 
     def _compile_one_budget(
@@ -2305,7 +3605,11 @@ def compile_cute_factory_aot(
         so_stage = stage / f"{export_name}.so"
         subprocess.run([cc, "-shared", "-o", str(so_stage), str(obj_src)], check=True, capture_output=True)
         glibc_str = check_glibc_max(so_stage, max_ver=max_glibc)
-        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources(so_stage)
+        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources_for_publish(
+            so_stage,
+            with_sass=eff_with_sass,
+            raise_on_invalid=not enforce_verified_zero,
+        )
 
         lint_info = _extract_lint_info(manifest)
         if lint_info is not None:
@@ -2534,11 +3838,16 @@ def compile_cute_factory_aot(
     if not fresh:
         primary_lock_dir = fb_dir if fallback_enabled else init_dir
         with _aot_entry_lock(primary_lock_dir):
-            hit = _try_load_cached_dir(init_dir, init_ckey, skip_on_spill=fallback_enabled)
+            hit = _try_load_cached_dir(
+                init_dir,
+                init_ckey,
+                skip_on_spill=fallback_enabled,
+                holds_lock=(not fallback_enabled),
+            )
             if hit is not None:
                 return hit
             if fallback_enabled:
-                hit = _try_load_cached_dir(fb_dir, fb_ckey, skip_on_spill=True)
+                hit = _try_load_cached_dir(fb_dir, fb_ckey, skip_on_spill=True, holds_lock=True)
                 if hit is not None:
                     return hit
             if _capture.depth > 0:
@@ -3410,31 +4719,79 @@ def precompile_cute_factories(
     *,
     max_workers: int | None = None,
 ) -> list[AotArtifact]:
-    """Parallel CPU warmup of ``compile_cute_factory_aot`` specs bounded by ``_cpu_budget.max_workers()``."""
+    """Parallel CPU warmup of ``compile_cute_factory_aot`` specs (longest-first, bounded by ``_cpu_budget``).
+
+    When ``SLEEK_USE_DAEMON=1`` and offline mode is inactive, dispatches dict specs through
+    the machine-wide ``sleekd`` Unix-socket compile daemon.
+    """
+    from ._cas import load_build_times, record_build_time
+
     spec_list = list(specs)
     if not spec_list:
         return []
 
-    def _run_one(item: dict[str, Any] | tuple[Any, ...]) -> AotArtifact:
+    def _duration_key(item: dict[str, Any] | tuple[Any, ...]) -> str:
         if isinstance(item, dict):
-            kw = dict(item)
-            mod_name = kw.pop("mod_name")
-            qualname = kw.pop("qualname")
-            return compile_cute_factory_aot(mod_name, qualname, **kw)
-        if isinstance(item, tuple):
-            if len(item) == 2:
-                return compile_cute_factory_aot(item[0], item[1])
-            if len(item) == 3:
-                return compile_cute_factory_aot(item[0], item[1], factory_kwargs=item[2])
-            if len(item) == 4 and isinstance(item[3], dict):
-                return compile_cute_factory_aot(item[0], item[1], factory_kwargs=item[2], **item[3])
-        raise TypeError(f"Unsupported precompile_cute_factories spec: {item!r}")
+            return f"{item.get('mod_name', '')}:{item.get('qualname', '')}@{item.get('target', '')}"
+        if isinstance(item, tuple) and len(item) >= 2:
+            tgt = item[3].get("target", "") if len(item) == 4 and isinstance(item[3], dict) else ""
+            return f"{item[0]}:{item[1]}@{tgt}"
+        return ""
+
+    # Opt-in routing through sleekd when explicitly enabled and NOT offline.
+    use_daemon = os.environ.get("SLEEK_USE_DAEMON", "").strip().lower() in ("1", "true", "yes")
+    offline, _ = _is_offline_mode()
+    if use_daemon and (not offline) and all(isinstance(s, dict) for s in spec_list):
+        from ._compile_daemon import is_running, submit_batch
+
+        if is_running():
+            daemon_specs = []
+            for s in spec_list:
+                assert isinstance(s, dict)
+                daemon_specs.append({k: (str(v) if isinstance(v, Path) else v) for k, v in s.items()})
+            resp = submit_batch(daemon_specs)
+            if not resp.get("ok"):
+                errs = [r.get("error") for r in (resp.get("results") or []) if not r.get("ok")]
+                raise RuntimeError(f"sleekd batch compile failed: {errs[:3]}")
+            return [_run_one_factory_spec(s) for s in spec_list]
+
+    build_times = load_build_times()
+    # Longest-first ordering (unknown specs prioritized first to avoid tail stragglers).
+    order = sorted(
+        range(len(spec_list)),
+        key=lambda i: (-build_times.get(_duration_key(spec_list[i]), 1e9), i),
+    )
+
+    def _run_one(item: dict[str, Any] | tuple[Any, ...]) -> AotArtifact:
+        art = _run_one_factory_spec(item)
+        if not art.cached and art.compile_s > 0.0:
+            record_build_time(_duration_key(item), float(art.compile_s))
+        return art
 
     eff_workers = min(_cpu_budget.max_workers(max_workers), len(spec_list))
     if eff_workers <= 1 or len(spec_list) <= 1:
-        return [_run_one(s) for s in spec_list]
-    with ThreadPoolExecutor(max_workers=eff_workers) as pool:
-        return list(pool.map(_run_one, spec_list))
+        results: dict[int, AotArtifact] = {i: _run_one(spec_list[i]) for i in order}
+    else:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            mapped = list(pool.map(lambda i: _run_one(spec_list[i]), order))
+        results = dict(zip(order, mapped, strict=True))
+    return [results[i] for i in range(len(spec_list))]
+
+
+def _run_one_factory_spec(item: dict[str, Any] | tuple[Any, ...]) -> AotArtifact:
+    if isinstance(item, dict):
+        kw = dict(item)
+        mod_name = kw.pop("mod_name")
+        qualname = kw.pop("qualname")
+        return compile_cute_factory_aot(mod_name, qualname, **kw)
+    if isinstance(item, tuple):
+        if len(item) == 2:
+            return compile_cute_factory_aot(item[0], item[1])
+        if len(item) == 3:
+            return compile_cute_factory_aot(item[0], item[1], factory_kwargs=item[2])
+        if len(item) == 4 and isinstance(item[3], dict):
+            return compile_cute_factory_aot(item[0], item[1], factory_kwargs=item[2], **item[3])
+    raise TypeError(f"Unsupported precompile_cute_factories spec: {item!r}")
 
 
 def dsl_ptx_for(

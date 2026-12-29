@@ -61,7 +61,7 @@ from ..dsl._core.ws.tcgen05_blockwise_fp8 import (
     BLOCKWISE_DEFAULT_STAGES,
     BLOCKWISE_MAX_EXPERTS,
 )
-from ..dsl._device.fp8_ptx import tcgen05_blockwise_fp8_ptx
+from ..dsl._device.fp8_cute import tcgen05_blockwise_fp8_ptx
 from ..ptx import (
     NativeKernel,
     alloc_like,
@@ -267,7 +267,7 @@ def fp8_blockwise_tcgen05_ptx(
     acc_stages: int = BLOCKWISE_DEFAULT_ACC_STAGES,
     allow_racy: bool = False,
 ) -> str:
-    """Internal delegator to ``sleek.dsl._device.fp8_ptx.tcgen05_blockwise_fp8_ptx``."""
+    """Internal delegator to ``sleek.dsl._device.fp8_cute.tcgen05_blockwise_fp8_ptx``."""
     return tcgen05_blockwise_fp8_ptx(
         target,
         out_dtype=dtype_name(out_dtype),

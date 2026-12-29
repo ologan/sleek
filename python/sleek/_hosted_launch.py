@@ -82,7 +82,7 @@ class _CObject:
     """An exported object loaded: its shared library, its kernel library loaded on every device, its entry point."""
 
     def __init__(self, so, header_text):
-        from .kernels import _runtime_libraries
+        from ._kernel_store import _runtime_libraries
         with _libs_lock:
             if not _LIBS:
                 libs = _runtime_libraries()
@@ -199,8 +199,10 @@ def _torch_current_stream_handle(device: Any = None) -> int | None:
     return int(cuda_mod.current_stream().cuda_stream)
 
 
-def _record_torch_tensors_stream(torch_tensors: tuple[Any, ...], exec_handle: int, device: Any = None) -> None:
+def _record_torch_tensors_stream(torch_tensors: tuple[Any, ...], exec_handle: int | None, device: Any = None) -> None:
     """Record ``exec_handle`` on all foreign PyTorch tensors so PyTorch's caching allocator preserves stream lifetime."""
+    if exec_handle is None:
+        return
     torch_mod = sys.modules.get("torch")
     if torch_mod is None:
         return
@@ -624,7 +626,7 @@ class Launch:
                 for cb in cbs:
                     try:
                         cb()
-                    except Exception as exc:
+                    except Exception as exc:  # noqa: BLE001 — run every release callback, then re-raise first_exc
                         if first_exc is None:
                             first_exc = exc
                 if first_exc is not None:
@@ -868,7 +870,7 @@ def _launch_mac(manifest) -> int:
                     threads = int(manifest.get("threads", 192) or 192)
                     try:
                         n_cl = int(_native.max_active_clusters(cm, cn, threads, None))
-                    except Exception:
+                    except (RuntimeError, ValueError):
                         n_cl = 0
                     if n_cl > 0:
                         return n_cl * cm * cn

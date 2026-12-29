@@ -15,13 +15,13 @@ import pytest
 import sleek
 from sleek import cuda
 from sleek.graph import (
-    NativeKernel,
     ParameterizationError,
     ParameterizedGraph,
     SymGuard,
     ceil_div,
 )
 from sleek.graph.sym import GUARD_DIVISIBLE
+from sleek.ptx import NativeKernel
 
 pytestmark = pytest.mark.gpu
 

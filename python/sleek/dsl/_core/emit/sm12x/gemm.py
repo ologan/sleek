@@ -144,8 +144,18 @@ class TileL:
 
     def tma_load_copy(self, w):
         n = self.n
+        cp_pol = None if (self.scale or not hasattr(self, "plan")) else self.plan.get("tma_cache_policy", None)
+        cp_kw = (
+            ", cache_policy=cute.nvgpu.cpasync.CacheEvictionPriority_.EVICT_FIRST"
+            if cp_pol == "evict_first"
+            else (
+                ", cache_policy=cute.nvgpu.cpasync.CacheEvictionPriority_.EVICT_LAST"
+                if cp_pol == "evict_last"
+                else ""
+            )
+        )
         w(f"cute.copy(self.tma_atom_{n}, t{n}g[(None, {self.crd}, k_tile, tl)],")
-        w(f"          t{n}s[(None, stage)], tma_bar_ptr=bar, mcast_mask=0)")
+        w(f"          t{n}s[(None, stage)], tma_bar_ptr=bar, mcast_mask=0{cp_kw})")
 
     def drain_atom(self, w):
         n = self.n
@@ -314,6 +324,24 @@ class ChannelL:
             w("bar = cute.make_ptr(cutlass.Int64, barrier.toint(), cute.AddressSpace.smem)")
             for t in tiles:
                 t.tma_load_copy(w)
+        if self.operand and any(bool(t.plan.get("tma_prefetch", False)) for t in tiles if not t.scale):
+            w("")
+            w("@cute.jit")
+            w("def load_k_tile_pf(self, tm, tn, tl, k_tile, k_end, stage, barrier):")
+            with w.block():
+                w('"""One K tile load plus guarded lookahead L2 TMA prefetch of k_tile + 1."""')
+                for t in tiles:
+                    t.tma_load_tile(w)
+                for t in tiles:
+                    t.tma_load_partition(w)
+                w("bar = cute.make_ptr(cutlass.Int64, barrier.toint(), cute.AddressSpace.smem)")
+                for t in tiles:
+                    t.tma_load_copy(w)
+                w("if k_tile + cutlass.Int32(1) < k_end:")
+                with w.block():
+                    for t in tiles:
+                        if not t.scale:
+                            w(f"cute.prefetch(self.tma_atom_{t.n}, t{t.n}g[(None, {t.crd}, k_tile + cutlass.Int32(1), tl)])")
 
     def body_class(self, w):
         tiles = self.tiles

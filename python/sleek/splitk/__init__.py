@@ -88,6 +88,7 @@ __all__ = [
     "launch_splitk_reduce_scaled",
     "list_splitk_aot_specs",
     "list_splitk_reduce_scaled_aot_specs",
+    "list_streamk_aot_specs",
     "precompile_splitk_kernels",
     "splitk_bf16_gemm",
     "splitk_bf16_reference_f64",
@@ -96,11 +97,15 @@ __all__ = [
     "splitk_fp8_blockwise_gemm",
     "splitk_fp8_blockwise_reference_f64",
     "splitk_reduce_scaled",
+    "streamk_bf16_gemm",
+    "streamk_f16_gemm",
 ]
 
 SPLITK_AOT_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100a", "sm_100f", "sm_103a", "sm_103f", "sm_107f")
 _CUTE_MOD = "sleek.splitk._cute"
 _CUTE_FILE = Path(__file__).resolve().with_name("_cute.py")
+_STREAMK_MOD = "sleek.splitk._streamk_cute"
+_STREAMK_FILE = Path(__file__).resolve().with_name("_streamk_cute.py")
 
 _MAX_GRID_X = (1 << 31) - 1
 _MAX_DIM = (1 << 31) - 1
@@ -321,6 +326,54 @@ def _get_f32_to_lowp_runner(target: str, out_dtype: str) -> CuteAotLauncher:
         name,
         target,
     )
+
+
+def _get_streamk_runner(target: str, dtype: str, tile_m: int) -> CuteAotLauncher:
+    dt_norm = _validate_dense_dtype(dtype, "_get_streamk_runner")
+    tm = _validate_tile_m(tile_m, "_get_streamk_runner")
+    name = f"sleek_streamk_{dt_norm}_m{tm}"
+    return _get_runner(
+        ("streamk", dt_norm, target, tm),
+        "make_streamk_dense_gemm_kernel",
+        {"dtype": dt_norm, "tile_m": tm},
+        name,
+        target,
+        mod_name=_STREAMK_MOD,
+        mod_file=_STREAMK_FILE,
+    )
+
+
+def list_streamk_aot_specs(
+    target: str,
+    *,
+    precisions: Sequence[str] = ("bf16", "f16"),
+    tile_ms: Sequence[int] = (16, 64),
+    cache_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return Layer-2 CuTe AOT factory specs for Stream-K BF16/FP16 GEMM kernels on ``target``."""
+    tgt = _validate_target(target)
+    norm_tms = tuple(_validate_tile_m(tm, "list_streamk_aot_specs") for tm in tile_ms)
+    specs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_p in precisions:
+        dt_norm = _validate_dense_dtype(raw_p, "list_streamk_aot_specs")
+        if dt_norm in seen:
+            continue
+        seen.add(dt_norm)
+        for tm in norm_tms:
+            sp: dict[str, Any] = {
+                "mod_name": _STREAMK_MOD,
+                "qualname": "make_streamk_dense_gemm_kernel",
+                "factory_kwargs": {"dtype": dt_norm, "tile_m": tm},
+                "target": tgt,
+                "name": f"sleek_streamk_{dt_norm}_m{tm}",
+                "allow_spill": False,
+                "mod_file": _STREAMK_FILE,
+            }
+            if cache_dir is not None:
+                sp["cache_dir"] = cache_dir
+            specs.append(sp)
+    return specs
 
 
 def get_splitk_reduce_scaled_kernel(
@@ -1392,6 +1445,206 @@ def splitk_fp8_blockwise_gemm(
         _bump_version(workspace.partials)
     _bump_version(out)
     return out
+
+
+def _streamk_dense_gemm_impl(
+    a: Any,
+    b: Any,
+    *,
+    in_dtype: str,
+    fn_name: str,
+    deterministic: bool = False,
+    num_ctas: str | int = "auto",
+    out_dtype: str | None = None,
+    out: Any = None,
+    workspace: SplitKWorkspace | None = None,
+    target: str | None = None,
+    stream: Any = None,
+):
+    if deterministic:
+        alt = "splitk_f16_gemm" if in_dtype == "float16" else "splitk_bf16_gemm"
+        raise ValueError(
+            f"{fn_name}: Stream-K uses floating-point red.global.add.f32 on split boundary tiles "
+            f"and is non-deterministic (deterministic=False); use {alt}(..., mode='deterministic') "
+            "for bitwise determinism"
+        )
+    is_f16 = in_dtype == "float16"
+    prec = "f16" if is_f16 else "bf16"
+    allowed_out = _VALID_F16_OUT_DTYPES if is_f16 else _VALID_BF16_OUT_DTYPES
+    if len(a.shape) != 2 or len(b.shape) != 2:
+        raise ValueError(f"{fn_name}: expects 2-D a [M, K] and b [N, K], got a={tuple(a.shape)}, b={tuple(b.shape)}")
+    M, K = (int(v) for v in a.shape)
+    N, Kb = (int(v) for v in b.shape)
+    if M <= 0 or N <= 0 or K <= 0 or K != Kb:
+        raise ValueError(f"{fn_name}: shape mismatch a={(M, K)}, b={(N, Kb)}")
+    if M > _MAX_DIM or N > _MAX_DIM or K > _MAX_DIM:
+        raise ValueError(f"{fn_name}: M, N, K must be <= {_MAX_DIM}, got {(M, N, K)}")
+    if (N % 16) != 0:
+        raise ValueError(f"{fn_name}: N must be divisible by 16, got N={N}")
+    if (K % 64) != 0:
+        raise ValueError(f"{fn_name}: K must be divisible by 64, got K={K}")
+    _check_cuda_tensor("a", a, (in_dtype,), fn_name)
+    _check_cuda_tensor("b", b, (in_dtype,), fn_name)
+    if (int(a.data_ptr()) % 16) != 0 or (int(b.data_ptr()) % 16) != 0:
+        raise ValueError(f"{fn_name}: a and b pointers must be 16-byte aligned")
+
+    eff_target = _resolve_optional_target(target)
+    tile_m = _choose_tile_m(M, batch_invariant=False)
+    m_tiles = (M + tile_m - 1) // tile_m
+    n_tiles = (N + 63) // 64
+    k_blocks = K // 64
+    total_work = m_tiles * n_tiles * k_blocks
+    if total_work > 0xFFFFFFFF:
+        raise ValueError(
+            f"{fn_name}: total_work={total_work} (m_tiles={m_tiles}, n_tiles={n_tiles}, k_blocks={k_blocks}) "
+            "exceeds uint32 capacity (4294967295)"
+        )
+
+    if isinstance(num_ctas, str):
+        if num_ctas.strip().lower() != "auto":
+            raise ValueError(f"{fn_name}: num_ctas must be 'auto' or an integer >= 1, got {num_ctas!r}")
+        if _capture.depth > 0:
+            from ..dsl._core.base import CARDS, default_card_for
+
+            sm_count = int(CARDS[default_card_for(eff_target)].num_sms)
+        else:
+            sm_count = resolve_sm_count(eff_target)
+        wave_mult = 4 if tile_m == 16 else 2
+        n_ctas = max(1, min(total_work, sm_count * wave_mult))
+    else:
+        n_ctas = _require_int_dim(num_ctas, "num_ctas", fn_name)
+        if n_ctas <= 0 or n_ctas > _MAX_GRID_X:
+            raise ValueError(f"{fn_name}: num_ctas must be in 1..{_MAX_GRID_X}, got {n_ctas}")
+        n_ctas = min(n_ctas, total_work)
+    _validate_grid(n_ctas, 1, 1, "streamk", fn_name)
+
+    mn = M * N
+    red_blocks = ((mn // 4) + 255) // 256
+    read_inputs = [("a", a), ("b", b)]
+    in_dev = _check_same_cuda_device(read_inputs, fn_name)
+    _check_primary_cuda_device(in_dev, fn_name)
+    alloc_ref = _pick_stream_ref(read_inputs)
+    ws_part = workspace.partials if isinstance(workspace, SplitKWorkspace) else None
+    stream_ref = _pick_stream_ref([*read_inputs, ("out", out), ("workspace.partials", ws_part)])
+    eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+
+    # Reuse SplitKWorkspace[0] as FP32 accumulation buffer when out_dtype != float32.
+    out, workspace, norm_out = _prepare_out_and_workspace(
+        M=M,
+        N=N,
+        sk=2,
+        mode="tma_reduce",
+        out_dtype=out_dtype,
+        out=out,
+        workspace=workspace,
+        read_inputs=read_inputs,
+        alloc_ref=alloc_ref,
+        eff_stream=eff_stream,
+        fn_name=fn_name,
+        allowed_out_dtypes=allowed_out,
+        default_out_dtype=in_dtype,
+    )
+
+    accum_buf = out if norm_out == "float32" else workspace.partials[0]  # type: ignore[union-attr]
+    # Hoist Stage-1 and Stage-2 runner resolution above _async_zero_f32 so a cold compile
+    # cannot raise CaptureError after mutating accum_buf or recording Stage 1 inside CUDA Graph capture.
+    runner = _get_streamk_runner(eff_target, prec, tile_m)
+    r_cvt = _get_f32_to_lowp_runner(eff_target, norm_out) if norm_out != "float32" else None
+    whole_tiles = (total_work % n_ctas == 0) and ((total_work // n_ctas) % k_blocks == 0)
+    if not whole_tiles:
+        _async_zero_f32(accum_buf, mn, eff_stream)
+
+    runner.call(
+        int(a.data_ptr()),
+        int(b.data_ptr()),
+        int(accum_buf.data_ptr()),
+        int(M),
+        int(N),
+        int(K),
+        int(m_tiles),
+        int(n_tiles),
+        int(k_blocks),
+        int(n_ctas),
+        stream=eff_stream,
+        ref=stream_ref,
+        keep_tensors=(a, b, accum_buf, workspace.partials if workspace is not None else None),
+    )
+    if norm_out != "float32":
+        assert workspace is not None and r_cvt is not None
+        r_cvt.call(
+            int(accum_buf.data_ptr()),
+            int(out.data_ptr()),
+            int(mn),
+            int(red_blocks),
+            stream=eff_stream,
+            ref=stream_ref,
+            keep_tensors=(accum_buf, workspace.partials, out),
+        )
+        _bump_version(workspace.partials)
+    _bump_version(out)
+    return out
+
+
+def streamk_bf16_gemm(
+    a: Any,
+    b: Any,
+    *,
+    deterministic: bool = False,
+    num_ctas: str | int = "auto",
+    out_dtype: str | None = None,
+    out: Any = None,
+    workspace: SplitKWorkspace | None = None,
+    target: str | None = None,
+    stream: Any = None,
+):
+    """Non-deterministic Blackwell Stream-K BF16 GEMM ``out = a @ b.T`` (``0 B`` spills).
+
+    Partitions ``m_tiles * n_tiles * k_blocks`` uniformly across ``num_ctas`` persistent CTAs.
+    Full tiles write directly via ``st.global.v2.f32``; split boundary tiles accumulate via
+    ``red.global.add.f32`` into a pre-zeroed FP32 buffer. Raises ``ValueError`` if
+    ``deterministic=True`` (use ``splitk_bf16_gemm(..., mode='deterministic')`` instead).
+    """
+    return _streamk_dense_gemm_impl(
+        a,
+        b,
+        in_dtype="bfloat16",
+        fn_name="streamk_bf16_gemm",
+        deterministic=deterministic,
+        num_ctas=num_ctas,
+        out_dtype=out_dtype,
+        out=out,
+        workspace=workspace,
+        target=target,
+        stream=stream,
+    )
+
+
+def streamk_f16_gemm(
+    a: Any,
+    b: Any,
+    *,
+    deterministic: bool = False,
+    num_ctas: str | int = "auto",
+    out_dtype: str | None = None,
+    out: Any = None,
+    workspace: SplitKWorkspace | None = None,
+    target: str | None = None,
+    stream: Any = None,
+):
+    """Non-deterministic Blackwell Stream-K FP16 GEMM ``out = a @ b.T`` (``0 B`` spills)."""
+    return _streamk_dense_gemm_impl(
+        a,
+        b,
+        in_dtype="float16",
+        fn_name="streamk_f16_gemm",
+        deterministic=deterministic,
+        num_ctas=num_ctas,
+        out_dtype=out_dtype,
+        out=out,
+        workspace=workspace,
+        target=target,
+        stream=stream,
+    )
 
 
 # ---------------------------------------------------------------------------

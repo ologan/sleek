@@ -15,7 +15,6 @@ import sleek.hosted as hosted
 from sleek import arena, cuda
 from sleek.dsl.attention import AttentionVariant
 from sleek.graph import (
-    NativeKernel,
     ParameterizedGraph,
     build_decode_while_graph,
     build_while_graph,
@@ -23,6 +22,7 @@ from sleek.graph import (
 )
 from sleek.models import CausalLM, InferenceWorkspace, TransformerConfig, resolve_hf_model
 from sleek.models.weights import Weights
+from sleek.ptx import NativeKernel
 
 pytestmark = pytest.mark.gpu
 

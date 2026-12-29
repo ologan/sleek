@@ -170,7 +170,7 @@ CARDS = {
     "b200": Card("B200", "sm_100a", 148, 126 << 20),
     # Measured on Modal NVIDIA B300 SXM6 AC (results/modal/goldens/b300.json, 2026-12-10: 148 SMs, CC 10.3)
     "b300": Card("B300", "sm_103a", 148, 126 << 20),
-    # Compile-only next-generation targets probed via ptxas 13.5.79 / CUTLASS 4.9.0 (unmeasured silicon)
+    # Compile-only next-generation targets probed via ptxas 13.5.79 / CUTLASS 4.9.1 (unmeasured silicon)
     "rubin": Card("Vera Rubin", "sm_107a", 148, 128 << 20),
     "thor": Card("Jetson Thor", "sm_110a", 48, 32 << 20),
 }
@@ -280,7 +280,7 @@ TARGETS = {
         mufu_ops_per_clk=32, max_cluster_smem_cap=232448,
         family="sm10x", parent="sm_100f",
     ),
-    # Compile-only Vera Rubin (SM107) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.0:
+    # Compile-only Vera Rubin (SM107) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.1:
     # 576 TMEM cols (TMEM_MAX_ALLOC_COLUMNS_MAP['sm_107']), 334,848 B configurable SMEM cap
     # (get_smem_capacity_in_bytes('sm_107'); conservative 232,448 B floor kept for tcgen05 planner compat),
     # tcgen05.ld.red.max + redux_f32 + hardware trace.mark.
@@ -296,7 +296,7 @@ TARGETS = {
         mufu_ops_per_clk=32, max_cluster_smem_cap=334848,
         family="rubin", parent="sm_107f", compile_only=True,
     ),
-    # Compile-only Jetson Thor (SM110) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.0:
+    # Compile-only Jetson Thor (SM110) targets empirically probed against ptxas 13.5.79 / CUTLASS 4.9.1:
     # 512 TMEM cols, 232,448 B SMEM, tcgen05 + tcgen05.ld.red.max; NO redux_f32, NO cvt.rs.bf16x2, NO trace.mark;
     # tcgen05.mma.kind::i8 on sm_110a only.
     "sm_110f": Target(
@@ -371,7 +371,7 @@ def is_blockscaled_program(prog) -> bool:
 def resolve_compile_target(prog, target: str) -> str:
     """Resolve the effective CUDA compilation target for ``prog``.
 
-    Under CUTLASS 4.9.0, ``tcgen05.BlockScaledMmaOp.admissible_archs`` supports
+    Under CUTLASS 4.9.1, ``tcgen05.BlockScaledMmaOp.admissible_archs`` supports
     ``[sm_100a, sm_100f, sm_103a, sm_107a, sm_110a]`` and rejects ``sm_103f``.
     Automatically resolve ``sm_103f`` -> ``sm_103a`` for block-scaled FP4/MXFP8 programs
     targeting B300 native so portable/native comparisons work seamlessly.

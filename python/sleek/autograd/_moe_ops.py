@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from ._ptx._moe import (
+from ._kernels._moe import (
     _MAX_EXPERTS,
     _MAX_TOP_K,
     _MOE_ROUTINGS,

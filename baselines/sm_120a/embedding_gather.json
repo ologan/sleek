@@ -1,11 +1,105 @@
 {
- "bag": "454a01bf725647d3",
+ "alternates": [
+  {
+   "bag": "454a01bf725647d3",
+   "class": "exact",
+   "deterministic": true,
+   "lint": {
+    "async_free": true,
+    "control_lint": "not built",
+    "family": "map",
+    "fence_and_warp_sync": 0,
+    "fenced": 0,
+    "lint": "vacuous",
+    "releases": 0
+   },
+   "norm": "8e499671cc2320a1",
+   "numeric_hash": "b102547d55565a02",
+   "plan": "6c85c0e3887bd9e1",
+   "probes": [
+    {
+     "input_digest": "cb6fa21bd4aa4ac051dc5dce",
+     "output_digest": "8388d88f35dba9867e77c0bc",
+     "seed": 1778921247,
+     "shapes": {
+      "C": 256,
+      "R": 64
+     }
+    }
+   ],
+   "program": "embedding_gather",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0.dev1",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "date": "2026-12-06 15:25",
+    "detail": [
+     {
+      "diff": {
+       "bound: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       1001,
+       768
+      ]
+     },
+     {
+      "diff": {
+       "bound: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       4096,
+       3072
+      ]
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261206-152519.log",
+    "matched_nonfinite_by_output": {
+     "out": 0
+    },
+    "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "pass": true,
+    "source": "ea46c5891a2dc8bc",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cutlass_dsl": "4.9.0.dev1",
+     "ptxas": "13.2/13.2.51"
+    }
+   },
+   "why": "W2: embedding gather; elems per thread ignores the index vector"
+  }
+ ],
+ "bag": "9386c73d848e1cb4",
  "class": "exact",
  "deterministic": true,
  "history": [
   "2026-12-06 15:11: norm 682387f9e58e8036 bag e9e96a4019e03c5b, plan b73203db7e29bd6e: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
   "2026-12-06 15:11: norm 682387f9e58e8036 bag e9e96a4019e03c5b, plan b73203db7e29bd6e: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "rebound: plan d30393704c8d40c6 -> 6c85c0e3887bd9e1, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+  "rebound: plan d30393704c8d40c6 -> 6c85c0e3887bd9e1, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-06 15:25: norm 8e499671cc2320a1 bag 454a01bf725647d3, plan 6c85c0e3887bd9e1: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)"
  ],
  "lint": {
   "async_free": true,
@@ -16,7 +110,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "8e499671cc2320a1",
+ "norm": "c7b46885c2ddb845",
  "numeric_hash": "b102547d55565a02",
  "plan": "6c85c0e3887bd9e1",
  "probes": [
@@ -36,18 +130,36 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0.dev1",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "date": "2026-12-06 15:25",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
+    "bound_stats": {
+     "compared": 768768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "sparse_shares": {
+      "out": 0.0026041666666666665
+     },
+     "total": 768768,
+     "total_by_output": {
+      "out": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "out": 0
@@ -63,6 +175,24 @@
     ]
    },
    {
+    "bound_stats": {
+     "compared": 12582912,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "out": 0
+     },
+     "sparse_shares": {
+      "out": 0.0006510416666666666
+     },
+     "total": 12582912,
+     "total_by_output": {
+      "out": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "out": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "out": 0
@@ -79,18 +209,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261206-152519.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "out": 0
   },
   "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
   "pass": true,
-  "source": "ea46c5891a2dc8bc",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cutlass_dsl": "4.9.0.dev1",
-   "ptxas": "13.2/13.2.51"
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
+  },
+  "unbounded_by_output": {
+   "out": 0
   }
  },
- "why": "W2: embedding gather; elems per thread ignores the index vector"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

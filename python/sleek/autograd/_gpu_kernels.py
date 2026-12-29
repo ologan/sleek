@@ -20,7 +20,7 @@ _GLOBAL_KERNEL_CACHE_LOCK = threading.RLock()
 _GLOBAL_AUTOGRAD_KERNEL_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 
 _LRU_CACHE_MODULES: tuple[str, ...] = (
-    "sleek.autograd._sr_ptx",
+    "sleek.autograd._sr_cute",
     "sleek.autograd._fast_norms",
     "sleek.autograd._linear_xent",
     "sleek.autograd._ddp",
@@ -149,7 +149,7 @@ def clear_autograd_kernel_cache() -> int:
             n += len(bwd_cache)
             bwd_cache.clear()
 
-    ptx_common_mod = sys.modules.get("sleek.autograd._ptx._common")
+    ptx_common_mod = sys.modules.get("sleek.autograd._kernels._common")
     if ptx_common_mod is not None:
         clear_ptx_fn = getattr(ptx_common_mod, "clear_ptx_cubin_caches", None)
         if callable(clear_ptx_fn):

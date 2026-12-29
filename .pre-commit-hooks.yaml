@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+- id: sleek-lint
+  name: sleek lint
+  description: Zero-PyTorch static linter for Sleek Python/DSL code, PTX/CUBIN, and AOT manifests.
+  entry: sleek lint --format concise
+  language: python
+  types_or: [python, shell]
+  pass_filenames: true
+
+- id: sleek-ptx
+  name: sleek-ptx check
+  description: Standalone Blackwell PTX/CUBIN static verifier (26 SLK-* rules).
+  entry: sleek-ptx check --max-stack 0
+  language: python
+  files: \.(ptx|cubin|fatbin)$
+  pass_filenames: true

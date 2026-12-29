@@ -15,7 +15,6 @@ Exposes 5 deterministic, read-only PTX/CUBIN verification tools with ZERO third-
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
@@ -24,11 +23,13 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import __version__
-from ._isa import parse_target
-from ._rules import RULES, get_rule, list_rules
-from ._sarif import to_sarif
-from .fence_lint import diagnostics, lint_text, pdl_lint_text, verdict
-from .ptx_fingerprint import bag_diff, fingerprint
+from ._check import (
+    check_artifact as _check_artifact_impl,
+    extract_ptx,
+    fingerprint_text as _fingerprint_text_inline,
+)
+from ._rules import get_rule, list_rules
+from .ptx_fingerprint import bag_diff
 from .sass_stats import inspect_object
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -165,21 +166,6 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
 )
 
 
-def _fingerprint_text_inline(ptx_text: str) -> tuple[dict[str, Any], str | None, str | None]:
-    with tempfile.NamedTemporaryFile("w", suffix=".ptx", encoding="utf-8", delete=True) as tmp:
-        tmp.write(ptx_text)
-        tmp.flush()
-        fp = fingerprint(tmp.name)
-    entries = [f for f in fp.values() if f["kind"] == "entry"]
-    if not entries:
-        return fp, None, None
-    if len(entries) == 1:
-        return fp, entries[0]["hash_norm"], entries[0]["hash_bag"]
-    norm = hashlib.sha256("\n".join(sorted(f["hash_norm"] for f in entries)).encode()).hexdigest()[:16]
-    bag = hashlib.sha256("\n".join(sorted(f["hash_bag"] for f in entries)).encode()).hexdigest()[:16]
-    return fp, norm, bag
-
-
 def _check_artifact(
     *,
     path: str | None = None,
@@ -192,184 +178,36 @@ def _check_artifact(
     rules: list[str] | None = None,
     include_sarif: bool = False,
 ) -> dict[str, Any]:
-    from .__main__ import _extract_ptx_via_cuobjdump, _is_binary_object
-
-    if (path is None) == (ptx_text is None):
-        raise ValueError("provide exactly one of 'path' or 'ptx_text'")
-
-    wanted_rules: set[str] | None = None
-    if rules is not None:
-        wanted_rules = set()
-        for rid in rules:
-            tok = str(rid).strip().upper()
-            if tok not in RULES:
-                raise ValueError(f"unknown rule ID {rid!r}")
-            wanted_rules.add(tok)
-
-    source_label = path or "inline.ptx"
-    is_bin = False
-    sass_info: dict[str, Any] | None = None
-    findings: list[dict[str, Any]] = []
-    text = ""
-
-    if path is not None:
-        p = Path(path)
-        if not p.is_file():
-            raise FileNotFoundError(f"artifact not found: {p}")
-        is_bin = _is_binary_object(p)
-        if is_bin:
-            try:
-                sass_info = inspect_object(p, with_sass=False)
-            except RuntimeError as exc:
-                if "no embedded CUDA device ELF" not in str(exc):
-                    raise
-                sass_info = None
-            text = _extract_ptx_via_cuobjdump(p)
-            if sass_info is None and not text.strip():
-                raise RuntimeError(f"no embedded CUDA device ELF or PTX found in {p}")
-            if sass_info is not None and max_stack >= 0:
-                spill_rule = get_rule("SLK-SPILL-001")
-                for cubin in sass_info.get("cubins", []):
-                    for fn in cubin.get("functions", []):
-                        stk = int(fn.get("stack", 0))
-                        if stk > max_stack:
-                            findings.append({
-                                "rule_id": spill_rule.rule_id,
-                                "severity": "error",
-                                "function": str(fn.get("function", "<unknown>")),
-                                "line": f"REG:{fn.get('reg', 0)} STACK:{stk} LOCAL:{fn.get('local', 0)}",
-                                "line_number": None,
-                                "message": (
-                                    f"local-memory stack spill STACK={stk} B exceeds limit max_stack={max_stack} B"
-                                ),
-                                "fix": spill_rule.fix,
-                                "source_file": source_label,
-                            })
-        else:
-            text = p.read_text(encoding="utf-8", errors="replace")
-    else:
-        text = str(ptx_text)
-
-    target_str, _, _ = parse_target(text)
-    lint_v = "not_checked"
-    pdl_v = "inactive"
-    norm_hash: str | None = None
-    bag_hash: str | None = None
-
-    if text.strip():
-        reps = lint_text(text)
-        ptx_diags = diagnostics(
-            reps,
-            require_pdl_entry_wait=pdl_entry_wait,
-            strict=strict,
-            source_file=source_label,
-            include_pdl_active=True,
-            severity_mode="ci",
-            pdl_expected=pdl_expected,
-            anti_hack=anti_hack,
-        )
-        findings.extend(ptx_diags)
-        lint_v = verdict(
-            reps,
-            require_pdl_entry_wait=pdl_entry_wait,
-            strict=strict,
-            include_pdl_active=True,
-            severity_mode="ci",
-            pdl_expected=pdl_expected,
-            anti_hack=anti_hack,
-        )
-        pdl_rep = pdl_lint_text(text)
-        pdl_v = str(pdl_rep["verdict"])
-        if pdl_v == "fail":
-            lint_v = "fail"
-        if pdl_entry_wait and not reps:
-            pdl_rule = get_rule("SLK-PDL-001")
-            findings.append({
-                "rule_id": pdl_rule.rule_id,
-                "severity": "error",
-                "function": Path(source_label).name,
-                "line": None,
-                "line_number": None,
-                "message": "no PTX functions found to verify pdl_entry_wait contract",
-                "fix": pdl_rule.fix,
-                "source_file": source_label,
-            })
-            lint_v = "fail"
-            pdl_v = "fail"
-        if pdl_expected and not reps:
-            isa_rule = get_rule("SLK-ISA-001")
-            findings.append({
-                "rule_id": isa_rule.rule_id,
-                "severity": "error",
-                "function": Path(source_label).name,
-                "line": None,
-                "line_number": None,
-                "message": "no PTX functions found to verify pdl_expected contract",
-                "fix": isa_rule.fix,
-                "source_file": source_label,
-            })
-            lint_v = "fail"
-        _, norm_hash, bag_hash = _fingerprint_text_inline(text)
-    elif pdl_entry_wait:
-        pdl_rule = get_rule("SLK-PDL-001")
-        findings.append({
-            "rule_id": pdl_rule.rule_id,
-            "severity": "error",
-            "function": Path(source_label).name,
-            "line": None,
-            "line_number": None,
-            "message": "no PTX found to verify pdl_entry_wait contract",
-            "fix": pdl_rule.fix,
-            "source_file": source_label,
-        })
-        lint_v = "fail"
-        pdl_v = "fail"
-    elif pdl_expected:
-        isa_rule = get_rule("SLK-ISA-001")
-        findings.append({
-            "rule_id": isa_rule.rule_id,
-            "severity": "error",
-            "function": Path(source_label).name,
-            "line": None,
-            "line_number": None,
-            "message": "no PTX found to verify pdl_expected contract",
-            "fix": isa_rule.fix,
-            "source_file": source_label,
-        })
-        lint_v = "fail"
-
-    if wanted_rules is not None:
-        findings = [f for f in findings if f["rule_id"] in wanted_rules]
-
-    err_cnt = sum(1 for d in findings if d["severity"] == "error")
-    adv_cnt = sum(1 for d in findings if d["severity"] != "error")
-    ok = err_cnt == 0
-    if not ok:
-        overall_verdict = "FAIL"
-    elif lint_v == "vacuous":
-        overall_verdict = "VACUOUS"
-    else:
-        overall_verdict = "PASS"
-
+    rep = _check_artifact_impl(
+        path=path,
+        ptx_text=ptx_text,
+        strict=strict,
+        max_stack=max_stack,
+        pdl_entry_wait=pdl_entry_wait,
+        pdl_expected=pdl_expected,
+        anti_hack=anti_hack,
+        rules=rules,
+        include_sarif=include_sarif,
+    )
     out: dict[str, Any] = {
-        "ok": ok,
-        "verdict": overall_verdict,
-        "source": source_label,
-        "kind": "binary" if is_bin else "ptx",
-        "target": target_str or "",
-        "ptx_extracted": bool(text.strip()),
-        "lint_verdict": lint_v,
-        "pdl_verdict": pdl_v,
-        "max_reg": sass_info["max_reg"] if sass_info else None,
-        "max_stack": sass_info["max_stack"] if sass_info else None,
-        "norm": norm_hash,
-        "bag": bag_hash,
-        "errors": err_cnt,
-        "advice": adv_cnt,
-        "findings": findings,
+        "ok": rep["ok"],
+        "verdict": rep["verdict"],
+        "source": rep["source"],
+        "kind": rep["kind"],
+        "target": rep["target"],
+        "ptx_extracted": rep["ptx_extracted"],
+        "lint_verdict": rep["lint_verdict"],
+        "pdl_verdict": rep["pdl_verdict"],
+        "max_reg": rep["max_reg"],
+        "max_stack": rep["max_stack"],
+        "norm": rep["norm"],
+        "bag": rep["bag"],
+        "errors": rep["errors"],
+        "advice": rep["advice"],
+        "findings": rep["findings"],
     }
-    if include_sarif:
-        out["sarif"] = to_sarif(findings, tool_version=__version__)
+    if "sarif" in rep:
+        out["sarif"] = rep["sarif"]
     return out
 
 
@@ -448,8 +286,6 @@ def _tool_ptx_fingerprint_diff(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _tool_verify_port_static(args: dict[str, Any]) -> dict[str, Any]:
-    from .__main__ import _extract_ptx_via_cuobjdump, _is_binary_object
-
     ref_path = args.get("ref_path")
     port_path = args.get("port_path")
     ref_ptx = args.get("ref_ptx")
@@ -472,10 +308,7 @@ def _tool_verify_port_static(args: dict[str, Any]) -> dict[str, Any]:
     def _get_text(p_str: str | None, inline: str | None) -> str:
         if inline is not None:
             return str(inline)
-        p = Path(str(p_str))
-        if _is_binary_object(p):
-            return _extract_ptx_via_cuobjdump(p)
-        return p.read_text(encoding="utf-8", errors="replace")
+        return extract_ptx(str(p_str))
 
     t_ref = _get_text(ref_path, ref_ptx)
     t_port = _get_text(port_path, port_ptx)

@@ -14,17 +14,17 @@ import sleek
 import sleek.autograd as ag
 import sleek.autograd._fast_norms as _fast_norms
 import sleek.autograd._gpu_lower as _gpu_lower
-import sleek.autograd._ptx as _ag_ptx
-import sleek.autograd._ptx._mx8 as _mx8
+import sleek.autograd._kernels as _ag_ptx
+import sleek.autograd._kernels._mx8 as _mx8
 import sleek.quant as sq
 import sleek.ssm as ssm
 from sleek._aot import compile_cute_factory_aot, dsl_ptx_for
 from sleek.autograd._gpu import compile_step_gpu
 from sleek.quant._gemv import _mxfp8_gemv_max_regs, _nvfp4_gemv_max_regs
 from sleek.ssm import (
-    _conv1d_ptx,
+    _conv1d_aot as _conv1d_ptx,
     _fwd,
-    _gdn_ptx_common,
+    _gdn_cute_common as _gdn_ptx_common,
     _gdp,
     conv1d_aot_spec,
     gdn_aot_spec,
@@ -81,18 +81,18 @@ def test_autograd_dead_ptx_snippets_and_removed_emitter_stubs_deleted():
         "emit_unpack_16_pair",
         "_seq_raw_copy_or_cvt",
     ):
-        assert not hasattr(_ag_ptx, removed), f"sleek.autograd._ptx still exposes {removed}"
-        assert removed not in _ag_ptx.__all__, f"{removed} still in sleek.autograd._ptx.__all__"
+        assert not hasattr(_ag_ptx, removed), f"sleek.autograd._kernels still exposes {removed}"
+        assert removed not in _ag_ptx.__all__, f"{removed} still in sleek.autograd._kernels.__all__"
 
     assert not hasattr(_gpu_lower, "_seq_raw_copy_or_cvt")
     assert "_seq_raw_copy_or_cvt" not in _gpu_lower.__all__
 
     for mod_name in (
-        "sleek.autograd._ptx._gated_act",
-        "sleek.autograd._ptx._gelu",
-        "sleek.autograd._ptx._rmsnorm",
-        "sleek.autograd._ptx._layernorm",
-        "sleek.autograd._ptx._misc",
+        "sleek.autograd._kernels._gated_act",
+        "sleek.autograd._kernels._gelu",
+        "sleek.autograd._kernels._rmsnorm",
+        "sleek.autograd._kernels._layernorm",
+        "sleek.autograd._kernels._misc",
     ):
         mod = importlib.import_module(mod_name)
         assert not hasattr(mod, "_removed_emitter"), f"{mod_name} still defines _removed_emitter"

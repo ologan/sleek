@@ -1190,6 +1190,63 @@ def _build_tcgen05_gemm_schema(facts: GemmFacts) -> PlanSchema:
             ),),
         ),
         PlanField(
+            "tcgen05.fallback_cluster_shape_mn",
+            inputs=("tcgen05.cluster_shape_mn", "tcgen05.cta_group"),
+            omit_when_unpinned=True,
+            legal=AnyOf((ChoiceSet((None,)), ChoiceSet(((1, 1), (2, 1), (1, 2), (2, 2), (2, 4), (4, 2))))),
+            legal_hint="pin tcgen05.fallback_cluster_shape_mn to a smaller cluster dividing preferred cluster (e.g. (2, 1) or (1, 1))",
+            extra_check=lambda v, _f, r: (
+                None if v is None else (
+                    f"tcgen05.fallback_cluster_shape_mn {v} must divide preferred cluster {r['tcgen05.cluster_shape_mn']}"
+                    if (
+                        int(r["tcgen05.cluster_shape_mn"][0]) % int(v[0]) != 0
+                        or int(r["tcgen05.cluster_shape_mn"][1]) % int(v[1]) != 0
+                        or int(v[0]) > int(r["tcgen05.cluster_shape_mn"][0])
+                        or int(v[1]) > int(r["tcgen05.cluster_shape_mn"][1])
+                    ) else (
+                        f"tcgen05.fallback_cluster_shape_mn[0]={v[0]} must be divisible by tcgen05.cta_group={r['tcgen05.cta_group']}"
+                        if int(v[0]) % int(r["tcgen05.cta_group"]) != 0 else (
+                            f"tcgen05.fallback_cluster_shape_mn={v} cannot differ from multicast cluster "
+                            f"{r['tcgen05.cluster_shape_mn']} (cta_group={r['tcgen05.cta_group']}, "
+                            f"mcast_m={int(r['tcgen05.cluster_shape_mn'][0]) // int(r['tcgen05.cta_group'])}, "
+                            f"mcast_n={int(r['tcgen05.cluster_shape_mn'][1])}): kernel bakes preferred cluster mcast mask and tile coords"
+                            if (
+                                tuple(int(x) for x in v) != tuple(int(x) for x in r["tcgen05.cluster_shape_mn"])
+                                and (
+                                    (int(r["tcgen05.cluster_shape_mn"][0]) // int(r["tcgen05.cta_group"])) > 1
+                                    or int(r["tcgen05.cluster_shape_mn"][1]) > 1
+                                )
+                            ) else None
+                        )
+                    )
+                )
+            ),
+            rules=(DefaultRule(
+                "tcgen05_fallback_cluster_none", lambda _f: True, None, "derived",
+                "optional preferred/fallback cluster shape resolved via cute.experimental.resolve_fallback_cluster_shape",
+            ),),
+        ),
+        PlanField(
+            "tcgen05.tma_cache_policy",
+            omit_when_unpinned=True,
+            legal=ChoiceSet((None, "evict_first", "evict_last")),
+            legal_hint="pin tcgen05.tma_cache_policy to 'evict_first' or 'evict_last'",
+            rules=(DefaultRule(
+                "tcgen05_tma_cache_policy_none", lambda _f: True, None, "derived",
+                "optional L2 TMA eviction hint (cpasync.CacheEvictionPriority_) passed to A/B TMA loads",
+            ),),
+        ),
+        PlanField(
+            "tcgen05.tma_prefetch",
+            omit_when_unpinned=True,
+            legal=BoolDomain(),
+            legal_hint="pin tcgen05.tma_prefetch to True/False",
+            rules=(DefaultRule(
+                "tcgen05_tma_prefetch_default", lambda _f: True, False, "derived",
+                "optional lookahead cute.prefetch on A/B TMA tiles inside the producer K-loop",
+            ),),
+        ),
+        PlanField(
             "tile_order",
             inputs=("tcgen05.raster",),
             legal=TupleDomain((ChoiceSet(("raster",)), ChoiceSet(("N", "M")))),

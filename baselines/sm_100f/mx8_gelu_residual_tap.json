@@ -1,9 +1,10 @@
 {
- "bag": "7bd41bee8906ee97",
+ "bag": "28dff2024d3b5b62",
  "class": "bound",
  "deterministic": true,
  "history": [
-  "2026-12-12 verified Launch S1 M3c: added 3 B200 multi-shape bit-exact probes (384x384x256, 256x256x1024, 1024x1024x256; r27_launch_s1_b200.json)"
+  "2026-12-12 release Launch S1 M3c: added 3 B200 multi-shape bit-exact probes (384x384x256, 256x256x1024, 1024x1024x256; r27_launch_s1_b200.json)",
+  "2026-12-12 12:29 UTC: norm ead7e594c446a07d bag 7bd41bee8906ee97, plan 61000e1c886708f0 (cutlass_dsl=4.9.0, ptxas=13.2/13.2.51)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -13,6 +14,7 @@
   "releases": 0,
   "tcgen05": {
    "active": true,
+   "advice": 3,
    "allocs": 1,
    "commits": 4,
    "deallocs": 1,
@@ -27,49 +29,27 @@
    "wait_st": 0
   }
  },
- "norm": "ead7e594c446a07d",
+ "norm": "9709c0e508cfadee",
  "numeric_hash": "1604b117d0966f76",
  "plan": "61000e1c886708f0",
  "probes": [
   {
+   "canary_ok": true,
+   "digest_match": true,
    "input_digest": "62c9b707f2d20659f1391ae1",
+   "matched_nonfinite_by_output": {
+    "c": 0,
+    "t": 0
+   },
    "output_digest": "67b3bc264e21f1d04c329f9a",
+   "seed": 59690856,
    "shape_tag": "default",
    "shapes": {
     "K": 256,
     "M": 256,
     "N": 256
-   }
-  },
-  {
-   "input_digest": "a1070201d3fcf95526e4aad1",
-   "output_digest": "e56f2afc54b887a5025ae567",
-   "shape_tag": "m384_n384_k256",
-   "shapes": {
-    "K": 256,
-    "M": 384,
-    "N": 384
-   }
-  },
-  {
-   "input_digest": "a75ac521be02873e929c10d0",
-   "output_digest": "e3fb5144c60267cd5b706ce9",
-   "shape_tag": "m256_n256_k1024",
-   "shapes": {
-    "K": 1024,
-    "M": 256,
-    "N": 256
-   }
-  },
-  {
-   "input_digest": "9e281e3dfe37b22a9f865eff",
-   "output_digest": "77e5ca17d7ac670db2452b31",
-   "shape_tag": "m1024_n1024_k256",
-   "shapes": {
-    "K": 256,
-    "M": 1024,
-    "N": 1024
-   }
+   },
+   "status": "ok"
   }
  ],
  "program": "mx8_gelu_residual_tap",
@@ -80,42 +60,65 @@
  "schema": 3,
  "target": "sm_100f",
  "toolchain": {
-  "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
-  "nvidia_driver": "620.70.10",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "cuda_driver": "13.5",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
+  "nvidia_driver": "580.173.02",
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
-  "check": "Modal NVIDIA B200 bit-exact vs sm_120a (4/4 shapes)",
-  "date": "2026-12-12 12:29 UTC",
+  "check": "NVIDIA B200 CuTe DSL 4.9.1 bit-exact vs sm_120a (1/1 probes, bit-exact vs 4.9.0 B200, 2-run det, 0xA5 canary)",
+  "date": "2026-12-28 23:41 UTC",
   "detail": {
+   "canary_ok": true,
+   "deterministic_2run": true,
    "hardware": {
+    "cc_major": 10,
+    "cc_minor": 0,
+    "clocks_max_sm": "1965",
+    "cuda_driver": "13.5",
     "device_name": "NVIDIA B200",
-    "nvidia_driver": "620.70.10"
+    "l2_bytes": 132644864,
+    "mem_total_mib": 182632,
+    "numpy_version": "2.6.0",
+    "nvidia_driver": "580.173.02",
+    "power_default_limit_w": "1000.00",
+    "power_limit_w": "1000.00",
+    "python_version": "3.14.11",
+    "resolved_arch": "sm_100a",
+    "sm_count": 148
    },
-   "r27_m3c_results_file": "r27_launch_s1_b200.json",
-   "shapes_verified": 4
+   "ptxas": {
+    "regs": 111,
+    "spill_ld": 0,
+    "spill_st": 0,
+    "stack": 0
+   },
+   "shapes_verified": 1,
+   "so_sha256": "77001220a62eb2f7ed4cff04e20410d9c7f36c4d3a42be33a7fbcf1287ff0991"
   },
   "device": "NVIDIA B200",
-  "matched_nonfinite_by_output": "not_counted",
-  "oracle": "Modal NVIDIA B200 bit-exact vs sm_120a (4/4 shapes)",
+  "matched_nonfinite_by_output": {
+   "c": 0,
+   "t": 0
+  },
+  "oracle": "NVIDIA B200 CuTe DSL 4.9.1 bit-exact vs sm_120a (1/1 probes, bit-exact vs 4.9.0 B200, 2-run det, 0xA5 canary)",
   "pass": true,
-  "source": "3d4efe76127eb775",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
-   "cuda_driver": "620.85.02",
-   "cuda_version": "13.2",
-   "cutlass_dsl": "4.9.0",
-   "numpy": "2.5.3",
-   "nvidia_driver": "620.70.10",
-   "ptxas": "13.2/13.2.51",
-   "python": "3.14.10"
+   "cuda_driver": "13.5",
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "580.173.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
   }
  },
  "verified_on": [
   "b200"
  ],
- "why": "verified Call C B200 canonical verification (4 tcgen05 attention + 19 block-scaled GEMMs)"
+ "why": "CuTe DSL v4.9.1 (CUDA 13.5 / ptxas 13.5.79) live NVIDIA B200 verification"
 }

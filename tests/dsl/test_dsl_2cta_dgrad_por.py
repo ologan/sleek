@@ -55,6 +55,7 @@ def test_2cta_dgrad_cpu_aot_0b_stack_fence_lint_and_sass():
         "grouped_bf16_dgrad",
         target="sm_100f",
         pins={"grouped_gemm.cta_group": 2},
+        with_sass=True,
     )
     assert art.so_path.is_file()
     assert int(art.stack_bytes or 0) == 0, f"expected 0 B stack, got {art.stack_bytes}"

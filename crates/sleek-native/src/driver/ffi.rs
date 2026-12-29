@@ -81,6 +81,9 @@ pub(super) mod cu {
     pub const CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_SUPPLEMENTAL_SMS: c_uint = 0x1 << 2;
     pub const CU_DEV_SM_RESOURCE_GROUP_LOCALITY_DOMAIN_ID_ANY: c_uint = u32::MAX;
     pub const CU_WORKQUEUE_SCOPE_GREEN_CTX_BALANCED: c_uint = 1;
+    // Rubin DSMEM locality cluster scheduling policy (CUDA 13.5 driver ABI)
+    #[allow(dead_code)]
+    pub const CU_CLUSTER_SCHEDULING_POLICY_RUBIN_DSMEM_LOCALITY: c_uint = 3;
     pub const CU_GRAPH_CHILD_GRAPH_OWNERSHIP_CLONE: c_int = 0;
     pub const CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW: c_uint = 1;
     pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: c_uint = 4;

@@ -1,10 +1,104 @@
 {
- "bag": "1ce77c2685499463",
+ "alternates": [
+  {
+   "bag": "1ce77c2685499463",
+   "class": "exact",
+   "deterministic": true,
+   "lint": {
+    "async_free": true,
+    "control_lint": "not built",
+    "family": "map",
+    "fence_and_warp_sync": 0,
+    "fenced": 0,
+    "lint": "vacuous",
+    "releases": 0
+   },
+   "norm": "66ff241cbe584dc2",
+   "numeric_hash": "c69fab45b179215c",
+   "plan": "d7b43cc0518ec29c",
+   "probes": [
+    {
+     "input_digest": "d33bab9190345b3f28732e99",
+     "output_digest": "b9d8e0d0a6295708580e4a10",
+     "seed": 165063710,
+     "shapes": {
+      "C": 256,
+      "R": 64
+     }
+    }
+   ],
+   "program": "embedding_publish",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0.dev1",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "date": "2026-12-06 15:24",
+    "detail": [
+     {
+      "diff": {
+       "bound: over": {
+        "dst": 0
+       },
+       "exact: differ": {
+        "dst": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       1001,
+       768
+      ]
+     },
+     {
+      "diff": {
+       "bound: over": {
+        "dst": 0
+       },
+       "exact: differ": {
+        "dst": 0
+       }
+      },
+      "pass": true,
+      "rc": [
+       4096,
+       3072
+      ]
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261206-152453.log",
+    "matched_nonfinite_by_output": {
+     "dst": 0
+    },
+    "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
+    "pass": true,
+    "source": "ea46c5891a2dc8bc",
+    "toolchain": {
+     "cuda_driver": "620.85.02",
+     "cutlass_dsl": "4.9.0.dev1",
+     "ptxas": "13.2/13.2.51"
+    }
+   },
+   "why": "W2: embedding (embedding_publish); elems per thread ignores the index vector"
+  }
+ ],
+ "bag": "a91e557778ce8ea6",
  "class": "exact",
  "deterministic": true,
  "history": [
   "2026-12-06 15:11: norm 66ff241cbe584dc2 bag 1ce77c2685499463, plan 997d27c44464f169: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "rebound: plan 997d27c44464f169 -> d7b43cc0518ec29c, PTX equal: verified F2 program.core field added to plan (PTX bag+norm equal)"
+  "rebound: plan 997d27c44464f169 -> d7b43cc0518ec29c, PTX equal: release F2 program.core field added to plan (PTX bag+norm equal)",
+  "2026-12-06 15:24: norm 66ff241cbe584dc2 bag 1ce77c2685499463, plan d7b43cc0518ec29c: interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)"
  ],
  "lint": {
   "async_free": true,
@@ -15,7 +109,7 @@
   "lint": "vacuous",
   "releases": 0
  },
- "norm": "66ff241cbe584dc2",
+ "norm": "e650a2132af2b0ae",
  "numeric_hash": "c69fab45b179215c",
  "plan": "d7b43cc0518ec29c",
  "probes": [
@@ -35,18 +129,36 @@
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0.dev1",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
-  "date": "2026-12-06 15:24",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
+    "bound_stats": {
+     "compared": 768768,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dst": 0
+     },
+     "sparse_shares": {
+      "dst": 0.0026041666666666665
+     },
+     "total": 768768,
+     "total_by_output": {
+      "dst": 768768
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dst": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "dst": 0
@@ -62,6 +174,24 @@
     ]
    },
    {
+    "bound_stats": {
+     "compared": 12582912,
+     "matched_nonfinite": 0,
+     "matched_nonfinite_by_output": {
+      "dst": 0
+     },
+     "sparse_shares": {
+      "dst": 0.0006510416666666666
+     },
+     "total": 12582912,
+     "total_by_output": {
+      "dst": 12582912
+     },
+     "unbounded": 0,
+     "unbounded_by_output": {
+      "dst": 0
+     }
+    },
     "diff": {
      "bound: over": {
       "dst": 0
@@ -78,18 +208,25 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261206-152453.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {
    "dst": 0
   },
   "oracle": "interpreter, exact mode in the plan's reduction order: every output bit for bit; interpreter, bound mode: every output within the float64 bound (rows x columns at 1001x768, 4096x3072)",
   "pass": true,
-  "source": "ea46c5891a2dc8bc",
+  "source": "a8c9b7711c4b70a6",
   "toolchain": {
    "cuda_driver": "620.85.02",
-   "cutlass_dsl": "4.9.0.dev1",
-   "ptxas": "13.2/13.2.51"
+   "cuda_version": "13.5",
+   "cutlass_dsl": "4.9.1",
+   "numpy": "2.6.0",
+   "nvidia_driver": "620.85.02",
+   "ptxas": "13.5/13.5.79",
+   "python": "3.14.11"
+  },
+  "unbounded_by_output": {
+   "dst": 0
   }
  },
- "why": "W2: embedding (embedding_publish); elems per thread ignores the index vector"
+ "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
 }

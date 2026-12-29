@@ -95,6 +95,17 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
     tmem_cols = int(plan["grouped_gemm.tmem_cols"])
     max_groups = int(plan["grouped_gemm.max_groups"])
     use_pdl = bool(plan.get("grouped_gemm.pdl", False))
+    tile_sched = str(plan.get("grouped_gemm.tile_schedule", "static"))
+    use_clc = tile_sched == "clc"
+    threads = int(plan.get("grouped_gemm.threads", 288))
+    if use_clc and use_2cta:
+        raise ValueError(f"{name}: grouped_gemm.tile_schedule='clc' currently requires cta_group=1")
+    if use_clc and threads != 288:
+        raise ValueError(f"{name}: grouped_gemm.tile_schedule='clc' requires grouped_gemm.threads=288 (warp 8 = scheduler)")
+    if is_bs and threads not in (256, 288):
+        raise ValueError(f"{name}: block-scaled grouped_gemm requires threads in (256, 288), got {threads}")
+    if (not is_bs) and threads not in (192, 288):
+        raise ValueError(f"{name}: BF16 grouped_gemm requires threads in (192, 288), got {threads}")
 
     target = str(plan.get("target", "sm_100f"))
     tgt = TARGETS.get(target)
@@ -116,13 +127,17 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         packer.alloc("tSFA", cols=sfa_cols, dtype=sf_dt, layout="scale", stages=1)
         packer.alloc("tSFB", cols=sfb_cols, dtype=sf_dt, layout="scale", stages=1)
         tmem_res = packer.build()
-        roles = (
+        bs_roles: list[Tcgen05Role] = [
             Tcgen05Role("epilogue", "epilogue", warps=4, regs=0, cta_scope="all", warp_offset=0),
             Tcgen05Role("mma", "mma", warps=1, regs=0, cta_scope="leader", warp_offset=4),
             Tcgen05Role("tma", "load", warps=1, regs=0, cta_scope="all", warp_offset=5),
             Tcgen05Role("sf_load", "load", warps=2, regs=0, cta_scope="all", warp_offset=6),
-            Tcgen05Role("padding", "padding", warps=1, regs=0, cta_scope="all", warp_offset=8),
-        )
+        ]
+        if use_clc:
+            bs_roles.append(Tcgen05Role("scheduler", "scheduler", warps=1, regs=0, cta_scope="leader", warp_offset=8))
+        elif threads == 288:
+            bs_roles.append(Tcgen05Role("padding", "padding", warps=1, regs=0, cta_scope="all", warp_offset=8))
+        roles = tuple(bs_roles)
         channels: tuple[Tcgen05Channel, ...] = (
             Tcgen05Channel(
                 name="ab",
@@ -164,12 +179,17 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         sfa_bytes = 0
         sfb_bytes = 0
         tmem_res = packer.build()
-        roles = (
+        bf_roles: list[Tcgen05Role] = [
             Tcgen05Role("epilogue", "epilogue", warps=4, regs=0, cta_scope="all", warp_offset=0),
             Tcgen05Role("mma", "mma", warps=1, regs=0, cta_scope="leader", warp_offset=4),
             Tcgen05Role("tma", "load", warps=1, regs=0, cta_scope="all", warp_offset=5),
-            Tcgen05Role("padding", "padding", warps=3, regs=0, cta_scope="all", warp_offset=6),
-        )
+        ]
+        if use_clc:
+            bf_roles.append(Tcgen05Role("padding", "padding", warps=2, regs=0, cta_scope="all", warp_offset=6))
+            bf_roles.append(Tcgen05Role("scheduler", "scheduler", warps=1, regs=0, cta_scope="leader", warp_offset=8))
+        elif threads == 288:
+            bf_roles.append(Tcgen05Role("padding", "padding", warps=3, regs=0, cta_scope="all", warp_offset=6))
+        roles = tuple(bf_roles)
         channels = (
             Tcgen05Channel(
                 name="ab",
@@ -196,13 +216,23 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
             ),
         )
 
+    if use_clc:
+        clc_consumers = tuple(r.name for r in roles if r.name not in ("scheduler", "padding"))
+        channels = channels + (
+            Tcgen05Channel(
+                "clc", "clc_fetch", "scheduler", clc_consumers,
+                stages=1, scope="cta", tx_bytes_per_cta=16, cta_group=cta_group, resource="clc_resp",
+            ),
+        )
     named_bars = (
         NamedBarrierSpec(barrier_id=1, threads=128, purpose="epilogue sC sync"),
-        NamedBarrierSpec(barrier_id=2, threads=288, purpose="TMEM allocation retrieve"),
+        NamedBarrierSpec(barrier_id=2, threads=threads, purpose="TMEM allocation retrieve"),
     )
 
     pdl_w = (SchedStep("pdl_wait", ""),) if use_pdl else ()
     pdl_l = (SchedStep("pdl_launch", ""),) if use_pdl else ()
+    clc_w = (SchedStep("wait", "clc"), SchedStep("clc_wait_decode", "clc")) if use_clc else ()
+    clc_r = (SchedStep("release", "clc"),) if use_clc else ()
     pro_sync = pdl_w + (SchedStep("cluster_sync" if use_2cta else "named_barrier", "init"),)
     tail_sync = (
         (SchedStep("named_barrier", "exit"), SchedStep("cluster_sync", "done"))
@@ -231,7 +261,7 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
     epi_sched = RoleSchedule(
         role="epilogue",
         prologue=pro_sync,
-        per_tile=(),
+        per_tile=clc_w,
         per_k=(),
         per_tile_epilogue=(
             SchedStep("wait", "acc"),
@@ -239,20 +269,20 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
             SchedStep("wait_tmem_ld", "acc", multiplicity=1),
             SchedStep("release", "acc"),
             SchedStep("named_barrier", "epi_sc"),
-        ),
+        ) + clc_r,
         tail=tail_sync + pdl_l,
     )
     tma_sched = RoleSchedule(
         role="tma",
         prologue=pro_sync,
-        per_tile=(),
+        per_tile=clc_w,
         per_k=(
             SchedStep("acquire", "ab"),
             SchedStep("issue_tma", target="ab", bytes=a_bytes, operand="a"),
             SchedStep("issue_tma", target="ab", bytes=b_bytes, operand="b"),
             SchedStep("commit", "ab"),
         ),
-        per_tile_epilogue=(),
+        per_tile_epilogue=clc_r,
         tail=(SchedStep("tail_drain", "ab"),) + tail_sync + pdl_l,
     )
     pad_sched = RoleSchedule(
@@ -263,6 +293,17 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         per_tile_epilogue=(),
         tail=tail_sync + pdl_l,
     )
+    has_pad = any(r.name == "padding" for r in roles)
+    sched_role_list: list[RoleSchedule] = []
+    if use_clc:
+        sched_role_list.append(RoleSchedule(
+            role="scheduler",
+            prologue=pro_sync,
+            per_tile=(SchedStep("acquire", "clc"), SchedStep("clc_try_cancel", "clc"), SchedStep("commit", "clc")),
+            per_k=(),
+            per_tile_epilogue=(),
+            tail=tail_sync + pdl_l,
+        ))
 
     if is_bs:
         mma_per_k = (
@@ -279,24 +320,28 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         mma_sched = RoleSchedule(
             role="mma",
             prologue=pro_sync + (SchedStep("tmem_alloc", "tAcc"),),
-            per_tile=(SchedStep("acquire", "acc"),),
+            per_tile=clc_w + (SchedStep("acquire", "acc"),),
             per_k=mma_per_k,
-            per_tile_epilogue=(SchedStep("commit", "acc"),),
+            per_tile_epilogue=(SchedStep("commit", "acc"),) + clc_r,
             tail=(SchedStep("tail_drain", "acc"),) + mma_tail_exit + pdl_l,
         )
         sf_sched = RoleSchedule(
             role="sf_load",
             prologue=pro_sync,
-            per_tile=(),
+            per_tile=clc_w,
             per_k=(
                 SchedStep("acquire", "sf"),
                 SchedStep("fence_proxy", "sf", multiplicity=sf_fence_mult),
                 SchedStep("commit", "sf"),
             ),
-            per_tile_epilogue=(),
+            per_tile_epilogue=clc_r,
             tail=(SchedStep("tail_drain", "sf"),) + tail_sync + pdl_l,
         )
-        schedules: tuple[RoleSchedule, ...] = (epi_sched, mma_sched, tma_sched, sf_sched, pad_sched)
+        schedules: tuple[RoleSchedule, ...] = tuple(
+            [epi_sched, mma_sched, tma_sched, sf_sched]
+            + ([pad_sched] if has_pad else [])
+            + sched_role_list
+        )
     else:
         mma_per_k = (
             (SchedStep("wait", "ab"),)
@@ -309,15 +354,26 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         mma_sched = RoleSchedule(
             role="mma",
             prologue=pro_sync + (SchedStep("tmem_alloc", "tAcc"),),
-            per_tile=(SchedStep("acquire", "acc"),),
+            per_tile=clc_w + (SchedStep("acquire", "acc"),),
             per_k=mma_per_k,
-            per_tile_epilogue=(SchedStep("commit", "acc"),),
+            per_tile_epilogue=(SchedStep("commit", "acc"),) + clc_r,
             tail=(SchedStep("tail_drain", "acc"),) + mma_tail_exit + pdl_l,
         )
-        schedules = (epi_sched, mma_sched, tma_sched, pad_sched)
+        schedules = tuple(
+            [epi_sched, mma_sched, tma_sched]
+            + ([pad_sched] if has_pad else [])
+            + sched_role_list
+        )
 
     stage_bytes = a_bytes + b_bytes + sfa_bytes + sfb_bytes
-    extra_smem = (max_groups + 1) * 4 * (2 if mode in ("var_m", "var_m_nn") else 1) + EPI_SC_BYTES + 512 + (8 if use_2cta else 0)
+    extra_smem = (
+        (max_groups + 1) * 4 * (2 if mode in ("var_m", "var_m_nn") else 1)
+        + EPI_SC_BYTES
+        + 512
+        + (8 if use_2cta else 0)
+        + (248 if bool(plan.get("grouped_gemm.online_tma_desc", False)) else 0)
+        + (80 if use_clc else 0)
+    )
     bar_bytes = sum(c.bar_count * 8 for c in channels)
     smem_bytes = stages * stage_bytes + bar_bytes + extra_smem
 
@@ -336,7 +392,7 @@ def build_tcgen05_grouped_spec(prog, plan) -> Tcgen05Spec:
         target=target,
         cta_group=cta_group,
         cluster_shape=cluster_shape,
-        use_clc=False,
+        use_clc=use_clc,
         use_pdl=use_pdl,
         pdl_enabled=use_pdl,
         allocator_role="mma",

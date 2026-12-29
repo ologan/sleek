@@ -271,11 +271,18 @@ def _inspect_static_side(
     strict: bool = False,
     severity_mode: str = "ci",
 ) -> tuple[dict[str, Any], str]:
-    from sleek_ptx import diagnostics as ptx_diagnostics, lint_text, pdl_lint_text, verdict as ptx_verdict
-    from sleek_ptx.__main__ import _extract_ptx_via_cuobjdump, _fingerprint_text, _is_binary_object
+    from sleek_ptx import (
+        diagnostics as ptx_diagnostics,
+        extract_ptx,
+        fingerprint_text,
+        is_binary_object,
+        lint_text,
+        pdl_lint_text,
+        verdict as ptx_verdict,
+    )
     from sleek_ptx.sass_stats import inspect_object
 
-    is_bin = _is_binary_object(path)
+    is_bin = is_binary_object(path)
     ptx_text = ""
     max_reg: int | None = None
     max_stk: int | None = None
@@ -291,7 +298,7 @@ def _inspect_static_side(
                 "severity": "error",
                 "message": f"STACK={max_stk} B > max_stack={max_stack} B",
             })
-        ptx_text = _extract_ptx_via_cuobjdump(path)
+        ptx_text = extract_ptx(path)
     else:
         ptx_text = path.read_text(encoding="utf-8", errors="replace")
 
@@ -348,7 +355,7 @@ def _inspect_static_side(
             }
             diags.append(err_d)
             fence_v = "fail"
-        _, norm, bag = _fingerprint_text(ptx_text)
+        _, norm, bag = fingerprint_text(ptx_text)
         errors.extend(d for d in diags if d["severity"] == "error")
     elif pdl_entry_wait:
         err_d = {
@@ -549,7 +556,7 @@ def _resolve_artifact_metadata_cpu(
 ) -> tuple[str, list[tuple[str, str]], str]:
     """Pure-CPU metadata inspection of a ``.ptx``/``.cubin`` artifact without invoking ``ptxas`` or GPU."""
     from sleek.remote import default_target_for_backend, parse_backend_spec
-    from sleek_ptx.__main__ import _extract_ptx_via_cuobjdump
+    from sleek_ptx import extract_ptx as _extract_ptx_via_cuobjdump
 
     kind, gpu = parse_backend_spec(backend_spec)
     suf = artifact_path.suffix.lower()

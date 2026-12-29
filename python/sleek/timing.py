@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""`sleek.timing`: GPU time per call of competing kernel launches.
+"""`sleek.timing`: thin Layer-1 GPU timing shim (use `sleek.bench` for full A/B roofline benchmarking).
+
+Retained at Layer 1 for low-level runtime callers (`sleek.kernel._handle.bench` and `tests/test_timing.py`)
+because `sleek.bench` lives at Layer 5. New code should prefer `sleek.bench.bench(...)`.
 
 The protocol: each candidate's launches are captured once as a short CUDA graph (`launches` back-to-back calls,
 each on the next of several input sets, so consecutive calls do not find their inputs in L2), then the graphs are

@@ -43,7 +43,7 @@ from sleek.mla import MLA_AOT_TARGETS
 from sleek.models import _dsl_ops as D, attention as ma
 from sleek.models._adapter_cute import ADAPTER_AOT_TARGETS
 from sleek.models._attn_cute import ATTENTION_AOT_TARGETS
-from sleek.models._serving import SERVING_AOT_TARGETS
+from sleek.models.serve import SERVING_AOT_TARGETS
 from sleek.paged_kv import PAGED_KV_AOT_TARGETS
 from sleek.quant import QuantPolicy, quantize_blockscaled
 from sleek.quant._blockscaled._validation import (

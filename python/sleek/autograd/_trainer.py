@@ -26,6 +26,13 @@ from ._checkpoint import (
     save_checkpoint,
 )
 from ._compiled import AutogradStep
+from ._config import (
+    OptimizerConfig,
+    Runtime,
+    ScheduleConfig,
+    normalize_dtype_name,
+    normalize_specs,
+)
 from ._ddp import (
     _f64_to_orig_dtype,
     _np_to_f64,
@@ -435,23 +442,25 @@ class Trainer:
         loss_fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
         *,
         params: dict[str, Any],
-        batch_specs: dict[str, tuple[tuple[int, ...], str]],
+        batch_specs: dict[str, tuple[tuple[int, ...], Any]] | None = None,
+        batch: dict[str, tuple[tuple[int, ...], Any]] | None = None,
         static_inputs: dict[str, Any] | None = None,
-        lr: float = 1e-3,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.01,
-        param_lr_scales: Mapping[str, float] | None = None,
-        param_wd_scales: Mapping[str, float] | None = None,
-        max_grad_norm: float | None = None,
-        master_weights: bool = True,
-        stochastic_rounding: bool | None = None,
+        lr: float = _UNSET,
+        betas: tuple[float, float] = _UNSET,
+        eps: float = _UNSET,
+        weight_decay: float = _UNSET,
+        param_lr_scales: Mapping[str, float] | None = _UNSET,
+        param_wd_scales: Mapping[str, float] | None = _UNSET,
+        max_grad_norm: float | None = _UNSET,
+        master_weights: bool = _UNSET,
+        stochastic_rounding: bool | None = _UNSET,
         optimizer: str | Any = "adamw",
-        optimizer_kwargs: dict[str, Any] | None = None,
-        warmup_steps: int = 0,
-        total_steps: int | None = None,
-        min_lr: float = 0.0,
-        lr_schedule: Callable[[int], float] | None = None,
+        optimizer_kwargs: dict[str, Any] | None = _UNSET,
+        warmup_steps: int = _UNSET,
+        total_steps: int | None = _UNSET,
+        min_lr: float = _UNSET,
+        lr_schedule: Callable[[int], float] | None = _UNSET,
+        schedule: ScheduleConfig | None = None,
         micro_steps: int = 1,
         single_graph_micro_steps: bool = _UNSET,
         device: str | None = None,
@@ -459,23 +468,144 @@ class Trainer:
         locality_domain: int | None = _UNSET,
         green_ctx: Any = _UNSET,
         numa_bind: bool | str = _UNSET,
-        strict_ctx: bool = True,
-        poison_freed: bool = False,
-        allow_spill: bool = False,
+        strict_ctx: bool = _UNSET,
+        poison_freed: bool = _UNSET,
+        allow_spill: bool = _UNSET,
         allow_unused_params: bool = False,
-        optimize: bool = True,
-        act_grad_dtype: str | None = "float32",
+        optimize: bool = _UNSET,
+        act_grad_dtype: Any = _UNSET,
         grad_scaler: GradScaler | bool | None = None,
         enable_pdl: bool = _UNSET,
         attn_nondet_dq: bool = _UNSET,
         attn_fwd_cta_group: int | None = _UNSET,
         attn_bwd_persistent: bool | None = _UNSET,
-        runtime_config: TrainerRuntimeConfig | None = None,
+        runtime_config: TrainerRuntimeConfig | None = _UNSET,
+        runtime: Runtime | None = None,
         post_step_fn: Callable[[], None] | None = None,
         dist_group: Any = None,
         broadcast_init: bool = True,
         name: str | None = None,
     ) -> None:
+        if batch is not None and batch_specs is not None:
+            raise ValueError("Trainer: pass either batch= or batch_specs=, not both")
+        raw_batch = batch if batch is not None else batch_specs
+        if raw_batch is None:
+            raise TypeError("Trainer: missing required keyword argument 'batch' (or legacy 'batch_specs')")
+        norm_batch_specs = normalize_specs(raw_batch)
+        assert norm_batch_specs is not None
+        raw_flat_lr = lr
+        opt_cfg_lr: float | None = None
+        if isinstance(optimizer, OptimizerConfig):
+            flat_opt = {
+                "lr": lr,
+                "betas": betas,
+                "eps": eps,
+                "weight_decay": weight_decay,
+                "param_lr_scales": param_lr_scales,
+                "param_wd_scales": param_wd_scales,
+                "max_grad_norm": max_grad_norm,
+                "master_weights": master_weights,
+                "stochastic_rounding": stochastic_rounding,
+                "optimizer_kwargs": optimizer_kwargs,
+            }
+            conflicts = sorted(k for k, v in flat_opt.items() if v is not _UNSET)
+            if conflicts:
+                raise ValueError(
+                    f"Trainer: cannot combine grouped optimizer=OptimizerConfig with flat kwarg(s) {conflicts}; "
+                    "pass them on ag.optim.AdamW(...)/AdamWSR(...) instead"
+                )
+            opt_cfg_lr = float(optimizer.lr)
+            lr = optimizer.lr
+            betas = optimizer.betas
+            eps = optimizer.eps
+            weight_decay = optimizer.weight_decay
+            master_weights = optimizer.master_weights
+            stochastic_rounding = optimizer.stochastic_rounding
+            max_grad_norm = optimizer.max_grad_norm
+            param_lr_scales = optimizer.param_lr_scales
+            param_wd_scales = optimizer.param_wd_scales
+            optimizer_kwargs = dict(optimizer.extra) if optimizer.extra else None
+            optimizer = optimizer.kind
+        else:
+            lr = 1e-3 if lr is _UNSET else lr
+            betas = (0.9, 0.999) if betas is _UNSET else betas
+            eps = 1e-8 if eps is _UNSET else eps
+            weight_decay = 0.01 if weight_decay is _UNSET else weight_decay
+            param_lr_scales = None if param_lr_scales is _UNSET else param_lr_scales
+            param_wd_scales = None if param_wd_scales is _UNSET else param_wd_scales
+            max_grad_norm = None if max_grad_norm is _UNSET else max_grad_norm
+            master_weights = True if master_weights is _UNSET else master_weights
+            stochastic_rounding = None if stochastic_rounding is _UNSET else stochastic_rounding
+            optimizer_kwargs = None if optimizer_kwargs is _UNSET else optimizer_kwargs
+        if isinstance(schedule, ScheduleConfig):
+            flat_sched = {
+                "warmup_steps": warmup_steps,
+                "total_steps": total_steps,
+                "min_lr": min_lr,
+                "lr_schedule": lr_schedule,
+            }
+            if schedule.lr is not None:
+                flat_sched["lr"] = raw_flat_lr
+            conflicts = sorted(k for k, v in flat_sched.items() if v is not _UNSET)
+            if conflicts:
+                raise ValueError(
+                    f"Trainer: cannot combine grouped schedule=ScheduleConfig with flat kwarg(s) {conflicts}; "
+                    "pass them on ag.schedule.*(...) instead"
+                )
+            if opt_cfg_lr is not None and schedule.lr is not None and opt_cfg_lr != float(schedule.lr):
+                raise ValueError(
+                    f"Trainer: conflicting lr between optimizer={opt_cfg_lr!r} and schedule={float(schedule.lr)!r}; "
+                    "pass matching lr= values"
+                )
+            warmup_steps = schedule.warmup_steps
+            total_steps = schedule.total_steps
+            min_lr = schedule.min_lr
+            if schedule.lr is not None:
+                lr = float(schedule.lr)
+            lr_schedule = schedule.fn
+        else:
+            warmup_steps = 0 if warmup_steps is _UNSET else warmup_steps
+            total_steps = None if total_steps is _UNSET else total_steps
+            min_lr = 0.0 if min_lr is _UNSET else min_lr
+            lr_schedule = None if lr_schedule is _UNSET else lr_schedule
+        if isinstance(runtime, Runtime):
+            flat_rt = {
+                "runtime_config": runtime_config,
+                "strict_ctx": strict_ctx,
+                "poison_freed": poison_freed,
+                "allow_spill": allow_spill,
+                "optimize": optimize,
+                "act_grad_dtype": act_grad_dtype,
+                "enable_pdl": enable_pdl,
+                "attn_nondet_dq": attn_nondet_dq,
+                "attn_fwd_cta_group": attn_fwd_cta_group,
+                "attn_bwd_persistent": attn_bwd_persistent,
+                "single_graph_micro_steps": single_graph_micro_steps,
+                "locality_domain": locality_domain,
+                "green_ctx": green_ctx,
+                "numa_bind": numa_bind,
+            }
+            conflicts = sorted(k for k, v in flat_rt.items() if v is not _UNSET)
+            if conflicts:
+                raise ValueError(
+                    f"Trainer: cannot combine grouped runtime=Runtime(...) with flat kwarg(s) {conflicts}; "
+                    "pass them on ag.Runtime(...) instead"
+                )
+            runtime_config = runtime.to_runtime_config()
+            strict_ctx = runtime.strict_ctx
+            poison_freed = runtime.poison_freed
+            allow_spill = runtime.allow_spill
+            optimize = runtime.optimize
+            act_grad_dtype = runtime.act_grad_dtype
+        else:
+            runtime_config = None if runtime_config is _UNSET else runtime_config
+            strict_ctx = True if strict_ctx is _UNSET else strict_ctx
+            poison_freed = False if poison_freed is _UNSET else poison_freed
+            allow_spill = False if allow_spill is _UNSET else allow_spill
+            optimize = True if optimize is _UNSET else optimize
+            act_grad_dtype = "float32" if act_grad_dtype is _UNSET else act_grad_dtype
+        act_grad_dtype = normalize_dtype_name(act_grad_dtype) if act_grad_dtype is not None else None
+        batch_specs = norm_batch_specs
         if not params:
             raise ValueError("Trainer requires a non-empty params dict")
         k_steps = int(micro_steps)
@@ -1499,13 +1629,39 @@ class Trainer:
         return self.runner.verify_graph_parity(strict=strict)
 
     @classmethod
+    def spec(cls, **shape: Any) -> Any:
+        """Return a minimal L1 :class:`sleek.memory.Layout` describing this trainer's named state regions."""
+        from ..memory import Layout
+
+        if not shape:
+            return Layout([("state", ())])
+        groups: list[tuple[str, tuple[tuple[str, tuple[int, ...]], ...]]] = []
+        for k, v in shape.items():
+            name = str(k)
+            if isinstance(v, (list, tuple)):
+                dims = tuple(v)
+            elif isinstance(v, int) and not isinstance(v, bool):
+                dims = (v,)
+            else:
+                raise ValueError(
+                    f"Trainer.spec({name}=...): expected a positive int or shape tuple, got {v!r}"
+                )
+            groups.append((name, ((name, dims),)))
+        return Layout(groups)
+
+    def bind(self, region: Any) -> None:
+        """Record an externally allocated L1 :class:`sleek.memory.Region` associated with this trainer."""
+        self._bound_region = region
+
+    @classmethod
     def plan_memory(
         cls,
         loss_fn: Callable[..., Var | tuple[Var, Mapping[str, Var]]],
         *,
-        param_specs: dict[str, tuple[tuple[int, ...], str]],
-        batch_specs: dict[str, tuple[tuple[int, ...], str]],
-        static_specs: dict[str, tuple[tuple[int, ...], str]] | None = None,
+        param_specs: dict[str, tuple[tuple[int, ...], Any]],
+        batch_specs: dict[str, tuple[tuple[int, ...], Any]] | None = None,
+        batch: dict[str, tuple[tuple[int, ...], Any]] | None = None,
+        static_specs: dict[str, tuple[tuple[int, ...], Any]] | None = None,
         device: str | dict[str, Any] = "b200",
         master_weights: bool = True,
         stochastic_rounding: bool = False,
@@ -1543,6 +1699,20 @@ class Trainer:
         headroom against ``device`` (a ``memory_plan.device_preset(...)`` name such as ``"b200"`` /
         ``"b300"`` or a ``device_record()`` dict).
         """
+        if batch is not None and batch_specs is not None:
+            raise ValueError("Trainer.plan_memory: pass either batch= or batch_specs=, not both")
+        raw_batch = batch if batch is not None else batch_specs
+        if raw_batch is None:
+            raise TypeError("Trainer.plan_memory: missing required argument batch= (or batch_specs=)")
+        param_specs = normalize_specs(param_specs) or {}
+        batch_specs = normalize_specs(raw_batch) or {}
+        static_specs = normalize_specs(static_specs)
+        if isinstance(optimizer, OptimizerConfig):
+            master_weights = optimizer.master_weights
+            stochastic_rounding = bool(optimizer.stochastic_rounding)
+            param_lr_scales = optimizer.param_lr_scales
+            optimizer = optimizer.kind
+
         from .. import memory_plan
 
         if not param_specs:

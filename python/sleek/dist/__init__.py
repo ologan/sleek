@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""``sleek.dist``: Multi-GPU Blackwell foundations (NCCL, CUDA VMM Multicast, pure-PTX ``multimem``).
+"""``sleek.dist``: Multi-GPU Blackwell foundations (NCCL, CUDA VMM Multicast, allowlisted PTX ``multimem``).
 
 Layer-2 zero-PyTorch distributed package (100% compatible with ``SLEEK_DSL_BLOCK=torch``) with zero
 static ``libcuda`` or ``libnccl`` link dependencies. Provides:
   - Topology & capability inspection (``DistTopology``, ``device_count``, ``topology_info``,
     ``nccl_available``, ``nccl_version``, ``multicast_supported``).
   - Dynamic NCCL collectives (``ProcessGroup``, ``nccl_get_unique_id``, ``nccl_group``).
-  - Pure-PTX 8.8 Blackwell ``multimem`` kernels (0 B local-memory stack spills on ``sm_100f`` &
+  - Allowlisted PTX 8.8 Blackwell ``multimem`` kernels (0 B local-memory stack spills on ``sm_100f`` &
     ``sm_103f``), including ``graph_barrier=True`` device-side per-CTA epoch barriers for unlimited
     ``CUDAGraph`` replay.
   - Single-process ``MulticastArena`` and cross-process POSIX-FD ``MulticastRank`` + Unix socket

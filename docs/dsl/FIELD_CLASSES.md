@@ -185,6 +185,14 @@ Every plan field belongs to one of four classes declared in `sleek.dsl._core.pla
 | `tcgen05.split_ab` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only |
 | `tcgen05.tile_k` | `code` | sm_100f | every value | 1 | 1 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.tile_schedule` | `code` | sm_100f | every value | 1 | 0 | 0 | 1 | 1 | 0 | compiled only |
+| `tcgen05.fallback_cluster_shape_mn` | `code` | sm_100f | sampled: 1 of 7 | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `tcgen05.tma_cache_policy` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `tcgen05.tma_prefetch` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `tma_cache_policy` | `code` | sm_120a | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `tma_prefetch` | `code` | sm_120a | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `grouped_gemm.online_tma_desc` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `grouped_gemm.threads` | `code` | sm_100f | every value | 2 | 0 | 0 | 0 | 0 | 0 | compiled only |
+| `grouped_gemm.tile_schedule` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.tmem_cols` | `code` | sm_100f | every value | 1 | 4 | 0 | 0 | 0 | 0 | compiled only |
 | `tcgen05.use_tma_o` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |
 | `tcgen05.use_tma_store` | `code` | sm_100f | every value | 1 | 0 | 0 | 0 | 1 | 0 | compiled only |

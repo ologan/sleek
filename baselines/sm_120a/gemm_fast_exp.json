@@ -1,5 +1,264 @@
 {
- "bag": "ea8576f58a000f72",
+ "alternates": [
+  {
+   "bag": "ea8576f58a000f72",
+   "class": "contract",
+   "contracts": [
+    "fast_exp"
+   ],
+   "deterministic": true,
+   "domain": {
+    "hi": 80.0,
+    "kind": "bounded_interval",
+    "lo": -80.0,
+    "max_rel_err": 0.0002
+   },
+   "lint": {
+    "control_lint": "fail",
+    "fence_and_warp_sync": 2,
+    "fenced": 2,
+    "lint": "pass",
+    "releases": 2
+   },
+   "norm": "471b4204d04d50cd",
+   "numeric_hash": "fa2681f191c14968",
+   "plan": "b6b459751b34722a",
+   "probe_classes": {
+    "in_domain_adversarial": {
+     "diff_bits_vs_uncontracted": 238024,
+     "non_exact_witness": true,
+     "pass": true
+    },
+    "in_domain_random": {
+     "n": 13369344,
+     "pass": true
+    },
+    "out_of_domain_discrimination": {
+     "device_outputs": [
+      "nan",
+      "nan",
+      "inf",
+      "0.0"
+     ],
+     "inputs": [
+      "inf",
+      "-inf",
+      "90.0",
+      "-90.0"
+     ],
+     "measured_on_device": true,
+     "pass": true
+    }
+   },
+   "probes": [
+    {
+     "input_digest": "0829c19212390b4bb940ec8f",
+     "output_digest": "78f38bede4d94b1239581fa5",
+     "seed": 779669562,
+     "shapes": {
+      "K": 256,
+      "M": 256,
+      "N": 256
+     }
+    }
+   ],
+   "program": "gemm_fast_exp",
+   "same_digest_as": [],
+   "schema": 3,
+   "target": "sm_120a",
+   "toolchain": {
+    "cuda_driver": "620.85.02",
+    "cuda_version": "13.2",
+    "cutlass_dsl": "4.9.0",
+    "numpy": "2.5.3",
+    "nvidia_driver": "620.85.02",
+    "ptxas": "13.2/13.2.51",
+    "python": "3.14.10"
+   },
+   "verified": {
+    "check": "contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)",
+    "date": "2026-12-14 16:41",
+    "detail": [
+     {
+      "bound_stats": {
+       "compared": 786432,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "out": 0
+       },
+       "total": 786432,
+       "total_by_output": {
+        "out": 786432
+       },
+       "unbounded": 0,
+       "unbounded_by_output": {
+        "out": 0
+       }
+      },
+      "contract_meta": {
+       "contracts": [
+        "fast_exp"
+       ],
+       "domain": {
+        "hi": 80.0,
+        "kind": "bounded_interval",
+        "lo": -80.0,
+        "max_rel_err": 0.0002
+       },
+       "probe_classes": {
+        "in_domain_adversarial": {
+         "diff_bits_vs_uncontracted": 47604,
+         "non_exact_witness": true,
+         "pass": true
+        },
+        "in_domain_random": {
+         "n": 786432,
+         "pass": true
+        },
+        "out_of_domain_discrimination": {
+         "device_outputs": [
+          "nan",
+          "nan",
+          "inf",
+          "0.0"
+         ],
+         "inputs": [
+          "inf",
+          "-inf",
+          "90.0",
+          "-90.0"
+         ],
+         "measured_on_device": true,
+         "pass": true
+        }
+       },
+       "verified_statements": {
+        "vs_contract_oracle": {
+         "bit_diffs": 0,
+         "pass": true
+        },
+        "vs_uncontracted_f64": {
+         "max_rel_err": 0.00010530110646260958,
+         "pass": true
+        }
+       }
+      },
+      "diff": {
+       "contract: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "mnk": [
+       1024,
+       768,
+       512
+      ],
+      "pass": true
+     },
+     {
+      "bound_stats": {
+       "compared": 12582912,
+       "matched_nonfinite": 0,
+       "matched_nonfinite_by_output": {
+        "out": 0
+       },
+       "total": 12582912,
+       "total_by_output": {
+        "out": 12582912
+       },
+       "unbounded": 0,
+       "unbounded_by_output": {
+        "out": 0
+       }
+      },
+      "contract_meta": {
+       "contracts": [
+        "fast_exp"
+       ],
+       "domain": {
+        "hi": 80.0,
+        "kind": "bounded_interval",
+        "lo": -80.0,
+        "max_rel_err": 0.0002
+       },
+       "probe_classes": {
+        "in_domain_adversarial": {
+         "diff_bits_vs_uncontracted": 190420,
+         "non_exact_witness": true,
+         "pass": true
+        },
+        "in_domain_random": {
+         "n": 12582912,
+         "pass": true
+        },
+        "out_of_domain_discrimination": {
+         "device_outputs": [
+          "nan",
+          "nan",
+          "inf",
+          "0.0"
+         ],
+         "inputs": [
+          "inf",
+          "-inf",
+          "90.0",
+          "-90.0"
+         ],
+         "measured_on_device": true,
+         "pass": true
+        }
+       },
+       "verified_statements": {
+        "vs_contract_oracle": {
+         "bit_diffs": 0,
+         "pass": true
+        },
+        "vs_uncontracted_f64": {
+         "max_rel_err": 0.00010530110646260958,
+         "pass": true
+        }
+       }
+      },
+      "diff": {
+       "contract: over": {
+        "out": 0
+       },
+       "exact: differ": {
+        "out": 0
+       }
+      },
+      "mnk": [
+       4096,
+       3072,
+       768
+      ],
+      "pass": true
+     }
+    ],
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "log": "baselines/runs/verify_20261214-163411.log",
+    "matched_nonfinite_by_output": {},
+    "oracle": "contract(fast_exp)",
+    "pass": true,
+    "source": "1f7765b65726072e",
+    "why": "clean-room warp-MMA GEMM skeleton (gemm_skeleton.py 5423a681) and tile scheduler (tile_scheduler.py 68e2a3bf)"
+   },
+   "verified_statements": {
+    "vs_contract_oracle": {
+     "bit_diffs": 0,
+     "pass": true
+    },
+    "vs_uncontracted_f64": {
+     "max_rel_err": 0.00010530110646260958,
+     "pass": true
+    }
+   }
+  }
+ ],
+ "bag": "21cc3cdd9e96bc82",
  "class": "contract",
  "contracts": [
   "fast_exp"
@@ -13,7 +272,8 @@
  },
  "history": [
   "2026-12-13 00:30: norm 61c4688e6c5a39c0 bag 7cddd993e8193bc7, plan b6b459751b34722a: contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)",
-  "2026-12-13 01:57: norm 61c4688e6c5a39c0 bag 7cddd993e8193bc7, plan b6b459751b34722a: contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)"
+  "2026-12-13 01:57: norm 61c4688e6c5a39c0 bag 7cddd993e8193bc7, plan b6b459751b34722a: contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)",
+  "2026-12-14 16:41: norm 471b4204d04d50cd bag ea8576f58a000f72, plan b6b459751b34722a: contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)"
  ],
  "lint": {
   "control_lint": "fail",
@@ -22,7 +282,7 @@
   "lint": "pass",
   "releases": 2
  },
- "norm": "471b4204d04d50cd",
+ "norm": "14cb266f048ccb00",
  "numeric_hash": "fa2681f191c14968",
  "plan": "b6b459751b34722a",
  "probe_classes": {
@@ -67,20 +327,20 @@
  "program": "gemm_fast_exp",
  "same_digest_as": [],
  "schema": 3,
- "source": "1f7765b65726072e",
+ "source": "a8c9b7711c4b70a6",
  "target": "sm_120a",
  "toolchain": {
   "cuda_driver": "620.85.02",
-  "cuda_version": "13.2",
-  "cutlass_dsl": "4.9.0",
-  "numpy": "2.5.3",
+  "cuda_version": "13.5",
+  "cutlass_dsl": "4.9.1",
+  "numpy": "2.6.0",
   "nvidia_driver": "620.85.02",
-  "ptxas": "13.2/13.2.51",
-  "python": "3.14.10"
+  "ptxas": "13.5/13.5.79",
+  "python": "3.14.11"
  },
  "verified": {
   "check": "contract (fast_exp): statement 1 exact on sibling's accumulator vs rewritten program; statement 2 bound mode with rule-declared error vs original program; device OOD witness (at 1024x768x512, 4096x3072x768)",
-  "date": "2026-12-14 16:41",
+  "date": "2026-12-29 00:01",
   "detail": [
    {
     "bound_stats": {
@@ -242,12 +502,12 @@
    }
   ],
   "device": "NVIDIA GeForce RTX 5070 Ti",
-  "log": "baselines/runs/verify_20261214-163411.log",
+  "log": "baselines/runs/verify_20261228-235407.log",
   "matched_nonfinite_by_output": {},
   "oracle": "contract(fast_exp)",
   "pass": true,
-  "source": "1f7765b65726072e",
-  "why": "clean-room warp-MMA GEMM skeleton (gemm_skeleton.py 5423a681) and tile scheduler (tile_scheduler.py 68e2a3bf)"
+  "source": "a8c9b7711c4b70a6",
+  "why": "CUTLASS / CuTe DSL 4.9.1 upgrade (RTX 5070 Ti GPU oracle re-verification)"
  },
  "verified_statements": {
   "vs_contract_oracle": {

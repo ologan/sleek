@@ -114,7 +114,8 @@ class NumericPlan:
                 "pass the program's .numeric.lock.json lock file",
             )
         want = self.lock_dict()
-        old = lock.get("fields", {})
+        raw_old = lock.get("fields", {})
+        old, alias_hit = _resolve_lock_fields(raw_old, label="numeric lock")
         mine = want["fields"]
         for n, v in mine.items():
             if n not in old:
@@ -139,7 +140,8 @@ class NumericPlan:
                     None,
                     "delete the numeric lock file to accept the new numeric plan",
                 )
-        if lock.get("hash") != want["hash"]:
+        raw_hash = hashlib.sha256(json.dumps(raw_old, sort_keys=True).encode("utf-8")).hexdigest()[:16] if alias_hit else None
+        if lock.get("hash") != want["hash"] and not (alias_hit and lock.get("hash") == raw_hash):
             raise EmitError(
                 "E-LOCK",
                 f"numeric lock hash mismatch: lock has {lock.get('hash')!r}, recomputed {want['hash']!r}",
@@ -175,8 +177,9 @@ class Plan:
         return tuple(self._feasible.get(key, ()))
 
     def __getitem__(self, k):
+        canon = FIELD_ALIASES.get(k, k)
         for n, f in self.fields:
-            if n == k:
+            if n == k or n == canon:
                 return f.value
         raise KeyError(k)
 
@@ -280,7 +283,8 @@ class Plan:
                 None,
                 "rewrite the schedule lock file after updating the numeric plan",
             )
-        old = lock.get("fields", {})
+        raw_old = lock.get("fields", {})
+        old, alias_hit = _resolve_lock_fields(raw_old, label="schedule lock")
         mine = want["fields"]
         for n, v in mine.items():
             if n not in old:
@@ -305,7 +309,28 @@ class Plan:
                     None,
                     "delete the schedule lock file to accept the new plan",
                 )
-        if lock.get("hash") != want["hash"]:
+        expected_hash = (
+            hashlib.sha256(json.dumps({**{n: _jsonable(f.value) for n, f in self.fields},
+                                       **{old_k: _jsonable(self[new_k]) for old_k, new_k in FIELD_ALIASES.items()
+                                          if new_k in mine}}, sort_keys=True).encode()).hexdigest()[:16]
+            if alias_hit else want["hash"]
+        )
+        if lock.get("hash") != want["hash"] and not (
+            alias_hit
+            and lock.get("hash") in {
+                want["hash"],
+                hashlib.sha256(
+                    json.dumps(
+                        {
+                            (_CANON_TO_ALIAS.get(n, n)): _jsonable(f.value)
+                            for n, f in self.fields
+                        },
+                        sort_keys=True,
+                    ).encode()
+                ).hexdigest()[:16],
+                expected_hash,
+            }
+        ):
             raise EmitError(
                 "E-LOCK",
                 f"schedule lock hash mismatch: lock has {lock.get('hash')!r}, recomputed {want['hash']!r}",
@@ -366,7 +391,7 @@ class Plan:
                             f"{list(self.changed_by_schema)}; renamed {renamed}, new {added}, removed {removed}",
                             None, "python -m sleek.dsl build --migrate <name> rewrites the lock at the new "
                             "schema (it re-checks that no carried value changed)")
-        old = lock.get("fields", {})
+        old, _alias_hit = _resolve_lock_fields(lock.get("fields", {}), label="lock")
         for n, f in self.fields:
             if n not in old:
                 raise EmitError("E-LOCK-NEW", f"plan field {n!r} is not in the lock file", None,
@@ -380,6 +405,49 @@ class Plan:
                 raise EmitError("E-LOCK-GONE", f"lock field {n!r} no longer exists", None,
                                 "delete the lock file to accept the new plan")
 
+
+# Forward-compatible field aliases accepted on lock checks, lookups & pin overrides (preserves canonical plan.hash()).
+FIELD_ALIASES: dict[str, str] = {
+    "tcgen05.attn_softmax_v2": "tcgen05.attn_ptx_softmax",
+}
+_CANON_TO_ALIAS: dict[str, str] = {v: k for k, v in FIELD_ALIASES.items()}
+
+
+def _resolve_lock_fields(raw_fields: dict[str, Any], *, label: str) -> tuple[dict[str, Any], bool]:
+    """Translate ``FIELD_ALIASES`` keys to canonical names, failing loud on conflicting pairs."""
+    out: dict[str, Any] = {}
+    alias_hit = False
+    for k, v in dict(raw_fields).items():
+        canon = FIELD_ALIASES.get(k, k)
+        if canon != k:
+            alias_hit = True
+        if canon in out and out[canon] != v:
+            raise EmitError(
+                "E-LOCK",
+                f"{label} contains conflicting alias and canonical values for {canon!r}: "
+                f"{out[canon]!r} vs {v!r}",
+                None,
+                f"keep only canonical field {canon!r} in the lock file",
+            )
+        out[canon] = v
+    return out, alias_hit
+
+
+def _resolve_alias_overrides(overrides: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize ``overrides`` via ``FIELD_ALIASES``, raising ``EmitError('E-PIN')`` on conflicts."""
+    out: dict[str, Any] = {}
+    for k, v in dict(overrides or {}).items():
+        canon = FIELD_ALIASES.get(k, k)
+        if canon in out and out[canon] != v:
+            raise EmitError(
+                "E-PIN",
+                f"conflicting overrides for alias {k!r} and canonical field {canon!r}: "
+                f"{out[canon]!r} vs {v!r}",
+                None,
+                f"supply only canonical field {canon!r}",
+            )
+        out[canon] = v
+    return out
 
 # Lock-file schema = the plan's field set.  A schema change renames, adds or removes fields; it is
 # told apart from a changed default by reading the old lock through MIGRATIONS (Plan.check_lock).
@@ -1180,7 +1248,8 @@ def make_plan(prog, overrides=None):
                         f"one of {sorted(TARGETS)}")
 
     # Pre-selection 4-licence rewrite pass: no-op when no rules or contracts active.
-    raw_ov = dict(overrides or {})
+    eff_ov = _resolve_alias_overrides(overrides)
+    raw_ov = dict(eff_ov)
     rw_pin = raw_ov.pop("rewrite.rules", None)
     active_pins = graph.active_pin_items_for(tgt.arch)
     if rw_pin is None and "rewrite.rules" in active_pins:
@@ -1193,7 +1262,7 @@ def make_plan(prog, overrides=None):
         graph, rw_res = rewrite_program(graph, rules=rw_rules, contracts=declared_contracts)
         if "rewrite.rules" in graph.pins:
             graph = graph.without_pin("rewrite.rules")
-        overrides = raw_ov
+        eff_ov = raw_ov
 
     def _attach_meta(pl, rule):
         out_pl = pl
@@ -1210,15 +1279,15 @@ def make_plan(prog, overrides=None):
         return out_pl
 
     sel_graph = _dc_replace(graph, pins=graph.active_pins_for(tgt.arch))
-    if overrides:
+    if eff_ov:
         merged_pins = dict(sel_graph.pins)
-        merged_pins.update(overrides)
+        merged_pins.update(eff_ov)
         sel_graph = _dc_replace(sel_graph, pins=merged_pins)
     rule = select_kernel(sel_graph, target=tgt)
     from ..target_rules import check_target_support
     check_target_support(sel_graph, tgt, rule=rule)
     planner = RULE_TO_PLANNER[rule.name]
-    return _attach_meta(planner(graph, core, tgt, overrides, binding=rule.binding), rule)
+    return _attach_meta(planner(graph, core, tgt, eff_ov, binding=rule.binding), rule)
 
 
 def _symmetric_checks(g, pop, tile, value, sched, where):

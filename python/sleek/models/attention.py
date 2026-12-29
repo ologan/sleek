@@ -238,10 +238,10 @@ def prefill(
       dispatches the verified Tensor-Core FlashAttention kernel (``attn_prefill_tc_gqa_d64`` /
       ``d128``) along the ``htgt -> TARGETS[t].parent`` chain (e.g.
       ``sm_103a -> sm_103f -> sm_100f``, ``sm_100a -> sm_100f``, ``sm_121a -> sm_120a``) with
-      capture-safe fallback to the portable pure-PTX kernel when ``window == 0``.
+      capture-safe fallback to the portable CuTe DSL Layer-2 AOT kernel when ``window == 0``.
     - When ``pos_dev is not None`` (100% ``CUDAGraph``-safe verify), ``T < 16`` (without
       ``lse``/``window``), ``head_dim not in (64, 128)``, or ``use_tc=False``, dispatches directly
-      to the portable 4-target pure-PTX kernel (``window == 0`` only).
+      to the portable CuTe DSL Layer-2 AOT kernel (``window == 0`` only).
     """
     t_len = int(q.shape[0])
     sc = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)

@@ -6,7 +6,7 @@ build-backend = "maturin"
 
 [project]
 name = "ologan-sleek"
-version = "0.2.3"
+version = "0.3.0"
 description = "Verified GPU kernels for NVIDIA Blackwell (SM100/SM103/SM120): a typed kernel generator, PTX checks, a lean CUDA runtime, and cheap local/Modal .so execution"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -14,8 +14,8 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
-    "sleek-ptx>=0.2.3",
-    "nvidia-cutlass-dsl[cu13]==4.9.0",
+    "sleek-ptx>=0.3.0",
+    "nvidia-cutlass-dsl[cu13]==4.9.1",
     "apache-tvm-ffi>=0.1.16,<0.2",
 ]
 keywords = ["cuda", "gpu", "blackwell", "ptx", "kernels", "verification", "cute"]
@@ -40,7 +40,7 @@ Changelog = "https://github.com/ologan/sleek/blob/main/CHANGELOG.md"
 sleek = "sleek.__main__:main"
 
 [project.optional-dependencies]
-# Kept as empty backwards-compatibility extras; CuTe DSL 4.9.0 & TVM-FFI are now core dependencies.
+# Kept as empty backwards-compatibility extras; CuTe DSL 4.9.1 & TVM-FFI are now core dependencies.
 compile = []
 dsl = []
 remote = ["modal>=1.0,<2"]
@@ -69,7 +69,7 @@ sleek-ptx = { workspace = true }
 [tool.pytest.ini_options]
 testpaths = ["tests", "packages/sleek-ptx/tests"]
 markers = [
-    "compile: compiles kernels with CuTe DSL (CPU only, needs the 'compile' extra)",
+    "compile: runs CPU AOT CuTe DSL compilation and static PTX/SASS preflight (CuTe DSL is a core dependency)",
     "gpu: needs an NVIDIA GPU",
 ]
 
@@ -92,8 +92,136 @@ known-local-folder = ["_kernels", "conftest"]
 "python/sleek/models/**" = ["B007", "B023", "B905", "E402", "E702", "F401", "F541", "F841", "I001"]
 "python/sleek/fuse/**" = ["B905"]
 "python/sleek/hosted.py" = ["B905", "E402", "E702", "F401", "F811", "F841", "I001"]
-"python/sleek/kernels.py" = ["B905", "F401", "I001"]
 "showcases/**" = ["B007", "B905", "E402", "F401", "F541", "F841", "I001"]
 "examples/**" = ["B007", "B905", "E402", "E702", "F401", "F541", "F841", "I001"]
 "tests/test_conformance.py" = ["B905"]
 "tests/test_tensor_contract.py" = ["B905"]
+
+[tool.sleek.lint]
+profile = "internal"
+core-root = "python/sleek"
+dsl-root = "python/sleek/dsl"
+max-stack = 0
+acyclic-layers = [3, 4]
+raw-ptx-allowlist = [
+    "graph/_cond_ptx.py",
+    "dist/_ptx.py",
+    "remote/_cuda_driver.py",
+]
+inline-ptx-allowlist = [
+    "dsl/_core/emit/**",
+    "dsl/_device/**",
+    "*_cute.py",
+]
+testing-files = ["testing.py"]
+forbidden-lib-keywords = ["unverified"]
+forbidden-lib-imports = ["sleek.testing", "launch_unfenced_control"]
+spdx-header = "# SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.\n# SPDX-License-Identifier: BSD-3-Clause\n"
+
+[tool.sleek.lint.symbol-to-pkg]
+CaptureError = "_errors"
+float32 = "_dtype"
+int64 = "_dtype"
+
+[tool.sleek.lint.layers]
+_dtype = 0
+_skills = 0
+_cpu_budget = 0
+envlock = 0
+_native = 1
+_errors = 1
+_capture = 1
+_cuda_locality = 1
+_cuda_trace = 1
+cuda = 1
+memory_plan = 1
+_tensor = 1
+arena = 1
+io = 1
+memory = 1
+numa = 1
+timing = 1
+__init__ = 2
+_aot = 2
+aot = 2
+_cas = 2
+_compile_daemon = 2
+ptx = 2
+target = 2
+quant = 2
+dist = 2
+_tensor_checks = 2
+_kernel_store = 2
+_kernel_audit = 2
+_kernel_precompile = 2
+_prepared = 2
+runlog = 2
+dsl = 2
+graph = 2
+hosted = 2
+_hosted_launch = 2
+lint = 2
+ops = 3
+algorithms = 3
+blockwise_fp8 = 3
+fuse = 3
+mla = 3
+paged_kv = 3
+splitk = 3
+ssm = 3
+tma_reduce = 3
+autotune = 4
+models = 4
+remote = 4
+testing = 4
+kernel = 5
+_compile = 5
+autograd = 5
+_attention = 5
+_attn_fp8 = 5
+bench = 5
+check = 5
+probe = 5
+_probe_cute = 5
+bisect = 5
+torch = 6
+_cli = 6
+__main__ = 6
+
+[tool.sleek.lint.core-internal-layers]
+base = 3
+blockscaled = 3
+target_caps = 3
+types = 3
+expr = 3
+expr_emit = 3
+egraph = 3
+softmax_order = 3
+score_mod = 3
+lang = 3
+mathform = 3
+rewrite = 3
+check_table = 3
+stdlib = 3
+grad = 3
+checks = 3
+paths = 3
+catalog = 3
+selection = 3
+rmsnorm_reparam = 3
+graph = 3
+lfam = 3
+spec = 4
+arch_ops = 4
+plan = 4
+ws = 4
+target_rules = 4
+evidence = 4
+reference = 4
+emit = 5
+artefacts = 5
+explain = 5
+
+[tool.sleek.lint.per-file-ignores]
+"tests/**" = ["SLK-PTX-001", "SLK-PTX-002", "SLK-PTX-003", "SLK-PTX-004", "SLK-PY-020"]
+"packages/sleek-ptx/**" = ["SLK-PTX-001", "SLK-PTX-002", "SLK-PTX-003", "SLK-PTX-004"]

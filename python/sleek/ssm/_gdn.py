@@ -54,7 +54,7 @@ from ._fwd import (
     _validate_grid_x,
     _validate_io_dtype,
 )
-from ._gdn_ptx_common import (
+from ._gdn_cute_common import (
     _VALID_GDN_DIMS as _VALID_GDN_DIMS,
     _check_ptr_align,
     _get_bwd_dg_dbeta_launcher,

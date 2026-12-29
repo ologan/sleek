@@ -66,7 +66,7 @@ run_one_python() {
     local log="/tmp/test-$py.log"
     {
         /opt/python/$py/bin/python -m venv "/tmp/$py"
-        "/tmp/$py/bin/python" -m pip install -q --cache-dir "$PIP_CACHE_DIR" pytest pytest-xdist numpy "nvidia-cutlass-dsl[cu13]==4.9.0" "apache-tvm-ffi>=0.1.16,<0.2"
+        "/tmp/$py/bin/python" -m pip install -q --cache-dir "$PIP_CACHE_DIR" pytest pytest-xdist numpy "nvidia-cutlass-dsl[cu13]==4.9.1" "apache-tvm-ffi>=0.1.16,<0.2"
         "/tmp/$py/bin/python" -m pip install -q --no-index --find-links "/io/$OUT" ologan-sleek sleek-ptx
         export SLEEK_DSL_BLOCK=torch
         "/tmp/$py/bin/sleek" --version >/dev/null

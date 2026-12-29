@@ -189,6 +189,100 @@ def test_diagnostics_exact_1based_line_numbers_with_multiline_block_comments():
     assert diags[0]["source_file"] == "k_lines.ptx"
 
 
+def test_pdl_exact_line_attribution_with_multiple_waits_reads_and_stores():
+    """SLK-PDL-001/002/003 attach to the exact offending instruction when identical PTX lines repeat."""
+    # 1. SLK-PDL-002: two identical `griddepcontrol.wait;` lines (valid entry wait vs offending post-launch wait).
+    ptx_pdl002 = textwrap.dedent("""\
+        .version 8.8
+        .target sm_100f
+        .visible .entry k_multi_wait(.param .u64 p0)
+        {
+            .reg .u64 %rd0;
+            .reg .f32 %f0;
+            ld.param.u64 %rd0, [p0];
+            griddepcontrol.wait;
+            ld.global.f32 %f0, [%rd0];
+            st.global.f32 [%rd0], %f0;
+            griddepcontrol.launch_dependents;
+            bra L_after;
+        L_after:
+            griddepcontrol.wait;
+            ret;
+        }
+    """)
+    wait_lines = [
+        idx for idx, ln in enumerate(ptx_pdl002.splitlines(), start=1) if "griddepcontrol.wait;" in ln
+    ]
+    assert len(wait_lines) == 2 and wait_lines[0] < wait_lines[1]
+    diags_002 = diagnostics(lint_text(ptx_pdl002), include_pdl_active=True, source_file="multi_wait.ptx")
+    pdl002 = [d for d in diags_002 if d["rule_id"] == "SLK-PDL-002"]
+    assert len(pdl002) == 1
+    assert pdl002[0]["line_number"] == wait_lines[1], f"expected line {wait_lines[1]}, got {pdl002[0]}"
+    assert pdl002[0]["line_number"] != wait_lines[0]
+
+    # 2. SLK-PDL-001: two identical `ld.global.f32 %f0, [%rd0];` lines (waited branch vs unwaited branch).
+    ptx_pdl001 = textwrap.dedent("""\
+        .version 8.8
+        .target sm_100f
+        .visible .entry k_multi_read(.param .u64 p0, .param .u32 flag)
+        {
+            .reg .u64 %rd0;
+            .reg .u32 %r0;
+            .reg .f32 %f0;
+            .reg .pred %p0;
+            ld.param.u64 %rd0, [p0];
+            ld.param.u32 %r0, [flag];
+            setp.ne.u32 %p0, %r0, 0;
+            @%p0 bra L_unwaited;
+            griddepcontrol.wait;
+            ld.global.f32 %f0, [%rd0];
+            bra L_done;
+        L_unwaited:
+            ld.global.f32 %f0, [%rd0];
+        L_done:
+            st.global.f32 [%rd0], %f0;
+            griddepcontrol.launch_dependents;
+            ret;
+        }
+    """)
+    read_lines = [
+        idx for idx, ln in enumerate(ptx_pdl001.splitlines(), start=1) if "ld.global.f32 %f0, [%rd0];" in ln
+    ]
+    assert len(read_lines) == 2 and read_lines[0] < read_lines[1]
+    diags_001 = diagnostics(lint_text(ptx_pdl001), include_pdl_active=True, source_file="multi_read.ptx")
+    pdl001 = [d for d in diags_001 if d["rule_id"] == "SLK-PDL-001"]
+    assert len(pdl001) == 1
+    assert pdl001[0]["line_number"] == read_lines[1], f"expected line {read_lines[1]}, got {pdl001[0]}"
+    assert pdl001[0]["line_number"] != read_lines[0]
+
+    # 3. SLK-PDL-003: two identical `st.global.f32 [%rd0], %f0;` lines (pre-launch vs offending post-launch store).
+    ptx_pdl003 = textwrap.dedent("""\
+        .version 8.8
+        .target sm_100f
+        .visible .entry k_multi_store(.param .u64 p0)
+        {
+            .reg .u64 %rd0;
+            .reg .f32 %f0;
+            ld.param.u64 %rd0, [p0];
+            griddepcontrol.wait;
+            ld.global.f32 %f0, [%rd0];
+            st.global.f32 [%rd0], %f0;
+            griddepcontrol.launch_dependents;
+            st.global.f32 [%rd0], %f0;
+            ret;
+        }
+    """)
+    store_lines = [
+        idx for idx, ln in enumerate(ptx_pdl003.splitlines(), start=1) if "st.global.f32 [%rd0], %f0;" in ln
+    ]
+    assert len(store_lines) == 2 and store_lines[0] < store_lines[1]
+    diags_003 = diagnostics(lint_text(ptx_pdl003), include_pdl_active=True, source_file="multi_store.ptx")
+    pdl003 = [d for d in diags_003 if d["rule_id"] == "SLK-PDL-003"]
+    assert len(pdl003) == 1
+    assert pdl003[0]["line_number"] == store_lines[1], f"expected line {store_lines[1]}, got {pdl003[0]}"
+    assert pdl003[0]["line_number"] != store_lines[0]
+
+
 def test_advice_vs_strict_and_ci_mode_tcgen05_t5():
     # 1. SLK-FENCE-002 (missing bar.warp.sync) is advice by default, error under strict=True
     r_ws = get_rule("SLK-FENCE-002")

@@ -39,7 +39,7 @@ from ._optim_base import (
     compile_mt_grad_sumsq_s1_cubin,
     compile_mt_grad_sumsq_s2_cubin,
 )
-from ._optim_mt_ptx import (
+from ._optim_mt import (
     MT_ADAMW_DESC_BYTES,
     MT_ADAMW_GRAD_DTYPES,
     can_use_mt_adamw_entry,
@@ -49,7 +49,7 @@ from ._optim_mt_ptx import (
     prepare_mt_adamw_launch,
     upload_mt_adamw_descriptors,
 )
-from ._sr_ptx import (
+from ._sr_cute import (
     compile_adamw_bf16_sr_cubin,
     compile_tick_u32_cubin,
     prepare_adamw_bf16_sr_launch,

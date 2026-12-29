@@ -353,7 +353,7 @@ def _lower_mamba2_ssd_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *, pl
         assert do_n is not None and do_bf16 is not None
         assert bf_dt is not None and bf_da is not None and bf_cs is not None and bf_cb is not None
         cast_do = None
-        if do_bf16 != do_n:
+        if do_bf16 != do_n and (not st.precompile_only or st.cache._collect_queue is not None):
             cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, io_dt, B * T * H, P)
 
         if st.compile_queue is not None or st.precompile_only:
@@ -488,7 +488,7 @@ def _lower_mamba2_ssd_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *, pl
             sp_src, sp_dst = st.sg.specs[src_n], st.sg.specs[dst_n]
             if sp_src.dtype == sp_dst.dtype:
                 copy_actions.append((src_n, dst_n, None))
-            else:
+            elif not st.precompile_only or st.cache._collect_queue is not None:
                 rows = int(math.prod(sp_dst.shape[:-1])) if len(sp_dst.shape) > 1 else 1
                 cols = int(sp_dst.shape[-1])
                 ck = _make_cast_2d(st.cache, sp_src.dtype, sp_dst.dtype, rows, cols)
@@ -650,7 +650,7 @@ def _lower_causal_conv1d(st: _GpuLowerState, meta: dict[str, Any], *, plan_only:
     if plan_only:
         return (_plan_noop if has_fwd else None), (_plan_noop if has_bwd else None), meta["saved"], [], extra_bwd_writes
 
-    from ...ssm._conv1d_ptx import _validate_conv_dtype
+    from ...ssm._conv1d_aot import _validate_conv_dtype
 
     x_dt = _validate_conv_dtype(sx.dtype, "x", "causal_conv1d")
     w_dt = _validate_conv_dtype(sw.dtype, "weight", "causal_conv1d")
@@ -710,10 +710,14 @@ def _lower_causal_conv1d(st: _GpuLowerState, meta: dict[str, Any], *, plan_only:
         assert dy_n is not None and dy_src is not None
         assert ws_dx is not None and ws_dw is not None and dwp_n is not None
         sdy = st.sg.specs[dy_n]
-        cast_dy = _make_cast_2d(st.cache, sdy.dtype, x_dt, B * T, D) if dy_src != dy_n else None
+        cast_dy = (
+            _make_cast_2d(st.cache, sdy.dtype, x_dt, B * T, D)
+            if (dy_src != dy_n and (not st.precompile_only or st.cache._collect_queue is not None))
+            else None
+        )
         cast_dx = (
             _make_cast_2d(st.cache, x_dt, st.sg.specs[dx_n].dtype, B * T, D)
-            if (dx_n is not None and ws_dx != dx_n)
+            if (dx_n is not None and ws_dx != dx_n and (not st.precompile_only or st.cache._collect_queue is not None))
             else None
         )
         dw_dt = _validate_conv_dtype(st.sg.specs[ws_dw].dtype, "dw", "causal_conv1d")
@@ -823,7 +827,7 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
         gated_deltanet_chunk_scan as _gdn_fwd,
         gated_deltanet_chunk_scan_bwd as _gdn_bwd,
     )
-    from ...ssm._gdn_ptx_common import _select_state_rec_bv_tile
+    from ...ssm._gdn_cute_common import _select_state_rec_bv_tile
 
     bname = meta["block_name"]
     phase_mode = meta.get("phase_mode", "both")
@@ -1173,10 +1177,15 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
             and bf_hst is not None
         )
         cast_do = None
-        if do_n is not None and do_src != do_n:
+        if do_n is not None and do_src != do_n and (not st.precompile_only or st.cache._collect_queue is not None):
             cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, io_dt, B * T * H, DV, pdl=use_pdl)
         cast_dfin = None
-        if dfin_n is not None and dfin_src is not None and dfin_src != dfin_n:
+        if (
+            dfin_n is not None
+            and dfin_src is not None
+            and dfin_src != dfin_n
+            and (not st.precompile_only or st.cache._collect_queue is not None)
+        ):
             cast_dfin = _make_cast_2d(
                 st.cache, st.sg.specs[dfin_n].dtype, "float32", B * H * DK, DV, pdl=use_pdl
             )
@@ -1325,7 +1334,7 @@ def _lower_gated_deltanet_chunk_scan(st: _GpuLowerState, meta: dict[str, Any], *
             sp_src, sp_dst = st.sg.specs[src_n], st.sg.specs[dst_n]
             if sp_src.dtype == sp_dst.dtype:
                 copy_actions.append((src_n, dst_n, None))
-            else:
+            elif not st.precompile_only or st.cache._collect_queue is not None:
                 rows = int(math.prod(sp_dst.shape[:-1])) if len(sp_dst.shape) > 1 else 1
                 cols = int(sp_dst.shape[-1])
                 ck = _make_cast_2d(st.cache, sp_src.dtype, sp_dst.dtype, rows, cols, pdl=use_pdl)
@@ -1424,7 +1433,7 @@ def _lower_gated_deltaproduct_chunk_scan(
 ):
     from ...ssm import gdp_aot_spec
     from ...ssm._fwd import _FP32_OR_BF16, _IO_DTYPES, _validate_f32_or_bf16
-    from ...ssm._gdn_ptx_common import _select_state_rec_bv_tile
+    from ...ssm._gdn_cute_common import _select_state_rec_bv_tile
     from ...ssm._gdp import (
         GDPBwdWorkspace,
         GDPWorkspace,
@@ -1799,10 +1808,15 @@ def _lower_gated_deltaproduct_chunk_scan(
             and bf_hst is not None
         )
         cast_do = None
-        if do_n is not None and do_src != do_n:
+        if do_n is not None and do_src != do_n and (not st.precompile_only or st.cache._collect_queue is not None):
             cast_do = _make_cast_2d(st.cache, st.sg.specs[do_n].dtype, io_dt, B * T * Hv, DV, pdl=use_pdl)
         cast_dfin = None
-        if dfin_n is not None and dfin_src is not None and dfin_src != dfin_n:
+        if (
+            dfin_n is not None
+            and dfin_src is not None
+            and dfin_src != dfin_n
+            and (not st.precompile_only or st.cache._collect_queue is not None)
+        ):
             cast_dfin = _make_cast_2d(
                 st.cache, st.sg.specs[dfin_n].dtype, "float32", B * Hv * DK, DV, pdl=use_pdl
             )
@@ -1971,7 +1985,7 @@ def _lower_gated_deltaproduct_chunk_scan(
             sp_src, sp_dst = st.sg.specs[src_n], st.sg.specs[dst_n]
             if sp_src.dtype == sp_dst.dtype:
                 copy_actions.append((src_n, dst_n, None))
-            else:
+            elif not st.precompile_only or st.cache._collect_queue is not None:
                 rows = int(math.prod(sp_dst.shape[:-1])) if len(sp_dst.shape) > 1 else 1
                 cols = int(sp_dst.shape[-1])
                 ck = _make_cast_2d(st.cache, sp_src.dtype, sp_dst.dtype, rows, cols, pdl=use_pdl)

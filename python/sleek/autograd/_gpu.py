@@ -48,7 +48,7 @@ from ._lower import (
     predeclare_moe_scratches,
     predeclare_nvfp4_scratches,
 )
-from ._sr_ptx import (
+from ._sr_cute import (
     _target_supports_pdl,
     compile_loss_accum_f32_cubin,
     compile_mt_grad_accum_f32_cubin,

@@ -5,12 +5,12 @@
 Blackwell targets (``sm_100a``, ``sm_103a``, ``sm_100f``, ``sm_103f``, ``sm_120a``, ``sm_121a``)
 and compile-only next-generation targets (Vera Rubin ``sm_107a``/``sm_107f`` and Thor
 ``sm_110a``/``sm_110f``) are empirically probed against ``ptxas 13.5.79`` (PTX ISA 9.5) and
-``nvidia-cutlass-dsl 4.9.0``. Pure-Python stdlib data (zero subprocess or cutlass imports).
+``nvidia-cutlass-dsl 4.9.1``. Pure-Python stdlib data (zero subprocess or cutlass imports).
 Rows record ``"assembles"`` (NOT ``"works"`` on live hardware).
 """
 from __future__ import annotations
 
-CUTLASS_DSL_VERSION = "4.9.0"
+CUTLASS_DSL_VERSION = "4.9.1"
 PTXAS_VERSION = "13.5.79"
 EMITTED_PTX_VERSION = "9.5"
 PROBED_TARGETS = (

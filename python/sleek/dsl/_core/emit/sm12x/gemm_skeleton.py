@@ -223,6 +223,7 @@ class _Facts:
         )
         self.k_blocks = bk // int(plan["mma_inst_mnk"][2])
         self.gemm_first = plan.get("recipe.mainloop") == "gemm_first"
+        self.tma_prefetch = bool(plan.get("tma_prefetch", False))
         self.tile_schedule = plan["tile_schedule"]
         order = tuple(plan.get("tile_order") or ("raster", "M"))
         self.launch = "launch" in order[:2]
@@ -672,18 +673,28 @@ def _split_k_bounds(f):
 def _load_side(f):
     """The load-side warps: the scheduler warp under CLC, the load warp; padding warps do nothing."""
     if f.split_k:
+        call_load = (
+            "ab.load_k_tile_pf(tm, tn, cutlass.Int32(0), k_start + kt, k_start + k_len, prod.index, ab_pipe.producer_get_barrier(prod))"
+            if f.tma_prefetch else
+            "ab.load_k_tile(tm, tn, cutlass.Int32(0), k_start + kt, prod.index, ab_pipe.producer_get_barrier(prod))"
+        )
         k_loop = [
             _split_k_bounds(f),
             "for kt in cutlass.range(k_len, unroll=1):",
             ["ab_pipe.producer_acquire(prod)",
-             "ab.load_k_tile(tm, tn, cutlass.Int32(0), k_start + kt, prod.index, ab_pipe.producer_get_barrier(prod))",
+             call_load,
              "ab_pipe.producer_commit(prod)\nprod.advance()"],
         ]
     else:
+        call_load = (
+            "ab.load_k_tile_pf(tm, tn, tl, kt, k_tile_cnt, prod.index, ab_pipe.producer_get_barrier(prod))"
+            if f.tma_prefetch else
+            "ab.load_k_tile(tm, tn, tl, kt, prod.index, ab_pipe.producer_get_barrier(prod))"
+        )
         k_loop = [
             "for kt in cutlass.range(k_tile_cnt, unroll=1):",
             ["ab_pipe.producer_acquire(prod)",
-             "ab.load_k_tile(tm, tn, tl, kt, prod.index, ab_pipe.producer_get_barrier(prod))",
+             call_load,
              "ab_pipe.producer_commit(prod)\nprod.advance()"],
         ]
     load = [f.pdl and "cute.arch.griddepcontrol_wait()",

@@ -88,6 +88,147 @@ class _RecordedOp:
     tma_sites: int = 0
     local_dispatch_count: int = 0
     summary: str = ""
+    pdl_verified: bool | None = None
+    pdl_reason: str = ""
+
+
+def _strip_ptx_comments(text: str) -> str:
+    import re
+
+    no_block = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", no_block)
+
+
+def verify_pdl_safe_ptx(ptx_text: str) -> tuple[bool, str]:
+    """Statically verify that every kernel entry in ``ptx_text`` is PDL-safe via ``sleek_ptx``.
+
+    Fail-closed contract:
+      - Requires at least one ``.entry`` function in ``ptx_text``.
+      - EVERY ``.entry`` function must be PDL-active, pass ``entry_wait_ok`` (SLK-PDL-001/002),
+        and have zero ``SLK-PDL-003`` drain violations (never skips mixed inactive entries).
+      - Any active helper ``.func`` must also have zero violations and zero drain violations.
+    """
+    import re
+
+    if not isinstance(ptx_text, str) or not ptx_text.strip():
+        return False, "empty PTX text"
+    try:
+        import sleek_ptx
+        from sleek_ptx import fence_lint as _fl
+    except Exception as exc:
+        return False, f"sleek_ptx unavailable: {exc}"
+
+    cleaned = _strip_ptx_comments(ptx_text)
+    entry_names = re.findall(r"(?m)^\s*(?:\.visible\s+)?\.entry\s+([A-Za-z_$][\w$]*)\b", cleaned)
+    if not entry_names:
+        return False, "no .entry functions found in PTX text"
+
+    rep = sleek_ptx.pdl_lint_text(ptx_text)
+    verdict = rep.get("verdict")
+    if verdict != "pass":
+        viols = list(rep.get("violations") or ()) + list(rep.get("drain_violations") or ())
+        if viols:
+            first_v = viols[0]
+            reason = (
+                first_v.get("reason") or first_v.get("missing") or ""
+                if isinstance(first_v, dict)
+                else str(first_v)
+            )
+            detail = f" ({reason})" if reason else ""
+        else:
+            inactive = list(rep.get("inactive_entries") or ())
+            detail = f" (inactive entries: {', '.join(str(x) for x in inactive)})" if inactive else ""
+        return False, f"pdl_lint verdict={verdict!r}{detail}"
+    if rep.get("entry_wait_ok") is not True:
+        return False, "pdl_lint entry_wait_ok is not True"
+
+    fn_map = dict(_fl.functions(ptx_text))
+    entry_set = set(entry_names)
+    for ename in entry_names:
+        body = fn_map.get(ename)
+        if body is None:
+            return False, f"entry {ename!r} could not be parsed by sleek_ptx"
+        ins = _fl.instructions(body)
+        blocks, _bid, preds = _fl.blocks_of(ins)
+        fn_pdl = _fl.lint_pdl(ins, blocks, preds)
+        if not fn_pdl.get("active"):
+            return False, f"entry {ename!r} is PDL-inactive (lacks griddepcontrol)"
+        if fn_pdl.get("entry_wait_ok") is not True:
+            viols = fn_pdl.get("violations") or ()
+            detail = viols[0].get("missing", "SLK-PDL-001/002") if viols else "missing entry wait"
+            return False, f"entry {ename!r}: {detail}"
+        if fn_pdl.get("drain_violations"):
+            return False, f"entry {ename!r}: {fn_pdl['drain_violations'][0].get('missing', 'SLK-PDL-003')}"
+
+    for fn_name, body in fn_map.items():
+        if fn_name in entry_set:
+            continue
+        ins = _fl.instructions(body)
+        blocks, _bid, preds = _fl.blocks_of(ins)
+        fn_pdl = _fl.lint_pdl(ins, blocks, preds)
+        if not fn_pdl.get("active"):
+            continue
+        if fn_pdl.get("violations"):
+            return False, f"function {fn_name!r}: {fn_pdl['violations'][0].get('missing', 'SLK-PDL-001/002')}"
+        if fn_pdl.get("drain_violations"):
+            return False, f"function {fn_name!r}: {fn_pdl['drain_violations'][0].get('missing', 'SLK-PDL-003')}"
+    return True, "pdl_lint=pass (all entries active, entry_wait_ok, 0 drain violations)"
+
+
+def _inspect_kernel_pdl_safety(kernel: Any, *, pdl_hint: bool | None = None) -> tuple[bool, str]:
+    """Fail-closed static PDL safety check on a Tier-1/Tier-2 kernel object."""
+    if pdl_hint is False:
+        return False, "launched with pdl=False"
+    # 1. Raw PTX text attribute (strongest evidence: run sleek_ptx directly)
+    for attr in ("ptx", "ptx_src", "_ptx"):
+        val = getattr(kernel, attr, None)
+        if isinstance(val, str) and val.strip():
+            return verify_pdl_safe_ptx(val)
+    # 2. Structured lint dictionary attached by AOT / verification metadata (strict fail-closed).
+    for container in (kernel, getattr(kernel, "manifest", None), getattr(kernel, "metadata", None)):
+        if container is None:
+            continue
+        lint = container.get("lint") if isinstance(container, dict) else getattr(container, "lint", None)
+        if isinstance(lint, dict) and "pdl_lint" in lint:
+            verdict = lint.get("pdl_lint")
+            if verdict != "pass":
+                return False, f"lint.pdl_lint={verdict!r}"
+            if lint.get("pdl_entry_wait_ok") is not True:
+                return False, "lint missing pdl_entry_wait_ok=True"
+            if lint.get("pdl_violations") or lint.get("violations"):
+                return False, "lint reports PDL entry violations"
+            if lint.get("inactive_entries"):
+                return False, "lint reports PDL-inactive entries"
+            has_drain_proof = (
+                ("drain_violations" in lint and isinstance(lint["drain_violations"], (list, tuple)) and len(lint["drain_violations"]) == 0)
+                or (lint.get("pdl_drain_ok") is True)
+            )
+            if not has_drain_proof:
+                return False, "lint missing explicit SLK-PDL-003 drain-check proof"
+            return True, "lint.pdl_lint=pass (entry_wait_ok=True, drain_ok)"
+        pdl_flag = container.get("pdl_safe") if isinstance(container, dict) else getattr(container, "pdl_safe", None)
+        if pdl_flag is False:
+            return False, "pdl_safe=False"
+    return False, f"no static PDL verification metadata on {type(kernel).__name__}"
+
+
+def verify_pdl_safe_ops(ops: Sequence[Any]) -> tuple[bool, list[str]]:
+    """Return ``(all_safe, reasons)`` for a sequence of recorded graph ops (fail-closed)."""
+    if not ops:
+        return False, ["empty op sequence"]
+    reasons: list[str] = []
+    for op in ops:
+        tier = getattr(op, "tier", "unknown")
+        name = getattr(op, "name", "op")
+        verified = getattr(op, "pdl_verified", None)
+        reason = getattr(op, "pdl_reason", "")
+        if verified is True:
+            continue
+        if verified is False:
+            reasons.append(f"{name} ({tier}): {reason or 'failed PDL verification'}")
+        else:
+            reasons.append(f"{name} ({tier}): unverified PDL safety")
+    return (len(reasons) == 0), reasons
 
 
 class GraphTrace:
@@ -313,6 +454,14 @@ class GraphTrace:
                 }
             ]
 
+        k_pdl_ok, k_pdl_reason = _inspect_kernel_pdl_safety(kernel, pdl_hint=bool(pdl))
+        if k_pdl_ok and local_list:
+            for _lg, alt_k in local_list:
+                alt_ok, alt_reason = _inspect_kernel_pdl_safety(alt_k, pdl_hint=bool(pdl))
+                if not alt_ok:
+                    k_pdl_ok = False
+                    k_pdl_reason = f"local variant {getattr(alt_k, 'name', 'alt')}: {alt_reason}"
+                    break
         self.ops.append(
             _RecordedOp(
                 op_index=op_idx,
@@ -327,6 +476,8 @@ class GraphTrace:
                     f"patched_args={len(sym_arg_patches)}"
                     + (f" local_variants={len(local_list)}" if local_list else "")
                 ),
+                pdl_verified=k_pdl_ok,
+                pdl_reason=k_pdl_reason,
             )
         )
 
@@ -529,11 +680,14 @@ class GraphTrace:
             kernel(**call_kw)
 
         self._keep_objects.append(kernel)
+        k_pdl_ok, k_pdl_reason = _inspect_kernel_pdl_safety(kernel)
         self._record_dual_capture_op(
             tier="tier2_compiled",
             name=str(getattr(kernel, "name", "compiled_kernel")),
             invoke_fn=_invoke,
             sym_tensors=tensor_list,
+            pdl_verified=k_pdl_ok,
+            pdl_reason=k_pdl_reason,
         )
 
     def call_attention(
@@ -641,11 +795,14 @@ class GraphTrace:
                 **kw,
             )
 
+        attn_pdl_ok, attn_pdl_reason = _inspect_kernel_pdl_safety(fwd_kernel)
         self._record_dual_capture_op(
             tier="tier2_attention",
             name=attn_name,
             invoke_fn=_invoke,
             sym_tensors=slot_syms,
+            pdl_verified=attn_pdl_ok,
+            pdl_reason=attn_pdl_reason,
         )
         return (out_t, lse_t) if return_lse else out_t
 
@@ -685,6 +842,8 @@ class GraphTrace:
             name=str(name),
             invoke_fn=_invoke,
             sym_tensors=all_tensors,
+            pdl_verified=False,
+            pdl_reason="opaque Tier-3 call has no static PTX/PDL proof",
         )
 
     def _record_dual_capture_op(
@@ -694,6 +853,8 @@ class GraphTrace:
         name: str,
         invoke_fn: Callable[[list[Tensor]], None],
         sym_tensors: list[SymTensor],
+        pdl_verified: bool | None = False,
+        pdl_reason: str = "unverified dual-capture op",
     ) -> None:
         op_idx = len(self.ops)
         used_slots: list[int] = []
@@ -881,6 +1042,8 @@ class GraphTrace:
                 used_slots=used_slots,
                 tma_sites=tma_cnt,
                 summary=f"nodes={len(diff_nodes)} ptr_patches={ptr_cnt} tma_patches={tma_cnt}",
+                pdl_verified=pdl_verified,
+                pdl_reason=pdl_reason,
             )
         )
 
@@ -941,6 +1104,8 @@ class _CompiledVariant:
     local_dispatch_sites: int
     pinned_inputs: list[int]
     pdl_edges: int = 0
+    pdl_auto_upgraded: bool = False
+    pdl_skip_reasons: tuple[str, ...] = ()
 
 
 # ------------------------------------------------------------------------------------------- ParameterizedGraph
@@ -963,7 +1128,7 @@ class ParameterizedGraph:
         strict_trace: bool = True,
         alignment_bytes: int = 32,
         max_variants: int = 32,
-        upgrade_pdl: bool = False,
+        upgrade_pdl: bool | str = False,
         allow_aliased_inputs: bool = False,
         green_ctx: cuda.GreenContext | None = None,
         check_locality: bool = False,
@@ -973,6 +1138,10 @@ class ParameterizedGraph:
             raise ValueError(
                 f"memory_mode must be 'liveness_arena' or 'caching_allocator', got {memory_mode!r}"
             )
+        if not isinstance(upgrade_pdl, bool) and upgrade_pdl != "auto":
+            raise ValueError(
+                f"upgrade_pdl must be a bool or 'auto', got {upgrade_pdl!r}"
+            )
         self.fn = fn
         self.dynamic_dims = {int(k): tuple(int(d) for d in v) for k, v in (dynamic_dims or {}).items()}
         self.memory_mode = memory_mode
@@ -980,7 +1149,7 @@ class ParameterizedGraph:
         self.strict_trace = bool(strict_trace)
         self.alignment_bytes = int(alignment_bytes)
         self.max_variants = max(1, int(max_variants))
-        self.upgrade_pdl = bool(upgrade_pdl)
+        self.upgrade_pdl: bool | str = upgrade_pdl
         self.allow_aliased_inputs = bool(allow_aliased_inputs)
         self.green_ctx = green_ctx
         self.check_locality = bool(check_locality)
@@ -1186,17 +1355,32 @@ class ParameterizedGraph:
         chunk_raw_patches: list[list[dict[str, Any]]] = []
         total_nodes = 0
         total_pdl_edges = 0
+        pdl_auto_upgraded = False
+        pdl_skip_reasons: list[str] = []
 
         for lo, hi in chunk_spans:
+            chunk_ops = trace.ops[lo:hi]
             g = cuda.CUDAGraph()
             raw_patches: list[dict[str, Any]] = []
             with cuda.graph(g, stream=cap_stream):
-                for op in trace.ops[lo:hi]:
+                for op in chunk_ops:
                     n_before = int(_native.capturing_node_count() or 0)
                     op.capture_fn()
                     raw_patches.extend(op.patch_builder(n_before, compiler))
-            if self.upgrade_pdl:
+            if self.upgrade_pdl is True:
                 g.upgrade_pdl_edges()
+            elif self.upgrade_pdl == "auto":
+                all_safe, reasons = verify_pdl_safe_ops(chunk_ops)
+                if all_safe:
+                    g.upgrade_pdl_edges()
+                    pdl_auto_upgraded = True
+                else:
+                    # Fail closed: keep standard dependency edges (zero silent PDL race).
+                    pdl_skip_reasons.extend(reasons)
+                    trace_ctx.warnings.append(
+                        f"ParameterizedGraph({self.name!r}): upgrade_pdl='auto' kept standard edges "
+                        f"for chunk [{lo}..{hi}): {'; '.join(reasons)}"
+                    )
             try:
                 g_summary = g.node_summary() if int(g.nodes) > 0 else {}
             except Exception:
@@ -1345,6 +1529,8 @@ class ParameterizedGraph:
             local_dispatch_sites=trace._local_dispatch_total,
             pinned_inputs=pinned_inputs,
             pdl_edges=total_pdl_edges,
+            pdl_auto_upgraded=pdl_auto_upgraded,
+            pdl_skip_reasons=tuple(pdl_skip_reasons),
         )
 
     def __call__(self, *args: Any, stream: cuda.Stream | int | None = None) -> Any:
@@ -1413,6 +1599,8 @@ class ParameterizedGraph:
                     "local_dispatch_sites": v.local_dispatch_sites,
                     "pinned_inputs": v.pinned_inputs,
                     "pdl_edges": v.pdl_edges,
+                    "pdl_auto_upgraded": v.pdl_auto_upgraded,
+                    "pdl_skip_reasons": list(v.pdl_skip_reasons),
                     "ops": v.op_summaries,
                     "stats": st,
                 }
@@ -1423,6 +1611,7 @@ class ParameterizedGraph:
             "chunking": self.chunking if isinstance(self.chunking, str) else list(self.chunking),
             "strict_trace": self.strict_trace,
             "alignment_bytes": self.alignment_bytes,
+            "upgrade_pdl": self.upgrade_pdl,
             "green_ctx": None if self.green_ctx is None else self.green_ctx.to_dict(),
             "cache_hits": self._cache_hits,
             "cache_misses": self._cache_misses,
@@ -1562,4 +1751,6 @@ __all__ = [
     "plan_progressive_chunks",
     "register_kernel_parameterizer",
     "validate_conditional_graph_spec",
+    "verify_pdl_safe_ops",
+    "verify_pdl_safe_ptx",
 ]

@@ -25,7 +25,7 @@ from .._gpu_kernels import (
     _make_unary_fwd,
     _to_2d,
 )
-from .._ptx._misc import _seed_loss_scale_f32_ptx, _seq_check_dt, _shift_ptx
+from .._kernels._misc import _seed_loss_scale_f32_ptx, _seq_check_dt, _shift_ptx
 
 
 def _plan_noop(_ctx: Any) -> None:

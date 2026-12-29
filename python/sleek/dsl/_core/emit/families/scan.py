@@ -54,8 +54,8 @@ def emit_scan(w, prog, plan, tensors, scalars):
     ident = _IDENT_CODE[(dn, op_name)]
     comb = lambda a, b: _comb(op_name, ct, is_float, a, b)
     if plan.get("scan.schedule") == "warpspeed":
-        from .warpspeed import emit_warpspeed_scan
-        emit_warpspeed_scan(w, prog, plan, tensors, scalars, sn=sn, comb=comb, ident=ident)
+        from .tma_bulk_scan import emit_tma_bulk_scan
+        emit_tma_bulk_scan(w, prog, plan, tensors, scalars, sn=sn, comb=comb, ident=ident)
         return
     T, I, VEC, TILE, W, SMEM_N, first_ns, spin_ns, delay_grid, watchdog, withhold, budget, div32 = read_lb_plan(plan, "scan")
     x_name = sn.args[0].attr[1]
