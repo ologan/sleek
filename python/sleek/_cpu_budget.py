@@ -16,13 +16,16 @@ import os
 
 __all__ = [
     "DEFAULT_CPU_LIMIT",
+    "MAX_WORKERS_OUTSIDE_CPU_HOLD",
     "available_cpus",
     "effective_cpu_limit",
     "env_cpu_limit",
     "max_workers",
+    "worker_limit",
 ]
 
 DEFAULT_CPU_LIMIT: int = 7
+MAX_WORKERS_OUTSIDE_CPU_HOLD: int = DEFAULT_CPU_LIMIT
 
 
 def _parse_pos_int(raw: str | None) -> int | None:
@@ -77,3 +80,14 @@ def max_workers(
     if cap_by_cpu_count:
         workers = min(workers, available_cpus())
     return max(1, int(workers))
+
+
+def worker_limit() -> tuple[int, str]:
+    """Return ``(max_workers, reason)`` honoring ``SLEEK_CPU_LIMIT`` or ``MAX_WORKERS_OUTSIDE_CPU_HOLD``."""
+    raw = os.environ.get("SLEEK_CPU_LIMIT")
+    if raw is not None:
+        s = raw.strip()
+        if not (s.isascii() and s.isdigit()) or int(s) < 1:
+            raise RuntimeError(f"SLEEK_CPU_LIMIT={s!r}: expected a positive ASCII integer")
+        return int(s), f"SLEEK_CPU_LIMIT={s}"
+    return MAX_WORKERS_OUTSIDE_CPU_HOLD, "default CPU worker limit"

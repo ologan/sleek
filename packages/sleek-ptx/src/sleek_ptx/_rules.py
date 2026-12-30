@@ -7,7 +7,7 @@ Every check emitted by ``sleek-ptx lint`` and ``sleek-ptx check`` maps to a stab
   * ``SLK-FENCE-001``..``006``   -- async proxy fence, warp sync, staged copy, and tensormap fence rules
   * ``SLK-COUNT-001``..``002``   -- mbarrier transaction byte-count and arrival-count proofs
   * ``SLK-MBAR-001``             -- zero-count ``mbarrier.init`` and un-elected single-thread issue
-  * ``SLK-BAR-001``              -- named barrier count uniformity and divergent early-exit deadlock
+  * ``SLK-BAR-001``..``002``       -- named barrier count uniformity, divergent early exit & loop back-edge WAR race
   * ``SLK-TCGEN05-001``..``009`` -- Blackwell SM100/SM103 ``tcgen05`` / TMEM safety rules
   * ``SLK-PDL-001``..``003``     -- Programmatic Dependent Launch (``griddepcontrol``) ordering & drain rules
   * ``SLK-ISA-001``              -- Blackwell target-family ISA mismatch, ``cutlass`` spill hazard, and dropped PDL
@@ -253,6 +253,35 @@ _CLEAN_AGENT_PTX = """\
     ld.global.f32 %f0, [%rd0];
     add.f32 %f1, %f0, 0f3F800000;
     st.global.f32 [%rd1], %f1;
+    ret;
+}
+"""
+
+_CLEAN_LOOP_BAR_WAR_PTX = """\
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_loop_bar_war(.param .u64 p0, .param .u32 n_iters)
+{
+    .reg .u32 %r<8>;
+    .reg .pred %p<3>;
+    .shared .align 16 .b8 s_wmask[32];
+    ld.param.u32 %r0, [n_iters];
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, 0;
+    mov.u32 %r3, s_wmask;
+    mad.lo.u32 %r4, %r1, 4, %r3;
+L_loop:
+    st.shared.b32 [%r4], %r2;
+    bar.sync 0;
+    ld.shared.v4.b32 {%r5, %r6, %r7, %r0}, [%r3];
+    setp.eq.u32 %p1, %r5, 0;
+    @%p1 bra L_latch;
+    add.u32 %r2, %r2, 1;
+L_latch:
+    bar.sync 0;
+    setp.lt.u32 %p2, %r2, %r0;
+    @%p2 bra L_loop;
     ret;
 }
 """
@@ -969,6 +998,34 @@ _RULE_LIST: tuple[Rule, ...] = (
             "    ret;\n}\n"
         ),
         fixed_ptx=_CLEAN_AGENT_PTX,
+    ),
+    Rule(
+        rule_id="SLK-BAR-002",
+        title="Loop back-edge shared-memory WAR race without unconditional bar.sync 0",
+        default_severity="error",
+        category="counts",
+        summary=(
+            "A natural loop reads and writes the same shared-memory region (st.shared / atom.shared / "
+            "red.shared / stmatrix vs ld.shared / ldmatrix) with a path read -> back-edge -> write "
+            "crossing zero unconditional bar.sync 0, while either a bar.sync is predicated/skipped "
+            "inside the loop or an unconditional bar.sync 0 already separates write -> read."
+        ),
+        hardware_contract=(
+            "Without an unconditional bar.sync 0 separating the previous iteration's shared-memory "
+            "reads from the next iteration's writes across a loop back-edge, fast warps can overwrite "
+            "shared memory still being read by straggler warps and enter the next iteration's bar.sync 0 "
+            "out of phase, causing silent corruption or CTA deadlock."
+        ),
+        fix=(
+            "Place an unconditional `bar.sync 0;` after shared-memory reads and before the loop "
+            "back-edge (never predicated or bypassed by an early continue branch), or double-buffer "
+            "into distinct ping-pong shared-memory stages."
+        ),
+        failing_ptx=_CLEAN_LOOP_BAR_WAR_PTX.replace(
+            "    @%p1 bra L_latch;\n    add.u32 %r2, %r2, 1;\nL_latch:\n    bar.sync 0;\n",
+            "    @%p1 bra L_latch;\n    add.u32 %r2, %r2, 1;\n    bar.sync 0;\nL_latch:\n",
+        ),
+        fixed_ptx=_CLEAN_LOOP_BAR_WAR_PTX,
     ),
 )
 

@@ -43,7 +43,7 @@ _MAX_GRID_Y = 65535
 _MAX_INT32 = 0x7FFFFFFF
 
 _RUNNER_LOCK = threading.Lock()
-_RUNNER_CACHE: dict[tuple[str, str, bool], _AotCObjectRunner] = {}
+_RUNNER_CACHE: dict[tuple[int, str, str, bool], _AotCObjectRunner] = {}
 
 
 def _pdl_tag(pdl: bool) -> str:
@@ -143,7 +143,8 @@ def _get_serving_runner(
     target: str,
     use_pdl: bool,
 ) -> _AotCObjectRunner:
-    key = (kind, target, use_pdl)
+    dev_id = int(_native.primary_device_ordinal())
+    key = (dev_id, kind, target, use_pdl)
     runner = _RUNNER_CACHE.get(key)
     if runner is not None:
         return runner

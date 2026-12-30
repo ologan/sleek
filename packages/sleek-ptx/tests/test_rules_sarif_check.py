@@ -56,6 +56,7 @@ EXPECTED_RULE_IDS = [
     "SLK-PDL-003",
     "SLK-AGENT-001",
     "SLK-AGENT-002",
+    "SLK-BAR-002",
 ]
 
 
@@ -107,7 +108,7 @@ def test_rule_catalog_completeness_and_lookup():
         assert get_rule(r.rule_id.lower()) == r
     assert len(list_rules(category="tcgen05")) == 9
     assert len(list_rules(category="fence")) == 6
-    assert len(list_rules(category="counts")) == 4
+    assert len(list_rules(category="counts")) == 5
     assert len(list_rules(category="pdl")) == 3
     assert len(list_rules(category="isa")) == 1
     assert len(list_rules(category="agent")) == 2

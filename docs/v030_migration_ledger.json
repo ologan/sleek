@@ -78,7 +78,7 @@
     "sleek.kernel": "L5 unified callable front door wrapping DSLKernelHandle, ExternalKernelHandle, CompiledKernel, CompiledAttention",
     "sleek.ptx.typed_ptx": "Typed Sig/In/Out/ScalarParam/grid ergonomics helper over the NativeKernel escape hatch",
     "sleek.models.serve": "Merged serving and OpenAI SSE HTTP server package",
-    "sleek.lint": "L2 unified zero-PyTorch static linter (sleek-ptx 26 rules + SLK-PTX-001..004 + SLK-PY-001..034 + SLK-AOT + SLK-INT + SARIF + autofix)",
+    "sleek.lint": "L2 unified zero-PyTorch static linter (sleek-ptx 27 rules + SLK-PTX-001..004 + SLK-PY-001..034 + SLK-AOT + SLK-INT + SARIF + autofix)",
     "sleek.memory": "L1 Protocol-only Workspace, Layout, Region, Arena, preset, plan, and text/SVG show",
     "sleek.aot": "L2 unified AOT registry (register, warm, record, status, prune)",
     "sleek.bench": "L5 interleaved A/B benchmark with median, 95% CI, roofline, and SVG chart",

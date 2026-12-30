@@ -115,6 +115,7 @@ def list_serving_aot_specs(
     raw = (
         ("make_gpu_sample_greedy_kernel", {"pdl": eff_pdl}, f"sleek_serving_gpu_sample_greedy{tag}"),
         ("make_gpu_sample_top_k_p_kernel", {"pdl": eff_pdl}, f"sleek_serving_gpu_sample_top_k_p{tag}"),
+        ("make_gpu_sample_step_top_kp_kernel", {"pdl": eff_pdl}, f"sleek_serving_gpu_sample_step_top_kp{tag}"),
         ("make_argmax_stage1_kernel", {"pdl": eff_pdl}, f"sleek_serving_argmax_stage1{tag}"),
         (
             "make_argmax_stage2_kernel",
@@ -152,7 +153,7 @@ def precompile_serving_kernels(
     cache_dir: str | Path | None = None,
     max_workers: int | None = None,
 ) -> list[AotArtifact]:
-    """Compile (or warm from disk cache) all 7 CuTe DSL serving kernels on CPU in parallel."""
+    """Compile (or warm from disk cache) all 8 CuTe DSL serving kernels on CPU in parallel."""
     eff_target = str(resolve_target(target, fallback="sm_120a") or "sm_120a")
     specs = list_serving_aot_specs(eff_target, pdl=pdl, cache_dir=cache_dir)
     return precompile_cute_factories(specs, max_workers=max_workers)

@@ -127,6 +127,28 @@ class DSLKernelHandle:
                 self._hosted = hosted.kernel(self.name, catalog=self.catalog)
         return self._hosted
 
+    def load(self, stream: int | Any | None = None) -> DSLKernelHandle:
+        """Eagerly load this kernel handle's AOT module onto the active GPU device (no-op on CPU-only hosts)."""
+        from .. import _native, cuda as _cuda_mod
+        from .._errors import CaptureError
+        from .._hosted_launch import _stream_handle_or_none
+
+        if _cuda_mod.is_capturing():
+            raise CaptureError(
+                f"sleek.kernel({self.name!r}): cannot load AOT .so during CUDA Graph capture; "
+                "call .load() outside sleek.cuda.graph(...)"
+            )
+        if stream is not None:
+            _stream_handle_or_none(stream)
+        if _native.device_count() <= 0:
+            if self._hosted is not None and hasattr(self._hosted, "load"):
+                self._hosted.load(stream=stream)
+            return self
+        h = self._load()
+        if hasattr(h, "load"):
+            h.load(stream=stream)
+        return self
+
     @property
     def record_class(self) -> str:
         return getattr(self._load(), "record_class", "bound")

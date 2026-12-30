@@ -149,6 +149,7 @@ def verify_cross_target(
             pins=pins,
             cache_dir=cache_dir,
             catalog=catalog,
+            allow_spill=allow_spill,
         )
         remote_art = compile_program_aot(
             prog_or_name,
@@ -156,6 +157,7 @@ def verify_cross_target(
             pins=pins,
             cache_dir=cache_dir,
             catalog=catalog,
+            allow_spill=allow_spill,
         )
 
     pname = str(getattr(local_art, "name", None) or (prog_or_name if isinstance(prog_or_name, str) else getattr(prog_or_name, "name", "program")))

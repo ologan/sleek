@@ -5,7 +5,16 @@ from __future__ import annotations
 
 from ... import expr as _expr
 from ...base import EmitError, dt
-from .common import _args, _graph_stores, _leaf_names, _params
+from .common import (
+    _args,
+    _check_unhandled_aux_2d,
+    _graph_stores,
+    _is_row_broadcast_2d,
+    _leaf_names,
+    _params,
+    _row_read_expr,
+    _size_hints_map,
+)
 
 
 def emit_cta_tile(w, prog, plan, tensors, scalars):
@@ -16,6 +25,9 @@ def emit_cta_tile(w, prog, plan, tensors, scalars):
     NaN loses to a number) for ``f32`` min / max, and uses hardware ``warp_redux_sync`` for ``i32`` / ``u32``."""
     vec, nt, tile = plan["reduce.vec"], plan["row.threads"], plan["reduce.tile"]
     inputs, stores, colreds, reds = _graph_stores(prog, plan)
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores] + [cr.node for cr in colreds], size_hints, prog.where)
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints))]
     if vec not in (1, 2, 4, 8) or tile % vec:
         raise EmitError("E-PIN", "reduce.tile: reduce.vec 1, 2, 4 or 8 dividing it", prog.where, "reduce.vec 2, reduce.tile 16")
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R", "C")]
@@ -181,6 +193,8 @@ def emit_cta_tile(w, prog, plan, tensors, scalars):
             w("if tidx == 0:")
             memo = {}
             with w.block():
+                for rg in row_in:
+                    w(f"rv_{rg.name} = {_row_read_expr(rg, size_hints)}")
                 w("tot0 = sRed[0]")
                 w("for wi in cutlass.range_constexpr(1, WARPS):")
                 w("    v_w = sRed[wi]")
@@ -221,7 +235,9 @@ def emit_cta_stream(w, prog, plan, tensors, scalars):
     rc = plan.get("row.contract")
     ckw = {"contract": str(rc).split("+")[0], "contract_sub": str(rc).endswith("+sub"), "scalar_rows": True} if rc else {"scalar_rows": True}
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R", "C")]
-    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R",)]
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores] + [cr.node for cr in colreds], size_hints, prog.where)
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints))]
     row_out = [(st.node, st.out) for st in stores]
     first = full_in[0]
     names = _leaf_names(prog, "row", lambda g: f"ld_{g.name}", inputs=inputs)
@@ -247,7 +263,7 @@ def emit_cta_stream(w, prog, plan, tensors, scalars):
                 if g.kind == "dscalar":
                     w(f"{g.name}_dv = {g.name}[0]  # a device scalar: one FP32 read when the kernel runs")
             for g in row_in:
-                w(f"rv_{g.name} = {g.name}[row]")
+                w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
             for g in full_in:
                 if vec == 1:                                 # the row as a vector: its elements are read in place
                     # the whole tensor as a vector of unit stride, indexed by the row's offset (32-bit, once) plus the chunk: the address is one

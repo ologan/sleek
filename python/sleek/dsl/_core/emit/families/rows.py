@@ -5,7 +5,18 @@ from __future__ import annotations
 
 from ... import expr as _expr
 from ...base import TARGETS, EmitError
-from .common import _ForLoop, _Same, _args, _graph_stores, _leaf_names, _params
+from .common import (
+    _ForLoop,
+    _Same,
+    _args,
+    _check_unhandled_aux_2d,
+    _graph_stores,
+    _is_row_broadcast_2d,
+    _leaf_names,
+    _params,
+    _row_read_expr,
+    _size_hints_map,
+)
 
 
 def _add_rn(a: str, b: str) -> str:
@@ -362,7 +373,9 @@ def emit_rows(w, prog, plan, tensors, scalars):
         ckw = {**ckw, "scalar_all": True}
     first = next(g for g in inputs if g.role == "input" and g.dims == ("R", "C"))
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims in (("R", "C"), ("C",))]
-    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R",)]
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, rootnodes + [cr.node for cr in colreds], size_hints, prog.where)
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints))]
     red_reads = {n.attr[1] for r in reds for n in _expr.nodes_of(r) if n.op in ("in", "col")}
     red_in = [g for g in full_in if g.name in red_reads]
     full_out = [(st.node, st.out) for st in stores if st.node.kind == "full" and st.sf is None]
@@ -693,7 +706,7 @@ def emit_rows(w, prog, plan, tensors, scalars):
                             if g.kind == "dscalar":
                                 w(f"{g.name}_dv = {g.name}[0]")
                         for g in row_in:
-                            w(f"rv_{g.name} = {g.name}[row]")
+                            w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
                         for g in full_in:
                             w(f"ld_{g.name} = {g.name}[row, col]" if g.dims == ("R", "C") else f"ld_{g.name} = {g.name}[col]")
                         cm = {}
@@ -851,9 +864,9 @@ def emit_rows(w, prog, plan, tensors, scalars):
                         if row_only_out and g.name not in red_row_reads:
                             continue
                         if multi_red and g.dtype.name in ("int32", "int64"):
-                            w(f"rv_{g.name} = {g.name}[row].to(cutlass.Int32)")
+                            w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}.to(cutlass.Int32)")
                         else:
-                            w(f"rv_{g.name} = {g.name}[row]")
+                            w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
                     if kept:
                         for g in keep_in:
                             w(f"k_{g.name} = []")
@@ -1025,9 +1038,9 @@ def emit_rows(w, prog, plan, tensors, scalars):
                             for g in row_in:
                                 if g.name not in red_row_reads:
                                     if g.dtype.name in ("int32", "int64"):
-                                        w(f"rv_{g.name} = {g.name}[row].to(cutlass.Int32)")
+                                        w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}.to(cutlass.Int32)")
                                     else:
-                                        w(f"rv_{g.name} = {g.name}[row]")
+                                        w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
                             for n in allnodes:
                                 if n.op == "rat" and id(n) not in memo:
                                     lines, _ = _expr.emit_tensorssa_lines(n, names, memo, "r", **ckw)

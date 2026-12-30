@@ -424,10 +424,36 @@ def attention(
             unsupported.append("pdl=True")
         if persistent:
             unsupported.append("persistent=True")
+        if q_scale is not None:
+            unsupported.append("q_scale")
+        if v_scale_granularity is not None:
+            unsupported.append("v_scale_granularity")
+        if bf16_diagonal_band:
+            unsupported.append("bf16_diagonal_band=True")
+        if v_bf16 is not None:
+            unsupported.append("v_bf16")
+        if allow_causal_scale_leak:
+            unsupported.append("allow_causal_scale_leak=True")
+        if precision is not None:
+            from .ptx import dtype_name as _dt_name
+
+            k_dt_pg = _dt_name(k) if hasattr(k, "dtype") else ""
+            v_dt_pg = _dt_name(v) if hasattr(v, "dtype") else ""
+            prec_s = str(precision)
+            ok_prec = (
+                (prec_s in ("bf16", "bfloat16") and k_dt_pg == "bfloat16" and v_dt_pg == "bfloat16")
+                or (
+                    prec_s in ("fp8_e4m3", "float8_e4m3fn")
+                    and (k_dt_pg == "float8_e4m3fn" or v_dt_pg == "float8_e4m3fn")
+                )
+                or (prec_s == "int8" and (k_dt_pg == "int8" or v_dt_pg == "int8"))
+            )
+            if not ok_prec:
+                unsupported.append(f"precision={precision!r} for k={k_dt_pg!r}, v={v_dt_pg!r}")
         if unsupported:
             raise ValueError(
                 f"sleek.attention: paged-KV decode does not support {', '.join(unsupported)}; "
-                "supported modifiers are causal, softcap, scale, out, lse, return_lse"
+                "supported modifiers are causal, softcap, scale, k_scale, v_scale, out, lse, return_lse"
             )
         from .paged_kv import paged_kv_decode
 
@@ -437,6 +463,8 @@ def attention(
             v,
             page_table=page_table,
             kv_lens=kv_lens,
+            k_scale=k_scale,
+            v_scale=v_scale,
             causal=(True if causal is None else bool(causal)),
             softcap=float(softcap),
             scale=scale,

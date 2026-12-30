@@ -13,10 +13,11 @@ unclamped Householder ``beta`` (``[0, 2]``), full ``doc_id`` isolation, and zero
 from __future__ import annotations
 
 import math
+import sys
 import threading
 from typing import Any
 
-from .. import _capture
+from .. import _capture, _native
 from .._aot import resolve_stream_handle
 from .._errors import CaptureError
 from ..ptx import (
@@ -35,6 +36,7 @@ from ._fwd import (
     _check_primary_cuda_device,
     _check_same_cuda_device,
     _check_writable,
+    _is_exact_same_buffer,
     _pick_stream_ref,
     _ranges_overlap,
     _record_foreign_stream,
@@ -77,6 +79,7 @@ from ._gdn_cute_common import (
     _validate_gdp_step_dk,
     _validate_gdp_step_dv,
     _validate_state_rec_bv_tile,
+    _validate_step_state_dtype,
 )
 from ._gdp_ref import (
     _resolve_gdp_scale_f64,
@@ -720,6 +723,104 @@ def _record_foreign_buffers(bufs: Any, foreign_ext: Any) -> None:
             _record_foreign_stream(buf, foreign_ext)
 
 
+def _validate_doc_id_chunk_aligned(
+    doc_id: Any, B: int, T: int, nh: int, C: int, eff_stream: Any, fn_name: str
+) -> None:
+    """Validate chunk-aligned packed multi-doc invariant on host outside CUDA Graph capture.
+
+    Only invoked when callers opt in via ``validate_doc_alignment=True``. Skips silently
+    during Sleek or PyTorch stream capture. Every contiguous non-negative document run must
+    start at ``(t_start * nh) % C == 0``, no chunk ``[c*C, (c+1)*C)`` may contain two distinct
+    non-negative ``doc_id``s, and no ``doc_id`` may appear in multiple non-contiguous runs
+    (including across batch rows).
+    """
+    if _capture.depth:
+        return
+    _torch = sys.modules.get("torch")
+    if _torch is not None:
+        _tc = getattr(_torch, "cuda", None)
+        _is_init = getattr(_tc, "is_initialized", None)
+        _is_avail = getattr(_tc, "is_available", None)
+        _is_cap = getattr(_tc, "is_current_stream_capturing", None)
+        if (
+            (not callable(_is_init) or _is_init())
+            and (not callable(_is_avail) or _is_avail())
+            and callable(_is_cap)
+            and _is_cap()
+        ):
+            return
+    if hasattr(doc_id, "detach") and hasattr(doc_id, "cpu"):
+        if eff_stream is not None and callable(getattr(eff_stream, "synchronize", None)):
+            eff_stream.synchronize()
+        arr = doc_id.detach().cpu().numpy()
+    elif hasattr(doc_id, "cpu"):
+        if eff_stream is not None and callable(getattr(eff_stream, "synchronize", None)):
+            eff_stream.synchronize()
+        arr = doc_id.cpu().numpy()
+    else:
+        return
+
+    import numpy as np
+
+    doc_arr = np.asarray(arr, dtype=np.int64)
+    if doc_arr.shape != (B, T):
+        raise ValueError(f"{fn_name}: doc_id shape {doc_arr.shape} != expected {(B, T)}")
+    s_len = T * nh
+    nchunks = (s_len + C - 1) // C
+
+    # 1. At most one distinct non-negative doc_id per chunk (handles nh not dividing C).
+    hi_inf = np.iinfo(np.int64).max
+    c_min = np.full((B, nchunks), hi_inf, dtype=np.int64)
+    c_max = np.full((B, nchunks), -1, dtype=np.int64)
+    t_idx = np.arange(T, dtype=np.int64)
+    c_lo = (t_idx * nh) // C
+    c_hi = (t_idx * nh + nh - 1) // C
+    b_nn, t_nn = np.nonzero(doc_arr >= 0)
+    if b_nn.size > 0:
+        d_nn = doc_arr[b_nn, t_nn]
+        np.minimum.at(c_min, (b_nn, c_lo[t_nn]), d_nn)
+        np.maximum.at(c_max, (b_nn, c_lo[t_nn]), d_nn)
+        strad = c_hi[t_nn] != c_lo[t_nn]
+        if np.any(strad):
+            bs, ts, ds = b_nn[strad], t_nn[strad], d_nn[strad]
+            np.minimum.at(c_min, (bs, c_hi[ts]), ds)
+            np.maximum.at(c_max, (bs, c_hi[ts]), ds)
+    bad_bc = np.nonzero((c_max >= 0) & (c_min != c_max))
+    if bad_bc[0].size > 0:
+        b0, c0 = int(bad_bc[0][0]), int(bad_bc[1][0])
+        raise ValueError(
+            f"{fn_name}: doc_state=True forbids multiple distinct non-negative doc_ids "
+            f"in one chunk, got batch {b0}, chunk {c0}, docs {int(c_min[b0, c0])} and {int(c_max[b0, c0])}"
+        )
+
+    # 2. Every contiguous non-negative doc run starts at (t_start * nh) % C == 0.
+    prev = np.full((B, T), -2, dtype=np.int64)
+    if T > 1:
+        prev[:, 1:] = doc_arr[:, :-1]
+    is_start = (doc_arr >= 0) & (doc_arr != prev)
+    b_st, t_st = np.nonzero(is_start)
+    if b_st.size > 0:
+        bad_st = np.nonzero(((t_st * nh) % C) != 0)[0]
+        if bad_st.size > 0:
+            i0 = int(bad_st[0])
+            b0, t0 = int(b_st[i0]), int(t_st[i0])
+            d0 = int(doc_arr[b0, t0])
+            raise ValueError(
+                f"{fn_name}: doc_state=True requires chunk-aligned document starts "
+                f"((t_start * n_h) % C == 0), got batch {b0}, doc {d0}, t_start={t0}, "
+                f"n_h={nh}, C={C}"
+            )
+        # 3. No duplicate non-contiguous runs of the same doc_id (incl. across B > 1).
+        run_docs = doc_arr[b_st, t_st]
+        uniq_docs, uniq_counts = np.unique(run_docs, return_counts=True)
+        dup_idx = np.nonzero(uniq_counts > 1)[0]
+        if dup_idx.size > 0:
+            dup_doc = int(uniq_docs[int(dup_idx[0])])
+            raise ValueError(
+                f"{fn_name}: doc_state=True forbids duplicate non-contiguous runs of doc_id {dup_doc}"
+            )
+
+
 def _resolve_gdp_fwd_intermediates_launchers(
     eff_target: str,
     C: int,
@@ -732,14 +833,43 @@ def _resolve_gdp_fwd_intermediates_launchers(
     has_doc: bool,
     use_pdl: bool,
     bv_tile: int = 32,
+    *,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    keep_start_gate: bool = False,
+    state_dtype: str = "float32",
 ) -> tuple[Any, Any, Any, Any, Any, Any]:
     return (
-        _get_chunk_cumsum_launcher(eff_target, C, nh, g_dt, b_dt, has_doc, False, use_pdl),
+        _get_chunk_cumsum_launcher(
+            eff_target,
+            C,
+            nh,
+            g_dt,
+            b_dt,
+            has_doc,
+            False,
+            use_pdl,
+            keep_start_gate=keep_start_gate,
+        ),
         _get_chunk_a_launcher(eff_target, C, DK, nh, io_dt, has_doc, False, use_pdl),
         _get_tri_inv_launcher(eff_target, C, use_pdl),
         _get_chunk_tx_launcher(eff_target, C, DK, "w", nh, io_dt, has_doc, False, use_pdl),
         _get_chunk_tx_launcher(eff_target, C, DV, "u", nh, io_dt, has_doc, False, use_pdl),
-        _get_state_rec_launcher(eff_target, C, DK, DV, nh, io_dt, has_doc, False, use_pdl, bv_tile=bv_tile),
+        _get_state_rec_launcher(
+            eff_target,
+            C,
+            DK,
+            DV,
+            nh,
+            io_dt,
+            has_doc,
+            False,
+            use_pdl,
+            bv_tile=bv_tile,
+            has_slot_ids=has_slot_ids,
+            doc_state=doc_state,
+            state_dtype=state_dtype,
+        ),
     )
 
 
@@ -769,6 +899,13 @@ def _launch_gdp_fwd_intermediates(
     stream_h: int,
     use_pdl: bool,
     bv_tile: int | None = None,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    keep_start_gate: bool = False,
+    state_dtype: str = "float32",
+    state_slot_ids: Any = None,
+    num_docs: int = 0,
+    num_slots: int = 0,
     launchers: tuple[Any, Any, Any, Any, Any, Any] | None = None,
 ) -> None:
     has_doc = doc_id is not None
@@ -779,7 +916,21 @@ def _launch_gdp_fwd_intermediates(
     )
     if launchers is None:
         launchers = _resolve_gdp_fwd_intermediates_launchers(
-            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl, bv_tile=eff_bv
+            eff_target,
+            C,
+            DK,
+            DV,
+            nh,
+            io_dt,
+            g_dt,
+            b_dt,
+            has_doc,
+            use_pdl,
+            bv_tile=eff_bv,
+            has_slot_ids=has_slot_ids,
+            doc_state=doc_state,
+            keep_start_gate=keep_start_gate,
+            state_dtype=state_dtype,
         )
     l_cumsum, l_chunk_a, l_tri_inv, l_tx_w, l_tx_u, l_state_rec = launchers
     doc_p = _ptr(doc_id)
@@ -880,8 +1031,7 @@ def _launch_gdp_fwd_intermediates(
     )
 
     # Stage 5: BV=16/32 FP32 register-resident state recurrence
-    l_state_rec.launch(
-        stream_h,
+    rec_args: tuple[Any, ...] = (
         k_p,
         gcs_p,
         wmat_p,
@@ -896,17 +1046,21 @@ def _launch_gdp_fwd_intermediates(
         gqa,
         nchunks,
         B * Hv * (DV // eff_bv),
-        keep_tensors=(
-            k,
-            workspace.g_cumsum,
-            workspace.w_mat,
-            workspace.u_corr,
-            workspace.h_states,
-            initial_state,
-            final_state,
-            doc_id,
-        ),
     )
+    rec_keep: tuple[Any, ...] = (
+        k,
+        workspace.g_cumsum,
+        workspace.w_mat,
+        workspace.u_corr,
+        workspace.h_states,
+        initial_state,
+        final_state,
+        doc_id,
+    )
+    if has_slot_ids or doc_state:
+        rec_args = (*rec_args, _ptr(state_slot_ids), int(num_docs), int(num_slots))
+        rec_keep = (*rec_keep, state_slot_ids)
+    l_state_rec.launch(stream_h, *rec_args, keep_tensors=rec_keep)
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +1078,11 @@ def gated_deltaproduct_chunk_scan(
     n_h: int = 3,
     initial_state: Any = None,
     doc_id: Any = None,
+    state_slot_ids: Any = None,
+    doc_state: bool = False,
+    validate_doc_alignment: bool = False,
+    keep_start_gate: bool = False,
+    state_dtype: str = "float32",
     chunk_size: int = 64,
     scale: float | None = None,
     return_final_state: bool = False,
@@ -943,11 +1102,26 @@ def gated_deltaproduct_chunk_scan(
       - ``v``: ``[B, T, n_h, H_v, d_v]`` matching ``q.dtype``, ``H_v % H_k == 0``, ``d_v in {32, 64, 128}``.
       - ``g``: ``[B, T, H_v]`` (``float32``, ``bfloat16``, or ``float16``) log-decay gates.
       - ``beta``: ``[B, T, n_h, H_v]`` (``float32``, ``bfloat16``, or ``float16``) unclamped Householder rates.
-      - ``initial_state``: optional ``float32[B, H_v, d_k, d_v]`` entering state.
+      - ``initial_state``: optional ``[B|num_slots, H_v, d_k, d_v]`` entering state (``state_dtype``).
       - ``doc_id``: optional ``int32[B, T]`` document IDs (reset on change; leave state untouched & zero out on ``< 0``).
+      - ``state_slot_ids``: optional contiguous ``int32[B]`` (when ``doc_state=False``) or
+        ``int32[num_docs]`` (when ``doc_state=True``) mapping row/doc to pool slot in
+        ``[num_slots, H_v, d_k, d_v]``. Negative/OOB slots skip state read/write. Active slot IDs
+        per call must be unique.
+      - ``doc_state``: if ``True``, enables chunk-aligned packed multi-doc per-doc state pool
+        mode (requires ``doc_id``; caller guarantees ``(t_start * n_h) % C == 0``, at most one
+        non-negative ``doc_id`` per chunk, and unique non-contiguous runs).
+      - ``validate_doc_alignment``: opt-in host-side ``doc_id`` alignment/uniqueness check
+        (default ``False`` so eager and captured launches incur zero D2H copies or syncs).
+      - ``keep_start_gate``: opt-in flag passed to ``chunk_cumsum`` so chunk-aligned doc starts
+        paired with per-doc ``initial_state`` retain ``exp(g[t_start])``.
+      - ``state_dtype``: ``"float32"`` (default) or ``"bfloat16"`` for ``initial_state`` /
+        ``final_state`` I/O (internal recurrence and ``h_states`` remain FP32).
       - ``chunk_size``: ``32`` or ``64`` (default ``64``).
       - ``scale``: query scale (default ``d_k ** -0.5``).
       - ``return_final_state``: if ``True`` (or ``final_state`` provided), includes ``final_state`` in return.
+        Exact same-buffer ``initial_state is final_state`` is allowed for in-place pool updates
+        (partial overlap is still rejected).
       - ``save_intermediates``: if ``True``, also returns the populated ``GDPWorkspace`` for ``recompute_fwd=False`` bwd.
       - ``workspace``, ``out``, ``final_state``: pre-allocated buffers for 0-alloc ``CUDAGraph`` capture.
     """
@@ -972,6 +1146,15 @@ def gated_deltaproduct_chunk_scan(
         B, T, Hk, Hv, DK, DV, nh, chunk_size, fn
     )
     s_val = _resolve_gdp_scale_f32(scale, DK, fn)
+    st_dt = _validate_step_state_dtype(state_dtype, "state_dtype", fn)
+    st_align = 4 if st_dt == "bfloat16" else 8
+    ds_f = bool(doc_state)
+    has_slots = state_slot_ids is not None
+    has_doc = doc_id is not None
+    if ds_f and not has_doc:
+        raise ValueError(f"{fn}: doc_state=True requires doc_id")
+    ksg_eff = bool(keep_start_gate) and has_doc
+    use_pool = has_slots or ds_f
 
     io_dt = _check_cuda_tensor("q", q, _IO_DTYPES, fn)
     _check_cuda_tensor("k", k, (io_dt,), fn)
@@ -981,18 +1164,51 @@ def gated_deltaproduct_chunk_scan(
     _check_ptr_align("q", q, 16, fn)
     _check_ptr_align("k", k, 16, fn)
     _check_ptr_align("v", v, 16, fn)
+    _check_ptr_align("g", g, 4 if g_dt == "float32" else 2, fn)
+    _check_ptr_align("beta", beta, 4 if b_dt == "float32" else 2, fn)
 
     read_inputs: list[tuple[str, Any]] = [("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)]
-    if initial_state is not None:
-        if tuple(int(v_) for v_ in initial_state.shape) != (B, Hv, DK, DV):
+    num_docs = 0
+    if has_slots:
+        _check_cuda_tensor("state_slot_ids", state_slot_ids, ("int32",), fn)
+        _check_ptr_align("state_slot_ids", state_slot_ids, 4, fn)
+        ss_shape = tuple(int(v_) for v_ in state_slot_ids.shape)
+        if ds_f:
+            if len(ss_shape) != 1 or ss_shape[0] <= 0 or ss_shape[0] > 0xFFFFFFFF:
+                raise ValueError(
+                    f"{fn}: with doc_state=True, state_slot_ids must be 1-D (num_docs,) "
+                    f"with 1 <= num_docs <= 2**32-1, got {ss_shape}"
+                )
+            num_docs = ss_shape[0]
+        elif ss_shape != (B,):
             raise ValueError(
-                f"{fn}: initial_state shape {tuple(initial_state.shape)} != expected {(B, Hv, DK, DV)}"
+                f"{fn}: state_slot_ids must be 1-D ({B},), got {ss_shape}"
             )
-        _check_cuda_tensor("initial_state", initial_state, ("float32",), fn)
-        _check_ptr_align("initial_state", initial_state, 8, fn)
+        read_inputs.append(("state_slot_ids", state_slot_ids))
+
+    num_slots = 0
+    if initial_state is not None:
+        init_shape = tuple(int(v_) for v_ in initial_state.shape)
+        if use_pool:
+            if (
+                len(init_shape) != 4
+                or init_shape[1:] != (Hv, DK, DV)
+                or init_shape[0] <= 0
+                or init_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: initial_state shape {init_shape} must be (num_slots, {Hv}, {DK}, {DV}) "
+                    "with 1 <= num_slots <= 2**32-1"
+                )
+            num_slots = init_shape[0]
+        elif init_shape != (B, Hv, DK, DV):
+            raise ValueError(
+                f"{fn}: initial_state shape {init_shape} != expected {(B, Hv, DK, DV)}"
+            )
+        _check_cuda_tensor("initial_state", initial_state, (st_dt,), fn)
+        _check_ptr_align("initial_state", initial_state, st_align, fn)
         read_inputs.append(("initial_state", initial_state))
 
-    has_doc = doc_id is not None
     if has_doc:
         if tuple(int(v_) for v_ in doc_id.shape) != (B, T):
             raise ValueError(f"{fn}: doc_id shape {tuple(doc_id.shape)} != expected {(B, T)}")
@@ -1010,14 +1226,35 @@ def gated_deltaproduct_chunk_scan(
         _check_ptr_align("out", out, 4, fn)
         written.append(("out", out))
     if final_state is not None:
-        if tuple(int(v_) for v_ in final_state.shape) != (B, Hv, DK, DV):
+        fin_shape = tuple(int(v_) for v_ in final_state.shape)
+        if use_pool:
+            if (
+                len(fin_shape) != 4
+                or fin_shape[1:] != (Hv, DK, DV)
+                or fin_shape[0] <= 0
+                or fin_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: final_state shape {fin_shape} must be (num_slots, {Hv}, {DK}, {DV}) "
+                    "with 1 <= num_slots <= 2**32-1"
+                )
+            if initial_state is not None and fin_shape[0] != num_slots:
+                raise ValueError(
+                    f"{fn}: initial_state num_slots ({num_slots}) != final_state num_slots ({fin_shape[0]})"
+                )
+            num_slots = fin_shape[0]
+        elif fin_shape != (B, Hv, DK, DV):
             raise ValueError(
-                f"{fn}: final_state shape {tuple(final_state.shape)} != expected {(B, Hv, DK, DV)}"
+                f"{fn}: final_state shape {fin_shape} != expected {(B, Hv, DK, DV)}"
             )
-        _check_cuda_tensor("final_state", final_state, ("float32",), fn)
+        _check_cuda_tensor("final_state", final_state, (st_dt,), fn)
         _check_writable("final_state", final_state, fn)
-        _check_ptr_align("final_state", final_state, 8, fn)
+        _check_ptr_align("final_state", final_state, st_align, fn)
         written.append(("final_state", final_state))
+    elif want_final and use_pool and initial_state is None:
+        raise ValueError(
+            f"{fn}: with doc_state=True or state_slot_ids, final_state must be provided when initial_state is None"
+        )
     if workspace is not None:
         if not isinstance(workspace, GDPWorkspace):
             raise TypeError(f"{fn}: workspace must be a GDPWorkspace, got {type(workspace).__name__}")
@@ -1035,6 +1272,8 @@ def gated_deltaproduct_chunk_scan(
                 raise ValueError(f"{fn}: {wn1} and {wn2} must not alias or overlap in memory")
         for rn, rb in read_inputs:
             if _ranges_overlap(wb1, rb):
+                if wn1 == "final_state" and rn == "initial_state" and _is_exact_same_buffer(wb1, rb):
+                    continue
                 raise ValueError(f"{fn}: {wn1} must not alias or overlap {rn} in memory")
 
     stream_ref = _pick_stream_ref([*read_inputs, *written])
@@ -1042,29 +1281,60 @@ def gated_deltaproduct_chunk_scan(
     eff_stream = _resolve_consistent_stream(stream_ref, stream)
     use_pdl = bool(pdl) and supports_pdl(eff_target)
 
+    if ds_f and validate_doc_alignment:
+        _validate_doc_id_chunk_aligned(doc_id, B, T, nh, C, eff_stream, fn)
+
     if (out is None or (want_final and final_state is None) or workspace is None) and _capture.depth:
         raise CaptureError(
             f"{fn}: 'out', 'workspace' (and 'final_state' if requested) must be pre-allocated during CUDA Graph capture"
         )
 
     with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+        stream_h = resolve_stream_handle(ref=None, stream=eff_stream)
+        auto_copy_pool = want_final and final_state is None and use_pool and initial_state is not None
         if out is None:
             out = alloc_like(stream_ref, (B, T, Hv, DV), dtype=io_dt)
         if want_final and final_state is None:
-            final_state = alloc_like(stream_ref, (B, Hv, DK, DV), dtype="float32")
+            alloc_st_shape = (num_slots, Hv, DK, DV) if use_pool else (B, Hv, DK, DV)
+            final_state = alloc_like(stream_ref, alloc_st_shape, dtype=st_dt)
         if workspace is None:
             workspace = GDPWorkspace.allocate(
                 B, T, Hv, DK, DV, n_h=nh, chunk_size=C, io_dtype=io_dt, ref=stream_ref
             )
 
-        # Resolve ALL stage launchers upfront before Stage 1 launches (atomic CaptureError on cold miss).
+        # Resolve ALL stage launchers upfront before issuing async pool copy or Stage 1 launch.
         rec_bv = _select_state_rec_bv_tile(B, Hv, DV)
         fwd_launchers = _resolve_gdp_fwd_intermediates_launchers(
-            eff_target, C, DK, DV, nh, io_dt, g_dt, b_dt, has_doc, use_pdl, bv_tile=rec_bv
+            eff_target,
+            C,
+            DK,
+            DV,
+            nh,
+            io_dt,
+            g_dt,
+            b_dt,
+            has_doc,
+            use_pdl,
+            bv_tile=rec_bv,
+            has_slot_ids=has_slots,
+            doc_state=ds_f,
+            keep_start_gate=ksg_eff,
+            state_dtype=st_dt,
         )
         l_out = _get_chunk_out_launcher(eff_target, C, DK, DV, nh, io_dt, has_doc, False, use_pdl)
 
-        stream_h = resolve_stream_handle(ref=None, stream=eff_stream)
+        if auto_copy_pool:
+            _record_foreign_buffers((initial_state, final_state), foreign_ext)
+            st_nbytes = int(initial_state.numel()) * int(initial_state.element_size())
+            if st_nbytes > 0:
+                _native.memcpy(
+                    _ptr(final_state),
+                    _ptr(initial_state),
+                    st_nbytes,
+                    False,
+                    int(stream_h),
+                )
+
         _launch_gdp_fwd_intermediates(
             k=k,
             v=v,
@@ -1090,6 +1360,13 @@ def gated_deltaproduct_chunk_scan(
             stream_h=stream_h,
             use_pdl=use_pdl,
             bv_tile=rec_bv,
+            has_slot_ids=has_slots,
+            doc_state=ds_f,
+            keep_start_gate=ksg_eff,
+            state_dtype=st_dt,
+            state_slot_ids=state_slot_ids,
+            num_docs=num_docs,
+            num_slots=num_slots,
             launchers=fwd_launchers,
         )
 
@@ -1207,6 +1484,8 @@ def gated_deltaproduct_chunk_scan_bwd(
     _check_ptr_align("q", q, 16, fn)
     _check_ptr_align("k", k, 16, fn)
     _check_ptr_align("v", v, 16, fn)
+    _check_ptr_align("g", g, 4 if g_dt == "float32" else 2, fn)
+    _check_ptr_align("beta", beta, 4 if b_dt == "float32" else 2, fn)
     _check_ptr_align("dout", dout, 16, fn)
 
     if not recompute_fwd and workspace is None:
@@ -1884,6 +2163,8 @@ def gated_deltaproduct_step(
     n_h: int = 3,
     scale: float | None = None,
     commit_state: bool = True,
+    state_slot_ids: Any = None,
+    state_dtype: str = "float32",
     fused_gates: bool = False,
     a: Any = None,
     b: Any = None,
@@ -1904,14 +2185,22 @@ def gated_deltaproduct_step(
 ):
     """Run unified fused in-register O(1) single-token Gated DeltaProduct decode.
 
-    Loads FP32 ``state[B, H_v, d_k, d_v]`` ONCE into registers, applies ``exp(g)`` + all ``n_h``
-    Householder updates in-register, computes ``out = (scale * q)^T @ S``, and writes ``state`` back
-    ONCE only when ``commit_state=True`` (when ``commit_state=False``, evaluates read-only without
-    mutating ``state``).
+    Loads ``state[num_slots, H_v, d_k, d_v]`` (FP32 by default, or opt-in BF16 via
+    ``state_dtype="bfloat16"`` with full FP32 register accumulation) ONCE into registers,
+    applies ``exp(g)`` + all ``n_h`` Householder updates in-register, computes
+    ``out = (scale * q)^T @ S``, and writes ``state`` back ONCE only when ``commit_state=True``
+    (when ``commit_state=False``, evaluates read-only without mutating ``state``).
 
     Supports:
       - ``d_k in {32, 64, 128}``, ``d_v in {16, 32, 64, 128}``, ``n_h in {1, 2, 3, 4}``,
         GQA ``H_v % H_k == 0``, arbitrary batch ``B >= 1``.
+      - ``state_slot_ids`` (optional contiguous ``int32[B]``): indirect slot indexing into
+        ``state[num_slots, H_v, d_k, d_v]``. Masked/OOB entries (``slot < 0`` or
+        ``slot >= num_slots``) skip state reads/writes, zero ``out[b]``, and uniformly skip
+        ``bar_slots`` across all ``H_v`` CTAs when ``gated_norm=True``. Active slot IDs in a
+        single call must be distinct.
+      - ``state_dtype`` (``"float32"`` or ``"bfloat16"``): opt-in BF16 state storage with FP32
+        register accumulation.
       - ``fused_gates=True``: fuse per-head gate computation from ``(a, b, a_log, dt_bias, beta_scale)``
         directly at CTA entry (eliminating a separate ``gdp_gates`` launch).
       - ``gated_norm=True`` (with ``norm_before_gate=False`` or ``True``): fuse Gated Group RMSNorm
@@ -1930,6 +2219,7 @@ def gated_deltaproduct_step(
     fn = "gated_deltaproduct_step"
     if state is None:
         raise ValueError(f"{fn}: state tensor is required")
+    st_dt = _validate_step_state_dtype(state_dtype, "state_dtype", fn)
     fused_f = bool(fused_gates)
     gnorm_f = bool(gated_norm)
     nbg_f = bool(norm_before_gate)
@@ -1957,8 +2247,19 @@ def gated_deltaproduct_step(
     DV = _validate_gdp_step_dv(int(v.shape[3]), "d_v", fn)
     gqa = Hv // Hk
 
-    if tuple(int(v_) for v_ in state.shape) != (B, Hv, DK, DV):
-        raise ValueError(f"{fn}: state shape {tuple(state.shape)} != expected {(B, Hv, DK, DV)}")
+    has_slots = state_slot_ids is not None
+    if has_slots:
+        st_shape = tuple(int(v_) for v_ in state.shape)
+        if len(st_shape) != 4 or st_shape[1:] != (Hv, DK, DV) or st_shape[0] <= 0 or st_shape[0] > 0xFFFFFFFF:
+            raise ValueError(
+                f"{fn}: with state_slot_ids, state shape {st_shape} must be (num_slots, {Hv}, {DK}, {DV}) "
+                "with 1 <= num_slots <= 2**32-1"
+            )
+        num_slots = st_shape[0]
+    else:
+        if tuple(int(v_) for v_ in state.shape) != (B, Hv, DK, DV):
+            raise ValueError(f"{fn}: state shape {tuple(state.shape)} != expected {(B, Hv, DK, DV)}")
+        num_slots = B
 
     _validate_grid_x(B * Hv, "step", fn)
     s_val = _resolve_gdp_scale_f32(scale, DK, fn)
@@ -1967,11 +2268,20 @@ def gated_deltaproduct_step(
     io_dt = _check_cuda_tensor("q", q, _IO_DTYPES, fn)
     _check_cuda_tensor("k", k, (io_dt,), fn)
     _check_cuda_tensor("v", v, (io_dt,), fn)
-    _check_cuda_tensor("state", state, ("float32",), fn)
+    _check_cuda_tensor("state", state, (st_dt,), fn)
+    _check_ptr_align("state", state, 2 if st_dt == "bfloat16" else 4, fn)
     if commit_f:
         _check_writable("state", state, fn)
 
     step_inputs: list[tuple[str, Any]] = [("q", q), ("k", k), ("v", v)]
+    if has_slots:
+        _check_cuda_tensor("state_slot_ids", state_slot_ids, ("int32",), fn)
+        _check_ptr_align("state_slot_ids", state_slot_ids, 4, fn)
+        if tuple(int(v_) for v_ in state_slot_ids.shape) != (B,):
+            raise ValueError(
+                f"{fn}: state_slot_ids must be 1-D ({B},), got {tuple(state_slot_ids.shape)}"
+            )
+        step_inputs.append(("state_slot_ids", state_slot_ids))
     written_extra: list[tuple[str, Any]] = []
 
     gp_dt = io_dt
@@ -2103,7 +2413,7 @@ def gated_deltaproduct_step(
             out = alloc_like(stream_ref, (B, Hv, DV), dtype=io_dt)
 
         stream_h = resolve_stream_handle(ref=None, stream=eff_stream)
-        _get_delta_step_launcher(
+        launcher = _get_delta_step_launcher(
             eff_target,
             DK,
             DV,
@@ -2118,8 +2428,10 @@ def gated_deltaproduct_step(
             gated_norm=gnorm_f,
             norm_before_gate=nbg_f,
             norm_w_dt=nw_dt,
-        ).launch(
-            stream_h,
+            has_slot_ids=has_slots,
+            state_dtype=st_dt,
+        )
+        launch_args: tuple[Any, ...] = (
             _ptr(q),
             _ptr(k),
             _ptr(v),
@@ -2140,22 +2452,26 @@ def gated_deltaproduct_step(
             Hv,
             gqa,
             B * Hv,
-            keep_tensors=(
-                q,
-                k,
-                v,
-                a if fused_f else g,
-                b if fused_f else beta,
-                a_log if fused_f else None,
-                dt_bias if fused_f else None,
-                state,
-                out,
-                z if gnorm_f else None,
-                norm_w if gnorm_f else None,
-                part_ss if gnorm_f else None,
-                bar_slots if gnorm_f else None,
-            ),
         )
+        keep_t: tuple[Any, ...] = (
+            q,
+            k,
+            v,
+            a if fused_f else g,
+            b if fused_f else beta,
+            a_log if fused_f else None,
+            dt_bias if fused_f else None,
+            state,
+            out,
+            z if gnorm_f else None,
+            norm_w if gnorm_f else None,
+            part_ss if gnorm_f else None,
+            bar_slots if gnorm_f else None,
+        )
+        if has_slots:
+            launch_args = (*launch_args, _ptr(state_slot_ids), int(num_slots))
+            keep_t = (*keep_t, state_slot_ids)
+        launcher.launch(stream_h, *launch_args, keep_tensors=keep_t)
         if commit_f:
             _bump_version(state)
         for _, wb in written_extra:
@@ -2189,6 +2505,8 @@ def gated_deltaproduct_step_fused(
     scale: float | None = None,
     beta_scale: float = 1.0,
     commit_state: bool = True,
+    state_slot_ids: Any = None,
+    state_dtype: str = "float32",
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
@@ -2202,6 +2520,8 @@ def gated_deltaproduct_step_fused(
         n_h=n_h,
         scale=scale,
         commit_state=commit_state,
+        state_slot_ids=state_slot_ids,
+        state_dtype=state_dtype,
         fused_gates=True,
         a=a,
         b=b,
@@ -2236,6 +2556,8 @@ def gated_deltaproduct_step_gated_norm(
     eps: float = 1e-5,
     norm_before_gate: bool = False,
     commit_state: bool = True,
+    state_slot_ids: Any = None,
+    state_dtype: str = "float32",
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
@@ -2255,6 +2577,8 @@ def gated_deltaproduct_step_gated_norm(
         n_h=n_h,
         scale=scale,
         commit_state=commit_state,
+        state_slot_ids=state_slot_ids,
+        state_dtype=state_dtype,
         fused_gates=True,
         a=a,
         b=b,

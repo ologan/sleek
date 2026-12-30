@@ -488,6 +488,7 @@ class Session:
             cache_dir=self.executor.cache_dir,
             fresh=entry["fresh"],
             catalog=catalog,
+            allow_spill=self.allow_spill,
         )
         manifest = art.load_manifest()
         resolved_dims = dict(entry["dims"]) if entry["dims"] else default_dims_for(prog, manifest=manifest)
@@ -790,6 +791,7 @@ class Executor:
     ) -> Verdict | dict[str, Any]:
         """Compile (or reuse cached) ``.so`` locally, run CPU preflight, and execute on ``local`` or ``modal:<GPU>``."""
         eff_pins = self._resolve_pins(prog_or_name, dims=dims, pins=pins, use_tuned=use_tuned, catalog=catalog)
+        eff_allow_spill = self.allow_spill if allow_spill is None else bool(allow_spill)
         art, bundle = build_program_bundle(
             prog_or_name,
             target=self.target,
@@ -806,13 +808,14 @@ class Executor:
             inputs_fn=inputs_fn,
             oracle_fn=oracle_fn,
             checks=checks,
+            allow_spill=eff_allow_spill,
             cuda_graph=cuda_graph,
             graph_iters=graph_iters,
         )
         kspec = bundle.kernels[0]
         pf = preflight_artifact(
             art,
-            allow_spill=(self.allow_spill if allow_spill is None else bool(allow_spill)),
+            allow_spill=eff_allow_spill,
             require_oracle=require_oracle,
             has_oracle=bool(kspec.expected_rel),
             raise_on_fail=not dry_run,
@@ -876,6 +879,7 @@ class Executor:
     ) -> dict[str, Any]:
         """Verify ``prog_or_name`` on the configured backend and optionally stamp a Schema-3 record."""
         eff_pins = self._resolve_pins(prog_or_name, dims=dims, pins=pins, use_tuned=use_tuned, catalog=catalog)
+        eff_allow_spill = self.allow_spill if allow_spill is None else bool(allow_spill)
         art, bundle = build_program_bundle(
             prog_or_name,
             target=self.target,
@@ -891,11 +895,12 @@ class Executor:
             inputs_fn=inputs_fn,
             oracle_fn=oracle_fn,
             checks=checks,
+            allow_spill=eff_allow_spill,
         )
         kspec = bundle.kernels[0]
         pf = preflight_artifact(
             art,
-            allow_spill=(self.allow_spill if allow_spill is None else bool(allow_spill)),
+            allow_spill=eff_allow_spill,
             require_oracle=require_oracle,
             has_oracle=bool(kspec.expected_rel),
             raise_on_fail=not dry_run,

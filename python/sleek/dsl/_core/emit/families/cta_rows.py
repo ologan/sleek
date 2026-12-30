@@ -7,7 +7,16 @@ from typing import Any
 
 from ... import expr as _expr
 from ...base import TARGETS, EmitError, dt
-from .common import _args, _graph_stores, _leaf_names, _params
+from .common import (
+    _args,
+    _check_unhandled_aux_2d,
+    _graph_stores,
+    _is_row_broadcast_2d,
+    _leaf_names,
+    _params,
+    _row_read_expr,
+    _size_hints_map,
+)
 
 _PTX_UNPACK_BF16X4 = (
     "{ .reg .b32 _l0, _h0, _l1, _h1; "
@@ -131,9 +140,11 @@ def _emit_cta_rows_dynamic(w, prog, plan, tensors, scalars, inputs, stores, reds
     col_dims_set = {("G", "C"), ("C",)} if is_grouped else {("C",)}
     row_dims_set = {("R", "G"), ("R",)} if is_grouped else {("R",)}
 
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, rootnodes, size_hints, prog.where)
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == full_dims]
     col_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims in col_dims_set]
-    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims in row_dims_set]
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims in row_dims_set or (not is_grouped and _is_row_broadcast_2d(g, size_hints)))]
     full_out = [(st.node, st.out) for st in stores if st.node.kind == "full"]
     row_out = [(st.node, st.out) for st in stores if st.node.kind == "row"]
     first = full_in[0]
@@ -310,7 +321,7 @@ def _emit_cta_rows_dynamic(w, prog, plan, tensors, scalars, inputs, stores, reds
                     if g.kind == "dscalar":
                         w(f"{g.name}_dv = {g.name}[0]")
                 for g in row_in:
-                    idx_s = "row, g_idx" if g.dims == ("R", "G") else "row"
+                    idx_s = "row, g_idx" if g.dims == ("R", "G") else ("row, 0" if _is_row_broadcast_2d(g, size_hints) else "row")
                     if g.dtype in (dt.i32, dt.i64):
                         w(f"rv_{g.name} = {g.name}[{idx_s}].to(I32)")
                         base_names[g.name] = f"rv_{g.name}"
@@ -446,38 +457,39 @@ def _emit_cta_rows_dynamic(w, prog, plan, tensors, scalars, inputs, stores, reds
                         _emit_row_outputs(v_memo, base_names)
 
                         # Pass 2: load ONLY Pass-2 inputs, read cached Pass-1 intermediates from registers, store!
-                        for vi, pred, bo in ((0, "p0", "bo0"), (1, "p1", "bo1")):
-                            w(f"if {pred}:")
-                            with w.block():
-                                for g in p2_full:
-                                    _emit_v4_load_unpack(g, f"p_{g.name} + {bo}", False, f"w{vi}_{g.name}")
-                                for g in p2_col:
-                                    _emit_v4_load_unpack(g, f"p_{g.name} + {bo}", True, f"w{vi}_{g.name}")
-                                for oi, (nd_o, o_out) in enumerate(post_red_outs):
-                                    out_vals = []
-                                    for e in range(8):
-                                        lnames = dict(base_names)
-                                        for g in p2_full + p2_col:
-                                            lnames[g.name] = f"w{vi}_{g.name}_{e}"
-                                        lmemo = dict(v_memo)
-                                        canon_map = {_expr.canonical(cnd): f"c{ci}_{vi}_{e}" for ci, cnd in enumerate(cached_exprs)}
-                                        _seed_canon_memo(nd_o, lmemo, canon_map)
-                                        lines, val = _expr.emit_tensorssa_lines(nd_o, lnames, lmemo, f"po{vi}_{oi}_{e}", **ckw)
-                                        for ln in lines:
-                                            w(ln)
-                                        out_vals.append(val)
-                                    w(
-                                        f"op{vi}_{oi}_0, op{vi}_{oi}_1 = cute.arch.inline_ptx({_PTX_PACK_BF16X4!r}, "
-                                        f"write_only_types=[U32, U32], read_only_args=[{out_vals[0]}, {out_vals[1]}, {out_vals[2]}, {out_vals[3]}], has_side_effects=False)"
-                                    )
-                                    w(
-                                        f"op{vi}_{oi}_2, op{vi}_{oi}_3 = cute.arch.inline_ptx({_PTX_PACK_BF16X4!r}, "
-                                        f"write_only_types=[U32, U32], read_only_args=[{out_vals[4]}, {out_vals[5]}, {out_vals[6]}, {out_vals[7]}], has_side_effects=False)"
-                                    )
-                                    w(
-                                        f"cute.arch.inline_ptx({st_v4_ptx!r}, write_only_types=[], "
-                                        f"read_only_args=[p_{o_out.name} + {bo}, op{vi}_{oi}_0, op{vi}_{oi}_1, op{vi}_{oi}_2, op{vi}_{oi}_3])"
-                                    )
+                        if post_red_outs:
+                            for vi, pred, bo in ((0, "p0", "bo0"), (1, "p1", "bo1")):
+                                w(f"if {pred}:")
+                                with w.block():
+                                    for g in p2_full:
+                                        _emit_v4_load_unpack(g, f"p_{g.name} + {bo}", False, f"w{vi}_{g.name}")
+                                    for g in p2_col:
+                                        _emit_v4_load_unpack(g, f"p_{g.name} + {bo}", True, f"w{vi}_{g.name}")
+                                    for oi, (nd_o, o_out) in enumerate(post_red_outs):
+                                        out_vals = []
+                                        for e in range(8):
+                                            lnames = dict(base_names)
+                                            for g in p2_full + p2_col:
+                                                lnames[g.name] = f"w{vi}_{g.name}_{e}"
+                                            lmemo = dict(v_memo)
+                                            canon_map = {_expr.canonical(cnd): f"c{ci}_{vi}_{e}" for ci, cnd in enumerate(cached_exprs)}
+                                            _seed_canon_memo(nd_o, lmemo, canon_map)
+                                            lines, val = _expr.emit_tensorssa_lines(nd_o, lnames, lmemo, f"po{vi}_{oi}_{e}", **ckw)
+                                            for ln in lines:
+                                                w(ln)
+                                            out_vals.append(val)
+                                        w(
+                                            f"op{vi}_{oi}_0, op{vi}_{oi}_1 = cute.arch.inline_ptx({_PTX_PACK_BF16X4!r}, "
+                                            f"write_only_types=[U32, U32], read_only_args=[{out_vals[0]}, {out_vals[1]}, {out_vals[2]}, {out_vals[3]}], has_side_effects=False)"
+                                        )
+                                        w(
+                                            f"op{vi}_{oi}_2, op{vi}_{oi}_3 = cute.arch.inline_ptx({_PTX_PACK_BF16X4!r}, "
+                                            f"write_only_types=[U32, U32], read_only_args=[{out_vals[4]}, {out_vals[5]}, {out_vals[6]}, {out_vals[7]}], has_side_effects=False)"
+                                        )
+                                        w(
+                                            f"cute.arch.inline_ptx({st_v4_ptx!r}, write_only_types=[], "
+                                            f"read_only_args=[p_{o_out.name} + {bo}, op{vi}_{oi}_0, op{vi}_{oi}_1, op{vi}_{oi}_2, op{vi}_{oi}_3])"
+                                        )
                     w("else:")
                     w.ind += 1
 
@@ -541,24 +553,25 @@ def _emit_cta_rows_dynamic(w, prog, plan, tensors, scalars, inputs, stores, reds
                         _emit_row_values(g_memo, base_names)
                         _emit_row_outputs(g_memo, base_names)
 
-                        for vi, pred, bo in ((0, "p0", "bo0"), (1, "p1", "bo1")):
-                            w(f"if {pred}:")
-                            with w.block():
-                                lnames = dict(base_names)
-                                for g in p2_full:
-                                    w(f"gw{vi}_{g.name} = cute.arch.inline_ptx({_PTX_LD_BF16!r}, write_only_types=[F32], read_only_args=[pg_{g.name} + {bo}])")
-                                    lnames[g.name] = f"gw{vi}_{g.name}"
-                                for g in p2_col:
-                                    w(f"gw{vi}_{g.name} = cute.arch.inline_ptx({_PTX_LD_NC_BF16!r}, write_only_types=[F32], read_only_args=[pg_{g.name} + {bo}])")
-                                    lnames[g.name] = f"gw{vi}_{g.name}"
-                                for oi, (nd_o, o_out) in enumerate(post_red_outs):
-                                    lmemo = dict(g_memo)
-                                    canon_map = {_expr.canonical(cnd): f"gc{ci}_{vi}" for ci, cnd in enumerate(cached_exprs)}
-                                    _seed_canon_memo(nd_o, lmemo, canon_map)
-                                    lines, val = _expr.emit_tensorssa_lines(nd_o, lnames, lmemo, f"gpo{vi}_{oi}", **ckw)
-                                    for ln in lines:
-                                        w(ln)
-                                    w(f"cute.arch.inline_ptx({_PTX_ST_BF16!r}, write_only_types=[], read_only_args=[pg_{o_out.name} + {bo}, ({val}).to(F32)])")
+                        if post_red_outs:
+                            for vi, pred, bo in ((0, "p0", "bo0"), (1, "p1", "bo1")):
+                                w(f"if {pred}:")
+                                with w.block():
+                                    lnames = dict(base_names)
+                                    for g in p2_full:
+                                        w(f"gw{vi}_{g.name} = cute.arch.inline_ptx({_PTX_LD_BF16!r}, write_only_types=[F32], read_only_args=[pg_{g.name} + {bo}])")
+                                        lnames[g.name] = f"gw{vi}_{g.name}"
+                                    for g in p2_col:
+                                        w(f"gw{vi}_{g.name} = cute.arch.inline_ptx({_PTX_LD_NC_BF16!r}, write_only_types=[F32], read_only_args=[pg_{g.name} + {bo}])")
+                                        lnames[g.name] = f"gw{vi}_{g.name}"
+                                    for oi, (nd_o, o_out) in enumerate(post_red_outs):
+                                        lmemo = dict(g_memo)
+                                        canon_map = {_expr.canonical(cnd): f"gc{ci}_{vi}" for ci, cnd in enumerate(cached_exprs)}
+                                        _seed_canon_memo(nd_o, lmemo, canon_map)
+                                        lines, val = _expr.emit_tensorssa_lines(nd_o, lnames, lmemo, f"gpo{vi}_{oi}", **ckw)
+                                        for ln in lines:
+                                            w(ln)
+                                        w(f"cute.arch.inline_ptx({_PTX_ST_BF16!r}, write_only_types=[], read_only_args=[pg_{o_out.name} + {bo}, ({val}).to(F32)])")
                     w("else:")
                     w.ind += 1
 
@@ -714,9 +727,11 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
             raise EmitError("E-FAMILY", f"{r.op} in a CTA-per-row program: rsum, rmean, rmax or rmin", r.where, "ex.sum / ex.mean / ex.max / ex.min")
     rootnodes = [st.node for st in stores]
     allnodes = _expr.nodes_of(rootnodes)
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, rootnodes, size_hints, prog.where)
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R", "C")]
     col_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("C",)]
-    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R",)]
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints))]
     full_out = [(st.node, st.out) for st in stores if st.node.kind == "full"]
     row_out = [(st.node, st.out) for st in stores if st.node.kind == "row"]
     first = full_in[0]
@@ -787,7 +802,8 @@ def emit_cta_rows(w, prog, plan, tensors, scalars):
                     if g.kind == "dscalar":
                         w(f"{g.name}_dv = {g.name}[0]  # a device scalar: one FP32 read when the kernel runs")
                 for g in row_in:
-                    w(f"rv_{g.name} = {g.name}[row].to(cutlass.Int32)" if g.dtype in (dt.i32, dt.i64) else f"rv_{g.name} = {g.name}[row]")
+                    re = _row_read_expr(g, size_hints)
+                    w(f"rv_{g.name} = {re}.to(cutlass.Int32)" if g.dtype in (dt.i32, dt.i64) else f"rv_{g.name} = {re}")
             memo = {}
             if not segnodes or has_rat:
                 _emit_row_scalars()

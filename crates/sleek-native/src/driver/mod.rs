@@ -76,9 +76,9 @@ pub use nccl::{
     parse_nccl_dtype, parse_nccl_redop,
 };
 pub use streams::{
-    event_create, event_destroy, event_elapsed_ms, event_query, event_record, event_synchronize, stream_capture_status,
-    stream_capturing_node_count, stream_create, stream_destroy, stream_query, stream_reset_l2_window,
-    stream_set_l2_window, stream_synchronize, stream_wait_event,
+    event_create, event_destroy, event_elapsed_ms, event_query, event_record, event_synchronize, stream_capture_id,
+    stream_capture_status, stream_capturing_node_count, stream_create, stream_destroy, stream_query,
+    stream_reset_l2_window, stream_set_l2_window, stream_synchronize, stream_wait_event,
 };
 pub use vmm::{
     vmm_create_localized, vmm_free, vmm_granularity_localized, vmm_map, vmm_release, vmm_reserve, vmm_unmap,

@@ -9,6 +9,7 @@ driver pool's reserved bytes (Sleek allocates stream-ordered from the device's d
 import contextlib
 import ctypes
 import functools
+import itertools
 import math
 import threading
 import warnings
@@ -45,6 +46,7 @@ __all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "Graph
            "max_active_clusters"]
 
 _REGION_TLS = threading.local()
+_CAPTURE_GEN = itertools.count(1)
 
 
 @functools.cache
@@ -382,18 +384,20 @@ class CUDAGraph:
     The graph keeps alive everything its captured work touches: every Sleek tensor handed to a kernel during the
     capture, the tensors of Sleek's own copies and fills, and every `PreparedCall` launched in it. Dropping the
     last reference to the graph releases them (after waiting for the device if the graph was replayed)."""
-    __slots__ = ("_g", "_stream", "_regions", "__weakref__")
+    __slots__ = ("_g", "_stream", "_regions", "_capture_gen", "__weakref__")
 
     def __init__(self):
         self._g = _native.Graph()
         self._stream = None
         self._regions = []
+        self._capture_gen = 0
 
     def _capture_begin(self, stream, capture_error_mode="global"):
         mode = {"global": 0, "thread_local": 1, "relaxed": 2}[capture_error_mode]
         self._stream = stream
         self._regions = []
         self._g.begin(stream._s, mode)
+        self._capture_gen = next(_CAPTURE_GEN)
         _capture.depth += 1
         _REGION_TLS.active_graph = self
 
@@ -403,6 +407,7 @@ class CUDAGraph:
             return self._g.end()     # raises, leaving the capture as it is, on another thread than the one that began it
         finally:
             if was and not self._g.capturing:
+                self._capture_gen = 0
                 _capture.depth -= 1
                 if getattr(_REGION_TLS, "active_graph", None) is self:
                     _REGION_TLS.active_graph = None
@@ -416,6 +421,7 @@ class CUDAGraph:
         self._g.reset()
         self._stream = None
         self._regions = []
+        self._capture_gen = 0
 
     def close(self) -> None:
         """Alias for :meth:`reset`."""

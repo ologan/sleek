@@ -44,6 +44,7 @@ pub(super) mod cu {
     pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
     pub const CUDA_ERROR_NOT_READY: CUresult = 600;
     pub const CUDA_ERROR_NOT_SUPPORTED: CUresult = 801;
+    pub const CUDA_ERROR_STREAM_CAPTURE_IMPLICIT: CUresult = 906;
     pub const CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION: CUresult = 915;
     pub const CU_EVENT_DEFAULT: c_uint = 0x0;
     pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;

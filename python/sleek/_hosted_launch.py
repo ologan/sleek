@@ -801,7 +801,13 @@ class Kernel:
     """A DSL program's stored, verified exported object (`kernel()` makes one per program and process)."""
 
     def __init__(self, program, *, catalog=None, target=None):
-        from . import hosted as _hosted
+        from . import _capture, hosted as _hosted
+        from ._errors import CaptureError
+        if _capture.depth > 0:
+            raise CaptureError(
+                f"sleek.hosted: cannot load kernel {program!r} during CUDA Graph capture; "
+                "call sleek.hosted.kernel(...) outside sleek.cuda.graph(...)"
+            )
         self.name = program
         st, key, entry, self.identity = _hosted.ensure(program, catalog) if target is None else _hosted.ensure(program, catalog, target=target)
         self.key, self.entry, self.manifest = key, entry, known_manifest(entry["manifest"])
@@ -826,6 +832,21 @@ class Kernel:
         self._obj = _CObject(st.shared(key), (st.objects / f"{key}.h").read_text())
         self._raster = any(a["name"] == "raster_m" for a in self.manifest["launch_arguments"])
         self._mac = any(a["name"] == "max_active_clusters" for a in self.manifest["launch_arguments"])
+        self._mac_val = _launch_mac(self.manifest) if (self._mac and _native.device_count() > 0) else None
+
+    def load(self, stream: int | Any | None = None):
+        """Confirm this kernel's AOT module is loaded (no-op once constructed; capture- and stream-checked)."""
+        from . import cuda as _cuda_mod
+        from ._errors import CaptureError
+
+        if _cuda_mod.is_capturing():
+            raise CaptureError(
+                f"sleek.hosted: cannot load kernel {self.name!r} during CUDA Graph capture; "
+                "call sleek.hosted.kernel(...) outside sleek.cuda.graph(...)"
+            )
+        if stream is not None:
+            _stream_handle_or_none(stream)
+        return self
 
     def refusal(self, **dims):
         """Why a launch at these program dims would be refused (the ExtentError's text), or None: `extent_refusal`."""
@@ -834,7 +855,14 @@ class Kernel:
     def prepare(self, raster="N", **tensors):
         """Check every argument against the manifest (ArgumentError / ExtentError before any launch) and bind them: a Launch."""
         _, plan = check_arguments(self.manifest, tensors)
-        extra = ([_launch_mac(self.manifest)] if self._mac else []) + ([1 if raster == "M" else 0] if self._raster else [])
+        mac_v = (
+            self._mac_val
+            if self._mac_val is not None
+            else (_launch_mac(self.manifest) if self._mac else None)
+        )
+        if self._mac and self._mac_val is None:
+            self._mac_val = mac_v
+        extra = ([mac_v] if self._mac else []) + ([1 if raster == "M" else 0] if self._raster else [])
         return Launch(self, plan, extra)
 
     def __call__(self, raster="N", *, stream: int | Any | None = None, **tensors):
@@ -845,10 +873,19 @@ class Kernel:
 
 
 _SM = []
+_MAC_CACHE: dict[tuple[int, int, int, int, int], int] = {}
 
 
 def _sm_count():
+    from . import _capture
+    from ._errors import CaptureError
+
     if not _SM:
+        if _capture.depth > 0:
+            raise CaptureError(
+                "sleek.hosted: cannot query SM count during CUDA Graph capture; "
+                "call .load() or sleek.compile(..., preload=True) outside sleek.cuda.graph(...)"
+            )
         _SM.append(_native.device_attribute(16))      # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
     return _SM[0]
 
@@ -861,6 +898,9 @@ def _launch_mac(manifest) -> int:
     returns ``active_clusters * cm * cn`` so the kernel's ``max_active_clusters // CLUSTER_CTAS``
     launches exactly one resident wave without Wave-2 tail serialization. Falls back to SM count.
     """
+    from . import _capture
+    from ._errors import CaptureError
+
     for la in manifest.get("launch_arguments", ()):
         if la.get("name") == "max_active_clusters":
             cshape = la.get("cluster_shape")
@@ -868,11 +908,24 @@ def _launch_mac(manifest) -> int:
                 cm, cn = int(cshape[0]), int(cshape[1])
                 if cm * cn > 1:
                     threads = int(manifest.get("threads", 192) or 192)
+                    dev = int(_native.primary_device_ordinal()) if hasattr(_native, "primary_device_ordinal") else 0
+                    mac_fn = _native.max_active_clusters
+                    ckey = (dev, cm, cn, threads, id(mac_fn))
+                    hit = _MAC_CACHE.get(ckey)
+                    if hit is not None:
+                        return hit
+                    if _capture.depth > 0:
+                        raise CaptureError(
+                            "sleek.hosted: cannot query max_active_clusters during CUDA Graph capture; "
+                            "call .load() or sleek.compile(..., preload=True) outside sleek.cuda.graph(...)"
+                        )
                     try:
-                        n_cl = int(_native.max_active_clusters(cm, cn, threads, None))
+                        n_cl = int(mac_fn(cm, cn, threads, None))
                     except (RuntimeError, ValueError):
                         n_cl = 0
                     if n_cl > 0:
-                        return n_cl * cm * cn
+                        val = n_cl * cm * cn
+                        _MAC_CACHE[ckey] = val
+                        return val
             break
     return _sm_count()

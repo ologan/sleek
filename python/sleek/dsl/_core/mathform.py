@@ -309,6 +309,23 @@ def _build(f, target, name, pins, where, inplace=None, domains=None, *, symmetri
             params.append(Param(pn, spec, tr, "col"))
         elif shape and len(shape) == 3 and tuple(spec.dims) == shape[:2]:
             params.append(Param(pn, spec, tr, "row"))
+        elif (
+            shape
+            and len(shape) == 2
+            and spec.kind == "data"
+            and len(spec.dims) == 2
+            and spec.dims[0] == shape[0]
+            and spec.dims[1] != shape[1]
+            and spec.dims[1].typical == 1
+            and not any(
+                sp2.kind != "scalar"
+                and len(sp2.dims) == 2
+                and spec.dims[1] in sp2.dims
+                and sp2.dims[0] != shape[0]
+                for _, sp2 in specs
+            )
+        ):
+            params.append(Param(pn, spec, tr, "row"))
         elif shape and len(spec.dims) == 1 and spec.dims[0] in shape:
             params.append(Param(pn, spec, tr, "row" if spec.dims[0] == shape[0] else "col"))
         else:

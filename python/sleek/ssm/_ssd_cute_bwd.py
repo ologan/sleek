@@ -493,8 +493,7 @@ def make_ssd_bwd_state_passing_kernel(has_doc_id: bool = False, pdl: bool = True
             if cutlass.const_expr(doc):
                 cloc = c_cur & cutlass.Uint32(127)
                 if (cloc == cutlass.Uint32(127)) | (rem == nchunks):
-                    if rem < nchunks:
-                        cute.arch.sync_threads()
+                    cute.arch.sync_threads()
                     tbase = c_cur & cutlass.Uint32(0xFFFFFF80)
                     tlen = nchunks - tbase
                     tlen = cutlass.select_(tlen < cutlass.Uint32(128), tlen, cutlass.Uint32(128))

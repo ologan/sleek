@@ -74,8 +74,12 @@ def _preflight_report_from_artifact(
 
     if (
         not so_p.is_file()
-        or regs is None
-        or stack_bytes is None
+        or (not isinstance(regs, int))
+        or isinstance(regs, bool)
+        or regs < 0
+        or (not isinstance(stack_bytes, int))
+        or isinstance(stack_bytes, bool)
+        or stack_bytes < 0
         or not glibc_str
         or (lint_info is None and so_p.with_suffix(".ptx").is_file())
         or (require_full_sass and not sass_avail)
@@ -450,6 +454,7 @@ class CompiledKernel:
         self._obj_lock = threading.Lock()
         self._raster = any(a["name"] == "raster_m" for a in self.manifest.get("launch_arguments", ()))
         self._mac = any(a["name"] == "max_active_clusters" for a in self.manifest.get("launch_arguments", ()))
+        self._mac_val: int | None = None
 
     def _ensure_loaded(self) -> _CObject:
         if self._obj is None:
@@ -465,7 +470,32 @@ class CompiledKernel:
                             "warm up eagerly outside sleek.cuda.graph(...) first"
                         )
                     self._obj = load_aot_cobject(self.artifact)
+                    if self._mac and self._mac_val is None:
+                        self._mac_val = _launch_mac(self.manifest)
         return self._obj
+
+    def load(self, stream: int | Any | None = None) -> CompiledKernel:
+        """Eagerly load this kernel's AOT module onto the active GPU device (no-op on CPU-only hosts).
+
+        Raises ``CaptureError`` if called during CUDA Graph capture; performs zero dummy launches
+        and allocates zero scratch buffers.
+        """
+        from . import _native, cuda as _cuda_mod
+        from ._errors import CaptureError
+
+        if _cuda_mod.is_capturing():
+            raise CaptureError(
+                f"sleek.compile: {self.name}: cannot load AOT .so during CUDA Graph capture; "
+                "call .load() or sleek.compile(..., preload=True) outside sleek.cuda.graph(...)"
+            )
+        if stream is not None:
+            _stream_handle_or_none(stream)
+        if _native.device_count() > 0:
+            _native.init()
+            self._ensure_loaded()
+            if self._mac and self._mac_val is None:
+                self._mac_val = _launch_mac(self.manifest)
+        return self
 
     def inspect(self, *, verify_binary: bool = False):
         """Return CPU static ``InspectionReport`` (``REG``, ``STACK``, SASS mix, ``fence_lint``, GLIBC)."""
@@ -490,7 +520,14 @@ class CompiledKernel:
         """Validate every argument against the manifest and return a zero-overhead prepared ``Launch``."""
         self._ensure_loaded()
         _, plan = check_arguments(self.manifest, tensors)
-        extra = ([_launch_mac(self.manifest)] if self._mac else []) + ([1 if raster == "M" else 0] if self._raster else [])
+        mac_v = (
+            self._mac_val
+            if self._mac_val is not None
+            else (_launch_mac(self.manifest) if self._mac else None)
+        )
+        if self._mac and self._mac_val is None:
+            self._mac_val = mac_v
+        extra = ([mac_v] if self._mac else []) + ([1 if raster == "M" else 0] if self._raster else [])
         return Launch(self, plan, extra)
 
     def __call__(self, raster: str = "N", *, stream: int | Any | None = None, **tensors) -> None:
@@ -547,6 +584,32 @@ class CompiledAttention:
 
     def inspect(self, *, verify_binary: bool = False):
         return self.fwd_kernel.inspect(verify_binary=verify_binary)
+
+    def load(
+        self,
+        stream: int | Any | None = None,
+        *,
+        backward: bool = False,
+        **bwd_kw: Any,
+    ) -> CompiledAttention:
+        """Eagerly load forward (and optionally backward) AOT modules onto the active GPU device.
+
+        No-op on CPU-only hosts; raises ``CaptureError`` if called during CUDA Graph capture.
+        """
+        from . import _native, cuda as _cuda_mod
+        from ._errors import CaptureError
+
+        if _cuda_mod.is_capturing():
+            raise CaptureError(
+                f"sleek.compile: {self.name}: cannot load AOT .so during CUDA Graph capture; "
+                "call .load() or sleek.compile(..., preload=True) outside sleek.cuda.graph(...)"
+            )
+        if stream is not None:
+            _stream_handle_or_none(stream)
+        self.fwd_kernel.load(stream=stream)
+        if backward and _native.device_count() > 0:
+            self._ensure_bwd(load_objects=True, **bwd_kw)
+        return self
 
     def explain(self, *, block_mask: Any = None, nondet_dq: bool = False) -> str:
         """Render the full attention algebraic, schedule, sparsity, and static-preflight summary."""
@@ -1485,6 +1548,7 @@ def compile(
     cache_dir: str | Path | None = None,
     catalog: str | Path | None = None,
     verify_binary: bool = False,
+    preload: bool = False,
 ) -> CompiledKernel | CompiledAttention:
     """Compile a Sleek ``@kernel`` ``Program``, ``AttentionVariant``, ``ExternalKernel``, or catalog name on CPU.
 
@@ -1493,7 +1557,8 @@ def compile(
     and manifest contracts before every launch. Accepts both ``sleek.Tensor`` and ``torch.Tensor``.
     When ``use_tuned=True``, saved winning schedule pins from ``TuneCache`` are applied automatically
     before explicit ``pins`` overrides. Pass ``verify_binary=True`` to force live ``cuobjdump``/
-    ``nvdisasm``/``objdump`` re-inspection even on AOT cache hits.
+    ``nvdisasm``/``objdump`` re-inspection even on AOT cache hits. Pass ``preload=True`` to call
+    ``.load()`` on the returned handle so its cubin is device-loaded before any ``CUDAGraph`` capture.
     """
     from . import CaptureError, _capture
     from ._aot import compile_program_aot
@@ -1581,7 +1646,7 @@ def compile(
             tuned_pins=applied_tuned_pins,
             preflight_report=rep,
         )
-        return CompiledAttention(
+        attn = CompiledAttention(
             obj,
             target=eff_target,
             fwd_kernel=fk,
@@ -1589,6 +1654,9 @@ def compile(
             allow_spill=allow_spill,
             cache_dir=cache_dir,
         )
+        if preload:
+            attn.load()
+        return attn
 
     art = compile_program_aot(
         obj,
@@ -1597,6 +1665,7 @@ def compile(
         fresh=fresh,
         cache_dir=cache_dir,
         catalog=catalog,
+        allow_spill=allow_spill,
     )
     rep = _preflight_report_from_artifact(
         art,
@@ -1605,7 +1674,7 @@ def compile(
     )
     if not rep.preflight_ok:
         raise RuntimeError(f"sleek.compile: preflight failed for {art.name}: {'; '.join(rep.errors)}")
-    return CompiledKernel(
+    ck = CompiledKernel(
         art,
         program=(obj if not isinstance(obj, str) else None),
         allow_spill=allow_spill,
@@ -1613,3 +1682,6 @@ def compile(
         tuned_pins=applied_tuned_pins,
         preflight_report=rep,
     )
+    if preload:
+        ck.load()
+    return ck

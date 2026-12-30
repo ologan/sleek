@@ -44,6 +44,7 @@ from ._counts import (
     _single_thread_blocks as _single_thread_blocks,
     lint_barriers,
     lint_counts,
+    lint_loop_bar_war,
     lint_mbar_elect,
     terms,
 )
@@ -51,6 +52,7 @@ from ._forms import BULK_STORE, CP_COMMIT, CP_PLAIN, CP_WAIT, lint_forms
 from ._isa import lint_anti_hack, lint_isa, parse_target
 from ._parse import (
     ARRIVE,
+    BAR_SMEM_WRITE,
     BARSYNC,
     BRANCH,
     BULK_LOAD,
@@ -103,6 +105,7 @@ _ASYNC = re.compile(
 __all__ = [
     "ARRIVE",
     "ARRIVE_ANY",
+    "BAR_SMEM_WRITE",
     "BARSYNC",
     "BRANCH",
     "BULK_LOAD",
@@ -155,6 +158,7 @@ __all__ = [
     "lint_counts",
     "lint_forms",
     "lint_function",
+    "lint_loop_bar_war",
     "lint_pdl",
     "lint_tcgen05",
     "lint_text",
@@ -259,6 +263,7 @@ def _attach_line_numbers(
     counts: dict,
     mbar_elect: dict,
     barriers: dict,
+    bar_war: dict,
     isa: dict,
     anti_hack: dict,
 ) -> list[int | None]:
@@ -299,6 +304,7 @@ def _attach_line_numbers(
     _attach_list(tcgen05.get("violations", ()))
     _attach_list(mbar_elect.get("violations", ()))
     _attach_list(barriers.get("violations", ()))
+    _attach_list(bar_war.get("violations", ()))
     _attach_list(isa.get("violations", ()))
     _attach_list(anti_hack.get("violations", ()))
 
@@ -374,6 +380,7 @@ def lint_function(
     counts = lint_counts(ins, defs, cache, blocks, bid, preds)
     mbar_elect = lint_mbar_elect(ins, defs, cache, blocks, bid, preds)
     barriers = lint_barriers(ins, defs, cache, blocks, bid, preds)
+    bar_war = lint_loop_bar_war(ins, defs, cache, blocks, bid, preds)
     pdl = lint_pdl(ins, blocks, preds)
     tcgen05 = lint_tcgen05(ins, blocks, bid, preds, len(full), defs=defs, cache=cache)
     isa = lint_isa(name, ins, target=_target)
@@ -392,6 +399,7 @@ def lint_function(
             counts,
             mbar_elect,
             barriers,
+            bar_war,
             isa,
             anti_hack,
         )
@@ -417,6 +425,7 @@ def lint_function(
         "counts": counts,
         "mbar_elect": mbar_elect,
         "barriers": barriers,
+        "bar_war": bar_war,
         "pdl": pdl,
         "tcgen05": tcgen05,
         "isa": isa,
@@ -585,6 +594,9 @@ def diagnostics(
 
         for v in r.get("barriers", {}).get("violations", ()):
             _add(v.get("rule_id", "SLK-BAR-001"), fn, v["line"], v.get("line_number", fn_line), v["missing"])
+
+        for v in r.get("bar_war", {}).get("violations", ()):
+            _add(v.get("rule_id", "SLK-BAR-002"), fn, v["line"], v.get("line_number", fn_line), v["missing"])
 
         tc5 = r.get("tcgen05", {})
         if tc5.get("active") or tc5.get("violations"):

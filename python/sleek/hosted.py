@@ -857,7 +857,8 @@ def ensure_many(programs, catalog=None, jobs=None, target=None):
     from concurrent.futures import ThreadPoolExecutor
     from importlib.metadata import PackageNotFoundError
 
-    from ._kernel_store import _link, key_of, worker_limit
+    from ._cpu_budget import worker_limit
+    from ._kernel_store import _link, key_of
     names = list(dict.fromkeys(programs))
     if not names:
         return {}
@@ -992,7 +993,7 @@ def main(argv=None):
     from concurrent.futures import ThreadPoolExecutor
 
     from sleek.dsl._core.catalog import load_catalog
-    from ._kernel_store import worker_limit
+    from ._cpu_budget import worker_limit
     ap = argparse.ArgumentParser(prog="python -m sleek.hosted")
     ap.add_argument("cmd", choices=("build", "status"))
     ap.add_argument("names", nargs="*")
@@ -1100,6 +1101,20 @@ def is_cached(program, *, catalog=None, target=None):
 def kernel(program, *, catalog=None, target=None):
     """The program's verified stored object (built and stored on first use), loaded once per process."""
     cat_key = str(catalog) if catalog else None
+    if _capture.depth > 0:
+        with _lock:
+            if target is not None:
+                got = _KERNELS.get((program, cat_key, str(target)))
+            else:
+                hits = [v for (pn, ck, _), v in _KERNELS.items() if pn == program and ck == cat_key]
+                got = hits[0] if len(hits) == 1 else None
+        if got is not None:
+            return got
+        from ._errors import CaptureError
+        raise CaptureError(
+            f"sleek.hosted: cannot resolve or load uncached kernel {program!r} during CUDA Graph capture; "
+            "call sleek.hosted.kernel(...) outside sleek.cuda.graph(...)"
+        )
     eff_target = resolve_target(target)
     k = (program, cat_key, eff_target)
     with _lock:

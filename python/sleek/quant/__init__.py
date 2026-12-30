@@ -11,6 +11,7 @@ Layer-2 building blocks (100% PyTorch-free, zero external dependencies beyond Nu
 """
 from __future__ import annotations
 
+import importlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -76,12 +77,17 @@ from ._common import (
 )
 from ._cute_ops import resolve_stream_handle, tensor_ptr_u64
 from ._gemm import (
+    _get_multi_linear_gemm_runner as _get_multi_linear_gemm_runner,
+    _get_multi_linear_splitk_reduce_runner as _get_multi_linear_splitk_reduce_runner,
     _get_mxfp8_gemm_runner as _get_mxfp8_gemm_runner,
     _get_nvfp4_modelopt_gemm_runner as _get_nvfp4_modelopt_gemm_runner,
     _get_quant_splitk_reduce_runner as _get_quant_splitk_reduce_runner,
     choose_quant_gemm_config,
+    launch_multi_linear_gemm,
     launch_quant_gemm,
+    list_multi_linear_gemm_aot_specs,
     list_quant_gemm_aot_specs,
+    multi_linear_gemm_scratch_shape,
 )
 from ._gemv import (
     _get_multi_linear_gemv_runner,
@@ -91,6 +97,16 @@ from ._gemv import (
     _get_nvfp4_modelopt_gemv_runner,
     list_multi_linear_aot_specs,
     list_quant_gemv_aot_specs,
+)
+from ._sparse_col import (
+    ColumnQuantAudit,
+    SparseColumnResidual,
+    add_sparse_col_residual,
+    audit_quant_columns,
+    compute_smooth_scales,
+    extract_sparse_col_residual,
+    list_sparse_col_residual_aot_specs,
+    precompile_sparse_col_residual_kernels,
 )
 
 
@@ -879,11 +895,20 @@ def _resolve_ptr_u64(val: Any, name: str, fn: str) -> int:
     raise TypeError(f"{fn}: {name} must be an int address, Tensor, or None, got {type(val).__name__}")
 
 
-def build_multi_linear_desc(segments: Sequence[Mapping[str, Any]]) -> tuple[np.ndarray, int]:
+def build_multi_linear_desc(
+    segments: Sequence[Mapping[str, Any]],
+    *,
+    rows_per_cta: int = 4,
+) -> tuple[np.ndarray, int]:
     """Build static GPU descriptor table ``np.uint64[n_segs, 8]`` and ``total_ctas`` for
-    :func:`multi_linear_gemv`.
+    :func:`multi_linear_gemv` (``rows_per_cta=4``) or :func:`multi_linear_gemm` (``rows_per_cta=64``).
     """
     fn = "build_multi_linear_desc"
+    if isinstance(rows_per_cta, bool) or not isinstance(rows_per_cta, int):
+        raise TypeError(f"{fn}: rows_per_cta must be an int in (4, 64), got {type(rows_per_cta).__name__}")
+    if rows_per_cta not in (4, 64):
+        raise ValueError(f"{fn}: rows_per_cta must be in (4, 64), got {rows_per_cta}")
+    rpc = int(rows_per_cta)
     n_segs = len(segments)
     desc = np.zeros((n_segs, 8), dtype=np.uint64)
     cta_cur = 0
@@ -920,7 +945,7 @@ def build_multi_linear_desc(segments: Sequence[Mapping[str, Any]]) -> tuple[np.n
         if (bias_ptr & 1) != 0:
             raise ValueError(f"{fn}: segment {idx} bias_ptr must be 2-byte aligned")
 
-        cta_cnt = (N_s + 3) // 4
+        cta_cnt = (N_s + rpc - 1) // rpc
         cta_end = cta_cur + cta_cnt
         if cta_end >= (1 << 32):
             raise ValueError(f"{fn}: total_ctas overflowed uint32 ({cta_end})")
@@ -1011,6 +1036,36 @@ def multi_linear_gemv(
     )
 
 
+def multi_linear_gemm(
+    x: Any,
+    desc_gpu: Any,
+    total_ctas: int,
+    n_segs: int,
+    *,
+    M: int | None = None,
+    split_k: int = 1,
+    scratch: Any = None,
+    keep_tensors: tuple[Any, ...] | list[Any] = (),
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> None:
+    """Launch heterogeneous mixed-format multi-projection TC GEMM (BF16 + MXFP8 + NVFP4) from a static GPU descriptor."""
+    launch_multi_linear_gemm(
+        x,
+        desc_gpu,
+        total_ctas,
+        n_segs,
+        M=M,
+        split_k=split_k,
+        scratch=scratch,
+        keep_tensors=keep_tensors,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
+
+
 def precompile_quant_kernels(
     target: str,
     *,
@@ -1019,6 +1074,7 @@ def precompile_quant_kernels(
     include_gemv: bool = True,
     include_multi_linear: bool = True,
     include_w4a16: bool = False,
+    include_sparse_col_residual: bool = False,
     gemv_epilogues: Sequence[str] = ("none",),
     gemv_bias_dtypes: Sequence[str] = ("none",),
     gemv_b_tiles: Sequence[int] = (1, 4, 8),
@@ -1028,6 +1084,8 @@ def precompile_quant_kernels(
     w4a16_fmts: Sequence[str] = ("nvfp4",),
     w4a16_scale_dtypes: Sequence[str] = ("bfloat16",),
     w4a16_b_tiles: Sequence[int] = (1, 4),
+    sparse_col_dtypes: Sequence[str] = ("bfloat16",),
+    sparse_col_epilogues: Sequence[str] = ("none", "relu2"),
     max_workers: int | None = None,
     cache_dir: str | Path | None = None,
 ) -> list[AotArtifact]:
@@ -1061,7 +1119,38 @@ def precompile_quant_kernels(
                 cache_dir=cache_dir,
             )
         )
+    if include_sparse_col_residual:
+        specs.extend(
+            list_sparse_col_residual_aot_specs(
+                target,
+                dtypes=sparse_col_dtypes,
+                epilogues=sparse_col_epilogues,
+                pdl=pdl,
+                cache_dir=cache_dir,
+            )
+        )
     return precompile_cute_factories(specs, max_workers=max_workers)
+
+
+_LAZY_BLOCKSCALED: dict[str, tuple[str, str]] = {
+    "list_nvfp4_quant_aot_specs": ("._blockscaled", "list_nvfp4_quant_aot_specs"),
+    "list_nvfp4_quant_per_row_aot_specs": ("._blockscaled", "list_nvfp4_quant_per_row_aot_specs"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_BLOCKSCALED.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_rel, attr = target
+    mod = importlib.import_module(mod_rel, __name__)
+    val = getattr(mod, attr)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 __all__ = [
@@ -1097,6 +1186,19 @@ __all__ = [
     "mxfp8_linear_infer",
     "build_multi_linear_desc",
     "multi_linear_gemv",
+    "multi_linear_gemm",
+    "multi_linear_gemm_scratch_shape",
     "list_multi_linear_aot_specs",
+    "list_multi_linear_gemm_aot_specs",
+    "ColumnQuantAudit",
+    "SparseColumnResidual",
+    "audit_quant_columns",
+    "compute_smooth_scales",
+    "extract_sparse_col_residual",
+    "add_sparse_col_residual",
+    "list_nvfp4_quant_aot_specs",
+    "list_nvfp4_quant_per_row_aot_specs",
+    "list_sparse_col_residual_aot_specs",
+    "precompile_sparse_col_residual_kernels",
     "precompile_quant_kernels",
 ]

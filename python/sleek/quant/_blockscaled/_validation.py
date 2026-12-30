@@ -33,6 +33,7 @@ _MAX_U32_ALIGN128 = 0xFFFFFF80
 _MAX_U64 = (1 << 64) - 1
 _MAX_MX_BLOCKS = (1 << 31) - 128
 _MAX_NVFP4_ROW_AMAX_BLKS = 0x7FFF8000  # (1 << 31) - 32768
+_MAX_NVFP4_PER_ROW_K = 0x7FFFFC00
 _MAX_SPLITK_NUMEL = 0xFFFFFFFC
 _MAX_SPLITK_K = 0x7FFFFFFF
 _MIN_FP32_NORMAL = 2.0**-126
@@ -771,6 +772,81 @@ def validate_nvfp4_row_quant(
     return mi, ki, m_tiles, gy
 
 
+def validate_nvfp4_per_row_quant(
+    x: Any,
+    q_out: Any,
+    sf_out: Any,
+    sa_out: Any,
+    *,
+    m: int | None = None,
+    k: int | None = None,
+    in_dtype: str | None = None,
+    sf_layout: str = "cutlass_128x4",
+    capturing: bool = False,
+) -> tuple[int, int, int]:
+    """Validate fused single-pass per-row NVFP4 (1x16) quantizer preconditions.
+
+    Returns ``(m, k, m_pad)`` where ``m_pad = ((m + 127) // 128) * 128`` is the launch grid x.
+    """
+    fn = "launch_nvfp4_quant_row_1x16_per_row"
+    validate_nvfp4_layout(sf_layout, fn_name=fn)
+    norm_dt: str | None = None
+    if in_dtype is not None:
+        norm_dt = str(in_dtype).strip().lower()
+        if norm_dt not in _NVFP4_IN_DTYPES:
+            raise ValueError(f"{fn} expects in_dtype in {_NVFP4_IN_DTYPES}, got {in_dtype!r}")
+
+    mi, ki = _resolve_2d_dims(x, m, k, fn, "x", "m", "k")
+    if mi < 1 or ki < 16 or (ki % 16) != 0:
+        raise ValueError(f"{fn} requires m >= 1, k >= 16, k % 16 == 0, got {(mi, ki)}")
+    if ki > _MAX_NVFP4_PER_ROW_K:
+        raise ValueError(f"{fn}: k={ki} exceeds limit 0x7FFFFC00 ({_MAX_NVFP4_PER_ROW_K})")
+    m_pad = ((mi + 127) // 128) * 128
+    if m_pad > _MAX_I32:
+        raise ValueError(f"{fn}: m_pad={m_pad} exceeds Int32 grid limit {_MAX_I32} for m={mi}")
+
+    if x is None:
+        raise ValueError(f"{fn}: 'x' must not be None")
+
+    eff_cap = bool(capturing) or (_capture.depth > 0)
+    if eff_cap:
+        for nm, buf in (("q_out", q_out), ("sf_out", sf_out), ("sa_out", sa_out)):
+            if buf is None:
+                raise CaptureError(f"{fn}: {nm!r} must be pre-allocated during CUDA Graph capture")
+
+    _check_optional_nvfp4_buf("x", x, 16, fn)
+    _check_nvfp4_input_meta("x", x, expected_numel=mi * ki, in_dtype=norm_dt, fn_name=fn)
+    _check_optional_nvfp4_buf("q_out", q_out, 4, fn)
+    _check_optional_nvfp4_buf("sf_out", sf_out, 16, fn)
+    if sa_out is not None:
+        if not getattr(sa_out, "is_cuda", True):
+            raise TypeError(f"{fn}: sa_out must live on CUDA")
+        if hasattr(sa_out, "dtype"):
+            sa_dt = _ptx_dtype_name(sa_out)
+            if sa_dt != "float32":
+                raise TypeError(f"{fn}: sa_out must have dtype 'float32', got {sa_dt!r}")
+        _check_contiguity("sa_out", sa_out, fn)
+        if hasattr(sa_out, "shape"):
+            sa_shape = tuple(int(d) for d in sa_out.shape)
+            if sa_shape not in ((mi,), (mi, 1)):
+                raise ValueError(f"{fn}: sa_out shape {sa_shape} must be {(mi,)} or {(mi, 1)}")
+        elif callable(getattr(sa_out, "numel", None)) and int(sa_out.numel()) < mi:
+            raise ValueError(f"{fn}: sa_out has {int(sa_out.numel())} elements, fewer than required {mi}")
+        _check_ptr_align("sa_out", sa_out, 4, fn)
+        _check_writable("sa_out", sa_out, fn)
+
+    if q_out is not None:
+        _check_writable("q_out", q_out, fn)
+    if sf_out is not None:
+        _check_writable("sf_out", sf_out, fn)
+
+    _check_same_cuda_device_if_present(
+        [("x", x), ("q_out", q_out), ("sf_out", sf_out), ("sa_out", sa_out)], fn
+    )
+    _check_no_overlap([("x", x)], [("q_out", q_out), ("sf_out", sf_out), ("sa_out", sa_out)], fn)
+    return mi, ki, m_pad
+
+
 def validate_nvfp4_col_quant(
     x: Any,
     qt_out: Any,
@@ -1134,6 +1210,8 @@ def validate_splitk_reduce_scaled(
     split_k: int,
     numel: int,
     dt_out: str = "float32",
+    per_row_sa: bool = False,
+    row_cols: int | None = None,
     capturing: bool = False,
 ) -> tuple[int, int, int]:
     """Validate scaled Split-K partial reduction preconditions.
@@ -1142,6 +1220,8 @@ def validate_splitk_reduce_scaled(
     required inputs (``partials_f32``, ``s_a``, ``s_b``) when ``numel > 0``, ``CaptureError`` when
     ``out`` is omitted during capture, contiguity, alignment, output writability, device parity,
     and input-vs-output non-overlap (preserving read-only aliasing such as ``s_a is s_b``).
+    When ``per_row_sa=True`` and ``numel > 0``, also requires ``row_cols >= 1``,
+    ``numel % row_cols == 0``, and ``s_a.numel() >= numel // row_cols``.
     """
     fn = "launch_splitk_reduce_scaled"
     dt = str(dt_out).strip().lower()
@@ -1161,6 +1241,17 @@ def validate_splitk_reduce_scaled(
     if n_el == 0:
         return sk, 0, 0
 
+    min_sa = 1
+    if bool(per_row_sa):
+        if row_cols is None:
+            raise ValueError(f"{fn}: row_cols must be provided when per_row_sa=True")
+        rc = _strict_int("row_cols", row_cols, fn)
+        if rc < 1:
+            raise ValueError(f"{fn}: row_cols must be >= 1 when per_row_sa=True, got {rc}")
+        if (n_el % rc) != 0:
+            raise ValueError(f"{fn}: numel={n_el} must be divisible by row_cols={rc} when per_row_sa=True")
+        min_sa = n_el // rc
+
     for nm, buf in (("partials_f32", partials_f32), ("s_a", s_a), ("s_b", s_b)):
         if buf is None:
             raise ValueError(f"{fn}: {nm!r} must not be None when numel > 0")
@@ -1173,7 +1264,7 @@ def validate_splitk_reduce_scaled(
     for nm, buf, want_dt, align, min_numel in (
         ("partials_f32", partials_f32, "float32", 4, sk * n_el),
         ("out", out, dt, out_align, n_el),
-        ("s_a", s_a, "float32", 4, 1),
+        ("s_a", s_a, "float32", 4, min_sa),
         ("s_b", s_b, "float32", 4, 1),
     ):
         if buf is None:
@@ -1216,6 +1307,7 @@ __all__ = [
     "validate_nvfp4_col_quant",
     "validate_nvfp4_dual_amax",
     "validate_nvfp4_layout",
+    "validate_nvfp4_per_row_quant",
     "validate_nvfp4_row_quant",
     "validate_nvfp4_weight_2d_quant",
     "validate_splitk_reduce_scaled",

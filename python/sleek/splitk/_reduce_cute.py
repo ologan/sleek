@@ -293,6 +293,7 @@ def splitk_reduce_scaled_spec(
     dt_out: str = "float32",
     accum: bool = False,
     pdl: bool = True,
+    per_row_sa: bool = False,
 ):
     """Build factory kwargs and canonical export name for ``make_splitk_reduce_scaled_kernel``."""
     from sleek.ptx import supports_pdl
@@ -303,8 +304,12 @@ def splitk_reduce_scaled_spec(
             f"splitk_reduce_scaled expects dt_out in {SPLITK_REDUCE_VALID_OUT_DTYPES}, got {dt_out!r}"
         )
     acc = bool(accum)
+    pr = bool(per_row_sa)
     use_pdl = bool(pdl) and supports_pdl(target)
     acc_tag = "accum" if acc else "set"
+    if pr:
+        name = f"sleek_splitk_reduce_scaled_rowsa_{dt}_{acc_tag}{'_pdl' if use_pdl else ''}"
+        return {"dt_out": dt, "accum": acc, "pdl": use_pdl, "per_row_sa": True}, name
     name = f"sleek_splitk_reduce_scaled_{dt}_{acc_tag}{'_pdl' if use_pdl else ''}"
     return {"dt_out": dt, "accum": acc, "pdl": use_pdl}, name
 
@@ -313,8 +318,9 @@ def make_splitk_reduce_scaled_kernel(
     dt_out: str = "float32",
     accum: bool = False,
     pdl: bool = True,
+    per_row_sa: bool = False,
 ):
-    """CuTe DSL factory for vectorized 128-bit ``v4.f32`` ascending Split-K reducer fusing ``* (s_a[0] * s_b[0])``."""
+    """CuTe DSL factory for vectorized 128-bit ``v4.f32`` ascending Split-K reducer fusing ``* (sa * s_b[0])``."""
     dt = str(dt_out).strip().lower()
     if dt not in SPLITK_REDUCE_VALID_OUT_DTYPES:
         raise ValueError(
@@ -322,6 +328,7 @@ def make_splitk_reduce_scaled_kernel(
         )
     acc_flag = bool(accum)
     use_pdl = bool(pdl)
+    pr_flag = bool(per_row_sa)
     out_align_mask = 15 if dt == "float32" else 7
     out_elem_bytes = 4 if dt == "float32" else 2
 
@@ -331,6 +338,160 @@ def make_splitk_reduce_scaled_kernel(
     cute = op.cute
     arch = op.arch
     ao = op.ao
+
+    if pr_flag:
+
+        @cute.kernel
+        def _splitk_reduce_scaled_rowsa(
+            p_part: cutlass.Uint64,
+            p_out: cutlass.Uint64,
+            p_sa: cutlass.Uint64,
+            p_sb: cutlass.Uint64,
+            split_k: cutlass.Uint32,
+            numel: cutlass.Uint32,
+            N: cutlass.Uint32,
+        ):
+            tidx, _, _ = arch.thread_idx()
+            bidx, _, _ = arch.block_idx()
+            tid = cutlass.Uint32(tidx)
+            cta = cutlass.Uint32(bidx)
+            g = cta * cutlass.Uint32(256) + tid
+            idx = g << cutlass.Uint32(2)
+
+            stride = cutlass.Uint64(numel) << cutlass.Uint64(2)
+            sk4 = split_k & cutlass.Uint32(0xFFFFFFFC)
+            is_v4 = (
+                (p_part & cutlass.Uint64(15))
+                | (p_out & cutlass.Uint64(out_align_mask))
+                | cutlass.Uint64(numel & cutlass.Uint32(3))
+                | cutlass.Uint64(N & cutlass.Uint32(3))
+            ) == cutlass.Uint64(0)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_wait()
+
+            if idx < numel:
+                sb = op.ld_g_f32(p_sb)
+                if is_v4:
+                    row = idx // N
+                    sa = op.ld_g_f32(p_sa + (cutlass.Uint64(row) << cutlass.Uint64(2)))
+                    scale = op.mul_rn_f32(sa, sb)
+                    ptr = p_part + (cutlass.Uint64(g) << cutlass.Uint64(4))
+                    out_ptr = p_out + cutlass.Uint64(g) * cutlass.Uint64(out_elem_bytes * 4)
+                    a0 = cutlass.Float32(0.0)
+                    a1 = cutlass.Float32(0.0)
+                    a2 = cutlass.Float32(0.0)
+                    a3 = cutlass.Float32(0.0)
+                    for _s4 in cutlass.range(cutlass.Int32(0), cutlass.Int32(sk4), cutlass.Int32(4), unroll=1):
+                        v0_0, v0_1, v0_2, v0_3 = op.ld_g_v4_f32(ptr)
+                        ptr = ptr + stride
+                        v1_0, v1_1, v1_2, v1_3 = op.ld_g_v4_f32(ptr)
+                        ptr = ptr + stride
+                        v2_0, v2_1, v2_2, v2_3 = op.ld_g_v4_f32(ptr)
+                        ptr = ptr + stride
+                        v3_0, v3_1, v3_2, v3_3 = op.ld_g_v4_f32(ptr)
+                        ptr = ptr + stride
+                        a0, a1 = op.add_rn_f32x2(a0, a1, v0_0, v0_1)
+                        a2, a3 = op.add_rn_f32x2(a2, a3, v0_2, v0_3)
+                        a0, a1 = op.add_rn_f32x2(a0, a1, v1_0, v1_1)
+                        a2, a3 = op.add_rn_f32x2(a2, a3, v1_2, v1_3)
+                        a0, a1 = op.add_rn_f32x2(a0, a1, v2_0, v2_1)
+                        a2, a3 = op.add_rn_f32x2(a2, a3, v2_2, v2_3)
+                        a0, a1 = op.add_rn_f32x2(a0, a1, v3_0, v3_1)
+                        a2, a3 = op.add_rn_f32x2(a2, a3, v3_2, v3_3)
+                    for _s1 in cutlass.range(cutlass.Int32(sk4), cutlass.Int32(split_k), cutlass.Int32(1), unroll=1):
+                        v0_0, v0_1, v0_2, v0_3 = op.ld_g_v4_f32(ptr)
+                        ptr = ptr + stride
+                        a0, a1 = op.add_rn_f32x2(a0, a1, v0_0, v0_1)
+                        a2, a3 = op.add_rn_f32x2(a2, a3, v0_2, v0_3)
+                    a0, a1 = op.mul_rn_f32x2(a0, a1, scale, scale)
+                    a2, a3 = op.mul_rn_f32x2(a2, a3, scale, scale)
+                    if cutlass.const_expr(acc_flag):
+                        if cutlass.const_expr(dt == "float32"):
+                            o0, o1, o2, o3 = op.ld_g_v4_f32(out_ptr)
+                        else:
+                            u0, u1 = op.ld_g_v2_b32(out_ptr)
+                            if cutlass.const_expr(dt == "bfloat16"):
+                                o0, o1 = op.unpack_bf16x2(u0)
+                                o2, o3 = op.unpack_bf16x2(u1)
+                            else:
+                                o0, o1 = op.unpack_f16x2(u0)
+                                o2, o3 = op.unpack_f16x2(u1)
+                        a0, a1 = op.add_rn_f32x2(o0, o1, a0, a1)
+                        a2, a3 = op.add_rn_f32x2(o2, o3, a2, a3)
+                    if cutlass.const_expr(dt == "float32"):
+                        op.st_g_v4_f32(out_ptr, a0, a1, a2, a3)
+                    elif cutlass.const_expr(dt == "bfloat16"):
+                        op.st_g_v2_b32(out_ptr, op.pack_bf16x2(a0, a1), op.pack_bf16x2(a2, a3))
+                    else:
+                        op.st_g_v2_b32(out_ptr, op.pack_f16x2(a0, a1), op.pack_f16x2(a2, a3))
+                else:
+                    k_end = idx + cutlass.Uint32(4)
+                    if k_end > numel:
+                        k_end = numel
+                    k = idx
+                    while k < k_end:
+                        row_k = k // N
+                        sa_k = op.ld_g_f32(p_sa + (cutlass.Uint64(row_k) << cutlass.Uint64(2)))
+                        scale_k = op.mul_rn_f32(sa_k, sb)
+                        ptr = p_part + (cutlass.Uint64(k) << cutlass.Uint64(2))
+                        out_ptr = p_out + cutlass.Uint64(k) * cutlass.Uint64(out_elem_bytes)
+                        sc0 = cutlass.Float32(0.0)
+                        s = cutlass.Uint32(0)
+                        while s < split_k:
+                            sc0 = op.add_rn_f32(sc0, op.ld_g_f32(ptr))
+                            ptr = ptr + stride
+                            s = s + cutlass.Uint32(1)
+                        sc0 = op.mul_rn_f32(sc0, scale_k)
+                        if cutlass.const_expr(acc_flag):
+                            if cutlass.const_expr(dt == "float32"):
+                                sc0 = op.add_rn_f32(op.ld_g_f32(out_ptr), sc0)
+                            elif cutlass.const_expr(dt == "bfloat16"):
+                                sc0 = op.add_rn_f32(op.cvt_f32_bf16(op.ld_g_u16(out_ptr)), sc0)
+                            else:
+                                sc0 = op.add_rn_f32(op.cvt_f32_f16(op.ld_g_u16(out_ptr)), sc0)
+                        if cutlass.const_expr(dt == "float32"):
+                            op.st_g_f32(out_ptr, sc0)
+                        elif cutlass.const_expr(dt == "bfloat16"):
+                            op.st_g_u16(out_ptr, op.cvt_rn_bf16(sc0))
+                        else:
+                            op.st_g_u16(out_ptr, op.cvt_rn_f16(sc0))
+                        k = k + cutlass.Uint32(1)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _launch_rowsa(
+            p_part: cutlass.Uint64,
+            p_out: cutlass.Uint64,
+            p_sa: cutlass.Uint64,
+            p_sb: cutlass.Uint64,
+            split_k: cutlass.Uint32,
+            numel: cutlass.Uint32,
+            N: cutlass.Uint32,
+            gx: cutlass.Int32,
+            stream: cuda_driver.CUstream,
+        ):
+            _splitk_reduce_scaled_rowsa(p_part, p_out, p_sa, p_sb, split_k, numel, N).launch(
+                grid=(gx, 1, 1),
+                block=(256, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+
+        fake_args_rowsa = (
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(4),
+            cutlass.Uint32(1024),
+            cutlass.Uint32(64),
+            cutlass.Int32(1),
+            cuda_driver.CUstream(0),
+        )
+        return _launch_rowsa, fake_args_rowsa
 
     @cute.kernel
     def _splitk_reduce_scaled(
@@ -485,27 +646,32 @@ def list_splitk_reduce_scaled_aot_specs(
     *,
     dt_outs=SPLITK_REDUCE_VALID_OUT_DTYPES,
     pdl: bool = True,
+    include_per_row: bool = False,
     cache_dir=None,
 ) -> list:
     """Return Layer-2 CuTe AOT factory specs for scaled Split-K reduction."""
     tgt = str(target)
     specs = []
-    for dt in dt_outs:
-        for accum in (False, True):
-            kw, export_name = splitk_reduce_scaled_spec(tgt, dt_out=dt, accum=accum, pdl=pdl)
-            sp = {
-                "mod_name": _MOD_NAME,
-                "qualname": "make_splitk_reduce_scaled_kernel",
-                "factory_kwargs": kw,
-                "target": tgt,
-                "name": export_name,
-                "allow_spill": False,
-                "mod_file": _MOD_FILE,
-                "frontend_next": True,
-            }
-            if cache_dir is not None:
-                sp["cache_dir"] = cache_dir
-            specs.append(sp)
+    pr_modes = (False, True) if include_per_row else (False,)
+    for pr in pr_modes:
+        for dt in dt_outs:
+            for accum in (False, True):
+                kw, export_name = splitk_reduce_scaled_spec(
+                    tgt, dt_out=dt, accum=accum, pdl=pdl, per_row_sa=pr
+                )
+                sp = {
+                    "mod_name": _MOD_NAME,
+                    "qualname": "make_splitk_reduce_scaled_kernel",
+                    "factory_kwargs": kw,
+                    "target": tgt,
+                    "name": export_name,
+                    "allow_spill": False,
+                    "mod_file": _MOD_FILE,
+                    "frontend_next": True,
+                }
+                if cache_dir is not None:
+                    sp["cache_dir"] = cache_dir
+                specs.append(sp)
     return specs
 
 

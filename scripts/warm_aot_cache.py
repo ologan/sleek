@@ -43,6 +43,8 @@ ALL_SUITES: tuple[str, ...] = (
     "adapters",
     "mla",
     "paged_kv",
+    "paged_kv_extended",
+    "paged_kv_offload",
     "splitk",
     "blockwise_fp8",
     "tma_reduce",
@@ -55,10 +57,14 @@ TEST_FILE_SUITE_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test_quant", ("quant",)),
     ("test_w4a16", ("quant",)),
     ("test_blockscaled", ("quant", "splitk")),
+    ("test_nvfp4_per_row_quant", ("quant", "splitk")),
+    ("test_quant_sparse_col_residual", ("quant",)),
     ("test_ssm", ("ssm",)),
     ("test_splitk", ("splitk",)),
     ("test_blockwise_fp8", ("blockwise_fp8", "tcgen05_fp8")),
     ("test_mla", ("mla",)),
+    ("test_paged_kv_quant", ("paged_kv", "paged_kv_extended")),
+    ("test_paged_kv_offload", ("paged_kv", "paged_kv_offload")),
     ("test_paged_kv", ("paged_kv",)),
     ("test_tma_reduce", ("tma_reduce",)),
     ("test_fp8_attn", ("fp8_attention",)),
@@ -167,8 +173,11 @@ def collect_aot_specs(
             raw.extend(list_ssm_aot_specs(target, pdl=pdl, families=fams, cache_dir=cache_dir))
 
         if "quant" in suite_set:
+            from sleek.quant import (
+                list_nvfp4_quant_aot_specs,
+                list_sparse_col_residual_aot_specs,
+            )
             from sleek.quant._blockscaled._fp8_block_cute import list_fp8_block_quant_aot_specs
-            from sleek.quant._blockscaled._nvfp4_cute import list_nvfp4_quant_aot_specs
             from sleek.quant._common import list_w4a16_aot_specs
             from sleek.quant._gemm import list_quant_gemm_aot_specs
             from sleek.quant._gemv import list_multi_linear_aot_specs, list_quant_gemv_aot_specs
@@ -177,8 +186,11 @@ def collect_aot_specs(
             raw.extend(list_quant_gemm_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
             raw.extend(list_quant_gemv_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
             raw.extend(list_w4a16_aot_specs(target, cache_dir=cache_dir))
-            raw.extend(list_nvfp4_quant_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
+            raw.extend(
+                list_nvfp4_quant_aot_specs(target, pdl=pdl, include_per_row=True, cache_dir=cache_dir)
+            )
             raw.extend(list_fp8_block_quant_aot_specs(target, cache_dir=cache_dir))
+            raw.extend(list_sparse_col_residual_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
 
         if "serving" in suite_set:
             from sleek.models.serve._speculative import list_serving_aot_specs
@@ -200,12 +212,26 @@ def collect_aot_specs(
 
             raw.extend(list_paged_kv_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
 
+        if "paged_kv_extended" in suite_set:
+            from sleek.paged_kv._kernels import list_paged_kv_extended_aot_specs
+
+            raw.extend(list_paged_kv_extended_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
+
+        if "paged_kv_offload" in suite_set:
+            from sleek.paged_kv._offload import list_paged_kv_offload_aot_specs
+
+            raw.extend(list_paged_kv_offload_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
+
         if "splitk" in suite_set:
             from sleek.splitk import list_splitk_aot_specs
             from sleek.splitk._reduce_cute import list_splitk_reduce_scaled_aot_specs
 
             raw.extend(list_splitk_aot_specs(target, cache_dir=cache_dir))
-            raw.extend(list_splitk_reduce_scaled_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
+            raw.extend(
+                list_splitk_reduce_scaled_aot_specs(
+                    target, pdl=pdl, include_per_row=True, cache_dir=cache_dir
+                )
+            )
 
         if "blockwise_fp8" in suite_set:
             from sleek.blockwise_fp8 import list_blockwise_fp8_aot_specs

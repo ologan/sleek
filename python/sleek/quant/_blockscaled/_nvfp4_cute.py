@@ -279,6 +279,24 @@ def nvfp4_quant_row_spec(
     }, name
 
 
+def nvfp4_quant_row_per_row_spec(
+    target: str,
+    in_dtype: str = "bfloat16",
+    pdl: bool = True,
+):
+    dt = _check_in_dtype(in_dtype, "nvfp4_quant_row_1x16_per_row")
+    has_pdl, use_f32x2 = _target_caps(target)
+    use_pdl = bool(pdl) and has_pdl
+    use_l2 = _use_l2_256b(target)
+    name = f"sleek_nvfp4_qrow_perrow_{dt}{'_pdl' if use_pdl else ''}"
+    return {
+        "in_dtype": dt,
+        "use_f32x2": use_f32x2,
+        "pdl": use_pdl,
+        "use_l2": use_l2,
+    }, name
+
+
 def nvfp4_quant_col_spec(
     target: str,
     in_dtype: str = "bfloat16",
@@ -325,6 +343,35 @@ def nvfp4_quant_weight_2d_spec(
     return {"in_dtype": dt, "emit_row": er, "emit_col": ec, "use_f32x2": use_f32x2, "pdl": use_pdl}, name
 
 
+def list_nvfp4_quant_per_row_aot_specs(
+    target: str,
+    *,
+    in_dtypes=("bfloat16",),
+    pdl=None,
+    cache_dir=None,
+) -> list:
+    """Return Layer-2 CuTe AOT factory specs for fused single-pass per-row NVFP4 quantization."""
+    tgt = str(target)
+    eff_pdl = True if pdl is None else bool(pdl)
+    specs = []
+    for dt in in_dtypes:
+        kw, export_name = nvfp4_quant_row_per_row_spec(tgt, dt, pdl=eff_pdl)
+        sp = {
+            "mod_name": _MOD_NAME,
+            "qualname": "make_nvfp4_quant_row_1x16_per_row",
+            "factory_kwargs": kw,
+            "target": tgt,
+            "name": export_name,
+            "allow_spill": False,
+            "mod_file": _MOD_FILE,
+            "frontend_next": True,
+        }
+        if cache_dir is not None:
+            sp["cache_dir"] = cache_dir
+        specs.append(sp)
+    return specs
+
+
 def list_nvfp4_quant_aot_specs(
     target: str,
     *,
@@ -333,6 +380,7 @@ def list_nvfp4_quant_aot_specs(
     include_rht: bool = False,
     include_sr: bool = False,
     include_single_emit: bool = False,
+    include_per_row: bool = False,
     cache_dir=None,
 ) -> list:
     """Return Layer-2 CuTe AOT factory specs covering all 7 NVFP4 quantization & amax kernels."""
@@ -379,6 +427,8 @@ def list_nvfp4_quant_aot_specs(
         for er, ec in w2d_modes:
             kw, nm = nvfp4_quant_weight_2d_spec(tgt, dt, emit_row=er, emit_col=ec, pdl=pdl)
             _add("make_nvfp4_quant_weight_2d_16x16", kw, nm)
+    if include_per_row:
+        specs.extend(list_nvfp4_quant_per_row_aot_specs(tgt, in_dtypes=in_dtypes, pdl=pdl, cache_dir=cache_dir))
     return specs
 
 
@@ -489,6 +539,15 @@ def _ops():
         arch.inline_ptx(
             "st.global.v2.f32 [{$r0}], { {$r1}, {$r2} };",
             read_only_args=[cutlass.Uint64(addr), cutlass.Float32(v0), cutlass.Float32(v1)],
+            loc=loc,
+            ip=ip,
+        )
+
+    @dsl_user_op
+    def st_g_u32(addr, val, *, loc=None, ip=None):
+        arch.inline_ptx(
+            "st.global.u32 [{$r0}], {$r1};",
+            read_only_args=[cutlass.Uint64(addr), cutlass.Uint32(val)],
             loc=loc,
             ip=ip,
         )
@@ -1190,6 +1249,20 @@ def _ops():
         return ao.max_nan_f32(m, m67)
 
     @cute.jit
+    def cta_max_reduce_128(val: cutlass.Float32, tid: cutlass.Uint32, sm_base: cutlass.Uint32) -> cutlass.Float32:
+        for off in (16, 8, 4, 2, 1):
+            val = ao.max_nan_f32(val, ao.shfl_bfly_mask(val, cutlass.Int32(off)))
+        if (tid & cutlass.Uint32(31)) == cutlass.Uint32(0):
+            sm_st_f32(sm_base + ((tid >> cutlass.Uint32(5)) << cutlass.Uint32(2)), val)
+        arch.sync_threads()
+        out = cutlass.Float32(0.0)
+        if tid < cutlass.Uint32(4):
+            out = sm_ld_f32(sm_base + (tid << cutlass.Uint32(2)))
+        for off in (2, 1):
+            out = ao.max_nan_f32(out, ao.shfl_bfly_mask(out, cutlass.Int32(off)))
+        return out
+
+    @cute.jit
     def cta_max_reduce_256(val: cutlass.Float32, tid: cutlass.Uint32, sm_base: cutlass.Uint32) -> cutlass.Float32:
         for off in (16, 8, 4, 2, 1):
             val = ao.max_nan_f32(val, ao.shfl_bfly_mask(val, cutlass.Int32(off)))
@@ -1229,6 +1302,13 @@ def _ops():
     def nvfp4_sf_half_tile_ptr(base_ptr, row_tile64, gtile, gt, tid32):
         t0 = cutlass.Uint64(row_tile64 >> cutlass.Uint32(1)) * cutlass.Uint64(gt) + cutlass.Uint64(gtile)
         off_lo = (tid32 << cutlass.Uint32(4)) | ((row_tile64 & cutlass.Uint32(1)) << cutlass.Uint32(3))
+        return base_ptr + (t0 << cutlass.Uint64(9)) + cutlass.Uint64(off_lo)
+
+    def nvfp4_sf_row_tile_ptr(base_ptr, row, gtile, gt):
+        t0 = cutlass.Uint64(row >> cutlass.Uint32(7)) * cutlass.Uint64(gt) + cutlass.Uint64(gtile)
+        off_lo = ((row & cutlass.Uint32(31)) << cutlass.Uint32(4)) | (
+            ((row >> cutlass.Uint32(5)) & cutlass.Uint32(3)) << cutlass.Uint32(2)
+        )
         return base_ptr + (t0 << cutlass.Uint64(9)) + cutlass.Uint64(off_lo)
 
     @cute.jit
@@ -1365,6 +1445,7 @@ def _ops():
     ns.ld_g_f32 = ld_g_f32
     ns.st_g_f32 = st_g_f32
     ns.ld_g_u32 = ld_g_u32
+    ns.st_g_u32 = st_g_u32
     ns.st_g_u32_pred = st_g_u32_pred
     ns.ld_g_u16 = ld_g_u16
     ns.st_g_v2_u32 = st_g_v2_u32
@@ -1411,9 +1492,11 @@ def _ops():
     ns.mul8_f32_scalar = mul8_f32_scalar
     ns.h16_rht_vec8_pair = h16_rht_vec8_pair
     ns.local_amax8 = local_amax8
+    ns.cta_max_reduce_128 = cta_max_reduce_128
     ns.cta_max_reduce_256 = cta_max_reduce_256
     ns.cta_dual_max_reduce_256 = cta_dual_max_reduce_256
     ns.nvfp4_sf_half_tile_ptr = nvfp4_sf_half_tile_ptr
+    ns.nvfp4_sf_row_tile_ptr = nvfp4_sf_row_tile_ptr
     ns.quant_pack_vec8_nvfp4 = quant_pack_vec8_nvfp4
     ns.sm_ld_strip8_f32 = sm_ld_strip8_f32
     ns.keep_u64 = keep_u64
@@ -2467,6 +2550,244 @@ def make_nvfp4_quant_row_1x16(
     return _launch, fake_args
 
 
+def make_nvfp4_quant_row_1x16_per_row(
+    in_dtype: str = "bfloat16",
+    use_f32x2: bool = True,
+    pdl: bool = True,
+    use_l2: bool = False,
+):
+    """CuTe DSL factory for fused single-pass per-row 1x16 NVFP4 quantizer (``block=(128,1,1)``, 1 CTA = 1 row).
+
+    Writes quantized codes ``q[M, K//2]``, blocked ``cutlass_128x4`` / ``sm103_8x4x4`` scales ``sf``,
+    and per-row scales ``sa[M]`` in a single launch with zero global workspace and padding-CTA scale
+    zeroing for ``row in [M, M_pad)`` (``M_pad = ceil(M / 128) * 128``).
+    """
+    dt = _check_in_dtype(in_dtype, "nvfp4_quant_row_1x16_per_row")
+    use_pdl = bool(pdl)
+    f32x2 = bool(use_f32x2)
+    l2 = bool(use_l2)
+    esh_is_f32 = dt == "float32"
+
+    op = _ops()
+    cuda_driver = op.cuda_driver
+    cutlass = op.cutlass
+    cute = op.cute
+    arch = op.arch
+    ao = op.ao
+
+    def _byte_off_u64(elem_idx):
+        if cutlass.const_expr(esh_is_f32):
+            return cutlass.Uint64(elem_idx) << cutlass.Uint64(2)
+        return cutlass.Uint64(elem_idx) << cutlass.Uint64(1)
+
+    @cute.kernel
+    def _nvfp4_quant_row_1x16_per_row(
+        p_in: cutlass.Uint64,
+        p_q: cutlass.Uint64,
+        p_sf: cutlass.Uint64,
+        p_sa: cutlass.Uint64,
+        M: cutlass.Uint32,
+        K: cutlass.Uint32,
+    ):
+        tidx, _, _ = arch.thread_idx()
+        bidx, _, _ = arch.block_idx()
+        tid = cutlass.Uint32(tidx)
+        row = cutlass.Uint32(bidx)
+
+        sm_warp_ptr = arch.alloc_smem(cutlass.Float32, 4, alignment=16)
+        sm_warp = cutlass.Uint32(sm_warp_ptr.toint())
+        sm_inv_ptr = arch.alloc_smem(cutlass.Float32, 1, alignment=4)
+        sm_inv = cutlass.Uint32(sm_inv_ptr.toint())
+
+        G = K >> cutlass.Uint32(4)
+        half_K = K >> cutlass.Uint32(1)
+        gt = (K + cutlass.Uint32(63)) >> cutlass.Uint32(6)
+        K_pad64 = gt << cutlass.Uint32(6)
+        c8 = tid & cutlass.Uint32(7)
+        is_sfst = c8 == cutlass.Uint32(0)
+
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_wait()
+
+        if row >= M:
+            for gtile_i in cutlass.range(cutlass.Int32(tid), cutlass.Int32(gt), cutlass.Int32(128), unroll=1):
+                sf_gptr = op.nvfp4_sf_row_tile_ptr(p_sf, row, cutlass.Uint32(gtile_i), gt)
+                op.st_g_u32(sf_gptr, cutlass.Uint32(0))
+        else:
+            row_base = p_in + _byte_off_u64(cutlass.Uint64(row) * cutlass.Uint64(K))
+            q_row_base = p_q + cutlass.Uint64(row) * cutlass.Uint64(half_K)
+            if K <= cutlass.Uint32(1024):
+                col0 = tid << cutlass.Uint32(3)
+                gtile = tid >> cutlass.Uint32(3)
+                grp = tid >> cutlass.Uint32(1)
+                p_vg = grp < G
+                f0, f1, f2, f3, f4, f5, f6, f7 = op.ld_vec8_f32_pred(
+                    dt, row_base + _byte_off_u64(col0), p_vg
+                )
+                lmax = op.local_amax8(f0, f1, f2, f3, f4, f5, f6, f7)
+                cta_max = op.cta_max_reduce_128(lmax, tid, sm_warp)
+                if tid == cutlass.Uint32(0):
+                    s_out, inv_out = op.sbuf_from_amax(cta_max)
+                    op.st_g_f32(p_sa + (cutlass.Uint64(row) << cutlass.Uint64(2)), s_out)
+                    op.sm_st_f32(sm_inv, inv_out)
+                arch.sync_threads()
+                inv_s = op.sm_ld_f32(sm_inv)
+
+                q_u32, sf_code = op.quant_pack_vec8_nvfp4(
+                    f0,
+                    f1,
+                    f2,
+                    f3,
+                    f4,
+                    f5,
+                    f6,
+                    f7,
+                    inv_s,
+                    p_vg,
+                    cutlass.Uint32(0),
+                    cutlass.Uint32(0),
+                    False,
+                    False,
+                    f32x2,
+                )
+                op.st_g_u32_pred(
+                    q_row_base + cutlass.Uint64(col0 >> cutlass.Uint32(1)),
+                    q_u32,
+                    cutlass.Uint32(p_vg),
+                )
+                sf1 = op.shfl_down_u32(sf_code, 2)
+                sf01 = sf_code | (sf1 << cutlass.Uint32(8))
+                sf23 = op.shfl_down_u32(sf01, 4)
+                sf0123 = sf01 | (sf23 << cutlass.Uint32(16))
+                if is_sfst & (gtile < gt):
+                    op.st_g_u32(op.nvfp4_sf_row_tile_ptr(p_sf, row, gtile, gt), sf0123)
+            else:
+                use_v8 = ((p_in & cutlass.Uint64(31)) == cutlass.Uint64(0)) & (
+                    (K & cutlass.Uint32(15)) == cutlass.Uint32(0)
+                )
+                acc = cutlass.Float32(0.0)
+                if use_v8:
+                    nvec = (
+                        (K >> cutlass.Uint32(3))
+                        if cutlass.const_expr(esh_is_f32)
+                        else (K >> cutlass.Uint32(4))
+                    )
+                    v_idx = tid
+                    v_ptr = row_base + (cutlass.Uint64(tid) << cutlass.Uint64(5))
+                    step_b = cutlass.Uint64(4096)
+                    if cutlass.const_expr(dt == "float32"):
+                        while v_idx < nvec:
+                            acc = op.ld_g_nc_v8_amax_f32(v_ptr, acc, l2_256b=l2)
+                            v_idx = v_idx + cutlass.Uint32(128)
+                            v_ptr = v_ptr + step_b
+                    elif cutlass.const_expr(dt == "bfloat16"):
+                        acc_pk = cutlass.Uint32(0)
+                        while v_idx < nvec:
+                            acc_pk = op.ld_g_nc_v8_amax_bf16x2(v_ptr, acc_pk, l2_256b=l2)
+                            v_idx = v_idx + cutlass.Uint32(128)
+                            v_ptr = v_ptr + step_b
+                        a0, a1 = op.unpack_bf16x2(acc_pk)
+                        acc = ao.max_nan_f32(a0, a1)
+                    else:
+                        acc_pk = cutlass.Uint32(0)
+                        while v_idx < nvec:
+                            acc_pk = op.ld_g_nc_v8_amax_f16x2(v_ptr, acc_pk, l2_256b=l2)
+                            v_idx = v_idx + cutlass.Uint32(128)
+                            v_ptr = v_ptr + step_b
+                        a0, a1 = op.unpack_f16x2(acc_pk)
+                        acc = ao.max_nan_f32(a0, a1)
+                else:
+                    k0 = cutlass.Uint32(0)
+                    while k0 < K_pad64:
+                        col0 = k0 + (tid << cutlass.Uint32(3))
+                        valid = col0 < K
+                        f0, f1, f2, f3, f4, f5, f6, f7 = op.ld_vec8_f32_pred(
+                            dt, row_base + _byte_off_u64(col0), valid
+                        )
+                        acc = ao.max_nan_f32(acc, op.local_amax8(f0, f1, f2, f3, f4, f5, f6, f7))
+                        k0 = k0 + cutlass.Uint32(1024)
+
+                cta_max = op.cta_max_reduce_128(acc, tid, sm_warp)
+                if tid == cutlass.Uint32(0):
+                    s_out, inv_out = op.sbuf_from_amax(cta_max)
+                    op.st_g_f32(p_sa + (cutlass.Uint64(row) << cutlass.Uint64(2)), s_out)
+                    op.sm_st_f32(sm_inv, inv_out)
+                arch.sync_threads()
+                inv_s = op.sm_ld_f32(sm_inv)
+
+                k0 = cutlass.Uint32(0)
+                while k0 < K_pad64:
+                    col0 = k0 + (tid << cutlass.Uint32(3))
+                    gtile = (k0 >> cutlass.Uint32(6)) + (tid >> cutlass.Uint32(3))
+                    grp = col0 >> cutlass.Uint32(4)
+                    p_vg = grp < G
+                    f0, f1, f2, f3, f4, f5, f6, f7 = op.ld_vec8_f32_pred(
+                        dt, row_base + _byte_off_u64(col0), p_vg
+                    )
+                    q_u32, sf_code = op.quant_pack_vec8_nvfp4(
+                        f0,
+                        f1,
+                        f2,
+                        f3,
+                        f4,
+                        f5,
+                        f6,
+                        f7,
+                        inv_s,
+                        p_vg,
+                        cutlass.Uint32(0),
+                        cutlass.Uint32(0),
+                        False,
+                        False,
+                        f32x2,
+                    )
+                    op.st_g_u32_pred(
+                        q_row_base + cutlass.Uint64(col0 >> cutlass.Uint32(1)),
+                        q_u32,
+                        cutlass.Uint32(p_vg),
+                    )
+                    sf1 = op.shfl_down_u32(sf_code, 2)
+                    sf01 = sf_code | (sf1 << cutlass.Uint32(8))
+                    sf23 = op.shfl_down_u32(sf01, 4)
+                    sf0123 = sf01 | (sf23 << cutlass.Uint32(16))
+                    if is_sfst & (gtile < gt):
+                        op.st_g_u32(op.nvfp4_sf_row_tile_ptr(p_sf, row, gtile, gt), sf0123)
+                    k0 = k0 + cutlass.Uint32(1024)
+
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _launch(
+        p_in: cutlass.Uint64,
+        p_q: cutlass.Uint64,
+        p_sf: cutlass.Uint64,
+        p_sa: cutlass.Uint64,
+        M: cutlass.Uint32,
+        K: cutlass.Uint32,
+        gx: cutlass.Int32,
+        stream: cuda_driver.CUstream,
+    ):
+        _nvfp4_quant_row_1x16_per_row(p_in, p_q, p_sf, p_sa, M, K).launch(
+            grid=(gx, 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+            use_pdl=use_pdl,
+        )
+
+    fake_args = (
+        cutlass.Uint64(0),
+        cutlass.Uint64(0),
+        cutlass.Uint64(0),
+        cutlass.Uint64(0),
+        cutlass.Uint32(128),
+        cutlass.Uint32(64),
+        cutlass.Int32(128),
+        cuda_driver.CUstream(0),
+    )
+    return _launch, fake_args
+
+
 # =============================================================================
 # Family 3: Column-Wise 1x16 Transpose Quantizer (64x64 XOR-Swizzled SMEM)
 # =============================================================================
@@ -3080,12 +3401,14 @@ __all__ = [
     "NVFP4_VALID_IN_DTYPES",
     "NVFP4_VALID_RHT_MODES",
     "list_nvfp4_quant_aot_specs",
+    "list_nvfp4_quant_per_row_aot_specs",
     "make_nvfp4_amax_dual_finalize",
     "make_nvfp4_amax_dual_part",
     "make_nvfp4_amax_finalize",
     "make_nvfp4_amax_part",
     "make_nvfp4_quant_col_1x16",
     "make_nvfp4_quant_row_1x16",
+    "make_nvfp4_quant_row_1x16_per_row",
     "make_nvfp4_quant_weight_2d_16x16",
     "nvfp4_amax_dual_finalize_spec",
     "nvfp4_amax_dual_grid",
@@ -3095,6 +3418,7 @@ __all__ = [
     "nvfp4_amax_part_spec",
     "nvfp4_amax_use_single_cta",
     "nvfp4_quant_col_spec",
+    "nvfp4_quant_row_per_row_spec",
     "nvfp4_quant_row_spec",
     "nvfp4_quant_weight_2d_spec",
     "nvfp4_scale_buffer_bytes",

@@ -12,20 +12,38 @@ from typing import Any
 _BLOCK_SHIFT = {16: 4, 32: 5, 64: 6}
 
 
-class BlockAllocator:
-    """Physical KV-block pool with content-hashed, reference-counted prefix-block caching & CoW sharing.
+def _require_block_int(val: Any, name: str, *, allow_zero: bool = True) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise TypeError(f"{name} must be an int, got {type(val).__name__}")
+    iv = int(val)
+    lo = 0 if allow_zero else 1
+    if iv < lo:
+        raise ValueError(f"{name} must be >= {lo}, got {iv}")
+    return iv
 
-    Full blocks of ``block_size`` tokens are chained via SHA-256 over the full token prefix so two
-    requests share a physical block iff their entire preceding token histories are identical.
-    Released cached blocks remain in an LRU evictable pool until physical capacity is needed,
-    allowing subsequent requests with matching system prompts to hit the cache with zero KV copies.
+
+def _validate_namespace(namespace: bytes) -> bytes:
+    if not isinstance(namespace, (bytes, bytearray, memoryview)):
+        raise TypeError(f"namespace must be bytes-like, got {type(namespace).__name__}")
+    return bytes(namespace)
+
+
+class BlockAllocator:
+    """Physical KV-block pool with content-hashed, reference-counted prefix-block caching, CoW sharing, and offload tiering.
+
+    Full blocks of ``block_size`` tokens are chained via SHA-256 over the full token prefix (optionally
+    isolated by ``namespace: bytes``) so two requests share a physical block iff their entire preceding
+    token histories and namespaces are identical. Released cached blocks remain in an LRU evictable pool
+    until physical capacity is needed, allowing subsequent requests with matching system prompts to hit
+    the cache with zero KV copies. In-flight GPU->Host offloads are tracked in ``_offloading`` so they
+    cannot be recycled or mutated in-place until ``complete_offload()`` or ``cancel_offload()``.
     """
 
     def __init__(self, num_blocks: int, block_size: int) -> None:
-        if num_blocks < 1:
-            raise ValueError(f"BlockAllocator: num_blocks must be >= 1, got {num_blocks}")
-        if block_size not in _BLOCK_SHIFT:
-            raise ValueError(f"BlockAllocator: block_size must be in (16, 32, 64), got {block_size}")
+        if isinstance(num_blocks, bool) or not isinstance(num_blocks, int) or num_blocks < 1:
+            raise ValueError(f"BlockAllocator: num_blocks must be >= 1, got {num_blocks!r}")
+        if isinstance(block_size, bool) or block_size not in _BLOCK_SHIFT:
+            raise ValueError(f"BlockAllocator: block_size must be in (16, 32, 64), got {block_size!r}")
         self.num_blocks = int(num_blocks)
         self.block_size = int(block_size)
         self._free: list[int] = list(range(self.num_blocks - 1, -1, -1))
@@ -33,20 +51,36 @@ class BlockAllocator:
         self._hash_to_block: dict[bytes, int] = {}
         self._block_to_hash: dict[int, bytes] = {}
         self._evictable: OrderedDict[int, bytes] = OrderedDict()
+        self._offloading: dict[int, Any] = {}
+        self._offloading_meta: dict[int, tuple[bytes | None, int]] = {}
+        self._host_hash_to_slot: dict[bytes, int] = {}
+        self._host_slot_to_hash: dict[int, bytes] = {}
+        self._prefix_epoch: int = 0
         self._seed = hashlib.sha256(f"sleek_kv_prefix_v1:{self.block_size}".encode("ascii")).digest()
         # Counters
         self._prefix_block_hits = 0
+        self._host_prefix_block_hits = 0
         self._prefix_block_lookups = 0
         self._prefix_token_hits = 0
         self._total_allocations = 0
         self._total_evictions = 0
 
-    def _prefix_hashes(self, token_ids: Sequence[int]) -> list[bytes]:
+    def _seed_for_namespace(self, namespace: bytes = b"") -> bytes:
+        ns = _validate_namespace(namespace)
+        if not ns:
+            return self._seed
+        return hashlib.sha256(
+            b"sleek_kv_prefix_ns_v1\x00" + struct.pack("<IQ", self.block_size, len(ns)) + ns
+        ).digest()
+
+    def prefix_hashes(self, token_ids: Sequence[int], *, namespace: bytes = b"") -> list[bytes]:
+        """Return chained SHA-256 hashes for every full block of ``token_ids`` under ``namespace``."""
+        seed = self._seed_for_namespace(namespace)
         n_full = len(token_ids) // self.block_size
         if n_full == 0:
             return []
         out: list[bytes] = []
-        h = self._seed
+        h = seed
         bs = self.block_size
         for bi in range(n_full):
             chunk = token_ids[bi * bs : (bi + 1) * bs]
@@ -55,13 +89,17 @@ class BlockAllocator:
             out.append(h)
         return out
 
-    def first_block_hash(self, token_ids: Sequence[int]) -> bytes | None:
+    def _prefix_hashes(self, token_ids: Sequence[int], *, namespace: bytes = b"") -> list[bytes]:
+        return self.prefix_hashes(token_ids, namespace=namespace)
+
+    def first_block_hash(self, token_ids: Sequence[int], *, namespace: bytes = b"") -> bytes | None:
         """Content hash of the first full block of ``token_ids`` (or ``None`` if shorter than ``block_size``)."""
+        seed = self._seed_for_namespace(namespace)
         if len(token_ids) < self.block_size:
             return None
         bs = self.block_size
         packed = struct.pack(f"<{bs}i", *(int(t) for t in token_ids[:bs]))
-        return hashlib.sha256(self._seed + packed).digest()
+        return hashlib.sha256(seed + packed).digest()
 
     @property
     def num_free_blocks(self) -> int:
@@ -103,12 +141,12 @@ class BlockAllocator:
         self._total_allocations += cnt
         return blocks
 
-    def acquire_prefix(self, token_ids: Sequence[int]) -> tuple[list[int], int]:
-        """Match the longest cached contiguous prefix of full blocks, incrementing their refcounts.
+    def acquire_prefix(self, token_ids: Sequence[int], *, namespace: bytes = b"") -> tuple[list[int], int]:
+        """Match the longest GPU-cached contiguous prefix of full blocks, incrementing their refcounts.
 
         Returns ``(shared_blocks, matched_tokens)``.
         """
-        hashes = self._prefix_hashes(token_ids)
+        hashes = self.prefix_hashes(token_ids, namespace=namespace)
         if not hashes:
             return [], 0
         self._prefix_block_lookups += len(hashes)
@@ -126,15 +164,184 @@ class BlockAllocator:
             self._prefix_token_hits += len(matched) * self.block_size
         return matched, len(matched) * self.block_size
 
-    def cache_prefix_blocks(self, token_ids: Sequence[int], blocks: Sequence[int]) -> int:
+    def acquire_prefix_with_tier(
+        self, token_ids: Sequence[int], *, namespace: bytes = b""
+    ) -> tuple[list[int], list[tuple[int, int]], int]:
+        """Match the longest contiguous prefix across GPU (``_hash_to_block``) and Host (``_host_hash_to_slot``) tiers.
+
+        Phase 1 walks contiguous GPU blocks from index 0, pinning each matched GPU block (refcount += 1,
+        removing from ``_evictable``). Phase 2 continues walking contiguous Host-tier matches immediately
+        following the GPU prefix. Returns ``(gpu_blocks, host_hits, matched_tokens)`` where each element
+        of ``host_hits`` is ``(logical_block_idx, host_slot)``.
+        """
+        hashes = self.prefix_hashes(token_ids, namespace=namespace)
+        if not hashes:
+            return [], [], 0
+        self._prefix_block_lookups += len(hashes)
+        gpu_blocks: list[int] = []
+        host_hits: list[tuple[int, int]] = []
+        idx = 0
+        while idx < len(hashes):
+            blk = self._hash_to_block.get(hashes[idx])
+            if blk is None:
+                break
+            if blk in self._evictable:
+                del self._evictable[blk]
+            self._refcounts[blk] += 1
+            gpu_blocks.append(blk)
+            idx += 1
+        while idx < len(hashes):
+            slot = self._host_hash_to_slot.get(hashes[idx])
+            if slot is None:
+                break
+            host_hits.append((idx, slot))
+            idx += 1
+        if gpu_blocks:
+            self._prefix_block_hits += len(gpu_blocks)
+        if host_hits:
+            self._host_prefix_block_hits += len(host_hits)
+        total_blocks = len(gpu_blocks) + len(host_hits)
+        matched_tokens = total_blocks * self.block_size
+        if matched_tokens:
+            self._prefix_token_hits += matched_tokens
+        return gpu_blocks, host_hits, matched_tokens
+
+    def invalidate_prefix_cache(self) -> int:
+        """Invalidate all GPU (active, evictable, offloading) and Host prefix hashes and bump ``_prefix_epoch``.
+
+        Zero-ref evictable blocks are returned to the free pool. In-flight offloads stay in ``_offloading``
+        until ``complete_offload()`` / ``cancel_offload()``, and the bumped epoch prevents stale pre-invalidation
+        hashes from being published into the Host tier upon completion. Returns total invalidated hash entries.
+        """
+        self._prefix_epoch += 1
+        cleared_gpu = len(self._hash_to_block)
+        cleared_host = len(self._host_hash_to_slot)
+        self._hash_to_block.clear()
+        self._block_to_hash.clear()
+        while self._evictable:
+            blk, _h = self._evictable.popitem(last=False)
+            if blk not in self._offloading and self._refcounts[blk] == 0:
+                self._free.append(blk)
+        self._host_hash_to_slot.clear()
+        self._host_slot_to_hash.clear()
+        return cleared_gpu + cleared_host
+
+    def evict_host_slot(self, slot: int) -> bytes | None:
+        """Remove any cached prefix-hash mapping pointing to Host ``slot`` (prevents stale hits on reuse)."""
+        s = _require_block_int(slot, "BlockAllocator.evict_host_slot: slot")
+        h = self._host_slot_to_hash.pop(s, None)
+        if h is not None and self._host_hash_to_slot.get(h) == s:
+            self._host_hash_to_slot.pop(h, None)
+        return h
+
+    def purge_host_slot(self, slot: int) -> bytes | None:
+        """Alias for ``evict_host_slot(slot)``."""
+        return self.evict_host_slot(slot)
+
+    def begin_offload(self, block_ids: Sequence[int], handle: Any = None) -> None:
+        """Mark ``block_ids`` as in-flight GPU->Host offloads (excluded from free/evictable/in-place CoW)."""
+        validated: list[int] = []
+        seen: set[int] = set()
+        for raw_b in block_ids:
+            blk = _require_block_int(raw_b, "BlockAllocator.begin_offload: block_id")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.begin_offload: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            if blk in seen:
+                raise ValueError(f"BlockAllocator.begin_offload: duplicate block_id {blk}")
+            if blk in self._offloading:
+                raise ValueError(f"BlockAllocator.begin_offload: block_id {blk} is already offloading")
+            if self._refcounts[blk] <= 0 and blk not in self._evictable:
+                raise ValueError(f"BlockAllocator.begin_offload: block_id {blk} is free/unallocated")
+            seen.add(blk)
+            validated.append(blk)
+        epoch = self._prefix_epoch
+        for blk in validated:
+            self._evictable.pop(blk, None)
+            self._offloading[blk] = handle
+            self._offloading_meta[blk] = (self._block_to_hash.get(blk), epoch)
+
+    def complete_offload(self, block_ids: Sequence[int], host_slots: Sequence[int]) -> None:
+        """Finalize in-flight offloads, publish non-stale prefix hashes to Host tier, and recycle zero-ref blocks."""
+        if len(block_ids) != len(host_slots):
+            raise ValueError(
+                f"BlockAllocator.complete_offload: len(block_ids) ({len(block_ids)}) != len(host_slots) ({len(host_slots)})"
+            )
+        pairs: list[tuple[int, int]] = []
+        seen_blks: set[int] = set()
+        seen_slots: set[int] = set()
+        for raw_b, raw_s in zip(block_ids, host_slots, strict=True):
+            blk = _require_block_int(raw_b, "BlockAllocator.complete_offload: block_id")
+            slot = _require_block_int(raw_s, "BlockAllocator.complete_offload: host_slot")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.complete_offload: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            if blk in seen_blks:
+                raise ValueError(f"BlockAllocator.complete_offload: duplicate block_id {blk}")
+            if slot in seen_slots:
+                raise ValueError(f"BlockAllocator.complete_offload: duplicate host_slot {slot}")
+            if blk not in self._offloading:
+                raise ValueError(f"BlockAllocator.complete_offload: block_id {blk} is not offloading")
+            seen_blks.add(blk)
+            seen_slots.add(slot)
+            pairs.append((blk, slot))
+
+        for blk, slot in pairs:
+            self._offloading.pop(blk, None)
+            saved_hash, saved_epoch = self._offloading_meta.pop(blk, (None, -1))
+            self.evict_host_slot(slot)
+            if saved_hash is not None and saved_epoch == self._prefix_epoch:
+                old_slot = self._host_hash_to_slot.get(saved_hash)
+                if old_slot is not None and old_slot != slot:
+                    self._host_slot_to_hash.pop(old_slot, None)
+                self._host_hash_to_slot[saved_hash] = slot
+                self._host_slot_to_hash[slot] = saved_hash
+            if self._refcounts[blk] == 0:
+                old_h = self._block_to_hash.pop(blk, None)
+                if old_h is not None and self._hash_to_block.get(old_h) == blk:
+                    self._hash_to_block.pop(old_h, None)
+                self._free.append(blk)
+
+    def cancel_offload(self, block_ids: Sequence[int]) -> None:
+        """Abort in-flight offloads and restore zero-ref blocks to ``_evictable`` (if still hashed) or ``_free``."""
+        validated: list[int] = []
+        seen: set[int] = set()
+        for raw_b in block_ids:
+            blk = _require_block_int(raw_b, "BlockAllocator.cancel_offload: block_id")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.cancel_offload: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            if blk in seen:
+                raise ValueError(f"BlockAllocator.cancel_offload: duplicate block_id {blk}")
+            if blk not in self._offloading:
+                raise ValueError(f"BlockAllocator.cancel_offload: block_id {blk} is not offloading")
+            seen.add(blk)
+            validated.append(blk)
+
+        for blk in validated:
+            self._offloading.pop(blk, None)
+            self._offloading_meta.pop(blk, None)
+            if self._refcounts[blk] == 0:
+                h = self._block_to_hash.get(blk)
+                if h is not None:
+                    self._evictable[blk] = h
+                else:
+                    self._free.append(blk)
+
+    def cache_prefix_blocks(
+        self, token_ids: Sequence[int], blocks: Sequence[int], *, namespace: bytes = b""
+    ) -> int:
         """Register full blocks of ``token_ids`` in the content-hashed prefix cache for future reuse."""
-        hashes = self._prefix_hashes(token_ids)
+        hashes = self.prefix_hashes(token_ids, namespace=namespace)
         n_reg = min(len(hashes), len(blocks))
         newly = 0
         for i in range(n_reg):
             h = hashes[i]
-            blk = int(blocks[i])
-            if blk < 0 or blk >= self.num_blocks or self._refcounts[blk] <= 0:
+            blk = _require_block_int(blocks[i], "BlockAllocator.cache_prefix_blocks: block_id")
+            if blk >= self.num_blocks or self._refcounts[blk] <= 0:
                 raise ValueError(f"BlockAllocator.cache_prefix_blocks: block {blk} is not actively allocated")
             existing = self._hash_to_block.get(h)
             if existing is not None:
@@ -146,6 +353,10 @@ class BlockAllocator:
                         f"BlockAllocator.cache_prefix_blocks: cannot rehash shared block {blk} "
                         f"(refcount={self._refcounts[blk]})"
                     )
+                if blk in self._offloading:
+                    raise ValueError(
+                        f"BlockAllocator.cache_prefix_blocks: cannot rehash offloading block {blk}"
+                    )
                 self._hash_to_block.pop(old_h, None)
             self._hash_to_block[h] = blk
             self._block_to_hash[blk] = h
@@ -155,33 +366,37 @@ class BlockAllocator:
     def cow_block(self, block_id: int) -> tuple[int, bool]:
         """Copy-on-write guard before mutating a block.
 
-        Returns ``(block_id, False)`` if already uniquely owned and unshared, or allocates a fresh
-        block, decrements the old refcount, and returns ``(new_block_id, True)`` so the caller copies KV.
+        Returns ``(block_id, False)`` if already uniquely owned, unshared, and not offloading; otherwise
+        allocates a fresh block, decrements the old refcount, and returns ``(new_block_id, True)`` so the
+        caller copies KV.
         """
-        blk = int(block_id)
-        if blk < 0 or blk >= self.num_blocks or self._refcounts[blk] <= 0:
+        blk = _require_block_int(block_id, "BlockAllocator.cow_block: block_id")
+        if blk >= self.num_blocks or self._refcounts[blk] <= 0:
             raise ValueError(f"BlockAllocator.cow_block: block {blk} is not active")
-        if self._refcounts[blk] == 1 and blk not in self._block_to_hash:
-            return blk, False
-        if self._refcounts[blk] == 1 and blk in self._block_to_hash:
-            # Sole owner of a cached prefix block: unhash before mutating in-place
-            h = self._block_to_hash.pop(blk)
-            self._hash_to_block.pop(h, None)
-            return blk, False
+        if blk not in self._offloading:
+            if self._refcounts[blk] == 1 and blk not in self._block_to_hash:
+                return blk, False
+            if self._refcounts[blk] == 1 and blk in self._block_to_hash:
+                # Sole owner of a cached prefix block: unhash before mutating in-place
+                h = self._block_to_hash.pop(blk)
+                self._hash_to_block.pop(h, None)
+                return blk, False
         new_blk = self.allocate(1)[0]
         self.release([blk])
         return new_blk, True
 
     def release(self, blocks: Sequence[int]) -> None:
-        """Decrement refcounts for ``blocks``; zero-ref cached blocks enter LRU eviction, others return to free pool."""
+        """Decrement refcounts for ``blocks``; zero-ref offloading blocks defer recycling until offload settles."""
         for raw_b in blocks:
-            blk = int(raw_b)
-            if blk < 0 or blk >= self.num_blocks:
+            blk = _require_block_int(raw_b, "BlockAllocator.release: block_id")
+            if blk >= self.num_blocks:
                 raise ValueError(f"BlockAllocator.release: invalid block_id {blk} (num_blocks={self.num_blocks})")
             if self._refcounts[blk] <= 0:
                 raise ValueError(f"BlockAllocator.release: double free on block_id {blk}")
             self._refcounts[blk] -= 1
             if self._refcounts[blk] == 0:
+                if blk in self._offloading:
+                    continue
                 h = self._block_to_hash.get(blk)
                 if h is not None:
                     self._evictable[blk] = h
@@ -195,21 +410,22 @@ class BlockAllocator:
     def stats(self) -> dict[str, Any]:
         active = sum(1 for r in self._refcounts if r > 0)
         shared = sum(1 for r in self._refcounts if r > 1)
-        hit_ratio = (
-            float(self._prefix_block_hits) / float(self._prefix_block_lookups)
-            if self._prefix_block_lookups > 0
-            else 0.0
-        )
+        total_hits = self._prefix_block_hits + self._host_prefix_block_hits
+        hit_ratio = float(total_hits) / float(self._prefix_block_lookups) if self._prefix_block_lookups > 0 else 0.0
         return {
             "num_blocks": self.num_blocks,
             "block_size": self.block_size,
             "free_blocks": len(self._free),
             "evictable_blocks": len(self._evictable),
+            "offloading_blocks": len(self._offloading),
             "available_blocks": self.num_free_blocks,
             "active_blocks": active,
             "shared_blocks": shared,
             "cached_prefix_blocks": len(self._hash_to_block),
+            "host_cached_prefix_blocks": len(self._host_hash_to_slot),
+            "prefix_epoch": self._prefix_epoch,
             "prefix_block_hits": self._prefix_block_hits,
+            "host_prefix_block_hits": self._host_prefix_block_hits,
             "prefix_block_lookups": self._prefix_block_lookups,
             "prefix_token_hits": self._prefix_token_hits,
             "prefix_hit_ratio": hit_ratio,
@@ -223,7 +439,9 @@ class BlockAllocator:
             f"BlockAllocator(blocks={st['num_blocks']}, block_size={st['block_size']}, "
             f"active={st['active_blocks']}, shared={st['shared_blocks']}, "
             f"free={st['free_blocks']}, evictable={st['evictable_blocks']}, "
+            f"offloading={st['offloading_blocks']}, "
             f"cached_prefix={st['cached_prefix_blocks']}, "
+            f"host_prefix={st['host_cached_prefix_blocks']}, "
             f"prefix_hit_ratio={st['prefix_hit_ratio']:.1%} [{st['prefix_token_hits']} tok hits])"
         )
 

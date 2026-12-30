@@ -74,11 +74,32 @@ _BUILTIN_ENTRIES: tuple[AotSpecEntry, ...] = (
         description="Paged KV cache kernels",
     ),
     AotSpecEntry(
+        name="paged_kv_extended",
+        module="sleek.paged_kv._kernels",
+        specs_attr="list_paged_kv_extended_aot_specs",
+        precompile_attr="precompile_paged_kv_extended_kernels",
+        description="Extended Paged KV cache kernels (FP8/INT8/asymmetric, split-KV, fused write+decode, BTHD prefill, gather)",
+    ),
+    AotSpecEntry(
+        name="paged_kv_offload",
+        module="sleek.paged_kv._offload",
+        specs_attr="list_paged_kv_offload_aot_specs",
+        precompile_attr="precompile_paged_kv_offload_kernels",
+        description="Paged KV host-RAM offload/reload on-the-fly INT8/FP8 pack/unpack kernels",
+    ),
+    AotSpecEntry(
         name="quant",
         module="sleek.quant",
         specs_attr="",
         precompile_attr="precompile_quant_kernels",
         description="Quantized GEMM/GEMV/W4A16 kernels",
+    ),
+    AotSpecEntry(
+        name="quant_sparse_col",
+        module="sleek.quant",
+        specs_attr="list_sparse_col_residual_aot_specs",
+        precompile_attr="precompile_sparse_col_residual_kernels",
+        description="Sparse-column residual protection kernels",
     ),
     AotSpecEntry(
         name="ssm",
@@ -114,6 +135,13 @@ _BUILTIN_ENTRIES: tuple[AotSpecEntry, ...] = (
         specs_attr="list_embedding_aot_specs",
         precompile_attr="precompile_embedding_kernels",
         description="Model embedding, reranker, and bidirectional encoder kernels",
+    ),
+    AotSpecEntry(
+        name="models_serve",
+        module="sleek.models.serve._speculative",
+        specs_attr="list_serving_aot_specs",
+        precompile_attr="precompile_serving_kernels",
+        description="Serving argmax, token sampling, counter update, and speculative verify kernels",
     ),
     AotSpecEntry(
         name="models_dsl_ops",

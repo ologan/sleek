@@ -26,7 +26,7 @@ from .fence_lint import async_free, diagnostics, lint_accepts, lint_text, pdl_li
 from .ptx_fingerprint import bag_diff, fingerprint
 from .sass_stats import inspect_object, inspect_symbols, parse_elf_symbols
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 __all__ = ["RULES", "Rule", "__version__", "async_free", "bag_diff", "check_artifact", "classify_ptx_target",
            "diagnostics", "extract_ptx", "fingerprint", "fingerprint_text", "get_rule", "inspect_object",
            "inspect_symbols", "is_binary_object", "lint_accepts", "lint_text", "list_rules", "min_target_for_ptx",

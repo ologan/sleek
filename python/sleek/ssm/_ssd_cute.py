@@ -1352,8 +1352,7 @@ def make_ssd_state_passing_kernel(has_doc_id: bool = False, pdl: bool = True):
             while c < nchunks:
                 cloc = c & cutlass.Uint32(127)
                 if cloc == cutlass.Uint32(0):
-                    if c > cutlass.Uint32(0):
-                        cute.arch.sync_threads()
+                    cute.arch.sync_threads()
                     rem = nchunks - c
                     tlen = cutlass.select_(rem < cutlass.Uint32(128), rem, cutlass.Uint32(128))
                     op.fill_chunk_doc_flags_tile(s_cfl, c, tlen, doc_b_ptr, tm1, Q, warp_id, lane)

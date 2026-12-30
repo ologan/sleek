@@ -15,7 +15,16 @@ from __future__ import annotations
 
 from ... import expr as _expr
 from ...base import dt
-from .common import _args, _graph_stores, _leaf_names, _params
+from .common import (
+    _args,
+    _check_unhandled_aux_2d,
+    _graph_stores,
+    _is_row_broadcast_2d,
+    _leaf_names,
+    _params,
+    _row_read_expr,
+    _size_hints_map,
+)
 from .registry import FamilySpec, register
 from ...lfam.dual_quantize import BATCHED_DUAL_QUANTIZE_DECL
 
@@ -405,6 +414,8 @@ def emit_map_dual(w, prog, plan, tensors, scalars):
     (e.g. ``DualGradient``) and/or E5M2 and/or paired with an optional 16-bit ``dz`` store of ``y``, evaluates
     ``y`` per 8-element chunk before the identical 32x128 DualTile row + smem-transposed column quantization."""
     inputs, stores, _, _ = _graph_stores(prog, plan)
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores], size_hints, prog.where)
     first = next(g for g in inputs if g.role == "input" and g.dims == ("R", "C"))
     row_st = next(st for st in stores if st.sf is not None and st.sf.along == "C")
     col_st = next(st for st in stores if st.sf is not None and st.sf.along == "R")
@@ -474,7 +485,7 @@ def emit_map_dual(w, prog, plan, tensors, scalars):
     ptx_scalar = _ptx_f16x4_scalar(fmt) if is_f16 else _ptx_bf16x4_scalar(fmt)
     allnodes = _expr.nodes_of(root)
     full_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims in (("R", "C"), ("C",))]
-    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and g.dims == ("R",)]
+    row_in = [g for g in inputs if g.role == "input" and g.kind == "data" and (g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints))]
     names = _leaf_names(prog, "map", lambda g: f"ld_{g.name}", inputs=inputs)
     names["%colidx"] = "colv.load()"
     for g in row_in:
@@ -519,10 +530,11 @@ def emit_map_dual(w, prog, plan, tensors, scalars):
                     if g.kind == "dscalar":
                         w(f"{g.name}_dv = {g.name}[0]")
                 for g in row_in:
+                    re = _row_read_expr(g, size_hints)
                     if g.dtype.name in ("int32", "int64"):
-                        w(f"rv_{g.name} = {g.name}[row].to(cutlass.Int32)")
+                        w(f"rv_{g.name} = {re}.to(cutlass.Int32)")
                     else:
-                        w(f"rv_{g.name} = {g.name}[row]")
+                        w(f"rv_{g.name} = {re}")
                 memo = {}
                 for n in allnodes:
                     if n.op == "rat" or (n.kind == "row" and n.op not in _expr.LEAVES and id(n) not in memo):

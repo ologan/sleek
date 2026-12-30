@@ -59,6 +59,7 @@ def _format_lint_message(msg: str) -> str:
             "all global ",
             "control-flow ",
             "global memory ",
+            "loop ",
         ))
     ):
         return msg

@@ -611,6 +611,15 @@ pub fn capturing_node_count(stream: Option<&Stream>) -> PyResult<Option<usize>> 
     driver::stream_capturing_node_count(s).map_err(crate::err)
 }
 
+/// If `stream` (raw CUstream handle; default: current) is actively capturing a CUDA graph,
+/// return its driver capture ID; otherwise `None` (returns `None` when CUDA is uninitialized).
+#[pyfunction]
+#[pyo3(signature = (stream = None))]
+pub fn stream_capture_id(stream: Option<u64>) -> PyResult<Option<u64>> {
+    let s = stream.unwrap_or_else(current_handle);
+    driver::stream_capture_id(s).map_err(crate::err)
+}
+
 impl Drop for Graph {
     fn drop(&mut self) {
         let mut ended_capture = false;

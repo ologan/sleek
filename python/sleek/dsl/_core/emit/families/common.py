@@ -420,17 +420,78 @@ def _args(tensors, scalars):
     return ", ".join([g.name for g in tensors] + [g.name for g in scalars])
 
 
+def _size_hints_map(prog) -> dict[str, int]:
+    """Return ``prog.size_hints`` as a ``dict[str, int]``."""
+    raw = getattr(prog, "size_hints", ())
+    return dict(raw) if raw else {}
+
+
+def _is_row_broadcast_2d(g: _GraphArg, size_hints: dict[str, int]) -> bool:
+    """True for an auxiliary 2-D input ``(R, K*)`` (never primary ``(R, C)`` / ``(R, G)``) whose trailing dim is 1."""
+    return _is_aux_2d_input(g) and size_hints.get(g.dims[1]) == 1
+
+
+def _is_aux_2d_input(g: _GraphArg) -> bool:
+    """True for a 2-D auxiliary input ``(R, K*)`` outside the primary ``(R, C)`` / grouped ``(R, G)`` dims."""
+    return len(g.dims) == 2 and g.dims[0] == "R" and g.dims[1] not in ("C", "G")
+
+
+def _row_read_expr(g: _GraphArg, size_hints: dict[str, int]) -> str:
+    """Return CuTe indexing expression reading row ``row`` from a 1-D row input or ``[R, 1]`` broadcast input."""
+    return f"{g.name}[row, 0]" if _is_row_broadcast_2d(g, size_hints) else f"{g.name}[row]"
+
+
+def _direct_leaf_names(roots) -> set[str]:
+    """Collect input leaf names read directly as elementwise operands (skipping ``ex.at`` / ``ex.segsum`` targets)."""
+    out: set[str] = set()
+    seen: set[int] = set()
+    stack = list(roots)
+    while stack:
+        n = stack.pop()
+        if id(n) in seen:
+            continue
+        seen.add(id(n))
+        if n.op in ("in", "row", "col") and isinstance(n.attr, tuple) and len(n.attr) == 2:
+            out.add(n.attr[1])
+            continue
+        if n.op in ("rat", "segsum"):
+            stack.extend(n.args[1:])
+            continue
+        stack.extend(n.args)
+    return out
+
+
+def _check_unhandled_aux_2d(inputs, roots, size_hints: dict[str, int], where) -> None:
+    """Fail closed with ``EmitError`` if an expression directly reads a 2-D auxiliary input with extent != 1."""
+    used = _direct_leaf_names(roots)
+    for g in inputs:
+        if g.role != "input" or g.kind != "data":
+            continue
+        if _is_aux_2d_input(g) and not _is_row_broadcast_2d(g, size_hints) and g.name in used:
+            raise EmitError(
+                "E-FAMILY",
+                f"2-D auxiliary input {g.name}{list(g.dims)} cannot be read directly as an elementwise operand "
+                f"(trailing dim {g.dims[1]!r} has extent {size_hints.get(g.dims[1])!r}, not 1)",
+                where,
+                f"read individual columns with ex.at({g.name}, col), or declare a [M, 1] broadcast / 1-D [M] input",
+            )
+
+
 def _leaf_names(prog, kind, at, inputs=None):
     """Printer names of the leaves: full and column inputs by ``at`` (their loaded chunk), row operands by
     their value at the row, run-time scalars by their parameter."""
     if inputs is None:
         inputs, _ = _graph_inputs(prog)
+    size_hints = _size_hints_map(prog)
     names = {}
     for g in inputs:
         if g.role != "input" or g.kind != "data":
             continue
-        if g.dims == ("R",):
+        if g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints):
             names[g.name] = f"rv_{g.name}"
+        elif _is_aux_2d_input(g):
+            # K > 1 auxiliary 2-D tables are only valid via ex.at(tbl, col); never bind an undefined ld_<name>.
+            continue
         else:
             names[g.name] = at(g)
     for g in inputs:                                     # W2: a segmented source: ex.segsum's loop reads it
@@ -495,9 +556,17 @@ def _emit_example_args(w, prog, plan):
             w(f"ext = {spec.example_ext_fn(prog, plan)}")
         else:
             w('ext = {"R": rows, "C": cols}')
-        extra = sorted({d for g in inputs for d in g.dims} - {"R", "C", "G"}) if any(g.gather or g.seg for g in inputs) else []
+        sh_map = _size_hints_map(prog)
+        row_bcast_dims = sorted({
+            g.dims[1] for g in inputs
+            if g.role == "input" and g.kind == "data" and _is_row_broadcast_2d(g, sh_map)
+        })
+        rb_set = set(row_bcast_dims)
+        extra = sorted({d for g in inputs for d in g.dims} - {"R", "C", "G"} - rb_set) if any(g.gather or g.seg for g in inputs) else []
         if extra:                                  # W2: a table's rows V, a segmented source's rows S, the segments + 1
             w("ext.update({" + ", ".join(f'"{d}": ' + ("rows + 1" if d == "R1" else "rows") for d in extra) + "})")
+        if row_bcast_dims:
+            w("ext.update({" + ", ".join(f'"{d}": 1' for d in row_bcast_dims) + "})")
         if any(g.kind == "col_blocks" for g in inputs):
             cb_exts = ", ".join(f'"R_blk{g.vec}": rows // {g.vec}' for g in inputs if g.kind == "col_blocks")
             w(f"ext.update({{{cb_exts}}})")
@@ -583,7 +652,8 @@ def explain_sections(p, plan, prog, pins, plan_lines):
         elif g.role == "scalar_in":
             core.append(f"  {g.name}: run-time scalar (float32, a host argument)")
         elif g.role == "input":
-            kind = "in" if g.dims == ("R", "C") else "row" if g.dims == ("R",) else "col"
+            sh_map = _size_hints_map(prog)
+            kind = "in" if g.dims == ("R", "C") else "row" if (g.dims == ("R",) or _is_row_broadcast_2d(g, sh_map)) else "col"
             core.append(f"  {g.name}: {role[kind]}, {g.dtype}")
     flow, rnd = [], []
     vec = plan.get("reduce.vec")
@@ -630,7 +700,8 @@ def explain_sections(p, plan, prog, pins, plan_lines):
     for g in inputs:
         if g.role == "scalar_in" or g.kind == "scale":
             continue
-        n = {("R", "C"): ext["C"], ("R",): 1, ("C",): 0}.get(g.dims) if None not in ext.values() else None
+        sh_map = _size_hints_map(prog)
+        n = 1 if _is_row_broadcast_2d(g, sh_map) else {("R", "C"): ext["C"], ("R",): 1, ("C",): 0}.get(g.dims) if None not in ext.values() else None
         if n is None:
             continue
         reads = 2 if (g.role == "input" and g.dims == ("R", "C") and fam == "row" and not plan["row.kept"]) else 1

@@ -11,11 +11,11 @@ pip install sleek-ptx
 
 - **`sleek-ptx check`** (`--sarif`, `--strict`, `--max-stack N`, `--pdl-entry-wait`, `--pdl-expected`, `--inductor-cache DIR`, `--anti-hack`, `--baseline LOCK.json`, `--write-baseline LOCK.json`, `--json`):
   unified CI gate accepting `.ptx`, `.cubin`, `.o`, `.so`, and TorchInductor cache directories. Auto-extracts embedded PTX via `cuobjdump -ptx`
-  for binary objects, runs 26 proxy-fence/mbarrier/tcgen05/PDL/ISA lint rules, enforces `STACK <= --max-stack` (default `0` B),
+  for binary objects, runs 27 proxy-fence/mbarrier/tcgen05/PDL/ISA lint rules, enforces `STACK <= --max-stack` (default `0` B),
   optionally checks PTX fingerprint drift against a baseline lockfile, and emits OASIS SARIF 2.1.0 (`--sarif`) for
   GitHub Code Scanning inline PR annotations.
 - **`sleek-ptx rules`** (`--category fence|counts|tcgen05|pdl|isa|spill`, `--json`):
-  lists all 26 stable `SLK-*` static verification rules with default severities (`error` vs `advice`), hardware
+  lists all 27 stable `SLK-*` static verification rules with default severities (`error` vs `advice`), hardware
   contracts, and actionable fix guidance.
 - **`sleek-ptx mcp`**:
   starts a pure-stdlib JSON-RPC 2.0 MCP server over stdio exposing `ptx_check`, `ptx_lint`, `ptx_rules`,
@@ -35,13 +35,13 @@ pip install sleek-ptx
 - **`sleek-ptx symbols`** (`--json`):
   dumps human-readable CUDA 13.5+ embedded device ELF symbol tables via `cuobjdump --dump-elf-symbols`.
 
-## 26-Rule `SLK-*` Catalog
+## 27-Rule `SLK-*` Catalog
 
 | Category | Rule IDs | Default Severity | What it checks |
 |---|---|---|---|
 | `fence` | `SLK-FENCE-001`, `SLK-FENCE-003` .. `SLK-FENCE-006` | `error` | `fence.proxy.async` before stage release/refill and bulk TMA stores, plain `cp.async` / 1-D bulk lifecycle, empty-barrier release pairing, bidirectional SMEM proxy fence, dynamic tensormap proxy fence |
 | `fence` | `SLK-FENCE-002` | `advice` (`error` with `--strict`) | `bar.warp.sync` between `fence.proxy.async` and elected-lane stage release |
-| `counts` | `SLK-COUNT-001`, `SLK-COUNT-002`, `SLK-MBAR-001`, `SLK-BAR-001` | `error` | Provable `mbarrier.arrive.expect_tx` byte counts and `mbarrier.init` arrival counts, zero-count/un-elected barrier issue, named barrier thread-count/divergence traps |
+| `counts` | `SLK-COUNT-001`, `SLK-COUNT-002`, `SLK-MBAR-001`, `SLK-BAR-001`, `SLK-BAR-002` | `error` | Provable `mbarrier.arrive.expect_tx` byte counts and `mbarrier.init` arrival counts, zero-count/un-elected barrier issue, named barrier thread-count/divergence traps, loop back-edge SMEM WAR races |
 | `tcgen05` | `SLK-TCGEN05-001` .. `004`, `006`, `008`, `009` | `error` | TMEM `alloc`/`relinquish`/`dealloc` pairing, multi-warp sync, `cta_group::{1,2}` & `.cluster` alignment, TMEM column bounds, elected-lane `tcgen05.commit`, epilogue TMA proxy fence, `fence.mbarrier_init.release.cluster`, `wait::st`, TMEM `cp`/MMA WAR hazard |
 | `tcgen05` | `SLK-TCGEN05-005`, `SLK-TCGEN05-007` | `advice` (`error` with `--strict`) | `tcgen05.wait::ld` ordering after `tcgen05.ld` and `tcgen05.fence::{after,before}_thread_sync` around cross-warp TMEM transfer ops |
 | `pdl` | `SLK-PDL-001`, `SLK-PDL-002`, `SLK-PDL-003` | `error` | Unpredicated `griddepcontrol.wait` dominating global reads (`001`), preceding `griddepcontrol.launch_dependents` (`002`), and primary global store drain before `launch_dependents` (`003`) |
@@ -78,7 +78,7 @@ jobs:
 
 Optional inputs include `strict`, `pdl-entry-wait`, `rules`, `baseline`, `sarif-file`, `python-version`, and `sleek-ptx-version` (pin a PyPI release or set `local` to install `./packages/sleek-ptx`). Outputs expose `verdict`, `sarif-path`, and `findings-count` alongside a `$GITHUB_STEP_SUMMARY` Markdown table.
 
-To reproduce the zero-GPU 26-rule empirical corpus audit (clean Blackwell PTX corpus, paired unfenced race controls, advice vs `--strict` separation, SARIF 2.1.0 validation, and throughput), run `python scripts/run_ptx_corpus_audit.py --check` (`results/benchmarks/ptx_corpus_audit.json`).
+To reproduce the zero-GPU 27-rule empirical corpus audit (clean Blackwell PTX corpus, paired unfenced race controls, advice vs `--strict` separation, SARIF 2.1.0 validation, and throughput), run `python scripts/run_ptx_corpus_audit.py --check` (`results/benchmarks/ptx_corpus_audit.json`).
 
 The lint is a static pattern and CFG check on PTX, not a full hardware proof: full rule contracts, failing/fixed PTX
 examples, CI recipes, and the Python API are documented at [ologan.com/docs/ptx-rules/](https://ologan.com/docs/ptx-rules/)

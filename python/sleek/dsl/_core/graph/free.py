@@ -152,7 +152,7 @@ def _infer_free_roles(inputs: list[Any], all_tensors: list[Any], w: Where | None
         elif tuple(sp.dims) == shape[:1]:
             kinds.append("row")
         elif not is_3d and len(sp.dims) == 2 and sp.dims[0] == shape[0] and sp.dims[1].typical is not None and sp.dims[1] != shape[1]:
-            kinds.append("in")
+            kinds.append("row" if sp.dims[1].typical == 1 else "in")
         elif tuple(sp.dims) == (cols_dim,):
             kinds.append("col")
         else:

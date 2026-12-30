@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from ... import _capture
+from ... import _capture, _native
 from ..._aot import (
     CuteAotLauncher,
     compile_cute_factory_aot,
@@ -58,6 +58,7 @@ from ._validation import (
     validate_nvfp4_col_quant,
     validate_nvfp4_dual_amax,
     validate_nvfp4_layout,
+    validate_nvfp4_per_row_quant,
     validate_nvfp4_row_quant,
     validate_nvfp4_weight_2d_quant,
     validate_splitk_reduce_scaled,
@@ -78,6 +79,23 @@ _DEFAULT_FP8_EPS = 1e-12
 _NVFP4_DEFAULT_SIGN_MASK = 0x5A3C
 _NVFP4_CODE_DTYPES = ("float4_e2m1fn_x2", "uint8")
 _NVFP4_SCALE_DTYPES = ("float8_e4m3fn", "uint8")
+_NVFP4_PER_ROW_EXPECTED_PARAMS: tuple[str, ...] = ("uint64_t",) * 4 + ("uint32_t",) * 2 + ("int32_t", "cudaStream_t")
+
+
+def _param_type_tuple(params: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in params:
+        toks = str(raw).strip().split()
+        out.append(" ".join(toks[:-1]) if len(toks) > 1 else toks[0])
+    return tuple(out)
+
+
+def _verify_param_types(cobj: Any, expected_param_types: tuple[str, ...], export_name: str) -> None:
+    got = _param_type_tuple(cobj.params)
+    if got != expected_param_types:
+        raise RuntimeError(
+            f"CuTe AOT ABI mismatch for {export_name!r}: expected param types {expected_param_types!r}, got {got!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +457,35 @@ def get_nvfp4_quant_row_kernel(
         allow_spill=sp,
         cache_dir=cache_dir,
     )
+
+
+def get_nvfp4_quant_row_per_row_kernel(
+    target: str | None,
+    *,
+    in_dtype: str = "bfloat16",
+    pdl: bool = True,
+    allow_spill: bool = False,
+    cache_dir: str | Path | None = None,
+) -> CuteAotLauncher:
+    """Return cached :class:`CuteAotLauncher` for fused single-pass per-row 1x16 NVFP4 quantization."""
+    from ._nvfp4_cute import nvfp4_quant_row_per_row_spec
+
+    tgt = str(resolve_target(target))
+    kw, name = nvfp4_quant_row_per_row_spec(tgt, in_dtype=in_dtype, pdl=pdl)
+    sp = bool(allow_spill)
+    dev_id = int(_native.primary_device_ordinal())
+    runner = _get_nvfp4_runner(
+        ("nvfp4_qrow_perrow", dev_id, tgt, kw["in_dtype"], kw["use_f32x2"], kw["pdl"], kw["use_l2"], sp),
+        "make_nvfp4_quant_row_1x16_per_row",
+        kw,
+        target=tgt,
+        export_name=name,
+        pdl=kw["pdl"],
+        allow_spill=sp,
+        cache_dir=cache_dir,
+    )
+    _verify_param_types(runner._cobj, _NVFP4_PER_ROW_EXPECTED_PARAMS, name)
+    return runner
 
 
 def get_nvfp4_quant_col_kernel(
@@ -834,6 +881,61 @@ def launch_nvfp4_quant_row_1x16(
     )
     _bump_version(q_out)
     _bump_version(sf_out)
+
+
+def launch_nvfp4_quant_row_1x16_per_row(
+    x: Any,
+    q_out: Any,
+    sf_out: Any,
+    sa_out: Any,
+    *,
+    m: int,
+    k: int,
+    in_dtype: str = "bfloat16",
+    sf_layout: str = "cutlass_128x4",
+    nk: Any | None = None,
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+    cache_dir: str | Path | None = None,
+) -> None:
+    """Launch fused single-pass per-row 1x16 NVFP4 quantizer (1 CTA = 1 row, padding-CTA scale zeroing)."""
+    mi, ki, m_pad = validate_nvfp4_per_row_quant(
+        x,
+        q_out,
+        sf_out,
+        sa_out,
+        m=m,
+        k=k,
+        in_dtype=in_dtype,
+        sf_layout=sf_layout,
+        capturing=(_capture.depth > 0),
+    )
+    if q_out is None or sf_out is None or sa_out is None:
+        raise ValueError("launch_nvfp4_quant_row_1x16_per_row: 'q_out', 'sf_out', and 'sa_out' must not be None")
+    live_items = [("x", x), ("q_out", q_out), ("sf_out", sf_out), ("sa_out", sa_out)]
+    _check_primary_if_device(live_items, "launch_nvfp4_quant_row_1x16_per_row")
+    stream_ref = _pick_stream_ref(live_items)
+    eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+    if nk is None:
+        nk = get_nvfp4_quant_row_per_row_kernel(target, in_dtype=in_dtype, pdl=pdl, cache_dir=cache_dir)
+    elif hasattr(nk, "_cobj") and hasattr(nk._cobj, "params"):
+        _verify_param_types(nk._cobj, _NVFP4_PER_ROW_EXPECTED_PARAMS, str(getattr(nk, "name", "per_row_quant")))
+    nk.call(
+        int(x.data_ptr()),
+        int(q_out.data_ptr()),
+        int(sf_out.data_ptr()),
+        int(sa_out.data_ptr()),
+        mi,
+        ki,
+        m_pad,
+        stream=eff_stream,
+        ref=stream_ref,
+        keep_tensors=(x, q_out, sf_out, sa_out),
+    )
+    _bump_version(q_out)
+    _bump_version(sf_out)
+    _bump_version(sa_out)
 
 
 def launch_nvfp4_quant_col_1x16(
@@ -1248,6 +1350,73 @@ def _allocate_missing_nvfp4_workspace_and_sbuf(
     return part_buf, s_buf, ts_out, inv_out
 
 
+def _check_nvfp4_out_per_row_bst(
+    out: Any,
+    *,
+    fmt: BlockScaled,
+    expected_logical: tuple[int, int],
+    expected_code_shape: tuple[int, int],
+    expected_sf_bytes: int,
+    fn_name: str,
+) -> tuple[Any, Any, Any]:
+    if not isinstance(out, BlockScaledTensor):
+        raise TypeError(f"{fn_name}: out must be a BlockScaledTensor or None, got {type(out).__name__}")
+    ofmt = out.format
+    if (
+        ofmt.elem != fmt.elem
+        or ofmt.scale != fmt.scale
+        or ofmt.block_shape != fmt.block_shape
+        or ofmt.layout != fmt.layout
+        or ofmt.rule != fmt.rule
+        or ofmt.rounding != fmt.rounding
+        or ofmt.tensor_scale != fmt.tensor_scale
+    ):
+        raise ValueError(
+            f"{fn_name}: out.format ({ofmt.name}, rule={ofmt.rule!r}, rounding={ofmt.rounding!r}) "
+            f"does not match requested NVFP4 format ({fmt.name}, rule={fmt.rule!r}, rounding={fmt.rounding!r})"
+        )
+    if out.logical_shape != expected_logical:
+        raise ValueError(f"{fn_name}: out.logical_shape {out.logical_shape} != expected {expected_logical}")
+    if not out.is_k_major:
+        raise ValueError(f"{fn_name}: out.is_k_major must be True for scale_granularity='per_row'")
+    if tuple(int(d) for d in out.codes.shape) != expected_code_shape:
+        raise ValueError(
+            f"{fn_name}: out.codes shape {tuple(out.codes.shape)} != expected {expected_code_shape}"
+        )
+    c_dt = dtype_name(out.codes)
+    if c_dt not in _NVFP4_CODE_DTYPES:
+        raise TypeError(f"{fn_name}: out.codes must have dtype in {_NVFP4_CODE_DTYPES}, got {c_dt!r}")
+    s_dt = dtype_name(out.scales)
+    if s_dt not in _NVFP4_SCALE_DTYPES:
+        raise TypeError(f"{fn_name}: out.scales must have dtype in {_NVFP4_SCALE_DTYPES}, got {s_dt!r}")
+    sf_numel = (
+        int(out.scales.numel())
+        if callable(getattr(out.scales, "numel", None))
+        else (math.prod(int(d) for d in out.scales.shape) if hasattr(out.scales, "shape") else 0)
+    )
+    if sf_numel != expected_sf_bytes:
+        raise ValueError(f"{fn_name}: out.scales numel {sf_numel} != expected {expected_sf_bytes}")
+    if out.inv_tensor_scale is not None:
+        raise ValueError(
+            f"{fn_name}: out.inv_tensor_scale must be None for scale_granularity='per_row'"
+        )
+    if out.tensor_scale is None:
+        raise ValueError(
+            f"{fn_name}: pre-allocated out must provide non-None contiguous float32 CUDA "
+            "tensor_scale of shape (M,) or (M, 1) for scale_granularity='per_row'"
+        )
+    M = expected_logical[0]
+    _validate_nvfp4_f32_buf("out.tensor_scale", out.tensor_scale, min_numel=M, align=4, fn_name=fn_name)
+    if hasattr(out.tensor_scale, "shape"):
+        ts_shape = tuple(int(d) for d in out.tensor_scale.shape)
+        if ts_shape not in ((M,), (M, 1)):
+            raise ValueError(
+                f"{fn_name}: out.tensor_scale shape {ts_shape} must be {(M,)} or {(M, 1)} "
+                "for scale_granularity='per_row'"
+            )
+    return out.codes, out.scales, out.tensor_scale
+
+
 def _quantize_nvfp4_unified(
     x: Any,
     fmt: BlockScaled,
@@ -1255,6 +1424,7 @@ def _quantize_nvfp4_unified(
     *,
     is_k_major: bool,
     dual: bool,
+    scale_granularity: str = "per_tensor",
     out: Any,
     workspace: Any,
     seed: int,
@@ -1303,6 +1473,115 @@ def _quantize_nvfp4_unified(
         )
 
     qbs = pol.quant_block_shape
+    if scale_granularity == "per_row":
+        if not is_k_major:
+            raise NotImplementedError(
+                f"{fn}: scale_granularity='per_row' for NVFP4 requires K-major axis=-1"
+            )
+        if dual:
+            raise NotImplementedError(
+                f"{fn}: scale_granularity='per_row' for NVFP4 does not support dual=True"
+            )
+        if qbs not in (None, (1, 16)):
+            raise NotImplementedError(
+                f"{fn}: scale_granularity='per_row' for NVFP4 requires quant_block_shape in (None, (1, 16)), "
+                f"got {qbs}"
+            )
+        if pol.transform is not None:
+            raise NotImplementedError(
+                f"{fn}: scale_granularity='per_row' for NVFP4 does not support transform={pol.transform!r}"
+            )
+        if pol.rounding != "rn_satfinite":
+            raise NotImplementedError(
+                f"{fn}: scale_granularity='per_row' for NVFP4 does not support rounding={pol.rounding!r}"
+            )
+        if len(x.shape) != 2:
+            raise ValueError(f"{fn}: NVFP4 quantization expects 2-D tensor, got {tuple(x.shape)}")
+        M, K = int(x.shape[0]), int(x.shape[1])
+        if not getattr(x, "is_cuda", False):
+            raise TypeError(f"{fn}: x must live on CUDA")
+        in_dt = dtype_name(x)
+        if in_dt not in ("bfloat16", "float16", "float32"):
+            raise TypeError(
+                f"{fn}: NVFP4 expects input dtype in ('bfloat16', 'float16', 'float32'), got {in_dt!r}"
+            )
+        eff_target = str(resolve_target(target))
+        use_pdl = bool(pdl) and supports_pdl(eff_target)
+
+        q_out = sf_out = sa_out = None
+        if out is not None:
+            if not isinstance(out, BlockScaledTensor):
+                raise TypeError(f"{fn}: out must be a BlockScaledTensor or None, got {type(out).__name__}")
+            if M >= 1 and K >= 16 and (K % 16) == 0:
+                q_out, sf_out, sa_out = _check_nvfp4_out_per_row_bst(
+                    out,
+                    fmt=eff_fmt,
+                    expected_logical=(M, K),
+                    expected_code_shape=(M, K // 2),
+                    expected_sf_bytes=nvfp4_scale_buffer_bytes(M, K),
+                    fn_name=fn,
+                )
+
+        validate_nvfp4_per_row_quant(
+            x,
+            q_out,
+            sf_out,
+            sa_out,
+            m=M,
+            k=K,
+            in_dtype=in_dt,
+            sf_layout=eff_fmt.layout,
+            capturing=(_capture.depth > 0),
+        )
+        live_items = [("x", x), ("q_out", q_out), ("sf_out", sf_out), ("sa_out", sa_out)]
+        _check_primary_if_device(live_items, fn)
+        stream_ref = _pick_stream_ref(live_items)
+        eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+
+        nk_q = get_nvfp4_quant_row_per_row_kernel(
+            eff_target, in_dtype=in_dt, pdl=use_pdl, cache_dir=cache_dir
+        )
+        if out is None:
+            if _capture.depth > 0:
+                raise CaptureError(f"{fn}: 'out' must be pre-allocated during CUDA Graph capture")
+            code_dt = _alloc_nvfp4_code_dtype(x)
+            sf_bytes = nvfp4_scale_buffer_bytes(M, K)
+            with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+                q_out = alloc_like(stream_ref, (M, K // 2), dtype=code_dt)
+                sf_out = alloc_like(stream_ref, (sf_bytes,), dtype="uint8")
+                sa_out = alloc_like(stream_ref, (M,), dtype="float32")
+                _record_foreign_stream(q_out, foreign_ext)
+                _record_foreign_stream(sf_out, foreign_ext)
+                _record_foreign_stream(sa_out, foreign_ext)
+            out = BlockScaledTensor(
+                codes=q_out,
+                scales=sf_out,
+                format=eff_fmt,
+                logical_shape=(M, K),
+                block_axis=-1,
+                tensor_scale=sa_out,
+                inv_tensor_scale=None,
+            )
+
+        if _capture.depth > 0:
+            _capture.keep(x, q_out, sf_out, sa_out)
+        launch_nvfp4_quant_row_1x16_per_row(
+            x,
+            q_out,
+            sf_out,
+            sa_out,
+            m=M,
+            k=K,
+            in_dtype=in_dt,
+            sf_layout=eff_fmt.layout,
+            nk=nk_q,
+            target=eff_target,
+            stream=eff_stream,
+            pdl=use_pdl,
+            cache_dir=cache_dir,
+        )
+        return out
+
     if qbs is not None and qbs not in ((1, 16), (16, 16)):
         raise NotImplementedError(
             f"{fn}: NVFP4 quant_block_shape={qbs} is not implemented; expected None, (1, 16), or (16, 16)"
@@ -1742,6 +2021,7 @@ def quantize_blockscaled(
     *,
     axis: int = -1,
     dual: bool = False,
+    scale_granularity: str = "per_tensor",
     out: BlockScaledTensor | tuple[BlockScaledTensor, BlockScaledTensor] | None = None,
     workspace: Any = None,
     seed: int = 0,
@@ -1756,7 +2036,7 @@ def quantize_blockscaled(
 
     Dispatches strictly to Layer-2 CuTe AOT kernels with zero upward imports, fail-loud
     precondition guards, and zero allocations during CUDA Graph capture when ``out`` (and
-    ``workspace`` for 2-level NVFP4) are pre-allocated.
+    ``workspace`` for 2-level per-tensor NVFP4) are pre-allocated.
     """
     fn = "quantize_blockscaled"
     if not isinstance(fmt, BlockScaled):
@@ -1766,6 +2046,10 @@ def quantize_blockscaled(
         raise TypeError(f"{fn}: policy must be a QuantPolicy or None, got {type(policy).__name__}")
     if not isinstance(dual, bool):
         raise TypeError(f"{fn}: dual must be a bool, got {type(dual).__name__}")
+    if not isinstance(scale_granularity, str) or scale_granularity not in ("per_tensor", "per_row"):
+        raise ValueError(
+            f"{fn}: scale_granularity must be 'per_tensor' or 'per_row', got {scale_granularity!r}"
+        )
     if not hasattr(x, "shape"):
         raise TypeError(f"{fn}: x must be a CUDA tensor with a .shape attribute, got {type(x).__name__}")
 
@@ -1774,6 +2058,11 @@ def quantize_blockscaled(
             f"{fn}: QuantPolicy.nan_policy={pol.nan_policy!r} is not implemented (only 'propagate')"
         )
     is_nvfp4_1x16 = (fmt.elem == dt.e2m1 and fmt.scale == dt.e4m3 and fmt.block_shape == (1, 16))
+    if scale_granularity == "per_row" and not is_nvfp4_1x16:
+        raise NotImplementedError(
+            f"{fn}: scale_granularity='per_row' is only supported for NVFP4 (e2m1, e4m3, 1x16), "
+            f"not {fmt.name!r}"
+        )
     if fmt.layout == "sm103_8x4x4" and not is_nvfp4_1x16:
         raise NotImplementedError(
             f"{fn}: GPU quantization for layout='sm103_8x4x4' is only supported for NVFP4 (e2m1, e4m3, 1x16), "
@@ -1799,6 +2088,7 @@ def quantize_blockscaled(
             pol,
             is_k_major=is_k_major,
             dual=dual,
+            scale_granularity=scale_granularity,
             out=out,
             workspace=workspace,
             seed=seed,
@@ -1970,12 +2260,14 @@ _LAZY: dict[str, tuple[str, str]] = {
     "NVFP4_VALID_IN_DTYPES": ("._nvfp4_cute", "NVFP4_VALID_IN_DTYPES"),
     "NVFP4_VALID_RHT_MODES": ("._nvfp4_cute", "NVFP4_VALID_RHT_MODES"),
     "list_nvfp4_quant_aot_specs": ("._nvfp4_cute", "list_nvfp4_quant_aot_specs"),
+    "list_nvfp4_quant_per_row_aot_specs": ("._nvfp4_cute", "list_nvfp4_quant_per_row_aot_specs"),
     "make_nvfp4_amax_dual_finalize": ("._nvfp4_cute", "make_nvfp4_amax_dual_finalize"),
     "make_nvfp4_amax_dual_part": ("._nvfp4_cute", "make_nvfp4_amax_dual_part"),
     "make_nvfp4_amax_finalize": ("._nvfp4_cute", "make_nvfp4_amax_finalize"),
     "make_nvfp4_amax_part": ("._nvfp4_cute", "make_nvfp4_amax_part"),
     "make_nvfp4_quant_col_1x16": ("._nvfp4_cute", "make_nvfp4_quant_col_1x16"),
     "make_nvfp4_quant_row_1x16": ("._nvfp4_cute", "make_nvfp4_quant_row_1x16"),
+    "make_nvfp4_quant_row_1x16_per_row": ("._nvfp4_cute", "make_nvfp4_quant_row_1x16_per_row"),
     "make_nvfp4_quant_weight_2d_16x16": ("._nvfp4_cute", "make_nvfp4_quant_weight_2d_16x16"),
     "nvfp4_amax_dual_finalize_spec": ("._nvfp4_cute", "nvfp4_amax_dual_finalize_spec"),
     "nvfp4_amax_dual_grid": ("._nvfp4_cute", "nvfp4_amax_dual_grid"),
@@ -1985,6 +2277,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "nvfp4_amax_part_spec": ("._nvfp4_cute", "nvfp4_amax_part_spec"),
     "nvfp4_amax_use_single_cta": ("._nvfp4_cute", "nvfp4_amax_use_single_cta"),
     "nvfp4_quant_col_spec": ("._nvfp4_cute", "nvfp4_quant_col_spec"),
+    "nvfp4_quant_row_per_row_spec": ("._nvfp4_cute", "nvfp4_quant_row_per_row_spec"),
     "nvfp4_quant_row_spec": ("._nvfp4_cute", "nvfp4_quant_row_spec"),
     "nvfp4_quant_weight_2d_spec": ("._nvfp4_cute", "nvfp4_quant_weight_2d_spec"),
     "nvfp4_scale_buffer_bytes": ("._nvfp4_cute", "nvfp4_scale_buffer_bytes"),
@@ -2023,21 +2316,25 @@ __all__ = [
     "get_nvfp4_amax_kernels",
     "get_nvfp4_quant_col_kernel",
     "get_nvfp4_quant_row_kernel",
+    "get_nvfp4_quant_row_per_row_kernel",
     "get_nvfp4_quant_weight_2d_kernel",
     "launch_nvfp4_amax",
     "launch_nvfp4_amax_dual",
     "launch_nvfp4_quant_col_1x16",
     "launch_nvfp4_quant_row_1x16",
+    "launch_nvfp4_quant_row_1x16_per_row",
     "launch_nvfp4_quant_weight_2d_16x16",
     "list_fp8_block_quant_aot_specs",
     "list_mx8_quant_configs",
     "list_nvfp4_quant_aot_specs",
+    "list_nvfp4_quant_per_row_aot_specs",
     "make_nvfp4_amax_dual_finalize",
     "make_nvfp4_amax_dual_part",
     "make_nvfp4_amax_finalize",
     "make_nvfp4_amax_part",
     "make_nvfp4_quant_col_1x16",
     "make_nvfp4_quant_row_1x16",
+    "make_nvfp4_quant_row_1x16_per_row",
     "make_nvfp4_quant_weight_2d_16x16",
     "make_quantize_fp8_128x128_kernel",
     "make_quantize_fp8_1x128_kernel",
@@ -2049,6 +2346,7 @@ __all__ = [
     "nvfp4_amax_part_spec",
     "nvfp4_amax_use_single_cta",
     "nvfp4_quant_col_spec",
+    "nvfp4_quant_row_per_row_spec",
     "nvfp4_quant_row_spec",
     "nvfp4_quant_weight_2d_spec",
     "nvfp4_scale_buffer_bytes",
@@ -2068,6 +2366,7 @@ __all__ = [
     "validate_nvfp4_col_quant",
     "validate_nvfp4_dual_amax",
     "validate_nvfp4_layout",
+    "validate_nvfp4_per_row_quant",
     "validate_nvfp4_row_quant",
     "validate_nvfp4_weight_2d_quant",
     "validate_splitk_reduce_scaled",

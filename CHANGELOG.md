@@ -7,6 +7,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-30
+
+### Added
+
+- **Quantized Paged KV Cache, Split-KV Decode & Host-RAM Offload (`sleek.paged_kv`, `crates/sleek-native`):**
+  - Extended `PagedKVCache` and `plan_kv_layer_vram` for FP8 E4M3, INT8, and asymmetric KV storage (with scale bytes), Split-KV paged decode (`resolve_paged_kv_splits`, `paged_kv_decode_scratch_shapes`), fused `write_and_decode_paged_kv`, dequant-gathering `gather_paged_kv`, and `BlockAllocator` `namespace` isolation for copy-on-write prefix sharing.
+  - Added portable pinned host-RAM tiering (`HostBlockPool`, `OffloadHandle`, `offload_blocks`, `reload_blocks`) with async DMA and on-the-fly INT8/FP8 pack/unpack CuTe AOT kernels (`list_paged_kv_extended_aot_specs`, `precompile_paged_kv_extended_kernels`, `list_paged_kv_offload_aot_specs`, `precompile_paged_kv_offload_kernels`), plus `stream_capture_id` (`cuStreamGetCaptureInfo_v2`) in `crates/sleek-native` and `_CAPTURE_GEN` tracking in `sleek.cuda`.
+  - Re-exported `gather_paged_kv`, `paged_kv_decode`, `paged_kv_decode_scratch_shapes`, `paged_kv_prefill`, `resolve_paged_kv_splits`, `rope_and_write_paged_kv`, and `write_and_decode_paged_kv` through `sleek.ops`.
+- **Varlen & Slot-Indexed SSM / Linear-Attention Primitives & INT8 State Compression (`sleek.ssm`):**
+  - Added document-boundary (`doc_id` / `doc_slot_ids` / `doc_state`) and slot-indexed (`state_slot_ids` / `has_slot_ids`) updates plus configurable `state_dtype` and `keep_start_gate` across `causal_conv1d`, `gated_deltanet_*`, `gated_deltaproduct_*`, and `mamba2_ssd_*` paths.
+  - Added zero-PyTorch symmetric INT8 recurrent state compression (`pack_state_int8`, `unpack_state_int8`, `state_compress_aot_spec`) with indirect `slot_ids` indexing and `v`/`k`/`head` scale axes.
+- **Graph-Capturable GPU Sampling State & Heterogeneous Multi-Linear GEMM (`sleek.models.serve`, `sleek.quant`):**
+  - Added `GpuSamplingState`, `GpuSamplingConfig`, `compute_inv_temperature_f32`, `derive_request_seed`, `lowbias32_u32`, `sample_top_k_p_step_cpu`, and `validate_sampling_params` backed by Layer-2 CuTe AOT `sleek_serving_gpu_sample_step_top_kp` (slot-independent counter RNG, 2-level BF16 radix histogram, zero global scratch, offline-safe `ensure_compiled`) and registered `models_serve` (`list_serving_aot_specs`, `precompile_serving_kernels`) in `sleek.aot`.
+  - Added `multi_linear_gemm`, `multi_linear_gemm_scratch_shape`, `list_multi_linear_gemm_aot_specs`, and `rows_per_cta=64` dispatch in `build_multi_linear_desc` for heterogeneous mixed-format (BF16 + MXFP8 + NVFP4) Tensor-Core multi-projection GEMMs.
+- **Per-Row NVFP4 Quantization, Per-Row Split-K Reduce & Sparse Column Residual Protection (`sleek.quant`, `sleek.splitk`, `sleek.aot`):**
+  - Added single-pass `0 B`-spill per-row 1×16 NVFP4 activation quantization (`scale_granularity="per_row"` in `quantize_blockscaled`, returning per-row scales in `BlockScaledTensor.tensor_scale` with `inv_tensor_scale=None`; CuTe factory/spec `make_nvfp4_quant_row_1x16_per_row` and `nvfp4_quant_row_per_row_spec` in `sleek.quant._blockscaled`, with `list_nvfp4_quant_{,per_row_}aot_specs` lazily re-exported in `sleek.quant` via PEP 562) with 64-bit scale-factor addressing and padding-CTA zeroing.
+  - Added per-row `s_a` support (`per_row_sa=True` in `splitk_reduce_scaled_spec` / `get_splitk_reduce_scaled_kernel` / `launch_splitk_reduce_scaled`, auto-dispatched in `sleek.splitk.splitk_reduce_scaled` when `s_a.numel() > 1`) and C-ABI parameter-type verification across vec4 and scalar-tail paths.
+  - Added massive-activation column protection (`ColumnQuantAudit`, `audit_quant_columns`, `compute_smooth_scales`, `SparseColumnResidual`, `extract_sparse_col_residual`, `add_sparse_col_residual` with `epilogue="none"|"relu2"`, strided output slices, and hardware PDL launch wiring, `list_sparse_col_residual_aot_specs`, `precompile_sparse_col_residual_kernels`) and registered `"quant_sparse_col"` in `sleek.aot._registry`.
+- **`@kernel` DSL Row Broadcasting (`sleek.dsl`):**
+  - Added `[M, 1]` row-input broadcasting support across `map`, `rows`, `cta_rows`, `cta_reduce`, and `dual_quantize` emitters (`mathform.py`, `plan/families.py`).
+- **Offline `ExternalKernel` AOT Persistence & Static PTX Rule `SLK-BAR-002` (`sleek._aot`, `sleek.kernel`, `sleek-ptx`):**
+  - Added `ExternalKernel` offline AOT cache persistence with pruned AST callable dependency signatures (`_external_aot_cache_key`, `_external_spec_hash`, `_external_callable_source_sig`) and eager `.load()` on `DSLKernelHandle` / `CompiledKernel` (refused during CUDA Graph capture with `CaptureError`).
+  - Added the 27th `sleek-ptx` static rule `SLK-BAR-002` (error: loop back-edge shared-memory WAR race without unconditional `bar.sync 0`, with shifted ping-pong mask handling and 1,338-line test suite; `27/27` rules covered, `55` unique clean PTX bodies, `F1 = 1.0`). Unifies `sleek lint` at 68 rules (`27` `sleek-ptx` + repository/DSL/AOT rules).
+
+### Fixed
+
+- **Wheel-Safe CPU Worker Budget (`sleek._cpu_budget`):**
+  - Moved `worker_limit()` and `MAX_WORKERS_OUTSIDE_CPU_HOLD` to Layer-0 `sleek._cpu_budget` (honoring `SLEEK_CPU_LIMIT`), re-exporting them through `sleek._kernel_store` and using `worker_limit()` directly in `sleek.hosted` so release wheels never fail importing dev-only helpers.
+- **Inspect `--allow-spill` Forwarding (`sleek._cli.local`):**
+  - Forwarded `allow_spill=bool(args.allow_spill)` into artifact compilation during `sleek inspect`.
+- **Skills & Public Adversarial Catalogs (`.agents/skills/`):**
+  - Updated bundled `.agents/skills/` rule counts (`27` `sleek-ptx` / `68` `sleek lint` rules) and public adversarial review catalogs (`catalog-aot-packaging.md`, `catalog-graphs-streams.md`, `catalog-kernels-ptx.md`, including CuTe `.launch(...)` `use_pdl=use_pdl` / `get_cached_aot_launcher(..., pdl=use_pdl)` wiring).
+
 ## [0.3.1] - 2026-12-29
 
 ### Added

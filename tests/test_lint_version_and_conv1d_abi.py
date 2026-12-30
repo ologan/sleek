@@ -122,7 +122,7 @@ def test_all_conv1d_launchers_specify_expected_param_types() -> None:
             for ty in val:
                 assert ty in _conv1d._PARAM_CTYPE, f"{name} has unknown C-ABI type {ty!r}"
             expected_consts[name] = val
-    assert len(expected_consts) == 11, f"Expected 11 conv1d ABI tuples, got {sorted(expected_consts)}"
+    assert len(expected_consts) == 15, f"Expected 15 conv1d ABI tuples, got {sorted(expected_consts)}"
 
     checked_calls = 0
     for node in ast.walk(tree):
@@ -174,6 +174,7 @@ def test_conv1d_all_helpers_wire_expected_param_types(monkeypatch: pytest.Monkey
 
     calls = [
         lambda: _conv1d._get_fwd_kernel("sm_120a", 4, "bfloat16", "bfloat16", False, "bfloat16", True, False),
+        lambda: _conv1d._get_fwd_kernel("sm_120a", 4, "bfloat16", "bfloat16", False, "bfloat16", True, True, has_state_in=True),
         lambda: _conv1d._get_bwd_fused_kernel("sm_120a", 4, "bfloat16", "bfloat16", False, "bfloat16", True, False),
         lambda: _conv1d._get_bwd_reduce_kernel("sm_120a", 4, False, "float32", "float32"),
         lambda: _conv1d._get_bwd_dx_kernel("sm_120a", 4, "bfloat16", "bfloat16", False, "bfloat16", True, False),
@@ -181,8 +182,11 @@ def test_conv1d_all_helpers_wire_expected_param_types(monkeypatch: pytest.Monkey
             "sm_120a", 4, "bfloat16", "bfloat16", False, "bfloat16", True, False, "float32", "float32"
         ),
         lambda: _conv1d._get_step_kernel("sm_120a", 4, "bfloat16", "bfloat16", "bfloat16", False, "bfloat16", True, False),
+        lambda: _conv1d._get_step_kernel("sm_120a", 4, "bfloat16", "bfloat16", "bfloat16", False, "bfloat16", True, False, has_slot_ids=True),
         lambda: _conv1d._get_extract_state_kernel("sm_120a", "bfloat16", "bfloat16", True),
+        lambda: _conv1d._get_extract_state_kernel("sm_120a", "bfloat16", "bfloat16", True, has_doc_id=True),
         lambda: _conv1d._get_conv1d_l2norm_step_kernel("sm_120a", 4, 64, True, True),
+        lambda: _conv1d._get_conv1d_l2norm_step_kernel("sm_120a", 4, 64, True, True, has_slot_ids=True),
         lambda: _conv1d._get_l2_normalize_strided_kernel("sm_120a", "bfloat16", "bfloat16", 64, True),
         lambda: _conv1d._get_l2_normalize_strided_kernel("sm_120a", "bfloat16", "bfloat16", None, True),
         lambda: _conv1d._get_copy_col_slice_kernel("sm_120a", "bfloat16", True),

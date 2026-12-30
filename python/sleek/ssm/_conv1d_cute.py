@@ -583,8 +583,6 @@ def make_causal_conv1d_fwd_kernel(
     use_silu = bool(silu)
     use_doc = bool(has_doc_id)
     use_state_in = bool(has_state_in)
-    if use_doc and use_state_in:
-        raise ValueError("has_state_in=True is not supported with has_doc_id=True")
     st_dt = x_dt if (not use_state_in or state_in_dtype is None) else str(state_in_dtype)
     use_v2 = bool(vec2)
     use_pdl = bool(pdl)
@@ -602,6 +600,418 @@ def make_causal_conv1d_fwd_kernel(
         if (use_v2 and not use_doc and not use_state_in and x_dt != "float32" and w_dt != "float32")
         else 8
     )
+
+    if use_doc and use_state_in:
+        @cute.kernel
+        def _conv1d_fwd_doc_state_kernel(
+            x_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            bias_ptr: cutlass.Uint64,
+            doc_ptr: cutlass.Uint64,
+            state_in_ptr: cutlass.Uint64,
+            out_ptr: cutlass.Uint64,
+            T: cutlass.Uint32,
+            D: cutlass.Uint32,
+            tile_t: cutlass.Uint32,
+            doc_slot_ids_ptr: cutlass.Uint64,
+            num_docs: cutlass.Uint32,
+            num_slots: cutlass.Uint32,
+        ):
+            db_i, st_i, b_i = arch.block_idx()
+            tid_i, _, _ = arch.thread_idx()
+            db = cutlass.Uint32(db_i)
+            st = cutlass.Uint32(st_i)
+            b = cutlass.Uint32(b_i)
+            tid = cutlass.Uint32(tid_i)
+            lane = tid & cutlass.Uint32(31)
+            warp = tid >> cutlass.Uint32(5)
+
+            if cutlass.const_expr(use_v2):
+                d = db * cutlass.Uint32(block_d) + (lane << cutlass.Uint32(1))
+            else:
+                d = db * cutlass.Uint32(block_d) + lane
+            st_w = (st << cutlass.Uint32(2)) + warp
+            t_start = st_w * tile_t
+            inb = (d < D) and (t_start < T)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_wait()
+
+            if inb:
+                t_end = t_start + tile_t
+                if t_end > T:
+                    t_end = T
+
+                d64 = cutlass.Uint64(d)
+                D64 = cutlass.Uint64(D)
+                row_bytes = D64 << cutlass.Uint64(x_sh)
+                bt0 = cutlass.Uint64(b) * cutlass.Uint64(T) + cutlass.Uint64(t_start)
+                elem_bytes = (bt0 * D64 + d64) << cutlass.Uint64(x_sh)
+                xp = x_ptr + elem_bytes
+                outp = out_ptr + elem_bytes
+                docp = doc_ptr + (bt0 << cutlass.Uint64(2))
+
+                wp = w_ptr + ((d64 * cutlass.Uint64(K)) << cutlass.Uint64(w_sh))
+                w0_0 = op.ld1_f32(wp, w_dt, nc=True)
+                w0_1 = op.ld1_f32(wp + cutlass.Uint64(w_eb), w_dt, nc=True)
+                w0_2 = cutlass.Float32(0.0)
+                w0_3 = cutlass.Float32(0.0)
+                if cutlass.const_expr(K >= 3):
+                    w0_2 = op.ld1_f32(wp + cutlass.Uint64(2 * w_eb), w_dt, nc=True)
+                if cutlass.const_expr(K == 4):
+                    w0_3 = op.ld1_f32(wp + cutlass.Uint64(3 * w_eb), w_dt, nc=True)
+
+                w1_0 = cutlass.Float32(0.0)
+                w1_1 = cutlass.Float32(0.0)
+                w1_2 = cutlass.Float32(0.0)
+                w1_3 = cutlass.Float32(0.0)
+                if cutlass.const_expr(use_v2):
+                    wp1 = wp + cutlass.Uint64(K * w_eb)
+                    w1_0 = op.ld1_f32(wp1, w_dt, nc=True)
+                    w1_1 = op.ld1_f32(wp1 + cutlass.Uint64(w_eb), w_dt, nc=True)
+                    if cutlass.const_expr(K >= 3):
+                        w1_2 = op.ld1_f32(wp1 + cutlass.Uint64(2 * w_eb), w_dt, nc=True)
+                    if cutlass.const_expr(K == 4):
+                        w1_3 = op.ld1_f32(wp1 + cutlass.Uint64(3 * w_eb), w_dt, nc=True)
+
+                b0 = cutlass.Float32(0.0)
+                b1 = cutlass.Float32(0.0)
+                if cutlass.const_expr(use_bias):
+                    bp = bias_ptr + (d64 << cutlass.Uint64(b_sh))
+                    b0 = op.ld1_f32(bp, b_dt, nc=True)
+                    if cutlass.const_expr(use_v2):
+                        b1 = op.ld1_f32(bp + cutlass.Uint64(b_eb), b_dt, nc=True)
+
+                st_row_bytes = D64 * cutlass.Uint64(st_eb)
+                st_slot_stride = st_row_bytes * cutlass.Uint64(K - 1)
+                st_d_off = d64 * cutlass.Uint64(st_eb)
+
+                x0_0 = cutlass.Float32(0.0)
+                x0_1 = cutlass.Float32(0.0)
+                x0_2 = cutlass.Float32(0.0)
+                x0_3 = cutlass.Float32(0.0)
+                x1_0 = cutlass.Float32(0.0)
+                x1_1 = cutlass.Float32(0.0)
+                x1_2 = cutlass.Float32(0.0)
+                x1_3 = cutlass.Float32(0.0)
+                doc_0 = cutlass.Int32(-1)
+                doc_1 = cutlass.Int32(-1)
+                doc_2 = cutlass.Int32(-1)
+                doc_3 = cutlass.Int32(-1)
+
+                # Tile halo prologue: if warp starts mid-document (match_len in 1..K-1),
+                # populate matching taps from x and older missing taps from conv_state_in[slot].
+                # If match_len == 0, leave doc_{K-1} == -1 so loop iteration 0 loads all K-1 rows.
+                doc_p0 = op.ld_g_i32(docp)
+                match_len = cutlass.Uint32(0)
+                if doc_p0 >= cutlass.Int32(0):
+                    if t_start >= cutlass.Uint32(1):
+                        if op.ld_g_i32(docp - cutlass.Uint64(4)) == doc_p0:
+                            match_len = cutlass.Uint32(1)
+                            if cutlass.const_expr(K >= 3):
+                                if t_start >= cutlass.Uint32(2):
+                                    if op.ld_g_i32(docp - cutlass.Uint64(8)) == doc_p0:
+                                        match_len = cutlass.Uint32(2)
+                                        if cutlass.const_expr(K == 4):
+                                            if t_start >= cutlass.Uint32(3):
+                                                if op.ld_g_i32(docp - cutlass.Uint64(12)) == doc_p0:
+                                                    match_len = cutlass.Uint32(3)
+                if match_len >= cutlass.Uint32(1):
+                    # Always load h = 1 (slot K-1) from xp - row_bytes
+                    if cutlass.const_expr(K == 2):
+                        doc_1 = doc_p0
+                        if cutlass.const_expr(use_v2):
+                            x0_1, x1_1 = op.ld2_f32(xp - row_bytes, x_dt)
+                        else:
+                            x0_1 = op.ld1_f32(xp - row_bytes, x_dt)
+                    elif cutlass.const_expr(K == 3):
+                        doc_2 = doc_p0
+                        if cutlass.const_expr(use_v2):
+                            x0_2, x1_2 = op.ld2_f32(xp - row_bytes, x_dt)
+                        else:
+                            x0_2 = op.ld1_f32(xp - row_bytes, x_dt)
+                        if match_len >= cutlass.Uint32(2):
+                            doc_1 = doc_p0
+                            if cutlass.const_expr(use_v2):
+                                x0_1, x1_1 = op.ld2_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                            else:
+                                x0_1 = op.ld1_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                        else:
+                            s_raw = doc_p0
+                            if doc_slot_ids_ptr != cutlass.Uint64(0):
+                                if cutlass.Uint32(doc_p0) < num_docs:
+                                    s_raw = op.ld_g_i32(doc_slot_ids_ptr + (cutlass.Uint64(doc_p0) << cutlass.Uint64(2)))
+                                else:
+                                    s_raw = cutlass.Int32(-1)
+                            if (s_raw >= cutlass.Int32(0)) and (cutlass.Uint32(s_raw) < num_slots):
+                                sp1 = state_in_ptr + cutlass.Uint64(s_raw) * st_slot_stride + st_row_bytes + st_d_off
+                                doc_1 = doc_p0
+                                if cutlass.const_expr(use_v2):
+                                    x0_1, x1_1 = op.ld2_f32(sp1, st_dt)
+                                else:
+                                    x0_1 = op.ld1_f32(sp1, st_dt)
+                    else:
+                        doc_3 = doc_p0
+                        if cutlass.const_expr(use_v2):
+                            x0_3, x1_3 = op.ld2_f32(xp - row_bytes, x_dt)
+                        else:
+                            x0_3 = op.ld1_f32(xp - row_bytes, x_dt)
+                        if match_len >= cutlass.Uint32(3):
+                            doc_2 = doc_p0
+                            doc_1 = doc_p0
+                            if cutlass.const_expr(use_v2):
+                                x0_2, x1_2 = op.ld2_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                                x0_1, x1_1 = op.ld2_f32(xp - row_bytes * cutlass.Uint64(3), x_dt)
+                            else:
+                                x0_2 = op.ld1_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                                x0_1 = op.ld1_f32(xp - row_bytes * cutlass.Uint64(3), x_dt)
+                        else:
+                            s_raw = doc_p0
+                            if doc_slot_ids_ptr != cutlass.Uint64(0):
+                                if cutlass.Uint32(doc_p0) < num_docs:
+                                    s_raw = op.ld_g_i32(doc_slot_ids_ptr + (cutlass.Uint64(doc_p0) << cutlass.Uint64(2)))
+                                else:
+                                    s_raw = cutlass.Int32(-1)
+                            s_ok = (s_raw >= cutlass.Int32(0)) and (cutlass.Uint32(s_raw) < num_slots)
+                            sb_p = state_in_ptr + cutlass.Uint64(s_raw) * st_slot_stride + st_d_off
+                            if match_len >= cutlass.Uint32(2):
+                                doc_2 = doc_p0
+                                if cutlass.const_expr(use_v2):
+                                    x0_2, x1_2 = op.ld2_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                                else:
+                                    x0_2 = op.ld1_f32(xp - row_bytes * cutlass.Uint64(2), x_dt)
+                                if s_ok:
+                                    sp1 = sb_p + (st_row_bytes << cutlass.Uint64(1))
+                                    doc_1 = doc_p0
+                                    if cutlass.const_expr(use_v2):
+                                        x0_1, x1_1 = op.ld2_f32(sp1, st_dt)
+                                    else:
+                                        x0_1 = op.ld1_f32(sp1, st_dt)
+                            else:
+                                if s_ok:
+                                    sp1 = sb_p + st_row_bytes
+                                    sp2 = sp1 + st_row_bytes
+                                    doc_1 = doc_p0
+                                    doc_2 = doc_p0
+                                    if cutlass.const_expr(use_v2):
+                                        x0_1, x1_1 = op.ld2_f32(sp1, st_dt)
+                                        x0_2, x1_2 = op.ld2_f32(sp2, st_dt)
+                                    else:
+                                        x0_1 = op.ld1_f32(sp1, st_dt)
+                                        x0_2 = op.ld1_f32(sp2, st_dt)
+
+                t = t_start
+                while t < t_end:
+                    x0_0 = x0_1
+                    if cutlass.const_expr(use_v2):
+                        x1_0 = x1_1
+                    doc_0 = doc_1
+                    if cutlass.const_expr(K >= 3):
+                        x0_1 = x0_2
+                        if cutlass.const_expr(use_v2):
+                            x1_1 = x1_2
+                        doc_1 = doc_2
+                    if cutlass.const_expr(K == 4):
+                        x0_2 = x0_3
+                        if cutlass.const_expr(use_v2):
+                            x1_2 = x1_3
+                        doc_2 = doc_3
+
+                    doc_cur = op.ld_g_i32(docp)
+                    if cutlass.const_expr(K == 2):
+                        doc_prev = doc_0
+                        doc_1 = doc_cur
+                    elif cutlass.const_expr(K == 3):
+                        doc_prev = doc_1
+                        doc_2 = doc_cur
+                    else:
+                        doc_prev = doc_2
+                        doc_3 = doc_cur
+                    valid_tok = doc_cur >= cutlass.Int32(0)
+
+                    y0 = cutlass.Float32(0.0)
+                    y1 = cutlass.Float32(0.0)
+                    if valid_tok:
+                        # Doc-start boundary: pull all K-1 left halo rows from conv_state_in[slot].
+                        if doc_prev != doc_cur:
+                            s_raw = doc_cur
+                            if doc_slot_ids_ptr != cutlass.Uint64(0):
+                                if cutlass.Uint32(doc_cur) < num_docs:
+                                    s_raw = op.ld_g_i32(doc_slot_ids_ptr + (cutlass.Uint64(doc_cur) << cutlass.Uint64(2)))
+                                else:
+                                    s_raw = cutlass.Int32(-1)
+                            if (s_raw >= cutlass.Int32(0)) and (cutlass.Uint32(s_raw) < num_slots):
+                                sbp = state_in_ptr + cutlass.Uint64(s_raw) * st_slot_stride + st_d_off
+                                if cutlass.const_expr(use_v2):
+                                    x0_0, x1_0 = op.ld2_f32(sbp, st_dt)
+                                else:
+                                    x0_0 = op.ld1_f32(sbp, st_dt)
+                                doc_0 = doc_cur
+                                if cutlass.const_expr(K >= 3):
+                                    if cutlass.const_expr(use_v2):
+                                        x0_1, x1_1 = op.ld2_f32(sbp + st_row_bytes, st_dt)
+                                    else:
+                                        x0_1 = op.ld1_f32(sbp + st_row_bytes, st_dt)
+                                    doc_1 = doc_cur
+                                if cutlass.const_expr(K == 4):
+                                    if cutlass.const_expr(use_v2):
+                                        x0_2, x1_2 = op.ld2_f32(sbp + (st_row_bytes << cutlass.Uint64(1)), st_dt)
+                                    else:
+                                        x0_2 = op.ld1_f32(sbp + (st_row_bytes << cutlass.Uint64(1)), st_dt)
+                                    doc_2 = doc_cur
+                            else:
+                                x0_0 = cutlass.Float32(0.0)
+                                doc_0 = cutlass.Int32(-1)
+                                if cutlass.const_expr(use_v2):
+                                    x1_0 = cutlass.Float32(0.0)
+                                if cutlass.const_expr(K >= 3):
+                                    x0_1 = cutlass.Float32(0.0)
+                                    doc_1 = cutlass.Int32(-1)
+                                    if cutlass.const_expr(use_v2):
+                                        x1_1 = cutlass.Float32(0.0)
+                                if cutlass.const_expr(K == 4):
+                                    x0_2 = cutlass.Float32(0.0)
+                                    doc_2 = cutlass.Int32(-1)
+                                    if cutlass.const_expr(use_v2):
+                                        x1_2 = cutlass.Float32(0.0)
+
+                        if cutlass.const_expr(use_v2):
+                            nx0, nx1 = op.ld2_f32(xp, x_dt, nc=True)
+                        else:
+                            nx0 = op.ld1_f32(xp, x_dt, nc=True)
+                            nx1 = cutlass.Float32(0.0)
+
+                        if cutlass.const_expr(K == 2):
+                            x0_1 = nx0
+                            if cutlass.const_expr(use_v2):
+                                x1_1 = nx1
+                        elif cutlass.const_expr(K == 3):
+                            x0_2 = nx0
+                            if cutlass.const_expr(use_v2):
+                                x1_2 = nx1
+                        else:
+                            x0_3 = nx0
+                            if cutlass.const_expr(use_v2):
+                                x1_3 = nx1
+
+                        u0 = b0 if cutlass.const_expr(use_bias) else cutlass.Float32(0.0)
+                        p0 = doc_0 == doc_cur
+                        u0 = op.fma_rn_f32(w0_0, x0_0 if p0 else cutlass.Float32(0.0), u0)
+                        if cutlass.const_expr(K == 2):
+                            u0 = op.fma_rn_f32(w0_1, x0_1, u0)
+                        elif cutlass.const_expr(K == 3):
+                            p1 = doc_1 == doc_cur
+                            u0 = op.fma_rn_f32(w0_1, x0_1 if p1 else cutlass.Float32(0.0), u0)
+                            u0 = op.fma_rn_f32(w0_2, x0_2, u0)
+                        else:
+                            p1 = doc_1 == doc_cur
+                            p2 = doc_2 == doc_cur
+                            u0 = op.fma_rn_f32(w0_1, x0_1 if p1 else cutlass.Float32(0.0), u0)
+                            u0 = op.fma_rn_f32(w0_2, x0_2 if p2 else cutlass.Float32(0.0), u0)
+                            u0 = op.fma_rn_f32(w0_3, x0_3, u0)
+                        y0 = op.conv_silu_f32(u0) if cutlass.const_expr(use_silu) else u0
+
+                        if cutlass.const_expr(use_v2):
+                            u1 = b1 if cutlass.const_expr(use_bias) else cutlass.Float32(0.0)
+                            u1 = op.fma_rn_f32(w1_0, x1_0 if p0 else cutlass.Float32(0.0), u1)
+                            if cutlass.const_expr(K == 2):
+                                u1 = op.fma_rn_f32(w1_1, x1_1, u1)
+                            elif cutlass.const_expr(K == 3):
+                                u1 = op.fma_rn_f32(w1_1, x1_1 if p1 else cutlass.Float32(0.0), u1)
+                                u1 = op.fma_rn_f32(w1_2, x1_2, u1)
+                            else:
+                                u1 = op.fma_rn_f32(w1_1, x1_1 if p1 else cutlass.Float32(0.0), u1)
+                                u1 = op.fma_rn_f32(w1_2, x1_2 if p2 else cutlass.Float32(0.0), u1)
+                                u1 = op.fma_rn_f32(w1_3, x1_3, u1)
+                            y1 = op.conv_silu_f32(u1) if cutlass.const_expr(use_silu) else u1
+                    else:
+                        if cutlass.const_expr(K == 2):
+                            x0_1 = cutlass.Float32(0.0)
+                            if cutlass.const_expr(use_v2):
+                                x1_1 = cutlass.Float32(0.0)
+                        elif cutlass.const_expr(K == 3):
+                            x0_2 = cutlass.Float32(0.0)
+                            if cutlass.const_expr(use_v2):
+                                x1_2 = cutlass.Float32(0.0)
+                        else:
+                            x0_3 = cutlass.Float32(0.0)
+                            if cutlass.const_expr(use_v2):
+                                x1_3 = cutlass.Float32(0.0)
+
+                    if cutlass.const_expr(use_v2):
+                        op.st2_f32(outp, y0, y1, x_dt)
+                    else:
+                        op.st1_f32(outp, y0, x_dt)
+
+                    xp = xp + row_bytes
+                    outp = outp + row_bytes
+                    docp = docp + cutlass.Uint64(4)
+                    t = t + cutlass.Uint32(1)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _launch_doc_state(
+            x_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            bias_ptr: cutlass.Uint64,
+            doc_ptr: cutlass.Uint64,
+            state_in_ptr: cutlass.Uint64,
+            out_ptr: cutlass.Uint64,
+            T: cutlass.Uint32,
+            D: cutlass.Uint32,
+            tile_t: cutlass.Uint32,
+            grid_x: cutlass.Int32,
+            grid_y: cutlass.Int32,
+            grid_z: cutlass.Int32,
+            doc_slot_ids_ptr: cutlass.Uint64,
+            num_docs: cutlass.Uint32,
+            num_slots: cutlass.Uint32,
+            stream: cuda_driver.CUstream,
+        ):
+            _conv1d_fwd_doc_state_kernel(
+                x_ptr, w_ptr, bias_ptr, doc_ptr, state_in_ptr, out_ptr, T, D, tile_t,
+                doc_slot_ids_ptr, num_docs, num_slots,
+            ).launch(
+                grid=(grid_x, grid_y, grid_z),
+                block=(128, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+                min_blocks_per_mp=min_ctas,
+            )
+
+        fake_args_doc_state = (
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(64),
+            cutlass.Uint32(64),
+            cutlass.Uint32(32),
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            cutlass.Uint64(0),
+            cutlass.Uint32(1),
+            cutlass.Uint32(1),
+            cuda_driver.CUstream(0),
+        )
+        return _launch_doc_state, fake_args_doc_state, {
+            "kernel_size": K,
+            "dtype": x_dt,
+            "weight_dtype": w_dt,
+            "has_bias": use_bias,
+            "bias_dtype": b_dt,
+            "silu": use_silu,
+            "has_doc_id": True,
+            "has_state_in": True,
+            "state_in_dtype": st_dt,
+            "vec2": use_v2,
+            "pdl": use_pdl,
+        }
 
     @cute.kernel
     def _conv1d_fwd_kernel(
@@ -2643,6 +3053,7 @@ def make_causal_conv1d_step_kernel(
     silu: bool = True,
     has_reset: bool = False,
     commit_state: bool = True,
+    has_slot_ids: bool = False,
     pdl: bool = True,
 ):
     """CuTe DSL factory for O(1) single-token recurrent decode step (bit-identical to fwd)."""
@@ -2663,6 +3074,7 @@ def make_causal_conv1d_step_kernel(
     use_silu = bool(silu)
     use_rst = bool(has_reset)
     commit_f = bool(commit_state)
+    slots_f = bool(has_slot_ids)
     use_pdl = bool(pdl)
 
     x_sh = _elem_shift(x_dt)
@@ -2671,8 +3083,136 @@ def make_causal_conv1d_step_kernel(
     w_eb = _elem_bytes(w_dt)
     b_sh = _elem_shift(b_dt)
 
+    @cute.jit
+    def _emit_step_body(x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, b, slot_u, d, D):
+        d64 = cutlass.Uint64(d)
+        D64 = cutlass.Uint64(D)
+        bd_bytes = (cutlass.Uint64(b) * D64 + d64) << cutlass.Uint64(x_sh)
+        xcur = op.ld1_f32(x_ptr + bd_bytes, x_dt)
+
+        st_base = state_ptr + ((cutlass.Uint64(slot_u) * cutlass.Uint64(K - 1) * D64 + d64) << cutlass.Uint64(st_sh))
+        st_stride = D64 << cutlass.Uint64(st_sh)
+
+        s0 = cutlass.Float32(0.0)
+        s1 = cutlass.Float32(0.0)
+        s2 = cutlass.Float32(0.0)
+        load_st = cutlass.Boolean(True)
+        if cutlass.const_expr(use_rst):
+            rst = op.ld_g_i32(reset_ptr + (cutlass.Uint64(b) << cutlass.Uint64(2)))
+            load_st = rst == cutlass.Int32(0)
+        if load_st:
+            s0 = op.ld1_f32(st_base, st_dt)
+            if cutlass.const_expr(K >= 3):
+                s1 = op.ld1_f32(st_base + st_stride, st_dt)
+            if cutlass.const_expr(K == 4):
+                s2 = op.ld1_f32(st_base + (st_stride << cutlass.Uint64(1)), st_dt)
+
+        u = cutlass.Float32(0.0)
+        if cutlass.const_expr(use_bias):
+            u = op.ld1_f32(bias_ptr + (d64 << cutlass.Uint64(b_sh)), b_dt)
+
+        wp = w_ptr + ((d64 * cutlass.Uint64(K)) << cutlass.Uint64(w_sh))
+        u = op.fma_rn_f32(op.ld1_f32(wp, w_dt), s0, u)
+        if cutlass.const_expr(K >= 3):
+            u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64(w_eb), w_dt), s1, u)
+        if cutlass.const_expr(K == 4):
+            u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64(2 * w_eb), w_dt), s2, u)
+        u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64((K - 1) * w_eb), w_dt), xcur, u)
+
+        y = op.conv_silu_f32(u) if cutlass.const_expr(use_silu) else u
+
+        if cutlass.const_expr(commit_f):
+            if cutlass.const_expr(K == 2):
+                op.st1_f32(st_base, xcur, st_dt)
+            elif cutlass.const_expr(K == 3):
+                op.st1_f32(st_base, s1, st_dt)
+                op.st1_f32(st_base + st_stride, xcur, st_dt)
+            else:
+                op.st1_f32(st_base, s1, st_dt)
+                op.st1_f32(st_base + st_stride, s2, st_dt)
+                op.st1_f32(st_base + (st_stride << cutlass.Uint64(1)), xcur, st_dt)
+
+        op.st1_f32(out_ptr + bd_bytes, y, x_dt)
+
+    meta = {
+        "kernel_size": K,
+        "dtype": x_dt,
+        "state_dtype": st_dt,
+        "weight_dtype": w_dt,
+        "has_bias": use_bias,
+        "bias_dtype": b_dt,
+        "silu": use_silu,
+        "has_reset": use_rst,
+        "commit_state": commit_f,
+        "pdl": use_pdl,
+    }
+    if slots_f:
+        meta["has_slot_ids"] = True
+
+    if not slots_f:
+        @cute.kernel
+        def _conv1d_step_kernel(
+            x_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            bias_ptr: cutlass.Uint64,
+            reset_ptr: cutlass.Uint64,
+            out_ptr: cutlass.Uint64,
+            D: cutlass.Uint32,
+        ):
+            b_i, db_i, _ = arch.block_idx()
+            tid_i, _, _ = arch.thread_idx()
+            b = cutlass.Uint32(b_i)
+            db = cutlass.Uint32(db_i)
+            tid = cutlass.Uint32(tid_i)
+            d = db * cutlass.Uint32(256) + tid
+            inb = d < D
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_wait()
+
+            if inb:
+                _emit_step_body(x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, b, b, d, D)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _launch(
+            x_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            bias_ptr: cutlass.Uint64,
+            reset_ptr: cutlass.Uint64,
+            out_ptr: cutlass.Uint64,
+            D: cutlass.Uint32,
+            grid_x: cutlass.Int32,
+            grid_y: cutlass.Int32,
+            stream: cuda_driver.CUstream,
+        ):
+            _conv1d_step_kernel(x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, D).launch(
+                grid=(grid_x, grid_y, 1),
+                block=(256, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+
+        fake_args = (
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(256),
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            cuda_driver.CUstream(0),
+        )
+        return _launch, fake_args, meta
+
     @cute.kernel
-    def _conv1d_step_kernel(
+    def _conv1d_step_slots_kernel(
         x_ptr: cutlass.Uint64,
         state_ptr: cutlass.Uint64,
         w_ptr: cutlass.Uint64,
@@ -2680,6 +3220,8 @@ def make_causal_conv1d_step_kernel(
         reset_ptr: cutlass.Uint64,
         out_ptr: cutlass.Uint64,
         D: cutlass.Uint32,
+        slot_ids_ptr: cutlass.Uint64,
+        num_slots: cutlass.Uint32,
     ):
         b_i, db_i, _ = arch.block_idx()
         tid_i, _, _ = arch.thread_idx()
@@ -2693,60 +3235,23 @@ def make_causal_conv1d_step_kernel(
             ao.griddepcontrol_wait()
 
         if inb:
-            d64 = cutlass.Uint64(d)
-            D64 = cutlass.Uint64(D)
-            bd_bytes = (cutlass.Uint64(b) * D64 + d64) << cutlass.Uint64(x_sh)
-            xcur = op.ld1_f32(x_ptr + bd_bytes, x_dt)
-
-            st_base = state_ptr + ((cutlass.Uint64(b) * cutlass.Uint64(K - 1) * D64 + d64) << cutlass.Uint64(st_sh))
-            st_stride = D64 << cutlass.Uint64(st_sh)
-
-            s0 = cutlass.Float32(0.0)
-            s1 = cutlass.Float32(0.0)
-            s2 = cutlass.Float32(0.0)
-            load_st = cutlass.Boolean(True)
-            if cutlass.const_expr(use_rst):
-                rst = op.ld_g_i32(reset_ptr + (cutlass.Uint64(b) << cutlass.Uint64(2)))
-                load_st = rst == cutlass.Int32(0)
-            if load_st:
-                s0 = op.ld1_f32(st_base, st_dt)
-                if cutlass.const_expr(K >= 3):
-                    s1 = op.ld1_f32(st_base + st_stride, st_dt)
-                if cutlass.const_expr(K == 4):
-                    s2 = op.ld1_f32(st_base + (st_stride << cutlass.Uint64(1)), st_dt)
-
-            u = cutlass.Float32(0.0)
-            if cutlass.const_expr(use_bias):
-                u = op.ld1_f32(bias_ptr + (d64 << cutlass.Uint64(b_sh)), b_dt)
-
-            wp = w_ptr + ((d64 * cutlass.Uint64(K)) << cutlass.Uint64(w_sh))
-            u = op.fma_rn_f32(op.ld1_f32(wp, w_dt), s0, u)
-            if cutlass.const_expr(K >= 3):
-                u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64(w_eb), w_dt), s1, u)
-            if cutlass.const_expr(K == 4):
-                u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64(2 * w_eb), w_dt), s2, u)
-            u = op.fma_rn_f32(op.ld1_f32(wp + cutlass.Uint64((K - 1) * w_eb), w_dt), xcur, u)
-
-            y = op.conv_silu_f32(u) if cutlass.const_expr(use_silu) else u
-
-            if cutlass.const_expr(commit_f):
-                if cutlass.const_expr(K == 2):
-                    op.st1_f32(st_base, xcur, st_dt)
-                elif cutlass.const_expr(K == 3):
-                    op.st1_f32(st_base, s1, st_dt)
-                    op.st1_f32(st_base + st_stride, xcur, st_dt)
-                else:
-                    op.st1_f32(st_base, s1, st_dt)
-                    op.st1_f32(st_base + st_stride, s2, st_dt)
-                    op.st1_f32(st_base + (st_stride << cutlass.Uint64(1)), xcur, st_dt)
-
-            op.st1_f32(out_ptr + bd_bytes, y, x_dt)
+            slot_raw = op.ld_g_i32(slot_ids_ptr + (cutlass.Uint64(b) << cutlass.Uint64(2)))
+            slot_valid = (slot_raw >= cutlass.Int32(0)) & (cutlass.Uint32(slot_raw) < num_slots)
+            if slot_valid:
+                _emit_step_body(
+                    x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, b, cutlass.Uint32(slot_raw), d, D
+                )
+            else:
+                d64 = cutlass.Uint64(d)
+                D64 = cutlass.Uint64(D)
+                bd_bytes = (cutlass.Uint64(b) * D64 + d64) << cutlass.Uint64(x_sh)
+                op.st1_f32(out_ptr + bd_bytes, cutlass.Float32(0.0), x_dt)
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_launch_dependents()
 
     @cute.jit
-    def _launch(
+    def _launch_slots(
         x_ptr: cutlass.Uint64,
         state_ptr: cutlass.Uint64,
         w_ptr: cutlass.Uint64,
@@ -2756,16 +3261,20 @@ def make_causal_conv1d_step_kernel(
         D: cutlass.Uint32,
         grid_x: cutlass.Int32,
         grid_y: cutlass.Int32,
+        slot_ids_ptr: cutlass.Uint64,
+        num_slots: cutlass.Uint32,
         stream: cuda_driver.CUstream,
     ):
-        _conv1d_step_kernel(x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, D).launch(
+        _conv1d_step_slots_kernel(
+            x_ptr, state_ptr, w_ptr, bias_ptr, reset_ptr, out_ptr, D, slot_ids_ptr, num_slots
+        ).launch(
             grid=(grid_x, grid_y, 1),
             block=(256, 1, 1),
             stream=stream,
             use_pdl=use_pdl,
         )
 
-    fake_args = (
+    fake_args_slots = (
         cutlass.Uint64(0),
         cutlass.Uint64(0),
         cutlass.Uint64(0),
@@ -2775,20 +3284,11 @@ def make_causal_conv1d_step_kernel(
         cutlass.Uint32(256),
         cutlass.Int32(1),
         cutlass.Int32(1),
+        cutlass.Uint64(0),
+        cutlass.Uint32(1),
         cuda_driver.CUstream(0),
     )
-    return _launch, fake_args, {
-        "kernel_size": K,
-        "dtype": x_dt,
-        "state_dtype": st_dt,
-        "weight_dtype": w_dt,
-        "has_bias": use_bias,
-        "bias_dtype": b_dt,
-        "silu": use_silu,
-        "has_reset": use_rst,
-        "commit_state": commit_f,
-        "pdl": use_pdl,
-    }
+    return _launch_slots, fake_args_slots, meta
 
 
 # ---------------------------------------------------------------------------
@@ -2800,11 +3300,12 @@ def make_causal_conv1d_extract_state_kernel(
     *,
     dtype: str = "bfloat16",
     state_dtype: str | None = None,
+    has_doc_id: bool = False,
     has_state_in: bool = False,
     state_in_dtype: str | None = None,
     pdl: bool = True,
 ):
-    """CuTe DSL factory for race-free post-prefill tail-state extractor ``[B, T, D] -> [B, K - 1, D]``."""
+    """CuTe DSL factory for race-free post-prefill tail-state extractor ``[B, T, D] -> [B|num_slots, K - 1, D]``."""
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -2815,6 +3316,7 @@ def make_causal_conv1d_extract_state_kernel(
 
     x_dt = str(dtype)
     st_dt = x_dt if state_dtype is None else str(state_dtype)
+    use_doc = bool(has_doc_id)
     use_state_in = bool(has_state_in)
     eff_st_in_dt = st_dt if (not use_state_in or state_in_dtype is None) else str(state_in_dtype)
     use_pdl = bool(pdl)
@@ -2822,6 +3324,239 @@ def make_causal_conv1d_extract_state_kernel(
     st_eb = _elem_bytes(st_dt)
     st_in_eb = _elem_bytes(eff_st_in_dt)
     same_dt = (x_dt == st_dt) and ((not use_state_in) or (eff_st_in_dt == st_dt))
+
+    if use_doc:
+        @cute.kernel
+        def _conv1d_extract_state_doc_kernel(
+            x_ptr: cutlass.Uint64,
+            state_in_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            B: cutlass.Uint32,
+            T: cutlass.Uint32,
+            D: cutlass.Uint32,
+            Km1: cutlass.Uint32,
+            doc_ptr: cutlass.Uint64,
+            doc_slot_ids_ptr: cutlass.Uint64,
+            num_docs: cutlass.Uint32,
+            num_slots: cutlass.Uint32,
+            tile_t: cutlass.Uint32,
+        ):
+            bx_i, st_i, b_i = arch.block_idx()
+            tx_i, _, _ = arch.thread_idx()
+            bx = cutlass.Uint32(bx_i)
+            st = cutlass.Uint32(st_i)
+            b = cutlass.Uint32(b_i)
+            tx = cutlass.Uint32(tx_i)
+            d = bx * cutlass.Uint32(256) + tx
+            t_start = st * tile_t
+            inb = (d < D) and (b < B) and (t_start < T) and (Km1 > cutlass.Uint32(0))
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_wait()
+
+            if inb:
+                t_end = t_start + tile_t
+                if t_end > T:
+                    t_end = T
+                d64 = cutlass.Uint64(d)
+                D64 = cutlass.Uint64(D)
+                b64 = cutlass.Uint64(b)
+                T64 = cutlass.Uint64(T)
+                Km1_64 = cutlass.Uint64(Km1)
+
+                x_row_b = D64 * cutlass.Uint64(x_eb)
+                x_base = x_ptr + (b64 * T64 * D64 + d64) * cutlass.Uint64(x_eb)
+                st_row_b = D64 * cutlass.Uint64(st_eb)
+                st_slot_b = Km1_64 * st_row_b
+                st_d_off = d64 * cutlass.Uint64(st_eb)
+                st_in_row_b = cutlass.Uint64(0)
+                st_in_slot_b = cutlass.Uint64(0)
+                st_in_d_off = cutlass.Uint64(0)
+                if cutlass.const_expr(use_state_in):
+                    st_in_row_b = D64 * cutlass.Uint64(st_in_eb)
+                    st_in_slot_b = Km1_64 * st_in_row_b
+                    st_in_d_off = d64 * cutlass.Uint64(st_in_eb)
+
+                doc_b = doc_ptr + ((b64 * T64) << cutlass.Uint64(2))
+                t = t_start
+                while t < t_end:
+                    dc = op.ld_g_i32(doc_b + (cutlass.Uint64(t) << cutlass.Uint64(2)))
+                    if dc >= cutlass.Int32(0):
+                        is_end = t + cutlass.Uint32(1) == T
+                        if not is_end:
+                            is_end = op.ld_g_i32(doc_b + (cutlass.Uint64(t + cutlass.Uint32(1)) << cutlass.Uint64(2))) != dc
+                        if is_end:
+                            s_raw = dc
+                            if doc_slot_ids_ptr != cutlass.Uint64(0):
+                                if cutlass.Uint32(dc) < num_docs:
+                                    s_raw = op.ld_g_i32(doc_slot_ids_ptr + (cutlass.Uint64(dc) << cutlass.Uint64(2)))
+                                else:
+                                    s_raw = cutlass.Int32(-1)
+                            if (s_raw >= cutlass.Int32(0)) and (cutlass.Uint32(s_raw) < num_slots):
+                                run_len = cutlass.Uint32(1)
+                                if (Km1 >= cutlass.Uint32(2)) and (t >= cutlass.Uint32(1)):
+                                    if op.ld_g_i32(doc_b + (cutlass.Uint64(t - cutlass.Uint32(1)) << cutlass.Uint64(2))) == dc:
+                                        run_len = cutlass.Uint32(2)
+                                        if (Km1 >= cutlass.Uint32(3)) and (t >= cutlass.Uint32(2)):
+                                            if op.ld_g_i32(doc_b + (cutlass.Uint64(t - cutlass.Uint32(2)) << cutlass.Uint64(2))) == dc:
+                                                run_len = cutlass.Uint32(3)
+                                s64 = cutlass.Uint64(s_raw)
+                                dst_base = state_ptr + s64 * st_slot_b + st_d_off
+                                st_in_base = state_in_ptr + s64 * st_in_slot_b + st_in_d_off
+                                tp1 = t + cutlass.Uint32(1)
+                                # Phase 1: load all Km1 rows into registers before ANY write to state_out[slot]
+                                # (race-free for conv_state_out is conv_state_in even when run_len < Km1).
+                                if cutlass.const_expr(same_dt):
+                                    if cutlass.const_expr(x_dt == "float32"):
+                                        v0 = cutlass.Uint32(0)
+                                        v1 = cutlass.Uint32(0)
+                                        v2 = cutlass.Uint32(0)
+                                        if Km1 >= cutlass.Uint32(1):
+                                            if run_len >= Km1:
+                                                v0 = op.ld_g_b32(x_base + cutlass.Uint64(tp1 - Km1) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v0 = op.ld_g_b32(st_in_base + cutlass.Uint64(run_len) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(2):
+                                            need1 = Km1 - cutlass.Uint32(1)
+                                            if run_len >= need1:
+                                                v1 = op.ld_g_b32(x_base + cutlass.Uint64(tp1 - need1) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v1 = op.ld_g_b32(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(1)) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(3):
+                                            need2 = Km1 - cutlass.Uint32(2)
+                                            if run_len >= need2:
+                                                v2 = op.ld_g_b32(x_base + cutlass.Uint64(tp1 - need2) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v2 = op.ld_g_b32(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(2)) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(1):
+                                            op.st_g_b32(dst_base, v0)
+                                        if Km1 >= cutlass.Uint32(2):
+                                            op.st_g_b32(dst_base + st_row_b, v1)
+                                        if Km1 >= cutlass.Uint32(3):
+                                            op.st_g_b32(dst_base + (st_row_b << cutlass.Uint64(1)), v2)
+                                    else:
+                                        v0 = cutlass.Uint16(0)
+                                        v1 = cutlass.Uint16(0)
+                                        v2 = cutlass.Uint16(0)
+                                        if Km1 >= cutlass.Uint32(1):
+                                            if run_len >= Km1:
+                                                v0 = op.ld_g_u16(x_base + cutlass.Uint64(tp1 - Km1) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v0 = op.ld_g_u16(st_in_base + cutlass.Uint64(run_len) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(2):
+                                            need1 = Km1 - cutlass.Uint32(1)
+                                            if run_len >= need1:
+                                                v1 = op.ld_g_u16(x_base + cutlass.Uint64(tp1 - need1) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v1 = op.ld_g_u16(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(1)) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(3):
+                                            need2 = Km1 - cutlass.Uint32(2)
+                                            if run_len >= need2:
+                                                v2 = op.ld_g_u16(x_base + cutlass.Uint64(tp1 - need2) * x_row_b)
+                                            else:
+                                                if cutlass.const_expr(use_state_in):
+                                                    v2 = op.ld_g_u16(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(2)) * st_in_row_b)
+                                        if Km1 >= cutlass.Uint32(1):
+                                            op.st_g_u16(dst_base, v0)
+                                        if Km1 >= cutlass.Uint32(2):
+                                            op.st_g_u16(dst_base + st_row_b, v1)
+                                        if Km1 >= cutlass.Uint32(3):
+                                            op.st_g_u16(dst_base + (st_row_b << cutlass.Uint64(1)), v2)
+                                else:
+                                    v0 = cutlass.Float32(0.0)
+                                    v1 = cutlass.Float32(0.0)
+                                    v2 = cutlass.Float32(0.0)
+                                    if Km1 >= cutlass.Uint32(1):
+                                        if run_len >= Km1:
+                                            v0 = op.ld1_f32(x_base + cutlass.Uint64(tp1 - Km1) * x_row_b, x_dt)
+                                        else:
+                                            if cutlass.const_expr(use_state_in):
+                                                v0 = op.ld1_f32(st_in_base + cutlass.Uint64(run_len) * st_in_row_b, eff_st_in_dt)
+                                    if Km1 >= cutlass.Uint32(2):
+                                        need1 = Km1 - cutlass.Uint32(1)
+                                        if run_len >= need1:
+                                            v1 = op.ld1_f32(x_base + cutlass.Uint64(tp1 - need1) * x_row_b, x_dt)
+                                        else:
+                                            if cutlass.const_expr(use_state_in):
+                                                v1 = op.ld1_f32(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(1)) * st_in_row_b, eff_st_in_dt)
+                                    if Km1 >= cutlass.Uint32(3):
+                                        need2 = Km1 - cutlass.Uint32(2)
+                                        if run_len >= need2:
+                                            v2 = op.ld1_f32(x_base + cutlass.Uint64(tp1 - need2) * x_row_b, x_dt)
+                                        else:
+                                            if cutlass.const_expr(use_state_in):
+                                                v2 = op.ld1_f32(st_in_base + cutlass.Uint64(run_len + cutlass.Uint32(2)) * st_in_row_b, eff_st_in_dt)
+                                    if Km1 >= cutlass.Uint32(1):
+                                        op.st1_f32(dst_base, v0, st_dt)
+                                    if Km1 >= cutlass.Uint32(2):
+                                        op.st1_f32(dst_base + st_row_b, v1, st_dt)
+                                    if Km1 >= cutlass.Uint32(3):
+                                        op.st1_f32(dst_base + (st_row_b << cutlass.Uint64(1)), v2, st_dt)
+                    t = t + cutlass.Uint32(1)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _launch_doc(
+            x_ptr: cutlass.Uint64,
+            state_in_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            B: cutlass.Uint32,
+            T: cutlass.Uint32,
+            D: cutlass.Uint32,
+            Km1: cutlass.Uint32,
+            grid_x: cutlass.Int32,
+            grid_z: cutlass.Int32,
+            doc_ptr: cutlass.Uint64,
+            doc_slot_ids_ptr: cutlass.Uint64,
+            num_docs: cutlass.Uint32,
+            num_slots: cutlass.Uint32,
+            tile_t: cutlass.Uint32,
+            grid_y: cutlass.Int32,
+            stream: cuda_driver.CUstream,
+        ):
+            _conv1d_extract_state_doc_kernel(
+                x_ptr, state_in_ptr, state_ptr, B, T, D, Km1,
+                doc_ptr, doc_slot_ids_ptr, num_docs, num_slots, tile_t,
+            ).launch(
+                grid=(grid_x, grid_y, grid_z),
+                block=(256, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+
+        fake_args_doc = (
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(1),
+            cutlass.Uint32(8),
+            cutlass.Uint32(256),
+            cutlass.Uint32(3),
+            cutlass.Int32(1),
+            cutlass.Int32(1),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(1),
+            cutlass.Uint32(1),
+            cutlass.Uint32(8),
+            cutlass.Int32(1),
+            cuda_driver.CUstream(0),
+        )
+        return _launch_doc, fake_args_doc, {
+            "dtype": x_dt,
+            "state_dtype": st_dt,
+            "has_doc_id": True,
+            "has_state_in": use_state_in,
+            "state_in_dtype": eff_st_in_dt,
+            "pdl": use_pdl,
+        }
 
     @cute.kernel
     def _conv1d_extract_state_kernel(
@@ -3029,6 +3764,7 @@ def make_causal_conv1d_l2norm_step_kernel(
     kernel_size: int = 4,
     dk: int = 64,
     silu: bool = True,
+    has_slot_ids: bool = False,
     pdl: bool = True,
     l2_256b: bool = False,
 ):
@@ -3044,6 +3780,7 @@ def make_causal_conv1d_l2norm_step_kernel(
     K = int(kernel_size)
     DK = int(dk)
     use_silu = bool(silu)
+    slots_f = bool(has_slot_ids)
     use_pdl = bool(pdl)
     use_l2 = bool(l2_256b)
     epl = DK // 32  # 1 or 2
@@ -3105,8 +3842,166 @@ def make_causal_conv1d_l2norm_step_kernel(
 
         return h_out
 
+    @cute.jit
+    def _emit_l2norm_body(vkq_ptr, w_ptr, state_ptr, v_out_ptr, k_out_ptr, q_out_ptr, b, slot_u, bx, tid, vd, D_conv, n_v_ctas, n_k_heads, n_kq_heads, commit_i, eps):
+        commit_flag = commit_i != cutlass.Uint32(0)
+        Dconv64 = cutlass.Uint64(D_conv)
+        st_str = Dconv64 << cutlass.Uint64(1)
+        row_b = (cutlass.Uint64(b) * Dconv64) << cutlass.Uint64(1)
+        st_row_b = (cutlass.Uint64(slot_u) * Dconv64) << cutlass.Uint64(1)
+        vkq_b = vkq_ptr + row_b
+        st_b = state_ptr + st_row_b * cutlass.Uint64(K - 1)
+
+        if bx < n_v_ctas:
+            d = bx * cutlass.Uint32(256) + tid
+            if d < vd:
+                h_out = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, d, commit_flag)
+                vo_off = (cutlass.Uint64(b) * cutlass.Uint64(vd) + cutlass.Uint64(d)) << cutlass.Uint64(1)
+                op.st_g_u16(v_out_ptr + vo_off, h_out)
+        else:
+            kqx = bx - n_v_ctas
+            warp = tid >> cutlass.Uint32(5)
+            lane = tid & cutlass.Uint32(31)
+            head = (kqx << cutlass.Uint32(3)) + warp
+            if head < n_kq_heads:
+                col0 = vd + head * cutlass.Uint32(DK) + lane
+                h_x0 = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, col0, commit_flag)
+                x0 = op.cvt_bf16_u16_to_f32(h_x0)
+                f_sum = op.fma_rn_f32(x0, x0, cutlass.Float32(0.0))
+
+                x1 = cutlass.Float32(0.0)
+                if cutlass.const_expr(epl == 2):
+                    h_x1 = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, col0 + cutlass.Uint32(32), commit_flag)
+                    x1 = op.cvt_bf16_u16_to_f32(h_x1)
+                    f_sum = op.fma_rn_f32(x1, x1, f_sum)
+
+                f_sum = op.warp_reduce_sum_f32(f_sum)
+                inv = op.rcp_rn_f32(ao.sqrt_rn_f32(f_sum + eps))
+
+                dstp = cutlass.Uint64(0)
+                if head < n_k_heads:
+                    loc_h = b * n_k_heads + head
+                    dstp = k_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
+                else:
+                    n_qh = n_kq_heads - n_k_heads
+                    loc_h = b * n_qh + (head - n_k_heads)
+                    dstp = q_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
+
+                op.st_g_u16(dstp, op.cvt_f32_to_bf16_u16(x0 * inv))
+                if cutlass.const_expr(epl == 2):
+                    op.st_g_u16(dstp + cutlass.Uint64(64), op.cvt_f32_to_bf16_u16(x1 * inv))
+
+    meta = {
+        "kernel_size": K,
+        "dk": DK,
+        "silu": use_silu,
+        "pdl": use_pdl,
+        "l2_256b": use_l2,
+    }
+    if slots_f:
+        meta["has_slot_ids"] = True
+
+    if not slots_f:
+        @cute.kernel
+        def _conv1d_l2norm_step_kernel(
+            vkq_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            v_out_ptr: cutlass.Uint64,
+            k_out_ptr: cutlass.Uint64,
+            q_out_ptr: cutlass.Uint64,
+            B: cutlass.Uint32,
+            vd: cutlass.Uint32,
+            D_conv: cutlass.Uint32,
+            n_v_ctas: cutlass.Uint32,
+            n_k_heads: cutlass.Uint32,
+            n_kq_heads: cutlass.Uint32,
+            commit_i: cutlass.Uint32,
+            eps: cutlass.Float32,
+        ):
+            bx_i, b_i, _ = arch.block_idx()
+            tid_i, _, _ = arch.thread_idx()
+            bx = cutlass.Uint32(bx_i)
+            b = cutlass.Uint32(b_i)
+            tid = cutlass.Uint32(tid_i)
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_wait()
+
+            if b < B:
+                _emit_l2norm_body(
+                    vkq_ptr, w_ptr, state_ptr, v_out_ptr, k_out_ptr, q_out_ptr,
+                    b, b, bx, tid, vd, D_conv, n_v_ctas, n_k_heads, n_kq_heads, commit_i, eps,
+                )
+
+            if cutlass.const_expr(use_pdl):
+                ao.griddepcontrol_launch_dependents()
+
+        @cute.jit
+        def _launch(
+            vkq_ptr: cutlass.Uint64,
+            w_ptr: cutlass.Uint64,
+            state_ptr: cutlass.Uint64,
+            v_out_ptr: cutlass.Uint64,
+            k_out_ptr: cutlass.Uint64,
+            q_out_ptr: cutlass.Uint64,
+            B: cutlass.Uint32,
+            vd: cutlass.Uint32,
+            D_conv: cutlass.Uint32,
+            n_v_ctas: cutlass.Uint32,
+            n_k_heads: cutlass.Uint32,
+            n_kq_heads: cutlass.Uint32,
+            commit_i: cutlass.Uint32,
+            eps: cutlass.Float32,
+            grid_x: cutlass.Int32,
+            grid_y: cutlass.Int32,
+            stream: cuda_driver.CUstream,
+        ):
+            _conv1d_l2norm_step_kernel(
+                vkq_ptr,
+                w_ptr,
+                state_ptr,
+                v_out_ptr,
+                k_out_ptr,
+                q_out_ptr,
+                B,
+                vd,
+                D_conv,
+                n_v_ctas,
+                n_k_heads,
+                n_kq_heads,
+                commit_i,
+                eps,
+            ).launch(
+                grid=(grid_x, grid_y, 1),
+                block=(256, 1, 1),
+                stream=stream,
+                use_pdl=use_pdl,
+            )
+
+        fake_args = (
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint64(0),
+            cutlass.Uint32(1),
+            cutlass.Uint32(1024),
+            cutlass.Uint32(3072),
+            cutlass.Uint32(4),
+            cutlass.Uint32(16),
+            cutlass.Uint32(32),
+            cutlass.Uint32(1),
+            cutlass.Float32(1e-6),
+            cutlass.Int32(8),
+            cutlass.Int32(1),
+            cuda_driver.CUstream(0),
+        )
+        return _launch, fake_args, meta
+
     @cute.kernel
-    def _conv1d_l2norm_step_kernel(
+    def _conv1d_l2norm_step_slots_kernel(
         vkq_ptr: cutlass.Uint64,
         w_ptr: cutlass.Uint64,
         state_ptr: cutlass.Uint64,
@@ -3121,6 +4016,8 @@ def make_causal_conv1d_l2norm_step_kernel(
         n_kq_heads: cutlass.Uint32,
         commit_i: cutlass.Uint32,
         eps: cutlass.Float32,
+        slot_ids_ptr: cutlass.Uint64,
+        num_slots: cutlass.Uint32,
     ):
         bx_i, b_i, _ = arch.block_idx()
         tid_i, _, _ = arch.thread_idx()
@@ -3132,57 +4029,42 @@ def make_causal_conv1d_l2norm_step_kernel(
             ao.griddepcontrol_wait()
 
         if b < B:
-            commit_flag = commit_i != cutlass.Uint32(0)
-            Dconv64 = cutlass.Uint64(D_conv)
-            st_str = Dconv64 << cutlass.Uint64(1)
-            row_b = (cutlass.Uint64(b) * Dconv64) << cutlass.Uint64(1)
-            vkq_b = vkq_ptr + row_b
-            st_b = state_ptr + row_b * cutlass.Uint64(K - 1)
-
-            if bx < n_v_ctas:
-                d = bx * cutlass.Uint32(256) + tid
-                if d < vd:
-                    h_out = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, d, commit_flag)
-                    vo_off = (cutlass.Uint64(b) * cutlass.Uint64(vd) + cutlass.Uint64(d)) << cutlass.Uint64(1)
-                    op.st_g_u16(v_out_ptr + vo_off, h_out)
+            slot_raw = op.ld_g_i32(slot_ids_ptr + (cutlass.Uint64(b) << cutlass.Uint64(2)))
+            slot_valid = (slot_raw >= cutlass.Int32(0)) & (cutlass.Uint32(slot_raw) < num_slots)
+            if slot_valid:
+                _emit_l2norm_body(
+                    vkq_ptr, w_ptr, state_ptr, v_out_ptr, k_out_ptr, q_out_ptr,
+                    b, cutlass.Uint32(slot_raw), bx, tid, vd, D_conv, n_v_ctas, n_k_heads, n_kq_heads, commit_i, eps,
+                )
             else:
-                kqx = bx - n_v_ctas
-                warp = tid >> cutlass.Uint32(5)
-                lane = tid & cutlass.Uint32(31)
-                head = (kqx << cutlass.Uint32(3)) + warp
-                if head < n_kq_heads:
-                    col0 = vd + head * cutlass.Uint32(DK) + lane
-                    h_x0 = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, col0, commit_flag)
-                    x0 = op.cvt_bf16_u16_to_f32(h_x0)
-                    f_sum = op.fma_rn_f32(x0, x0, cutlass.Float32(0.0))
-
-                    x1 = cutlass.Float32(0.0)
-                    if cutlass.const_expr(epl == 2):
-                        h_x1 = _conv1d_one_col(vkq_b, st_b, st_str, w_ptr, col0 + cutlass.Uint32(32), commit_flag)
-                        x1 = op.cvt_bf16_u16_to_f32(h_x1)
-                        f_sum = op.fma_rn_f32(x1, x1, f_sum)
-
-                    f_sum = op.warp_reduce_sum_f32(f_sum)
-                    inv = op.rcp_rn_f32(ao.sqrt_rn_f32(f_sum + eps))
-
-                    dstp = cutlass.Uint64(0)
-                    if head < n_k_heads:
-                        loc_h = b * n_k_heads + head
-                        dstp = k_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
-                    else:
-                        n_qh = n_kq_heads - n_k_heads
-                        loc_h = b * n_qh + (head - n_k_heads)
-                        dstp = q_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
-
-                    op.st_g_u16(dstp, op.cvt_f32_to_bf16_u16(x0 * inv))
-                    if cutlass.const_expr(epl == 2):
-                        op.st_g_u16(dstp + cutlass.Uint64(64), op.cvt_f32_to_bf16_u16(x1 * inv))
+                if bx < n_v_ctas:
+                    d = bx * cutlass.Uint32(256) + tid
+                    if d < vd:
+                        vo_off = (cutlass.Uint64(b) * cutlass.Uint64(vd) + cutlass.Uint64(d)) << cutlass.Uint64(1)
+                        op.st_g_u16(v_out_ptr + vo_off, cutlass.Uint16(0))
+                else:
+                    kqx = bx - n_v_ctas
+                    warp = tid >> cutlass.Uint32(5)
+                    lane = tid & cutlass.Uint32(31)
+                    head = (kqx << cutlass.Uint32(3)) + warp
+                    if head < n_kq_heads:
+                        dstp = cutlass.Uint64(0)
+                        if head < n_k_heads:
+                            loc_h = b * n_k_heads + head
+                            dstp = k_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
+                        else:
+                            n_qh = n_kq_heads - n_k_heads
+                            loc_h = b * n_qh + (head - n_k_heads)
+                            dstp = q_out_ptr + ((cutlass.Uint64(loc_h) * cutlass.Uint64(DK) + cutlass.Uint64(lane)) << cutlass.Uint64(1))
+                        op.st_g_u16(dstp, cutlass.Uint16(0))
+                        if cutlass.const_expr(epl == 2):
+                            op.st_g_u16(dstp + cutlass.Uint64(64), cutlass.Uint16(0))
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_launch_dependents()
 
     @cute.jit
-    def _launch(
+    def _launch_slots(
         vkq_ptr: cutlass.Uint64,
         w_ptr: cutlass.Uint64,
         state_ptr: cutlass.Uint64,
@@ -3199,9 +4081,11 @@ def make_causal_conv1d_l2norm_step_kernel(
         eps: cutlass.Float32,
         grid_x: cutlass.Int32,
         grid_y: cutlass.Int32,
+        slot_ids_ptr: cutlass.Uint64,
+        num_slots: cutlass.Uint32,
         stream: cuda_driver.CUstream,
     ):
-        _conv1d_l2norm_step_kernel(
+        _conv1d_l2norm_step_slots_kernel(
             vkq_ptr,
             w_ptr,
             state_ptr,
@@ -3216,6 +4100,8 @@ def make_causal_conv1d_l2norm_step_kernel(
             n_kq_heads,
             commit_i,
             eps,
+            slot_ids_ptr,
+            num_slots,
         ).launch(
             grid=(grid_x, grid_y, 1),
             block=(256, 1, 1),
@@ -3223,7 +4109,7 @@ def make_causal_conv1d_l2norm_step_kernel(
             use_pdl=use_pdl,
         )
 
-    fake_args = (
+    fake_args_slots = (
         cutlass.Uint64(0),
         cutlass.Uint64(0),
         cutlass.Uint64(0),
@@ -3240,15 +4126,11 @@ def make_causal_conv1d_l2norm_step_kernel(
         cutlass.Float32(1e-6),
         cutlass.Int32(8),
         cutlass.Int32(1),
+        cutlass.Uint64(0),
+        cutlass.Uint32(1),
         cuda_driver.CUstream(0),
     )
-    return _launch, fake_args, {
-        "kernel_size": K,
-        "dk": DK,
-        "silu": use_silu,
-        "pdl": use_pdl,
-        "l2_256b": use_l2,
-    }
+    return _launch_slots, fake_args_slots, meta
 
 
 # ---------------------------------------------------------------------------

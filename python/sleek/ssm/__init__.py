@@ -24,7 +24,9 @@ spills, ``fence_lint`` / ``pdl_lint`` clean across ``sm_120a``, ``sm_100f``, ``s
     ``copy_col_slice``, and ``causal_conv1d_*_reference_f64``.
   - Offline CuTe-AOT Precompilation & Spec Builders: ``list_ssm_aot_specs``,
     ``precompile_ssm_kernels``, ``conv1d_aot_spec``, ``ssd_aot_spec``, ``gdn_aot_spec``,
-    and ``gdp_aot_spec``.
+    ``gdp_aot_spec``, and ``state_compress_aot_spec``.
+  - Symmetric INT8 Recurrent State Compression (``_state_compress.py``): ``pack_state_int8``
+    and ``unpack_state_int8``.
 """
 from __future__ import annotations
 
@@ -128,6 +130,7 @@ from ._gdn_cute_common import (
     _validate_gdp_step_dv,
     _validate_io_dtype,
     _validate_state_rec_bv_tile,
+    _validate_step_state_dtype,
 )
 from ._gdp import (
     GDPBwdWorkspace,
@@ -142,6 +145,12 @@ from ._gdp import (
     gated_deltaproduct_step_reference_f64,
     gdp_gates,
     pack_vkq,
+)
+from ._state_compress import (
+    _pack_state_int8_aot_spec,
+    _unpack_state_int8_aot_spec,
+    pack_state_int8,
+    unpack_state_int8,
 )
 
 # ---------------------------------------------------------------------------
@@ -757,6 +766,7 @@ def _gdp_spec_chunk_cumsum(
     g_dtype: str = "float32",
     beta_dtype: str | None = None,
     has_doc_id: bool = False,
+    keep_start_gate: bool = False,
     pdl: bool = True,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -774,6 +784,7 @@ def _gdp_spec_chunk_cumsum(
         b_dt=b_norm,
         has_doc_id=bool(has_doc_id),
         pad_resets_state=False,
+        keep_start_gate=bool(keep_start_gate),
         pdl=bool(pdl),
         cache_dir=cache_dir,
     )
@@ -857,6 +868,9 @@ def _gdp_spec_state_rec(
     n_h: int = 3,
     io_dtype: str = "bfloat16",
     has_doc_id: bool = False,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    state_dtype: str = "float32",
     pdl: bool = True,
     bv_tile: int = 32,
     cache_dir: str | Path | None = None,
@@ -869,6 +883,7 @@ def _gdp_spec_state_rec(
     nh = _validate_gdp_nh_val(n_h, fn)
     bv = _validate_state_rec_bv_tile(bv_tile, fn)
     io_norm = _validate_io_dtype(io_dtype, "io_dtype", fn)
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", fn)
     return _state_rec_aot_spec(
         tgt,
         C=C,
@@ -880,6 +895,9 @@ def _gdp_spec_state_rec(
         pad_resets_state=False,
         pdl=bool(pdl),
         bv_tile=bv,
+        has_slot_ids=bool(has_slot_ids),
+        doc_state=bool(doc_state),
+        state_dtype=st_norm,
         cache_dir=cache_dir,
     )
 
@@ -932,6 +950,8 @@ def _gdp_spec_step(
     gated_norm: bool = False,
     norm_before_gate: bool = False,
     norm_w_dtype: str | None = None,
+    has_slot_ids: bool = False,
+    state_dtype: str = "float32",
     pdl: bool = True,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -941,10 +961,12 @@ def _gdp_spec_step(
     DV = _validate_gdp_step_dv(d_v, "d_v", fn)
     nh = _validate_gdp_nh_val(n_h, fn)
     io_norm = _validate_io_dtype(io_dtype, "io_dtype", fn)
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", fn)
     commit_f = bool(commit_state)
     fused_f = bool(fused_gates)
     gnorm_f = bool(gated_norm)
     nbg_f = bool(norm_before_gate)
+    slots_f = bool(has_slot_ids)
     if nbg_f and not gnorm_f:
         raise ValueError(f"{fn}: norm_before_gate=True requires gated_norm=True")
     default_g_dt = io_norm if fused_f else "float32"
@@ -967,6 +989,8 @@ def _gdp_spec_step(
         norm_before_gate=nbg_f,
         norm_w_dt=nw_norm,
         pdl=bool(pdl),
+        has_slot_ids=slots_f,
+        state_dtype=st_norm,
         cache_dir=cache_dir,
     )
 
@@ -1222,6 +1246,29 @@ def gdp_aot_spec(
     return fn(target, cache_dir=cache_dir, **kwargs)
 
 
+_STATE_COMPRESS_KINDS = ("pack_int8", "unpack_int8")
+
+
+def state_compress_aot_spec(
+    kind: str,
+    target: str,
+    *,
+    cache_dir: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Build a Layer-2 CuTe-AOT factory spec dict for ``pack_state_int8`` or ``unpack_state_int8``.
+
+    Supported ``kind`` values: ``"pack_int8"``, ``"unpack_int8"``.
+    """
+    if kind == "pack_int8":
+        return _pack_state_int8_aot_spec(target, cache_dir=cache_dir, **kwargs)
+    if kind == "unpack_int8":
+        return _unpack_state_int8_aot_spec(target, cache_dir=cache_dir, **kwargs)
+    raise ValueError(
+        f"state_compress_aot_spec: unknown kind {kind!r}; expected one of {_STATE_COMPRESS_KINDS}"
+    )
+
+
 def _step_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) -> list[dict[str, Any]]:
     return [
         # Causal Conv1D decode step (commit & read-only)
@@ -1271,6 +1318,17 @@ def _step_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) ->
         gdp_aot_spec("step", tgt, d_k=64, d_v=64, n_h=3, fused_gates=True, gated_norm=True, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("step", tgt, d_k=128, d_v=128, n_h=4, fused_gates=True, gated_norm=True, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("step", tgt, d_k=64, d_v=32, n_h=2, fused_gates=False, gated_norm=True, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
+        # Indirect slot_ids & BF16 state storage variants + symmetric INT8 state compression (scale_axis="v")
+        conv1d_aot_spec("step", tgt, kernel_size=4, dtype="bfloat16", silu=True, commit_state=True, has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("l2norm_step", tgt, kernel_size=4, dk=64, silu=True, has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("step", tgt, d_k=64, d_v=32, n_h=3, fused_gates=True, gated_norm=True, commit_state=True, has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("step", tgt, d_k=64, d_v=32, n_h=3, fused_gates=True, gated_norm=True, commit_state=True, has_slot_ids=True, state_dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
+        _pack_state_int8_aot_spec(tgt, dtype="float32", scale_axis="v", pdl=use_pdl, cache_dir=cache_dir),
+        _pack_state_int8_aot_spec(tgt, dtype="bfloat16", scale_axis="v", pdl=use_pdl, cache_dir=cache_dir),
+        _unpack_state_int8_aot_spec(tgt, out_dtype="float32", scale_axis="v", pdl=use_pdl, cache_dir=cache_dir),
+        _unpack_state_int8_aot_spec(tgt, out_dtype="bfloat16", scale_axis="v", pdl=use_pdl, cache_dir=cache_dir),
+        _pack_state_int8_aot_spec(tgt, dtype="float32", scale_axis="v", has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        _unpack_state_int8_aot_spec(tgt, out_dtype="float32", scale_axis="v", has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
     ]
 
 
@@ -1280,6 +1338,8 @@ def _conv1d_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) 
         conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_state_in=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_state_in=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_doc_id=True, has_state_in=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_doc_id=True, has_state_in=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_fused", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_fused", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_reduce", tgt, kernel_size=4, has_bias=True, dw_dtype="float32", dbias_dtype="float32", pdl=use_pdl, cache_dir=cache_dir),
@@ -1288,6 +1348,8 @@ def _conv1d_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) 
         conv1d_aot_spec("step", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", has_state_in=True, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", has_doc_id=True, has_state_in=False, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", has_doc_id=True, has_state_in=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_step", tgt, kernel_size=4, dk=64, silu=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_strided", tgt, dtype="bfloat16", head_dim=64, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_strided", tgt, dtype="bfloat16", head_dim=None, pdl=use_pdl, cache_dir=cache_dir),
@@ -1341,6 +1403,7 @@ def _gdp_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) -> 
         gdp_aot_spec("pack_vkq", tgt, dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("gates", tgt, io_dtype="bfloat16", out_dtype="float32", pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_cumsum", tgt, chunk_size=64, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("chunk_cumsum", tgt, chunk_size=64, n_h=3, has_doc_id=True, keep_start_gate=True, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_a", tgt, chunk_size=64, d_k=64, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("tri_inv", tgt, chunk_size=64, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_tx", tgt, chunk_size=64, dim=64, mode="w", n_h=3, pdl=use_pdl, cache_dir=cache_dir),
@@ -1349,6 +1412,10 @@ def _gdp_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) -> 
         gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, n_h=3, bv_tile=32, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=64, n_h=3, bv_tile=16, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, has_doc_id=True, has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, has_doc_id=True, doc_state=True, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, has_doc_id=True, doc_state=True, has_slot_ids=True, pdl=use_pdl, cache_dir=cache_dir),
+        gdp_aot_spec("state_recurrence", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, bv_tile=32, has_doc_id=True, doc_state=True, state_dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("chunk_output", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("step", tgt, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
         gdp_aot_spec("bwd_du_intra", tgt, chunk_size=64, d_k=64, d_v=32, n_h=3, pdl=use_pdl, cache_dir=cache_dir),
@@ -1478,7 +1545,10 @@ __all__ = [
     "mamba2_ssd_chunk_scan_bwd",
     "mamba2_ssd_reference_f64",
     "mamba2_ssd_step",
+    "pack_state_int8",
     "pack_vkq",
     "precompile_ssm_kernels",
     "ssd_aot_spec",
+    "state_compress_aot_spec",
+    "unpack_state_int8",
 ]

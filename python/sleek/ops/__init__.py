@@ -26,6 +26,13 @@ _HOME: dict[str, str] = {
     "gather_rows": "ops._basic",
     # Promoted algorithm-family primitives (moved out of top-level sleek.__all__)
     "PagedKVCache": "paged_kv",
+    "gather_paged_kv": "paged_kv",
+    "paged_kv_decode": "paged_kv",
+    "paged_kv_decode_scratch_shapes": "paged_kv",
+    "paged_kv_prefill": "paged_kv",
+    "resolve_paged_kv_splits": "paged_kv",
+    "rope_and_write_paged_kv": "paged_kv",
+    "write_and_decode_paged_kv": "paged_kv",
     "MLACache": "mla",
     "mla_paged_decode": "mla",
     "SSDWorkspace": "ssm",

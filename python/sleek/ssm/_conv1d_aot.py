@@ -112,8 +112,6 @@ def _fwd_aot_spec(
     st_in_dt = dt_val(x_dt if state_in_dtype is None else state_in_dtype, "state_in_dtype", fn_name)
     use_doc = bool(has_doc_id)
     use_state_in = bool(has_state_in)
-    if use_doc and use_state_in:
-        raise ValueError(f"{fn_name}: has_state_in=True is not supported with has_doc_id=True")
     eff_b_dt = b_dt if has_bias else w_dt
     eff_st_in_dt = st_in_dt if use_state_in else x_dt
     use_pdl = bool(pdl) and supports_pdl(tgt)
@@ -313,6 +311,7 @@ def _step_aot_spec(
     silu: bool = True,
     has_reset: bool = False,
     commit_state: bool = True,
+    has_slot_ids: bool = False,
     pdl: bool = True,
 ) -> tuple[str, str, dict[str, Any], str]:
     fn = "conv1d_aot_spec('step')"
@@ -324,16 +323,18 @@ def _step_aot_spec(
     b_dt = _validate_conv_dtype(w_dt if bias_dtype is None else bias_dtype, "bias_dtype", fn)
     eff_b_dt = b_dt if has_bias else w_dt
     commit_f = bool(commit_state)
+    slots_f = bool(has_slot_ids)
     use_pdl = bool(pdl) and supports_pdl(tgt)
     b_tag = f"_b{eff_b_dt}" if has_bias else ""
     silu_tag = "_silu" if silu else ""
     rst_tag = "_rst" if has_reset else ""
     ro_tag = "" if commit_f else "_ro"
+    slots_tag = "_slots" if slots_f else ""
     ename = (
         f"sleek_causal_conv1d_step_k{K}_{x_dt}_st{st_dt}_w{w_dt}"
-        f"{b_tag}{silu_tag}{rst_tag}{ro_tag}{_pdl_tag(use_pdl)}"
+        f"{b_tag}{silu_tag}{rst_tag}{ro_tag}{slots_tag}{_pdl_tag(use_pdl)}"
     )
-    kw = {
+    kw: dict[str, Any] = {
         "kernel_size": K,
         "dtype": x_dt,
         "state_dtype": st_dt,
@@ -345,6 +346,8 @@ def _step_aot_spec(
         "commit_state": commit_f,
         "pdl": use_pdl,
     }
+    if slots_f:
+        kw["has_slot_ids"] = True
     return tgt, "make_causal_conv1d_step_kernel", kw, ename
 
 
@@ -353,6 +356,7 @@ def _extract_state_aot_spec(
     *,
     dtype: str = "bfloat16",
     state_dtype: str | None = None,
+    has_doc_id: bool = False,
     has_state_in: bool = False,
     state_in_dtype: str | None = None,
     pdl: bool = True,
@@ -362,19 +366,23 @@ def _extract_state_aot_spec(
     x_dt = _validate_conv_dtype(dtype, "dtype", fn)
     st_dt = _validate_conv_dtype(x_dt if state_dtype is None else state_dtype, "state_dtype", fn)
     st_in_dt = _validate_conv_dtype(st_dt if state_in_dtype is None else state_in_dtype, "state_in_dtype", fn)
+    use_doc = bool(has_doc_id)
     use_state_in = bool(has_state_in)
     eff_st_in_dt = st_in_dt if use_state_in else st_dt
     use_pdl = bool(pdl) and supports_pdl(tgt)
     st_tag = f"_st{st_dt}" if st_dt != x_dt else ""
+    doc_tag = "_doc" if use_doc else ""
     si_tag = f"_si{eff_st_in_dt}" if use_state_in else ""
-    ename = f"sleek_causal_conv1d_extract_state_{x_dt}{st_tag}{si_tag}{_pdl_tag(use_pdl)}"
-    kw = {
+    ename = f"sleek_causal_conv1d_extract_state_{x_dt}{st_tag}{doc_tag}{si_tag}{_pdl_tag(use_pdl)}"
+    kw: dict[str, Any] = {
         "dtype": x_dt,
         "state_dtype": st_dt,
         "has_state_in": use_state_in,
         "state_in_dtype": eff_st_in_dt,
         "pdl": use_pdl,
     }
+    if use_doc:
+        kw["has_doc_id"] = True
     return tgt, "make_causal_conv1d_extract_state_kernel", kw, ename
 
 
@@ -384,6 +392,7 @@ def _l2norm_step_aot_spec(
     kernel_size: int = 4,
     dk: int = 64,
     silu: bool = True,
+    has_slot_ids: bool = False,
     pdl: bool = True,
 ) -> tuple[str, str, dict[str, Any], str]:
     fn = "conv1d_aot_spec('l2norm_step')"
@@ -392,11 +401,15 @@ def _l2norm_step_aot_spec(
     DK = _require_int_dim(dk, "dk", fn)
     if DK not in (32, 64):
         raise ValueError(f"{fn}: dk must be 32 or 64, got {dk!r}")
+    slots_f = bool(has_slot_ids)
     use_pdl = bool(pdl) and supports_pdl(tgt)
     use_l2 = supports_v8_256b(tgt)
     s_tag = "_silu" if silu else ""
-    ename = f"sleek_causal_conv1d_l2norm_step_k{K}_dk{DK}{s_tag}{_pdl_tag(use_pdl)}"
-    kw = {"kernel_size": K, "dk": DK, "silu": bool(silu), "pdl": use_pdl, "l2_256b": use_l2}
+    slots_tag = "_slots" if slots_f else ""
+    ename = f"sleek_causal_conv1d_l2norm_step_k{K}_dk{DK}{s_tag}{slots_tag}{_pdl_tag(use_pdl)}"
+    kw: dict[str, Any] = {"kernel_size": K, "dk": DK, "silu": bool(silu), "pdl": use_pdl, "l2_256b": use_l2}
+    if slots_f:
+        kw["has_slot_ids"] = True
     return tgt, "make_causal_conv1d_l2norm_step_kernel", kw, ename
 
 

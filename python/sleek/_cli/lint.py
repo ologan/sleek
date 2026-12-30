@@ -28,7 +28,7 @@ def add_lint_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParser])
         "lint",
         help="Unified static linter for Python/DSL, PTX/CUBIN, and AOT manifests",
         description=(
-            "Zero-PyTorch static verification uniting sleek-ptx's 26 PTX rules with "
+            "Zero-PyTorch static verification uniting sleek-ptx's 27 PTX rules with "
             "SLK-PTX-*, SLK-PY-*, SLK-AOT-*, and config-driven SLK-INT-* rules."
         ),
     )

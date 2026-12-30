@@ -592,6 +592,7 @@ def build_program_bundle(
     inputs_fn: Any = None,
     oracle_fn: Any = None,
     checks: dict[str, dict[str, Any]] | None = None,
+    allow_spill: bool = False,
     cuda_graph: bool = True,
     graph_iters: int = 5,
 ) -> tuple[AotArtifact, Bundle]:
@@ -608,6 +609,7 @@ def build_program_bundle(
         cache_dir=cache_dir,
         fresh=fresh,
         catalog=catalog,
+        allow_spill=bool(allow_spill),
     )
     manifest = art.load_manifest()
     resolved_dims = dict(dims) if dims else default_dims_for(prog, manifest=manifest)

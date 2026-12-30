@@ -150,6 +150,12 @@ _FWD_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "int32_t",
 )
 
+_FWD_DOC_STATE_EXPECTED_PARAM_TYPES: tuple[str, ...] = _FWD_EXPECTED_PARAM_TYPES + (
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+)
+
 _BWD_FUSED_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "uint64_t",
     "uint64_t",
@@ -222,6 +228,11 @@ _STEP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "int32_t",
 )
 
+_STEP_SLOTS_EXPECTED_PARAM_TYPES: tuple[str, ...] = _STEP_EXPECTED_PARAM_TYPES + (
+    "uint64_t",
+    "uint32_t",
+)
+
 _EXTRACT_STATE_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "uint64_t",
     "uint64_t",
@@ -231,6 +242,15 @@ _EXTRACT_STATE_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "uint32_t",
     "uint32_t",
     "int32_t",
+    "int32_t",
+)
+
+_EXTRACT_STATE_DOC_EXPECTED_PARAM_TYPES: tuple[str, ...] = _EXTRACT_STATE_EXPECTED_PARAM_TYPES + (
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
     "int32_t",
 )
 
@@ -251,6 +271,11 @@ _L2NORM_STEP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
     "float",
     "int32_t",
     "int32_t",
+)
+
+_L2NORM_STEP_SLOTS_EXPECTED_PARAM_TYPES: tuple[str, ...] = _L2NORM_STEP_EXPECTED_PARAM_TYPES + (
+    "uint64_t",
+    "uint32_t",
 )
 
 _L2_NORMALIZE_STRIDED_WARP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
@@ -439,6 +464,12 @@ class _Conv1dAotLauncher:
                 )
 
 
+def _device_ordinal() -> int:
+    if hasattr(_native, "primary_device_ordinal"):
+        return int(_native.primary_device_ordinal())
+    return 0
+
+
 def _get_runner(
     cache_key: tuple[Any, ...],
     tgt: str,
@@ -448,7 +479,8 @@ def _get_runner(
     *,
     expected_param_types: tuple[str, ...] | None = None,
 ) -> _Conv1dAotLauncher:
-    runner = _RUNNER_CACHE.get(cache_key)
+    full_key = (_device_ordinal(), *cache_key)
+    runner = _RUNNER_CACHE.get(full_key)
     if runner is not None:
         if expected_param_types is not None:
             got_types = tuple(c_ty for c_ty, _ in runner._param_specs[:-1])
@@ -464,7 +496,7 @@ def _get_runner(
             "warm up outside sleek.cuda.graph(...) first"
         )
     with _RUNNER_CACHE_LOCK:
-        runner = _RUNNER_CACHE.get(cache_key)
+        runner = _RUNNER_CACHE.get(full_key)
         if runner is not None:
             if expected_param_types is not None:
                 got_types = tuple(c_ty for c_ty, _ in runner._param_specs[:-1])
@@ -482,7 +514,7 @@ def _get_runner(
         )
         cobj = load_aot_cobject(art)
         runner = _Conv1dAotLauncher(art, cobj, expected_param_types=expected_param_types)
-        _RUNNER_CACHE[cache_key] = runner
+        _RUNNER_CACHE[full_key] = runner
         return runner
 
 
@@ -603,11 +635,16 @@ def _get_fwd_kernel(
         qual,
         kw,
         ename,
-        expected_param_types=_FWD_EXPECTED_PARAM_TYPES,
+        expected_param_types=(
+            _FWD_DOC_STATE_EXPECTED_PARAM_TYPES
+            if (has_doc_id and use_state_in)
+            else _FWD_EXPECTED_PARAM_TYPES
+        ),
     )
     if vec2:
         _WARMED_VEC2_FWD.add(
             (
+                _device_ordinal(),
                 tgt,
                 kernel_size,
                 x_dt,
@@ -777,8 +814,10 @@ def _get_step_kernel(
     has_reset: bool,
     commit_state: bool = True,
     pdl: bool = True,
+    has_slot_ids: bool = False,
 ) -> _Conv1dAotLauncher:
     eff_b_dt = b_dt if has_bias else w_dt
+    slots_f = bool(has_slot_ids)
     tgt, qual, kw, ename = _step_aot_spec(
         target,
         kernel_size=kernel_size,
@@ -790,16 +829,19 @@ def _get_step_kernel(
         silu=silu,
         has_reset=has_reset,
         commit_state=commit_state,
+        has_slot_ids=slots_f,
         pdl=pdl,
     )
-    ckey = ("step_cute", tgt, kernel_size, x_dt, st_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_reset), bool(commit_state), bool(kw["pdl"]))
+    base_key: tuple[Any, ...] = ("step_cute", tgt, kernel_size, x_dt, st_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_reset), bool(commit_state), bool(kw["pdl"]))
+    ckey = (*base_key, True) if slots_f else base_key
+    exp_types = _STEP_SLOTS_EXPECTED_PARAM_TYPES if slots_f else _STEP_EXPECTED_PARAM_TYPES
     return _get_runner(
         ckey,
         tgt,
         qual,
         kw,
         ename,
-        expected_param_types=_STEP_EXPECTED_PARAM_TYPES,
+        expected_param_types=exp_types,
     )
 
 
@@ -810,25 +852,31 @@ def _get_extract_state_kernel(
     pdl: bool,
     has_state_in: bool = False,
     state_in_dtype: str | None = None,
+    has_doc_id: bool = False,
 ) -> _Conv1dAotLauncher:
+    use_doc = bool(has_doc_id)
     use_state_in = bool(has_state_in)
     tgt, qual, kw, ename = _extract_state_aot_spec(
         target,
         dtype=x_dt,
         state_dtype=st_dt,
+        has_doc_id=use_doc,
         has_state_in=use_state_in,
         state_in_dtype=state_in_dtype,
         pdl=pdl,
     )
     eff_st_in_dt = str(kw["state_in_dtype"])
-    ckey = ("extract_state_cute", tgt, x_dt, st_dt, use_state_in, eff_st_in_dt, bool(kw["pdl"]))
+    base_key: tuple[Any, ...] = ("extract_state_cute", tgt, x_dt, st_dt, use_state_in, eff_st_in_dt, bool(kw["pdl"]))
+    ckey = (*base_key, True) if use_doc else base_key
     return _get_runner(
         ckey,
         tgt,
         qual,
         kw,
         ename,
-        expected_param_types=_EXTRACT_STATE_EXPECTED_PARAM_TYPES,
+        expected_param_types=(
+            _EXTRACT_STATE_DOC_EXPECTED_PARAM_TYPES if use_doc else _EXTRACT_STATE_EXPECTED_PARAM_TYPES
+        ),
     )
 
 
@@ -838,16 +886,22 @@ def _get_conv1d_l2norm_step_kernel(
     dk: int,
     silu: bool,
     pdl: bool,
+    has_slot_ids: bool = False,
 ) -> _Conv1dAotLauncher:
-    tgt, qual, kw, ename = _l2norm_step_aot_spec(target, kernel_size=kernel_size, dk=dk, silu=silu, pdl=pdl)
-    ckey = ("conv1d_l2norm_step_cute", tgt, kernel_size, dk, bool(silu), bool(kw["pdl"]))
+    slots_f = bool(has_slot_ids)
+    tgt, qual, kw, ename = _l2norm_step_aot_spec(
+        target, kernel_size=kernel_size, dk=dk, silu=silu, has_slot_ids=slots_f, pdl=pdl
+    )
+    base_key: tuple[Any, ...] = ("conv1d_l2norm_step_cute", tgt, kernel_size, dk, bool(silu), bool(kw["pdl"]))
+    ckey = (*base_key, True) if slots_f else base_key
+    exp_types = _L2NORM_STEP_SLOTS_EXPECTED_PARAM_TYPES if slots_f else _L2NORM_STEP_EXPECTED_PARAM_TYPES
     return _get_runner(
         ckey,
         tgt,
         qual,
         kw,
         ename,
-        expected_param_types=_L2NORM_STEP_EXPECTED_PARAM_TYPES,
+        expected_param_types=exp_types,
     )
 
 
@@ -1178,6 +1232,15 @@ class Conv1dBwdWorkspace:
 # ---------------------------------------------------------------------------
 
 
+def _choose_extract_doc_split_t(T: int) -> tuple[int, int]:
+    """Choose ``(split_t, tile_t)`` for varlen ``doc_id`` tail-state extraction."""
+    if T <= 0:
+        return 1, 1
+    split_t = min(max(1, (T + 63) // 64), _MAX_GRID_Y)
+    tile_t = (T + split_t - 1) // split_t
+    return int(split_t), int(tile_t)
+
+
 def causal_conv1d(
     x: Any,
     weight: Any,
@@ -1185,6 +1248,7 @@ def causal_conv1d(
     *,
     silu: bool = True,
     doc_id: Any = None,
+    doc_slot_ids: Any = None,
     conv_state_in: Any = None,
     conv_state_out: Any = None,
     out: Any = None,
@@ -1199,12 +1263,17 @@ def causal_conv1d(
       - ``bias``: optional ``[D]`` (``float32``, ``bfloat16``, or ``float16``) additive channel bias.
       - ``silu``: apply fused numerically stable SiLU activation ``u * sigmoid(u)`` (default ``True``).
       - ``doc_id``: optional ``int32[B, T]`` packed document IDs; positions with ``doc_id < 0``
-        output ``0.0`` and taps crossing ``doc_id`` boundaries are treated as ``0.0``.
-      - ``conv_state_in``: optional ``[B, K - 1, D]`` (or ``[K - 1, D]`` when ``B == 1``) initial
-        conv history prepended before ``x[:, 0, :]`` (not supported with ``doc_id``).
-      - ``conv_state_out``: optional pre-allocated ``[B, K - 1, D]`` (or ``[K - 1, D]`` when ``B == 1``)
-        buffer populated with the post-prefill tail state of ``x`` (carrying over ``conv_state_in``
-        when ``T < K - 1``; may alias ``conv_state_in`` if exact same buffer and dtype).
+        output ``0.0`` and taps crossing ``doc_id`` boundaries are treated as ``0.0`` (or pull
+        from ``conv_state_in[slot]`` when ``conv_state_in`` is provided).
+      - ``doc_slot_ids``: optional contiguous ``int32[num_docs]`` mapping ``doc_id -> slot`` in
+        ``[num_slots, K - 1, D]`` when ``doc_id`` is passed alongside ``conv_state_in`` /
+        ``conv_state_out`` (active slot IDs per call must be unique; negative/OOB slots skip
+        state I/O).
+      - ``conv_state_in``: optional ``[B, K - 1, D]`` (or ``[K - 1, D]`` when ``B == 1``), or
+        ``[num_slots, K - 1, D]`` when ``doc_id`` is provided.
+      - ``conv_state_out``: optional pre-allocated state buffer populated via sequential Stage-2
+        ``causal_conv1d_extract_state`` (race-free even when ``conv_state_out is conv_state_in``
+        and ``doc_len < K - 1``; active slot IDs must be unique per call).
       - ``out``: optional pre-allocated ``[B, T, D]`` output matching ``x.dtype`` (0 allocs ->
         ``CUDAGraph``-capturable).
     """
@@ -1245,16 +1314,45 @@ def causal_conv1d(
         _check_ptr_align("doc_id", doc_id, 4, fn)
         read_inputs.append(("doc_id", doc_id))
 
+    has_state_in = conv_state_in is not None
+    has_state_out = conv_state_out is not None
+    has_doc_slots = doc_slot_ids is not None
+    num_docs = 0
+    if has_doc_slots:
+        if not has_doc_id:
+            raise ValueError(f"{fn}: doc_slot_ids requires doc_id")
+        if not has_state_in and not has_state_out:
+            raise ValueError(f"{fn}: doc_slot_ids requires conv_state_in or conv_state_out")
+        _check_cuda_tensor("doc_slot_ids", doc_slot_ids, ("int32",), fn)
+        _check_ptr_align("doc_slot_ids", doc_slot_ids, 4, fn)
+        ds_shape = tuple(int(v) for v in doc_slot_ids.shape)
+        if len(ds_shape) != 1 or ds_shape[0] <= 0 or ds_shape[0] > 0xFFFFFFFF:
+            raise ValueError(
+                f"{fn}: doc_slot_ids must be 1-D (num_docs,) with 1 <= num_docs <= 2**32-1, got {ds_shape}"
+            )
+        num_docs = ds_shape[0]
+        read_inputs.append(("doc_slot_ids", doc_slot_ids))
+
     valid_st_shapes = ((B, K - 1, D), (K - 1, D)) if B == 1 else ((B, K - 1, D),)
     expected_st_desc = f"{(B, K - 1, D)} or {(K - 1, D)}" if B == 1 else f"{(B, K - 1, D)}"
 
-    has_state_in = conv_state_in is not None
+    num_slots_in = 0
     st_in_dt = x_dt
     if has_state_in:
-        if has_doc_id:
-            raise ValueError(f"{fn}: conv_state_in is not supported when doc_id is provided")
         st_in_shape = tuple(int(v) for v in conv_state_in.shape)
-        if st_in_shape not in valid_st_shapes:
+        if has_doc_id:
+            if (
+                len(st_in_shape) != 3
+                or st_in_shape[1:] != (K - 1, D)
+                or st_in_shape[0] <= 0
+                or st_in_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: with doc_id, conv_state_in shape {st_in_shape} must be "
+                    f"(num_slots, {K - 1}, {D}) with 1 <= num_slots <= 2**32-1"
+                )
+            num_slots_in = st_in_shape[0]
+        elif st_in_shape not in valid_st_shapes:
             raise ValueError(
                 f"{fn}: conv_state_in shape {st_in_shape} != expected {expected_st_desc}"
             )
@@ -1262,12 +1360,27 @@ def causal_conv1d(
         _check_ptr_align("conv_state_in", conv_state_in, _elem_bytes(st_in_dt), fn)
         read_inputs.append(("conv_state_in", conv_state_in))
 
+    num_slots_out = 0
     st_out_dt = x_dt
-    if conv_state_out is not None:
-        if has_doc_id:
-            raise ValueError(f"{fn}: conv_state_out is not supported when doc_id is provided")
+    if has_state_out:
         st_shape = tuple(int(v) for v in conv_state_out.shape)
-        if st_shape not in valid_st_shapes:
+        if has_doc_id:
+            if (
+                len(st_shape) != 3
+                or st_shape[1:] != (K - 1, D)
+                or st_shape[0] <= 0
+                or st_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: with doc_id, conv_state_out shape {st_shape} must be "
+                    f"(num_slots, {K - 1}, {D}) with 1 <= num_slots <= 2**32-1"
+                )
+            num_slots_out = st_shape[0]
+            if has_state_in and num_slots_out != num_slots_in:
+                raise ValueError(
+                    f"{fn}: conv_state_in num_slots ({num_slots_in}) != conv_state_out num_slots ({num_slots_out})"
+                )
+        elif st_shape not in valid_st_shapes:
             raise ValueError(
                 f"{fn}: conv_state_out shape {st_shape} != expected {expected_st_desc}"
             )
@@ -1285,7 +1398,7 @@ def causal_conv1d(
     dev_items: list[tuple[str, Any]] = [*read_inputs]
     if out is not None:
         dev_items.append(("out", out))
-    if conv_state_out is not None:
+    if has_state_out:
         dev_items.append(("conv_state_out", conv_state_out))
     dev_idx = _check_same_cuda_device(dev_items, fn)
     _check_primary_cuda_device(dev_idx, fn)
@@ -1294,7 +1407,7 @@ def causal_conv1d(
         for name, buf in read_inputs:
             if _ranges_overlap(out, buf):
                 raise ValueError(f"{fn}: out must not alias or overlap {name} in memory")
-    if conv_state_out is not None:
+    if has_state_out:
         for name, buf in read_inputs:
             if _ranges_overlap(conv_state_out, buf):
                 if name == "conv_state_in" and _is_same_state_buffer(conv_state_in, conv_state_out):
@@ -1318,6 +1431,7 @@ def causal_conv1d(
     eff_b_dt = b_dt if has_bias else w_dt
     eff_st_in_dt = st_in_dt if has_state_in else x_dt
     fwd_v2_key = (
+        _device_ordinal(),
         eff_target,
         K,
         x_dt,
@@ -1344,9 +1458,13 @@ def causal_conv1d(
     _validate_grid_x(grid_d, "fwd", fn)
 
     ext_grid_x = 0
-    if conv_state_out is not None:
+    ext_split_t = 1
+    ext_tile_t = 1
+    if has_state_out:
         ext_grid_x = (D + 255) // 256
         _validate_grid_x(ext_grid_x, "extract_state", fn)
+        if has_doc_id:
+            ext_split_t, ext_tile_t = _choose_extract_doc_split_t(T)
 
     # Pre-resolve BOTH Stage-1 and Stage-2 runners before launching Stage 1 so a cold
     # Stage-2 miss during CUDA Graph capture fails atomically with zero partial nodes.
@@ -1364,7 +1482,7 @@ def causal_conv1d(
         state_in_dtype=eff_st_in_dt,
     )
     ext_runner = None
-    if conv_state_out is not None:
+    if has_state_out:
         ext_runner = _get_extract_state_kernel(
             eff_target,
             x_dt,
@@ -1372,11 +1490,11 @@ def causal_conv1d(
             supports_pdl(eff_target),
             has_state_in=has_state_in,
             state_in_dtype=(st_in_dt if has_state_in else st_out_dt),
+            has_doc_id=has_doc_id,
         )
 
     sh = _stream_handle(eff_stream)
-    fwd_runner.launch(
-        sh,
+    fwd_args: tuple[Any, ...] = (
         _ptr_u64(x),
         _ptr_u64(weight),
         _ptr_u64(bias) if has_bias else 0,
@@ -1389,19 +1507,22 @@ def causal_conv1d(
         int(grid_d),
         int(split_t),
         int(B),
-        keep_tensors=(
-            x,
-            weight,
-            bias if has_bias else None,
-            doc_id if has_doc_id else None,
-            conv_state_in if has_state_in else None,
-            out,
-        ),
     )
+    fwd_keep: tuple[Any, ...] = (
+        x,
+        weight,
+        bias if has_bias else None,
+        doc_id if has_doc_id else None,
+        conv_state_in if has_state_in else None,
+        out,
+    )
+    if has_doc_id and has_state_in:
+        fwd_args = (*fwd_args, _ptr_u64(doc_slot_ids) if has_doc_slots else 0, int(num_docs), int(num_slots_in))
+        fwd_keep = (*fwd_keep, doc_slot_ids if has_doc_slots else None)
+    fwd_runner.launch(sh, *fwd_args, keep_tensors=fwd_keep)
     _bump_version(out)
     if ext_runner is not None:
-        ext_runner.launch(
-            sh,
+        ext_args: tuple[Any, ...] = (
             _ptr_u64(x),
             _ptr_u64(conv_state_in) if has_state_in else 0,
             _ptr_u64(conv_state_out),
@@ -1411,8 +1532,20 @@ def causal_conv1d(
             int(K - 1),
             int(ext_grid_x),
             int(B),
-            keep_tensors=(x, conv_state_in if has_state_in else None, conv_state_out),
         )
+        ext_keep: tuple[Any, ...] = (x, conv_state_in if has_state_in else None, conv_state_out)
+        if has_doc_id:
+            ext_args = (
+                *ext_args,
+                _ptr_u64(doc_id),
+                _ptr_u64(doc_slot_ids) if has_doc_slots else 0,
+                int(num_docs),
+                int(num_slots_out),
+                int(ext_tile_t),
+                int(ext_split_t),
+            )
+            ext_keep = (*ext_keep, doc_id, doc_slot_ids if has_doc_slots else None)
+        ext_runner.launch(sh, *ext_args, keep_tensors=ext_keep)
         _bump_version(conv_state_out)
     return out
 
@@ -1705,12 +1838,18 @@ def causal_conv1d_step(
     silu: bool = True,
     reset_flag: Any = None,
     commit_state: bool = True,
+    state_slot_ids: Any = None,
     out: Any = None,
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ):
-    """Run O(1) single-token causal depthwise 1-D convolution decode."""
+    """Run O(1) single-token causal depthwise 1-D convolution decode.
+
+    When ``state_slot_ids`` (contiguous ``int32[B]``) is supplied, ``conv_state`` may have shape
+    ``(num_slots, K - 1, D)``; masked/OOB entries (``slot < 0`` or ``slot >= num_slots``) skip
+    state reads/writes and zero ``out[b]``. Active slot IDs in a single call must be distinct.
+    """
     fn = "causal_conv1d_step"
     if len(x_t.shape) != 2:
         raise ValueError(f"{fn}: x_t must be 2-D [B, D], got {tuple(x_t.shape)}")
@@ -1721,10 +1860,21 @@ def causal_conv1d_step(
     if Dw != D:
         raise ValueError(f"{fn}: weight channels ({Dw}) must match x_t channels ({D})")
     B, _T, D, K = _validate_conv_dims(B, 1, D, K, fn)
-    if len(conv_state.shape) != 3 or tuple(int(v) for v in conv_state.shape) != (B, K - 1, D):
-        raise ValueError(
-            f"{fn}: conv_state must have shape {(B, K - 1, D)}, got {tuple(conv_state.shape)}"
-        )
+    has_slots = state_slot_ids is not None
+    st_shape = tuple(int(v) for v in conv_state.shape)
+    if has_slots:
+        if len(st_shape) != 3 or st_shape[1:] != (K - 1, D) or st_shape[0] <= 0 or st_shape[0] > 0xFFFFFFFF:
+            raise ValueError(
+                f"{fn}: with state_slot_ids, conv_state shape {st_shape} must be (num_slots, {K - 1}, {D}) "
+                "with 1 <= num_slots <= 2**32-1"
+            )
+        num_slots = st_shape[0]
+    else:
+        if len(st_shape) != 3 or st_shape != (B, K - 1, D):
+            raise ValueError(
+                f"{fn}: conv_state must have shape {(B, K - 1, D)}, got {st_shape}"
+            )
+        num_slots = B
 
     commit_f = bool(commit_state)
     x_dt = _check_cuda_tensor("x_t", x_t, _FP32_BF16_F16, fn)
@@ -1737,6 +1887,14 @@ def causal_conv1d_step(
         _check_writable("conv_state", conv_state, fn)
 
     step_inputs: list[tuple[str, Any]] = [("x_t", x_t), ("weight", weight)]
+    if has_slots:
+        _check_cuda_tensor("state_slot_ids", state_slot_ids, ("int32",), fn)
+        _check_ptr_align("state_slot_ids", state_slot_ids, 4, fn)
+        if tuple(int(v) for v in state_slot_ids.shape) != (B,):
+            raise ValueError(
+                f"{fn}: state_slot_ids must be 1-D ({B},), got {tuple(state_slot_ids.shape)}"
+            )
+        step_inputs.append(("state_slot_ids", state_slot_ids))
 
     has_bias = bias is not None
     b_dt = w_dt
@@ -1802,10 +1960,20 @@ def causal_conv1d_step(
     _validate_grid_x(B, "step", fn)
 
     runner = _get_step_kernel(
-        eff_target, K, x_dt, st_dt, w_dt, has_bias, b_dt, bool(silu), has_reset, commit_f, use_pdl
+        eff_target,
+        K,
+        x_dt,
+        st_dt,
+        w_dt,
+        has_bias,
+        b_dt,
+        bool(silu),
+        has_reset,
+        commit_f,
+        use_pdl,
+        has_slot_ids=has_slots,
     )
-    runner.launch(
-        _stream_handle(eff_stream),
+    launch_args: tuple[Any, ...] = (
         _ptr_u64(x_t),
         _ptr_u64(conv_state),
         _ptr_u64(weight),
@@ -1815,15 +1983,19 @@ def causal_conv1d_step(
         int(D),
         int(B),
         int(grid_y),
-        keep_tensors=(
-            x_t,
-            conv_state,
-            weight,
-            bias if has_bias else None,
-            reset_flag if has_reset else None,
-            out,
-        ),
     )
+    keep_t: tuple[Any, ...] = (
+        x_t,
+        conv_state,
+        weight,
+        bias if has_bias else None,
+        reset_flag if has_reset else None,
+        out,
+    )
+    if has_slots:
+        launch_args = (*launch_args, _ptr_u64(state_slot_ids), int(num_slots))
+        keep_t = (*keep_t, state_slot_ids)
+    runner.launch(_stream_handle(eff_stream), *launch_args, keep_tensors=keep_t)
     if commit_f:
         _bump_version(conv_state)
     _bump_version(out)
@@ -1835,16 +2007,19 @@ def causal_conv1d_extract_state(
     conv_state: Any = None,
     *,
     conv_state_in: Any = None,
+    doc_id: Any = None,
+    doc_slot_ids: Any = None,
     kernel_size: int | None = None,
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> Any:
-    """Extract the last ``K - 1`` pre-conv rows of ``x[B, T, D]`` (or ``[T, D]``) into ``conv_state[B, K - 1, D]``.
+    """Extract the last ``K - 1`` pre-conv rows of ``x[B, T, D]`` (or ``[T, D]``) into ``conv_state``.
 
-    When ``conv_state_in`` is provided and ``T < K - 1``, shifts ``conv_state_in`` left by ``T``
-    and appends ``x`` (race-free even when ``conv_state`` aliases ``conv_state_in``).
-    When ``T == 0`` with ``conv_state_in``, copies ``conv_state_in`` into ``conv_state``.
+    When ``conv_state_in`` is provided and ``T < K - 1`` (or ``doc_len < K - 1`` with ``doc_id``),
+    shifts ``conv_state_in`` left and appends ``x`` (race-free even when ``conv_state`` aliases
+    ``conv_state_in``; active slot IDs per call must be unique).
+    When ``T == 0`` with ``conv_state_in`` (without ``doc_id``), copies ``conv_state_in`` into ``conv_state``.
     """
     fn = "causal_conv1d_extract_state"
     x_dt = _check_cuda_tensor("x", x, _FP32_BF16_F16, fn)
@@ -1866,6 +2041,14 @@ def causal_conv1d_extract_state(
     if D > 0x7FFFFFFF:
         raise ValueError(f"{fn}: channels ({D}) exceeds int32 limit {0x7FFFFFFF}")
 
+    has_doc_id = doc_id is not None
+    has_doc_slots = doc_slot_ids is not None
+    if has_doc_slots and not has_doc_id:
+        raise ValueError(f"{fn}: doc_slot_ids requires doc_id")
+
+    if has_doc_id and T == 0:
+        raise ValueError(f"{fn}: seq_len must be >= 1 when doc_id is provided")
+
     if kernel_size is None:
         if conv_state is not None:
             st_src_name, st_src = "conv_state", conv_state
@@ -1878,7 +2061,7 @@ def causal_conv1d_extract_state(
         st_shape_raw = tuple(int(v) for v in st_src.shape)
         if len(st_shape_raw) not in (2, 3):
             raise ValueError(
-                f"{fn}: {st_src_name} must be 3-D [B, K-1, D] (or 2-D for B=1), got {st_shape_raw}"
+                f"{fn}: {st_src_name} must be 3-D [B|num_slots, K-1, D] (or 2-D for B=1), got {st_shape_raw}"
             )
         K = _validate_kernel_size(st_shape_raw[-2] + 1, fn)
     else:
@@ -1888,13 +2071,45 @@ def causal_conv1d_extract_state(
     expected_st_desc = f"{(B, km1, D)} or {(km1, D)}" if B == 1 else f"{(B, km1, D)}"
 
     dev_items: list[tuple[str, Any]] = [("x", x)]
+    if has_doc_id:
+        if tuple(int(v) for v in doc_id.shape) != (B, T):
+            raise ValueError(f"{fn}: doc_id must have shape {(B, T)}, got {tuple(doc_id.shape)}")
+        _check_cuda_tensor("doc_id", doc_id, ("int32",), fn)
+        _check_ptr_align("doc_id", doc_id, 4, fn)
+        dev_items.append(("doc_id", doc_id))
+
+    num_docs = 0
+    if has_doc_slots:
+        _check_cuda_tensor("doc_slot_ids", doc_slot_ids, ("int32",), fn)
+        _check_ptr_align("doc_slot_ids", doc_slot_ids, 4, fn)
+        ds_shape = tuple(int(v) for v in doc_slot_ids.shape)
+        if len(ds_shape) != 1 or ds_shape[0] <= 0 or ds_shape[0] > 0xFFFFFFFF:
+            raise ValueError(
+                f"{fn}: doc_slot_ids must be 1-D (num_docs,) with 1 <= num_docs <= 2**32-1, got {ds_shape}"
+            )
+        num_docs = ds_shape[0]
+        dev_items.append(("doc_slot_ids", doc_slot_ids))
+
     has_state_in = conv_state_in is not None
     st_in_dt = x_dt
+    num_slots = 0
     if has_state_in:
         st_in_dt = _check_cuda_tensor("conv_state_in", conv_state_in, _FP32_BF16_F16, fn)
         _check_ptr_align("conv_state_in", conv_state_in, _elem_bytes(st_in_dt), fn)
         st_in_shape = tuple(int(v) for v in conv_state_in.shape)
-        if st_in_shape not in valid_shapes:
+        if has_doc_id:
+            if (
+                len(st_in_shape) != 3
+                or st_in_shape[1:] != (km1, D)
+                or st_in_shape[0] <= 0
+                or st_in_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: with doc_id, conv_state_in shape {st_in_shape} must be "
+                    f"(num_slots, {km1}, {D}) with 1 <= num_slots <= 2**32-1"
+                )
+            num_slots = st_in_shape[0]
+        elif st_in_shape not in valid_shapes:
             raise ValueError(f"{fn}: conv_state_in shape {st_in_shape} != expected {expected_st_desc}")
         dev_items.append(("conv_state_in", conv_state_in))
 
@@ -1904,15 +2119,37 @@ def causal_conv1d_extract_state(
         _check_ptr_align("conv_state", conv_state, _elem_bytes(st_dt), fn)
         _check_writable("conv_state", conv_state, fn)
         st_shape = tuple(int(v) for v in conv_state.shape)
-        if st_shape not in valid_shapes:
+        if has_doc_id:
+            if (
+                len(st_shape) != 3
+                or st_shape[1:] != (km1, D)
+                or st_shape[0] <= 0
+                or st_shape[0] > 0xFFFFFFFF
+            ):
+                raise ValueError(
+                    f"{fn}: with doc_id, conv_state shape {st_shape} must be "
+                    f"(num_slots, {km1}, {D}) with 1 <= num_slots <= 2**32-1"
+                )
+            if has_state_in and st_shape[0] != num_slots:
+                raise ValueError(
+                    f"{fn}: conv_state_in num_slots ({num_slots}) != conv_state num_slots ({st_shape[0]})"
+                )
+            num_slots = st_shape[0]
+        elif st_shape not in valid_shapes:
             raise ValueError(f"{fn}: conv_state shape {st_shape} != expected {expected_st_desc}")
         dev_items.append(("conv_state", conv_state))
+    elif has_doc_id and not has_state_in:
+        raise ValueError(f"{fn}: with doc_id, conv_state (or conv_state_in) is required to determine num_slots")
 
     dev_idx = _check_same_cuda_device(dev_items, fn)
     _check_primary_cuda_device(dev_idx, fn)
     if conv_state is not None:
         if _ranges_overlap(x, conv_state):
             raise ValueError(f"{fn}: conv_state must not alias or overlap x in memory")
+        if has_doc_id and _ranges_overlap(doc_id, conv_state):
+            raise ValueError(f"{fn}: conv_state must not alias or overlap doc_id in memory")
+        if has_doc_slots and _ranges_overlap(doc_slot_ids, conv_state):
+            raise ValueError(f"{fn}: conv_state must not alias or overlap doc_slot_ids in memory")
         if has_state_in and _ranges_overlap(conv_state_in, conv_state):
             if not _is_same_state_buffer(conv_state_in, conv_state):
                 raise ValueError(
@@ -1924,13 +2161,6 @@ def causal_conv1d_extract_state(
     eff_stream = _resolve_consistent_stream(alloc_ref, stream)
     use_pdl = bool(pdl) and supports_pdl(eff_target)
 
-    if conv_state is None:
-        if _capture.depth:
-            raise CaptureError(f"{fn}: 'conv_state' must be pre-allocated during CUDA Graph capture")
-        with _allocation_stream(alloc_ref, eff_stream) as foreign_ext:
-            conv_state = alloc_like(alloc_ref, (B, km1, D), dtype=st_dt)
-            _record_foreign_stream(conv_state, foreign_ext)
-
     grid_x = (D + 255) // 256
     _validate_grid_x(grid_x, "extract_state", fn)
     runner = _get_extract_state_kernel(
@@ -1940,9 +2170,28 @@ def causal_conv1d_extract_state(
         use_pdl,
         has_state_in=has_state_in,
         state_in_dtype=(st_in_dt if has_state_in else st_dt),
+        has_doc_id=has_doc_id,
     )
-    runner.launch(
-        _stream_handle(eff_stream),
+
+    if conv_state is None:
+        if _capture.depth:
+            raise CaptureError(f"{fn}: 'conv_state' must be pre-allocated during CUDA Graph capture")
+        alloc_shape = (num_slots, km1, D) if has_doc_id else (B, km1, D)
+        with _allocation_stream(alloc_ref, eff_stream) as foreign_ext:
+            conv_state = alloc_like(alloc_ref, alloc_shape, dtype=st_dt)
+            _record_foreign_stream(conv_state, foreign_ext)
+            if has_doc_id and has_state_in:
+                _record_foreign_stream(conv_state_in, foreign_ext)
+                st_nbytes = int(conv_state_in.numel()) * int(conv_state_in.element_size())
+                if st_nbytes > 0:
+                    _native.memcpy(
+                        _ptr_u64(conv_state),
+                        _ptr_u64(conv_state_in),
+                        st_nbytes,
+                        False,
+                        int(_stream_handle(eff_stream)),
+                    )
+    launch_args: tuple[Any, ...] = (
         _ptr_u64(x),
         _ptr_u64(conv_state_in) if has_state_in else 0,
         _ptr_u64(conv_state),
@@ -1952,8 +2201,21 @@ def causal_conv1d_extract_state(
         int(km1),
         int(grid_x),
         int(B),
-        keep_tensors=(x, conv_state_in if has_state_in else None, conv_state),
     )
+    keep_t: tuple[Any, ...] = (x, conv_state_in if has_state_in else None, conv_state)
+    if has_doc_id:
+        split_t, tile_t = _choose_extract_doc_split_t(T)
+        launch_args = (
+            *launch_args,
+            _ptr_u64(doc_id),
+            _ptr_u64(doc_slot_ids) if has_doc_slots else 0,
+            int(num_docs),
+            int(num_slots),
+            int(tile_t),
+            int(split_t),
+        )
+        keep_t = (*keep_t, doc_id, doc_slot_ids if has_doc_slots else None)
+    runner.launch(_stream_handle(eff_stream), *launch_args, keep_tensors=keep_t)
     _bump_version(conv_state)
     return conv_state
 
@@ -1970,6 +2232,7 @@ def causal_conv1d_l2norm_step(
     eps: float = 1e-6,
     commit_state: bool = True,
     silu: bool = True,
+    state_slot_ids: Any = None,
     vd: int | None = None,
     kd: int | None = None,
     qd: int | None = None,
@@ -1977,7 +2240,13 @@ def causal_conv1d_l2norm_step(
     stream: Any = None,
     pdl: bool = True,
 ) -> tuple[Any, Any, Any]:
-    """Fused batched (``B >= 1``) causal depthwise conv1d step (+ SiLU) + warp-shuffle L2-norm for ``k`` and ``q``."""
+    """Fused batched (``B >= 1``) causal depthwise conv1d step (+ SiLU) + warp-shuffle L2-norm for ``k`` and ``q``.
+
+    When ``state_slot_ids`` (contiguous ``int32[B]``) is supplied, ``conv_state`` may have shape
+    ``(num_slots, K - 1, conv_dim)``; masked/OOB entries (``slot < 0`` or ``slot >= num_slots``)
+    skip state reads/writes and zero ``v_out[b]``, ``k_out[b]``, and ``q_out[b]``. Active slot IDs
+    in a single call must be distinct.
+    """
     fn = "causal_conv1d_l2norm_step"
     _check_cuda_tensor("vkq_in", vkq_in, ("bfloat16",), fn)
     _check_ptr_align("vkq_in", vkq_in, 2, fn)
@@ -2027,18 +2296,35 @@ def causal_conv1d_l2norm_step(
         raise ValueError(f"{fn}: vkq_in must be 1-D [conv_dim] or 2-D [B, conv_dim], got {vkq_shape}")
     if in_dim != D_conv:
         raise ValueError(f"{fn}: vkq_in last dim {in_dim} != conv_w.shape[0] ({D_conv})")
+    has_slots = state_slot_ids is not None
+    if has_slots:
+        _check_cuda_tensor("state_slot_ids", state_slot_ids, ("int32",), fn)
+        _check_ptr_align("state_slot_ids", state_slot_ids, 4, fn)
+        if tuple(int(v) for v in state_slot_ids.shape) != (B,):
+            raise ValueError(
+                f"{fn}: state_slot_ids must be 1-D ({B},), got {tuple(state_slot_ids.shape)}"
+            )
     if B == 0:
         return v_out, k_out, q_out
     if B > _MAX_GRID_Y:
         raise ValueError(f"{fn}: batch_size ({B}) exceeds CUDA gridDim.y limit {_MAX_GRID_Y}")
 
     st_shape = tuple(int(v) for v in conv_state.shape)
-    if len(st_shape) == 3:
+    if has_slots:
+        if len(st_shape) != 3 or st_shape[1:] != (K - 1, D_conv) or st_shape[0] <= 0 or st_shape[0] > 0xFFFFFFFF:
+            raise ValueError(
+                f"{fn}: with state_slot_ids, conv_state shape {st_shape} must be (num_slots, {K - 1}, {D_conv}) "
+                "with 1 <= num_slots <= 2**32-1"
+            )
+        num_slots = st_shape[0]
+    elif len(st_shape) == 3:
         if st_shape != (B, K - 1, D_conv):
             raise ValueError(f"{fn}: conv_state shape {st_shape} != expected {(B, K - 1, D_conv)}")
+        num_slots = B
     elif len(st_shape) == 2:
         if B != 1 or st_shape != (K - 1, D_conv):
             raise ValueError(f"{fn}: 2-D conv_state {st_shape} requires B == 1 and shape {(K - 1, D_conv)}")
+        num_slots = B
     else:
         raise ValueError(f"{fn}: conv_state must be 3-D [B, K-1, conv_dim] (or 2-D for B=1), got {st_shape}")
 
@@ -2064,6 +2350,8 @@ def causal_conv1d_l2norm_step(
         raise ValueError(f"{fn}: kd({kd_val}) and qd({qd_val}) must be divisible by dk({DK})")
 
     read_bufs: list[tuple[str, Any]] = [("vkq_in", vkq_in), ("conv_w", conv_w)]
+    if has_slots:
+        read_bufs.append(("state_slot_ids", state_slot_ids))
     written_bufs: list[tuple[str, Any]] = [("v_out", v_out), ("k_out", k_out), ("q_out", q_out)]
     if commit_f:
         written_bufs.append(("conv_state", conv_state))
@@ -2097,9 +2385,8 @@ def causal_conv1d_l2norm_step(
     eff_stream = _resolve_consistent_stream(_pick_stream_ref(dev_items), stream)
     use_pdl = bool(pdl) and supports_pdl(eff_target)
 
-    runner = _get_conv1d_l2norm_step_kernel(eff_target, K, DK, bool(silu), use_pdl)
-    runner.launch(
-        _stream_handle(eff_stream),
+    runner = _get_conv1d_l2norm_step_kernel(eff_target, K, DK, bool(silu), use_pdl, has_slot_ids=has_slots)
+    launch_args: tuple[Any, ...] = (
         _ptr_u64(vkq_in),
         _ptr_u64(conv_w),
         _ptr_u64(conv_state),
@@ -2116,8 +2403,12 @@ def causal_conv1d_l2norm_step(
         float(eps_f),
         int(total_ctas),
         int(B),
-        keep_tensors=(vkq_in, conv_w, conv_state, v_out, k_out, q_out),
     )
+    keep_t: tuple[Any, ...] = (vkq_in, conv_w, conv_state, v_out, k_out, q_out)
+    if has_slots:
+        launch_args = (*launch_args, _ptr_u64(state_slot_ids), int(num_slots))
+        keep_t = (*keep_t, state_slot_ids)
+    runner.launch(_stream_handle(eff_stream), *launch_args, keep_tensors=keep_t)
     if commit_f:
         _bump_version(conv_state)
     _bump_version(v_out)

@@ -898,11 +898,17 @@ def test_conv1d_state_in_aot_specs_and_list_inventory():
     """Verify AOT spec canonicalization, validation, doc_id rejection, and list_ssm_aot_specs coverage."""
     from sleek.ssm._conv1d_cute import make_causal_conv1d_fwd_kernel
 
-    # Reject doc_id + state_in in both spec builder and CuTe factory
-    with pytest.raises(ValueError, match="has_state_in"):
-        conv1d_aot_spec("fwd", "sm_120a", has_doc_id=True, has_state_in=True)
-    with pytest.raises(ValueError, match="has_state_in"):
-        make_causal_conv1d_fwd_kernel(has_doc_id=True, has_state_in=True)
+    # Varlen doc_id + state_in / extract_state specs are now supported with distinct export names
+    sp_doc_si = conv1d_aot_spec("fwd", "sm_120a", has_doc_id=True, has_state_in=True)
+    assert "_doc_si" in sp_doc_si["name"]
+    assert sp_doc_si["factory_kwargs"]["has_doc_id"] is True
+    assert sp_doc_si["factory_kwargs"]["has_state_in"] is True
+    _launch_ds, _fake_ds, meta_ds = make_causal_conv1d_fwd_kernel(has_doc_id=True, has_state_in=True)
+    assert meta_ds["has_doc_id"] is True and meta_ds["has_state_in"] is True
+    assert len(_fake_ds) == 16  # 15 user args + CUstream
+    sp_ext_doc = conv1d_aot_spec("extract_state", "sm_120a", dtype="bfloat16", has_doc_id=True, has_state_in=True)
+    assert "_doc_si" in sp_ext_doc["name"]
+    assert sp_ext_doc["factory_kwargs"]["has_doc_id"] is True
 
     # Validate state_in_dtype even when has_state_in=False
     with pytest.raises(TypeError, match="state_in_dtype"):
@@ -1007,10 +1013,23 @@ def test_conv1d_reference_f64_state_in_validation_and_k1():
     doc = np.zeros((2, 4), dtype=np.int32)
     st = np.zeros((2, 3, 3), dtype=np.float64)
 
-    with pytest.raises(ValueError, match="conv_state_in"):
+    # Sharper doc_id + conv_state guards (invalid doc_slot_ids dtype/shape/OOB, non-unique slots)
+    with pytest.raises(ValueError, match="doc_slot_ids requires"):
+        causal_conv1d_reference_f64(x, w, doc_slot_ids=np.array([0], dtype=np.int32), conv_state_in=st)
+    with pytest.raises(TypeError, match="doc_slot_ids"):
+        causal_conv1d_reference_f64(
+            x, w, doc_id=doc, doc_slot_ids=np.array([0.0], dtype=np.float32), conv_state_in=st
+        )
+    with pytest.raises(ValueError, match="doc_slot_ids"):
+        causal_conv1d_reference_f64(
+            x, w, doc_id=doc, doc_slot_ids=np.zeros((1, 1), dtype=np.int32), conv_state_in=st
+        )
+    with pytest.raises(ValueError, match="out of bounds"):
+        causal_conv1d_reference_f64(
+            x, w, doc_id=doc, doc_slot_ids=np.array([2], dtype=np.int32), conv_state_in=st
+        )
+    with pytest.raises(ValueError, match="duplicate active slot"):
         causal_conv1d_reference_f64(x, w, doc_id=doc, conv_state_in=st)
-    with pytest.raises(ValueError, match="return_final_state"):
-        causal_conv1d_reference_f64(x, w, doc_id=doc, return_final_state=True)
     with pytest.raises(ValueError, match="conv_state_in"):
         causal_conv1d_reference_f64(x, w, conv_state_in=np.zeros((3, 3), dtype=np.float64))
 
@@ -1040,9 +1059,24 @@ def test_conv1d_state_in_host_guards_atomic_capture_and_torch_hook(monkeypatch):
     st_f16_same = _FakeCudaTensor((1, 3, 16), "float16", ptr=0x500000)
     st_ro = _FakeCudaTensor((1, 3, 16), "bfloat16", ptr=0x500000, readonly=True)
 
-    # Reject doc_id + conv_state_in
-    with pytest.raises(ValueError, match="doc_id"):
-        causal_conv1d(x1, w, doc_id=doc1, conv_state_in=st_3d, out=out1)
+    # Sharper doc_id + conv_state host guards (doc_slot_ids without doc_id, dtype/shape, pool mismatch, overlap)
+    ds_ok = _FakeCudaTensor((2,), "int32", ptr=0x410000)
+    ds_bad_dt = _FakeCudaTensor((2,), "float32", ptr=0x410000)
+    ds_bad_sh = _FakeCudaTensor((2, 1), "int32", ptr=0x410000)
+    st_pool2 = _FakeCudaTensor((2, 3, 16), "bfloat16", ptr=0x510000)
+    ds_ov_out = _FakeCudaTensor((2,), "int32", ptr=0x300000)
+    with pytest.raises(ValueError, match="doc_slot_ids requires doc_id"):
+        causal_conv1d(x1, w, doc_slot_ids=ds_ok, conv_state_in=st_3d, out=out1)
+    with pytest.raises(ValueError, match="doc_slot_ids requires conv_state"):
+        causal_conv1d(x1, w, doc_id=doc1, doc_slot_ids=ds_ok, out=out1)
+    with pytest.raises(TypeError, match="doc_slot_ids"):
+        causal_conv1d(x1, w, doc_id=doc1, doc_slot_ids=ds_bad_dt, conv_state_in=st_3d, out=out1)
+    with pytest.raises(ValueError, match="doc_slot_ids"):
+        causal_conv1d(x1, w, doc_id=doc1, doc_slot_ids=ds_bad_sh, conv_state_in=st_3d, out=out1)
+    with pytest.raises(ValueError, match="num_slots"):
+        causal_conv1d(x1, w, doc_id=doc1, conv_state_in=st_3d, conv_state_out=st_pool2, out=out1)
+    with pytest.raises(ValueError, match="alias or overlap"):
+        causal_conv1d(x1, w, doc_id=doc1, doc_slot_ids=ds_ov_out, conv_state_in=st_3d, out=out1)
     # Reject out overlapping conv_state_in
     out_alias_st = _FakeCudaTensor((1, 4, 16), "bfloat16", ptr=0x500000)
     with pytest.raises(ValueError, match="alias or overlap"):

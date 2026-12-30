@@ -22,6 +22,8 @@ import threading
 import time
 from pathlib import Path
 
+from ._cpu_budget import MAX_WORKERS_OUTSIDE_CPU_HOLD, worker_limit  # noqa: F401
+
 _EXPORT = "func"
 _lock = threading.Lock()
 _LOADED = []           # (library handles, TVM-FFI modules): never unloaded (a loaded kernel may be held anywhere)
@@ -1117,7 +1119,6 @@ except ImportError:
 try:
     from ._kernel_precompile import (
         _SERVERS,  # noqa: F401
-        MAX_WORKERS_OUTSIDE_CPU_HOLD,  # noqa: F401
         _call_identity,  # noqa: F401
         _normalized_ptx,  # noqa: F401
         _precompile_log,  # noqa: F401
@@ -1137,7 +1138,6 @@ try:
         precompile,  # noqa: F401
         ptx_report,  # noqa: F401
         runlog_trees,  # noqa: F401
-        worker_limit,  # noqa: F401
     )
 except ImportError:
     pass

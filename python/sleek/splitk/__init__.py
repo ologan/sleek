@@ -63,6 +63,7 @@ from .._tensor_checks import (
     _cuda_device_index as _cuda_device_index,
     _pick_stream_ref as _pick_stream_ref,
     _ranges_overlap as _ranges_overlap,
+    _record_foreign_stream as _record_foreign_stream,
     _tensor_byte_range as _tensor_byte_range,
 )
 from ..ptx import (
@@ -376,20 +377,45 @@ def list_streamk_aot_specs(
     return specs
 
 
+_SPLITK_REDUCE_EXPECTED_PARAMS: tuple[str, ...] = ("uint64_t",) * 4 + ("uint32_t",) * 2 + ("int32_t", "cudaStream_t")
+_SPLITK_REDUCE_ROWSA_EXPECTED_PARAMS: tuple[str, ...] = (
+    ("uint64_t",) * 4 + ("uint32_t",) * 3 + ("int32_t", "cudaStream_t")
+)
+
+
+def _param_type_tuple(params: Any) -> tuple[str, ...]:
+    out: list[str] = []
+    for raw in params:
+        toks = str(raw).strip().split()
+        out.append(" ".join(toks[:-1]) if len(toks) > 1 else toks[0])
+    return tuple(out)
+
+
+def _verify_param_types(cobj: Any, expected_param_types: tuple[str, ...], export_name: str) -> None:
+    got = _param_type_tuple(cobj.params)
+    if got != expected_param_types:
+        raise RuntimeError(
+            f"CuTe AOT ABI mismatch for {export_name!r}: expected param types {expected_param_types!r}, got {got!r}"
+        )
+
+
 def get_splitk_reduce_scaled_kernel(
     target: str | None = None,
     *,
     dt_out: str = "float32",
     accum: bool = False,
     pdl: bool = True,
+    per_row_sa: bool = False,
     allow_spill: bool = False,
 ) -> CuteAotLauncher:
     """Return cached :class:`CuteAotLauncher` for vectorized scaled Split-K partial reduction."""
     tgt = _resolve_optional_target(target)
-    kw, name = splitk_reduce_scaled_spec(tgt, dt_out=dt_out, accum=accum, pdl=pdl)
+    pr = bool(per_row_sa)
+    kw, name = splitk_reduce_scaled_spec(tgt, dt_out=dt_out, accum=accum, pdl=pdl, per_row_sa=pr)
     sp = bool(allow_spill)
-    return _get_runner(
-        ("reduce_scaled", tgt, kw["dt_out"], kw["accum"], kw["pdl"], sp),
+    dev_id = int(_native.primary_device_ordinal())
+    runner = _get_runner(
+        ("reduce_scaled", dev_id, tgt, kw["dt_out"], kw["accum"], kw["pdl"], pr, sp),
         "make_splitk_reduce_scaled_kernel",
         kw,
         name,
@@ -399,6 +425,9 @@ def get_splitk_reduce_scaled_kernel(
         pdl=kw["pdl"],
         allow_spill=sp,
     )
+    expected = _SPLITK_REDUCE_ROWSA_EXPECTED_PARAMS if pr else _SPLITK_REDUCE_EXPECTED_PARAMS
+    _verify_param_types(runner._cobj, expected, name)
+    return runner
 
 
 def _check_primary_if_device(items: list[tuple[str, Any]], fn_name: str) -> None:
@@ -418,12 +447,15 @@ def launch_splitk_reduce_scaled(
     *,
     dt_out: str = "float32",
     accum: bool = False,
+    per_row_sa: bool = False,
+    row_cols: int | None = None,
     nk: Any | None = None,
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> None:
-    """Launch vectorized ``v4.f32`` Split-K reducer fusing on-device ``* (s_a[0] * s_b[0])`` -> ``out``."""
+    """Launch vectorized ``v4.f32`` Split-K reducer fusing on-device ``* (sa * s_b[0])`` -> ``out``."""
+    pr = bool(per_row_sa)
     sk, n_el, gx = validate_splitk_reduce_scaled(
         partials_f32,
         out,
@@ -432,6 +464,8 @@ def launch_splitk_reduce_scaled(
         split_k=split_k,
         numel=numel,
         dt_out=dt_out,
+        per_row_sa=pr,
+        row_cols=row_cols,
         capturing=(_capture.depth > 0),
     )
     if n_el == 0:
@@ -443,19 +477,38 @@ def launch_splitk_reduce_scaled(
     stream_ref = _pick_stream_ref(live_items)
     eff_stream = resolve_stream(ref=stream_ref, stream=stream)
     if nk is None:
-        nk = get_splitk_reduce_scaled_kernel(target, dt_out=dt_out, accum=accum, pdl=pdl)
-    nk.call(
-        int(partials_f32.data_ptr()),
-        int(out.data_ptr()),
-        int(s_a.data_ptr()),
-        int(s_b.data_ptr()),
-        sk,
-        n_el,
-        gx,
-        stream=eff_stream,
-        ref=stream_ref,
-        keep_tensors=(partials_f32, out, s_a, s_b),
-    )
+        nk = get_splitk_reduce_scaled_kernel(target, dt_out=dt_out, accum=accum, pdl=pdl, per_row_sa=pr)
+    elif hasattr(nk, "_cobj") and hasattr(nk._cobj, "params"):
+        expected = _SPLITK_REDUCE_ROWSA_EXPECTED_PARAMS if pr else _SPLITK_REDUCE_EXPECTED_PARAMS
+        _verify_param_types(nk._cobj, expected, str(getattr(nk, "name", "splitk_reduce_scaled")))
+    if pr:
+        assert row_cols is not None
+        nk.call(
+            int(partials_f32.data_ptr()),
+            int(out.data_ptr()),
+            int(s_a.data_ptr()),
+            int(s_b.data_ptr()),
+            sk,
+            n_el,
+            int(row_cols),
+            gx,
+            stream=eff_stream,
+            ref=stream_ref,
+            keep_tensors=(partials_f32, out, s_a, s_b),
+        )
+    else:
+        nk.call(
+            int(partials_f32.data_ptr()),
+            int(out.data_ptr()),
+            int(s_a.data_ptr()),
+            int(s_b.data_ptr()),
+            sk,
+            n_el,
+            gx,
+            stream=eff_stream,
+            ref=stream_ref,
+            keep_tensors=(partials_f32, out, s_a, s_b),
+        )
     _bump_version(out)
 
 
@@ -471,7 +524,12 @@ def splitk_reduce_scaled(
     stream: Any = None,
     pdl: bool = True,
 ):
-    """Reduce ``partials_f32: [split_k, ...]`` in ascending order and fuse ``* (s_a[0] * s_b[0])`` -> ``out``."""
+    """Reduce ``partials_f32: [split_k, ...]`` in ascending order and fuse ``* (sa * s_b[0])`` -> ``out``.
+
+    Dispatches scalar ``s_a[0]`` when ``s_a.numel() == 1`` and per-row ``s_a[row]`` when
+    ``s_a.numel() > 1`` (requiring ``len(out_shape) >= 2``, ``M = prod(out_shape[:-1])``,
+    ``N = out_shape[-1]``, and ``s_a.shape in ((M,), (M, 1))``).
+    """
     fn = "splitk_reduce_scaled"
     if not hasattr(partials_f32, "shape") or len(partials_f32.shape) < 2:
         raise ValueError(
@@ -484,6 +542,30 @@ def splitk_reduce_scaled(
     if bool(accum) and out is None:
         raise ValueError(f"{fn}: accum=True requires a pre-allocated 'out' tensor")
 
+    if callable(getattr(s_a, "numel", None)):
+        sa_numel = int(s_a.numel())
+    elif hasattr(s_a, "shape"):
+        sa_numel = math.prod(int(d) for d in s_a.shape) if len(s_a.shape) > 0 else 1
+    else:
+        sa_numel = 1
+    per_row_sa = sa_numel > 1
+    row_cols: int | None = None
+    if per_row_sa:
+        if len(out_shape) < 2:
+            raise ValueError(
+                f"{fn}: per-row s_a (numel={sa_numel}) requires partials_f32 rank >= 3 "
+                f"([split_k, ..., N]), got shape {tuple(partials_f32.shape)}"
+            )
+        m_rows = math.prod(out_shape[:-1])
+        row_cols = out_shape[-1]
+        if hasattr(s_a, "shape"):
+            sa_shape = tuple(int(d) for d in s_a.shape)
+            if sa_shape not in ((m_rows,), (m_rows, 1)):
+                raise ValueError(
+                    f"{fn}: per-row s_a shape {sa_shape} must be {(m_rows,)} or {(m_rows, 1)} "
+                    f"for output shape {out_shape}"
+                )
+
     validate_splitk_reduce_scaled(
         partials_f32,
         out,
@@ -492,6 +574,8 @@ def splitk_reduce_scaled(
         split_k=split_k,
         numel=numel,
         dt_out=norm_out,
+        per_row_sa=per_row_sa,
+        row_cols=row_cols,
         capturing=(_capture.depth > 0),
     )
     live_items = [("partials_f32", partials_f32), ("out", out), ("s_a", s_a), ("s_b", s_b)]
@@ -502,10 +586,9 @@ def splitk_reduce_scaled(
     if out is None:
         if _capture.depth > 0:
             raise CaptureError(f"{fn}: 'out' must be pre-allocated during CUDA Graph capture")
-        with _allocation_stream(partials_f32, eff_stream) as foreign_ext:
-            out = alloc_like(partials_f32, out_shape, dtype=norm_out)
-            if foreign_ext is not None and hasattr(out, "record_stream"):
-                out.record_stream(foreign_ext)
+        with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+            out = alloc_like(stream_ref, out_shape, dtype=norm_out)
+            _record_foreign_stream(out, foreign_ext)
     if numel == 0:
         return out
     launch_splitk_reduce_scaled(
@@ -517,6 +600,8 @@ def splitk_reduce_scaled(
         numel,
         dt_out=norm_out,
         accum=accum,
+        per_row_sa=per_row_sa,
+        row_cols=row_cols,
         target=eff_target,
         stream=eff_stream,
         pdl=pdl,

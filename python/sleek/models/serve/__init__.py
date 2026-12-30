@@ -14,6 +14,15 @@ from ._sampler import (
     argmax_step,
     pos_add_i32,
 )
+from ._sampling_state import (
+    GpuSamplingConfig,
+    GpuSamplingState,
+    compute_inv_temperature_f32,
+    derive_request_seed,
+    lowbias32_u32,
+    sample_top_k_p_step_cpu,
+    validate_sampling_params,
+)
 from ._speculative import (
     SERVING_AOT_TARGETS,
     list_serving_aot_specs,
@@ -76,6 +85,8 @@ __all__ = [
     "CausalLM",
     "ContinuousBatchEngine",
     "GpuSampler",
+    "GpuSamplingConfig",
+    "GpuSamplingState",
     "PagedWorkspace",
     "RequestState",
     "SERVING_AOT_TARGETS",
@@ -89,11 +100,16 @@ __all__ = [
     "argmax_batch",
     "argmax_scratch_blocks",
     "argmax_step",
+    "compute_inv_temperature_f32",
     "create_server_from_pretrained",
+    "derive_request_seed",
     "list_serving_aot_specs",
     "load_serving_tokenizer",
+    "lowbias32_u32",
     "pos_add_i32",
     "precompile_serving_kernels",
     "resolve_hf_model",
+    "sample_top_k_p_step_cpu",
     "spec_prepare_verify",
+    "validate_sampling_params",
 ]

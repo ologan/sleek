@@ -424,6 +424,7 @@ def _run_inspection(args, *, label: str) -> int:
             fresh=args.fresh,
             cache_dir=args.cache_dir,
             catalog=args.catalog,
+            allow_spill=bool(args.allow_spill),
         )
         rep = inspect_artifact(art, max_stack_bytes=(-1 if args.allow_spill else 0))
         eff_tgt = tgt

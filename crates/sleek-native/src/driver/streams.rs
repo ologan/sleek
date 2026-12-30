@@ -132,6 +132,35 @@ pub fn stream_capturing_node_count(s: Stream) -> Res<Option<usize>> {
     }
 }
 
+/// If `s` is actively capturing a CUDA graph, return its driver capture ID; otherwise `None`.
+/// Returns `Ok(None)` without initializing CUDA on CPU-only hosts.
+pub fn stream_capture_id(s: Stream) -> Res<Option<u64>> {
+    if !super::is_initialized() || bind().is_err() {
+        return Ok(None);
+    }
+    let mut status: cu::CUstreamCaptureStatus = 0;
+    let mut id: u64 = 0;
+    let r = unsafe {
+        cu::cuStreamGetCaptureInfo_v2(
+            s as cu::CUstream,
+            &mut status,
+            &mut id,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if r == cu::CUDA_ERROR_STREAM_CAPTURE_IMPLICIT {
+        return Ok(None);
+    }
+    check(r, "cuStreamGetCaptureInfo_v2")?;
+    if status == cu::CU_STREAM_CAPTURE_STATUS_ACTIVE {
+        Ok(Some(id))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn event_create(timing: bool) -> Res<Event> {
     bind()?;
     let flags = if timing {

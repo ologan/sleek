@@ -46,8 +46,8 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "ptx_check",
         "description": (
-            "Run sleek-ptx static verification (all 26 rules: proxy fences, mbarrier counts & election, "
-            "named barriers, tcgen05/TMEM safety, PDL ordering & drain, target-family ISA checks, "
+            "Run sleek-ptx static verification (all 27 rules: proxy fences, mbarrier counts & election, "
+            "named & loop barriers, tcgen05/TMEM safety, PDL ordering & drain, target-family ISA checks, "
             "optional --anti-hack checks, and STACK spill check for binaries) on a PTX/CUBIN file or "
             "inline PTX text."
         ),

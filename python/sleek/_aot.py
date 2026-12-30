@@ -22,9 +22,13 @@ import atexit
 import base64
 import contextlib
 import ctypes
+import dataclasses
+import enum
+import functools
 import hashlib
 import importlib.metadata
 import importlib.util
+import inspect
 import json
 import operator
 import os
@@ -34,8 +38,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
+import tokenize
+import types
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -352,7 +359,8 @@ def _record_aot_event(record: Mapping[str, Any]) -> None:
 def offline_index_path(cache_dir: str | Path | None, target: str) -> Path:
     """Return path to the pinned offline index file for ``target`` under ``cache_dir``."""
     root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
-    return root / str(target) / "offline_index.json"
+    target_dir = _safe_entry_dir(root, str(target), "offline_index.target")
+    return target_dir / "offline_index.json"
 
 
 _SAFE_ENTRY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -433,6 +441,501 @@ def _program_logical_key(
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
 
 
+def _external_logical_key(*, name: str, target: str, spec_hash: str) -> str:
+    """Stable offline lookup key for ``ExternalKernel`` (zero ``cutlass``/``ptxas``/``source_hash``)."""
+    payload = {
+        "kind": "external",
+        "name": str(name),
+        "target": str(target),
+        "spec_hash": str(spec_hash),
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
+
+
+def _external_aot_cache_key(
+    *,
+    name: str,
+    target: str,
+    spec_hash: str,
+    allow_spill: bool,
+    cutlass_ver: str,
+    ptxas_ver: str,
+    divmod_semantics_mode: str | None = None,
+    disable_ext_compile: bool = False,
+    acf_tag: str = "",
+) -> str:
+    """Content-addressed online cache key for ``ExternalKernel`` (never uses ``source_hash()``)."""
+    payload: dict[str, Any] = {
+        "schema": "aot-ext-v1",
+        "name": str(name),
+        "target": str(target),
+        "spec_hash": str(spec_hash),
+        "allow_spill": bool(allow_spill),
+        "cutlass_ver": str(cutlass_ver),
+        "ptxas_ver": str(ptxas_ver),
+    }
+    if divmod_semantics_mode:
+        payload["divmod_semantics"] = str(divmod_semantics_mode)
+    if disable_ext_compile:
+        payload["disable_ext_compile"] = True
+    if acf_tag:
+        payload["acf"] = str(acf_tag)
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()[:24]
+
+
+def _code_obj_sig(code: types.CodeType, *, include_bytecode: bool = True) -> dict[str, Any]:
+    """Deterministic structural hash payload for a Python code object (excluding line numbers)."""
+    consts: list[Any] = []
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            consts.append({"code": _code_obj_sig(c, include_bytecode=include_bytecode)})
+        elif c is None or isinstance(c, (bool, int, float, str)):
+            consts.append(c)
+        elif isinstance(c, (bytes, bytearray)):
+            consts.append({"bytes": bytes(c).hex()})
+        elif isinstance(c, complex):
+            consts.append({"complex": [c.real, c.imag]})
+        elif isinstance(c, tuple):
+            consts.append({"tuple": _safe_spec_value(c)})
+        elif isinstance(c, frozenset):
+            consts.append({"frozenset": sorted(_canonical_json(_safe_spec_value(x)) for x in c)})
+        else:
+            consts.append({"type": f"{type(c).__module__}.{type(c).__qualname__}"})
+    out: dict[str, Any] = {
+        "co_consts": consts,
+        "co_names": list(code.co_names),
+    }
+    if include_bytecode:
+        out["co_code"] = code.co_code.hex()
+        out["co_varnames"] = list(code.co_varnames)
+        out["co_freevars"] = list(code.co_freevars)
+        out["co_cellvars"] = list(code.co_cellvars)
+        out["co_argcount"] = int(code.co_argcount)
+        out["co_posonlyargcount"] = int(code.co_posonlyargcount)
+        out["co_kwonlyargcount"] = int(code.co_kwonlyargcount)
+    return out
+
+
+def _safe_spec_value(val: Any, _seen: frozenset[int] = frozenset()) -> Any:
+    """Convert arbitrary spec metadata to deterministic JSON-safe data (no memory addresses)."""
+    if isinstance(val, enum.Enum):
+        vid = id(val)
+        if vid in _seen:
+            return {"__cycle__": type(val).__qualname__}
+        return {
+            "__enum__": f"{type(val).__module__}.{type(val).__qualname__}.{val.name}",
+            "value": _safe_spec_value(val.value, _seen | {vid}),
+        }
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    if isinstance(val, (bytes, bytearray)):
+        return {"__bytes__": bytes(val).hex()}
+    if isinstance(val, Path):
+        return str(val)
+    if isinstance(val, complex):
+        return {"__complex__": [val.real, val.imag]}
+    vid = id(val)
+    if vid in _seen:
+        return {"__cycle__": type(val).__qualname__}
+    next_seen = _seen | {vid}
+    if isinstance(val, Mapping):
+        return {
+            str(k): _safe_spec_value(v, next_seen)
+            for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))
+        }
+    if isinstance(val, (list, tuple)):
+        return [_safe_spec_value(x, next_seen) for x in val]
+    if isinstance(val, (set, frozenset)):
+        items = [_canonical_json(_safe_spec_value(x, next_seen)) for x in val]
+        return {"__set__": sorted(items)}
+    if isinstance(val, type):
+        return {"__type__": f"{val.__module__}.{val.__qualname__}"}
+    if callable(val):
+        return _external_callable_source_sig(val, _seen)
+    if type(val).__module__.startswith("numpy"):
+        with contextlib.suppress(TypeError, ValueError):
+            return operator.index(val)
+        with contextlib.suppress(TypeError, ValueError):
+            return float(val)
+    if dataclasses.is_dataclass(val) and not isinstance(val, type):
+        fields_sig: dict[str, Any] = {}
+        for f in sorted(dataclasses.fields(val), key=lambda fld: fld.name):
+            if hasattr(val, f.name):
+                fields_sig[f.name] = _safe_spec_value(getattr(val, f.name), next_seen)
+        return {
+            "__dataclass__": f"{type(val).__module__}.{type(val).__qualname__}",
+            "fields": fields_sig,
+        }
+    if isinstance(val, types.SimpleNamespace) or (
+        not type(val).__module__.startswith("builtins")
+        and (hasattr(val, "__dict__") or hasattr(val, "__slots__"))
+    ):
+        state = _instance_state_sig(val, next_seen)
+        return {
+            "__instance__": f"{type(val).__module__}.{type(val).__qualname__}",
+            "state": state,
+        }
+    return {"__obj__": f"{type(val).__module__}.{type(val).__qualname__}"}
+
+
+def _instance_state_sig(obj: Any, _seen: frozenset[int]) -> dict[str, Any]:
+    """Extract deterministic attribute state from ``__dict__`` and ``__slots__``."""
+    state: dict[str, Any] = {}
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, Mapping):
+        for k, v in sorted(inst_dict.items(), key=lambda kv: str(kv[0])):
+            sk = str(k)
+            if sk == "__doc__":
+                continue
+            state[sk] = _safe_spec_value(v, _seen)
+    for cls in type(obj).__mro__:
+        raw_slots = cls.__dict__.get("__slots__")
+        if not raw_slots:
+            continue
+        slot_names = (raw_slots,) if isinstance(raw_slots, str) else raw_slots
+        for sn in slot_names:
+            if sn in ("__dict__", "__weakref__", "__doc__"):
+                continue
+            attr_name = (
+                f"_{cls.__name__.lstrip('_')}{sn}"
+                if (sn.startswith("__") and not sn.endswith("__"))
+                else sn
+            )
+            if attr_name in state:
+                continue
+            if hasattr(obj, attr_name):
+                state[str(attr_name)] = _safe_spec_value(getattr(obj, attr_name), _seen)
+    return state
+
+
+def _canonical_ast_text(node: Any) -> str:
+    """Serialize an AST node canonically across Python versions via ``ast.unparse``."""
+    import ast
+
+    return ast.unparse(node)
+
+
+def _ast_callable_node_sha256(
+    raw_bytes: bytes,
+    filename: str,
+    code_obj: types.CodeType | None,
+    qualname: str,
+) -> str | None:
+    """Extract and hash the normalized AST node for a file-backed callable (Python-version-invariant)."""
+    import ast
+
+    if not isinstance(code_obj, types.CodeType):
+        return None
+    try:
+        tree = ast.parse(raw_bytes.decode("utf-8", errors="replace"), filename=filename)
+    except SyntaxError:
+        return None
+
+    target_line = int(code_obj.co_firstlineno)
+    is_lambda = qualname.endswith("<lambda>")
+    if is_lambda:
+        cands = [n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and getattr(n, "lineno", -1) == target_line]
+        if not cands:
+            return None
+        chosen: ast.AST | None = None
+        if len(cands) == 1:
+            chosen = cands[0]
+        else:
+            # Drop empty spans (e.g. CPython RESUME at (target_line, target_line, 0, 0)) and match 2D containment.
+            body_positions = [
+                (int(p[0]), int(p[2]), int(p[1]), int(p[3]))
+                for p in code_obj.co_positions()
+                if p[0] is not None
+                and p[1] is not None
+                and p[2] is not None
+                and p[3] is not None
+                and (int(p[0]), int(p[2])) < (int(p[1]), int(p[3]))
+            ]
+
+            def _match_span(use_body: bool) -> list[tuple[tuple[int, int], ast.Lambda]]:
+                found: list[tuple[tuple[int, int], ast.Lambda]] = []
+                for lam in cands:
+                    sp = lam.body if use_body else lam
+                    s_ln = getattr(sp, "lineno", None)
+                    s_col = getattr(sp, "col_offset", None)
+                    e_ln = getattr(sp, "end_lineno", None)
+                    e_col = getattr(sp, "end_col_offset", None)
+                    if None in (s_ln, s_col, e_ln, e_col):
+                        continue
+                    sp_start = (int(s_ln), int(s_col))
+                    sp_end = (int(e_ln), int(e_col))
+                    if all(sp_start <= (p0, p2) and (p1, p3) <= sp_end for p0, p2, p1, p3 in body_positions):
+                        found.append(((sp_end[0] - sp_start[0], sp_end[1] - sp_start[1]), lam))
+                return found
+
+            if body_positions:
+                matches = _match_span(use_body=True) or _match_span(use_body=False)
+                if matches:
+                    matches.sort(key=lambda item: item[0])
+                    chosen = matches[0][1]
+        if chosen is None:
+            return None
+        return hashlib.sha256(_canonical_ast_text(chosen).encode("utf-8")).hexdigest()
+
+    cands_fn = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and n.name == code_obj.co_name
+        and (
+            getattr(n, "lineno", -1) == target_line
+            or (bool(n.decorator_list) and getattr(n.decorator_list[0], "lineno", -1) == target_line)
+        )
+    ]
+    if len(cands_fn) != 1:
+        return None
+    fn_node = cands_fn[0]
+    if not _uses_dunder_doc(fn_node):
+        _strip_docstrings(fn_node)
+    return hashlib.sha256(_canonical_ast_text(fn_node).encode("utf-8")).hexdigest()
+
+
+def _resolve_callable_file_bytes(fn: Any) -> tuple[bytes, str] | None:
+    """Locate and read module source bytes for ``fn`` without importing ``cutlass``."""
+    code_obj = getattr(fn, "__code__", None)
+    co_filename = code_obj.co_filename if isinstance(code_obj, types.CodeType) else None
+    if co_filename is not None:
+        if not co_filename or (co_filename.startswith("<") and co_filename.endswith(">")):
+            return None
+    co_real = os.path.realpath(co_filename) if (co_filename and os.path.isfile(co_filename)) else None
+
+    def _matches_co(path: str) -> bool:
+        if co_filename is None:
+            return True
+        if co_real is None:
+            return False
+        return os.path.realpath(path) == co_real
+
+    mod_name = str(getattr(fn, "__module__", "") or "")
+    cand_file: str | None = None
+    if mod_name:
+        loaded = sys.modules.get(mod_name)
+        if loaded is not None:
+            lf = getattr(loaded, "__file__", None)
+            if isinstance(lf, str) and os.path.isfile(lf) and _matches_co(lf):
+                cand_file = lf
+        if cand_file is None:
+            with contextlib.suppress(ValueError, ImportError, ModuleNotFoundError):
+                spec = importlib.util.find_spec(mod_name)
+                if spec is not None and spec.origin and os.path.isfile(spec.origin) and _matches_co(spec.origin):
+                    cand_file = spec.origin
+    if cand_file is None:
+        with contextlib.suppress(TypeError, OSError):
+            sf = inspect.getsourcefile(fn)
+            if sf and os.path.isfile(sf) and _matches_co(sf):
+                cand_file = sf
+    if cand_file is None:
+        return None
+    try:
+        p = Path(cand_file).resolve()
+        return p.read_bytes(), str(p)
+    except OSError:
+        return None
+
+
+def _external_callable_source_sig(fn: Any, _seen: frozenset[int] = frozenset()) -> dict[str, Any]:
+    """Build a stable, normalized source signature for an ``ExternalKernel`` builder/callable."""
+    vid = id(fn)
+    if vid in _seen:
+        return {"__cycle__": type(fn).__qualname__}
+    next_seen = _seen | {vid}
+
+    if isinstance(fn, functools.partial):
+        return {
+            "kind": "partial",
+            "func": _external_callable_source_sig(fn.func, next_seen),
+            "args": _safe_spec_value(fn.args, next_seen),
+            "keywords": _safe_spec_value(fn.keywords or {}, next_seen),
+        }
+    if isinstance(fn, types.MethodType):
+        return {
+            "kind": "method",
+            "func": _external_callable_source_sig(fn.__func__, next_seen),
+            "self": _safe_spec_value(fn.__self__, next_seen),
+        }
+
+    # Stateful callable class instance (incl. functools.update_wrapper wrappers):
+    # always preserve class, unbound __call__, instance state, and optional __wrapped__.
+    if callable(fn) and not isinstance(
+        fn,
+        (
+            types.FunctionType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            type,
+        ),
+    ):
+        call_impl = type(fn).__call__
+        inst_sig: dict[str, Any] = {
+            "kind": "callable_instance",
+            "class": f"{type(fn).__module__}.{type(fn).__qualname__}",
+            "state": _instance_state_sig(fn, next_seen),
+        }
+        if callable(call_impl):
+            inst_sig["call"] = _external_callable_source_sig(call_impl, next_seen)
+        wrapped_attr = getattr(fn, "__wrapped__", None)
+        if wrapped_attr is not None:
+            inst_sig["wrapped"] = _external_callable_source_sig(wrapped_attr, next_seen)
+        return inst_sig
+
+    target_fn = fn
+    wrapped = getattr(fn, "__wrapped__", None)
+    if wrapped is not None and not hasattr(fn, "__code__"):
+        target_fn = wrapped
+        if id(target_fn) in next_seen:
+            return {"__cycle__": type(target_fn).__qualname__}
+        next_seen = next_seen | {id(target_fn)}
+
+    mod_name = str(getattr(target_fn, "__module__", "") or "")
+    qualname = str(
+        getattr(target_fn, "__qualname__", "")
+        or getattr(target_fn, "__name__", "")
+        or f"{type(target_fn).__module__}.{type(target_fn).__qualname__}"
+    )
+    sig: dict[str, Any] = {"qualname": qualname}
+    code_obj = getattr(target_fn, "__code__", None)
+    is_lambda = qualname.endswith("<lambda>")
+
+    fb = _resolve_callable_file_bytes(target_fn)
+    if fb is not None:
+        raw_bytes, resolved_path = fb
+        if mod_name and mod_name != "__main__" and not mod_name.startswith("_sleek_user_"):
+            sig["module"] = mod_name
+        sig["mod_sha256"] = _normalized_source_sha256(raw_bytes, filename=resolved_path)
+        _deps, deps_sha = _resolve_ast_deps(resolved_path, root_bytes=raw_bytes)
+        if deps_sha:
+            sig["deps_sha256"] = deps_sha
+        if is_lambda:
+            ast_sha = _ast_callable_node_sha256(raw_bytes, resolved_path, code_obj, qualname)
+            if ast_sha is not None:
+                sig["ast_sha256"] = ast_sha
+            elif isinstance(code_obj, types.CodeType):
+                sig["code_sha256"] = hashlib.sha256(
+                    _canonical_json(_code_obj_sig(code_obj, include_bytecode=True)).encode("utf-8")
+                ).hexdigest()
+        else:
+            src_ok = False
+            with contextlib.suppress(OSError, TypeError, IndentationError, SyntaxError, tokenize.TokenError):
+                src = textwrap.dedent(inspect.getsource(target_fn))
+                sig["src_sha256"] = _normalized_source_sha256(src.encode("utf-8"), filename=qualname)
+                src_ok = True
+            if not src_ok:
+                ast_sha = _ast_callable_node_sha256(raw_bytes, resolved_path, code_obj, qualname)
+                if ast_sha is not None:
+                    sig["ast_sha256"] = ast_sha
+                elif isinstance(code_obj, types.CodeType):
+                    sig["code_sha256"] = hashlib.sha256(
+                        _canonical_json(_code_obj_sig(code_obj, include_bytecode=True)).encode("utf-8")
+                    ).hexdigest()
+    else:
+        if mod_name:
+            sig["module"] = mod_name
+        src_hashed = False
+        with contextlib.suppress(OSError, TypeError, IndentationError, SyntaxError, tokenize.TokenError):
+            src = textwrap.dedent(inspect.getsource(target_fn))
+            sig["src_sha256"] = _normalized_source_sha256(src.encode("utf-8"), filename=qualname)
+            src_hashed = True
+        if (not src_hashed) or is_lambda:
+            if isinstance(code_obj, types.CodeType):
+                sig["code_sha256"] = hashlib.sha256(
+                    _canonical_json(_code_obj_sig(code_obj, include_bytecode=True)).encode("utf-8")
+                ).hexdigest()
+            elif not src_hashed:
+                sig["type"] = f"{type(target_fn).__module__}.{type(target_fn).__qualname__}"
+
+    defaults = getattr(target_fn, "__defaults__", None)
+    if defaults is not None:
+        sig["defaults"] = _safe_spec_value(defaults, next_seen)
+    kwdefaults = getattr(target_fn, "__kwdefaults__", None)
+    if kwdefaults is not None:
+        sig["kwdefaults"] = _safe_spec_value(kwdefaults, next_seen)
+
+    closure = getattr(target_fn, "__closure__", None)
+    if closure:
+        cells: list[Any] = []
+        for cell in closure:
+            try:
+                cv = cell.cell_contents
+            except ValueError:
+                cells.append({"__empty_cell__": True})
+            else:
+                cells.append(_safe_spec_value(cv, next_seen))
+        sig["closure"] = cells
+    return sig
+
+
+def _external_spec_hash(ext: Any, *, target: str, allow_spill: bool) -> str:
+    """Hash canonical ``ExternalKernel`` spec metadata & builder source (never calls ``source_hash()``)."""
+    from .dsl.external import _CuteFactoryCompiler
+
+    comp = getattr(ext, "compile_fn", None)
+    is_factory = isinstance(comp, _CuteFactoryCompiler)
+    decl = getattr(ext, "contract", None)
+    contract_sig: dict[str, Any] | None = None
+    if decl is not None:
+        contract_sig = {
+            "key": str(getattr(decl, "key", "")),
+            "symbol": str(getattr(decl, "symbol", "")),
+            "note": str(getattr(decl, "note", "")),
+            "arguments": [
+                {
+                    "name": str(a.name),
+                    "dtype": [str(x) for x in a.dtype] if isinstance(a.dtype, tuple) else str(a.dtype),
+                    "dims": [d if isinstance(d, int) else str(d) for d in a.dims],
+                    "role": str(a.role),
+                    "note": str(a.note),
+                }
+                for a in (getattr(decl, "arguments", ()) or ())
+            ],
+            "extents": [
+                {
+                    "dim": str(e.dim),
+                    "rule": str(e.rule),
+                    "value": _safe_spec_value(e.value),
+                    "why": str(e.why),
+                }
+                for e in (getattr(decl, "extents", ()) or ())
+            ],
+            "preconditions": [
+                {
+                    "name": str(p.name),
+                    "where": str(p.where),
+                    "why": str(p.why),
+                    "check": _external_callable_source_sig(p.check) if callable(p.check) else None,
+                }
+                for p in (getattr(decl, "preconditions", ()) or ())
+            ],
+        }
+
+    builder_fn = comp.host_factory if is_factory else comp
+    ctl_fn = getattr(ext, "control_compile_fn", None)
+    payload: dict[str, Any] = {
+        "schema": "sleek.ext.spec.v1",
+        "name": str(ext.name),
+        "target": str(target),
+        "allow_spill": bool(allow_spill),
+        "symbol": str(getattr(ext, "symbol", "") or ""),
+        "family": str(getattr(ext, "family", "external") or "external"),
+        "contract": contract_sig,
+        "default_dims": _safe_spec_value(getattr(ext, "default_dims", None)),
+        "default_scalars": _safe_spec_value(getattr(ext, "default_scalars", None)),
+        "checks": _safe_spec_value(getattr(ext, "checks", None)),
+        "is_cute_factory": bool(is_factory),
+        "compile_options": str(comp.compile_options) if is_factory else "",
+        "factory_default_scalars": _safe_spec_value(comp.default_scalars) if is_factory else None,
+        "builder": _external_callable_source_sig(builder_fn) if builder_fn is not None else None,
+        "control_builder": _external_callable_source_sig(ctl_fn) if ctl_fn is not None else None,
+    }
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
 def _load_offline_index(idx_path: Path) -> dict[str, dict[str, Any]]:
     if not idx_path.is_file():
         return {}
@@ -447,7 +950,7 @@ def _load_offline_index(idx_path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _update_offline_index(root: Path, target: str, logical_key: str, entry: Mapping[str, Any]) -> None:
-    idx_path = root / str(target) / "offline_index.json"
+    idx_path = offline_index_path(root, target)
     with _aot_entry_lock(idx_path.parent / ".offline_index"):
         entries = _load_offline_index(idx_path)
         entries[str(logical_key)] = dict(entry)
@@ -472,7 +975,8 @@ def pin_offline_index(
 ) -> Path:
     """Atomically write/merge a pinned ``offline_index.json`` for ``target`` under ``cache_dir``."""
     root = Path(cache_dir)
-    idx_path = root / str(target) / "offline_index.json"
+    target_dir = _safe_entry_dir(root, str(target), "offline_index.target")
+    idx_path = target_dir / "offline_index.json"
     with _aot_entry_lock(idx_path.parent / ".offline_index"):
         merged = _load_offline_index(idx_path)
         for lk, val in entries.items():
@@ -689,12 +1193,17 @@ _AST_DEP_PREFIX_PRUNE: tuple[str, ...] = (
     "sleek.kernels",
     "sleek._compile",
     "sleek.dsl._core.artefacts",
+    "sleek.dsl._core.catalog",
     "sleek.dsl._device.compile",
     "sleek.dsl._core.ws.verify",
     "sleek.dsl._core.ws.skeleton",
     "sleek.dsl._core.plan",
     "sleek.dsl._core.graph",
     "sleek.dsl._core.lfam",
+    "sleek.dsl.external",
+    "sleek.dsl.inspect",
+    "sleek.dsl._verify",
+    "sleek.dsl._oracle",
 )
 
 # High-blast shared helper modules eligible for sound per-symbol transitive intra-file closure.
@@ -768,7 +1277,7 @@ def _normalized_source_sha256(raw: bytes, filename: str = "<module>") -> str:
         if not _uses_dunder_doc(tree):
             _strip_docstrings(tree)
         norm_sha = hashlib.sha256(
-            ast.dump(tree, annotate_fields=True, include_attributes=False).encode("utf-8")
+            _canonical_ast_text(tree).encode("utf-8")
         ).hexdigest()
     except SyntaxError:
         norm_sha = raw_sha
@@ -1113,7 +1622,7 @@ def _parse_ast_dep_entry(
     if not _uses_dunder_doc(tree):
         _strip_docstrings(tree)
     norm_sha = hashlib.sha256(
-        ast.dump(tree, annotate_fields=True, include_attributes=False).encode("utf-8")
+        _canonical_ast_text(tree).encode("utf-8")
     ).hexdigest()
 
     direct_sym_reqs, has_dynamic = _collect_dep_sym_reqs_in_nodes(
@@ -1208,7 +1717,7 @@ def _parse_ast_dep_entry(
         h = hashlib.sha256()
         refs: set[str] = set()
         for sn in s_nodes:
-            h.update(ast.dump(sn, annotate_fields=True, include_attributes=False).encode("utf-8"))
+            h.update(_canonical_ast_text(sn).encode("utf-8"))
             h.update(b"\n")
             for sub in ast.walk(sn):
                 if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
@@ -1383,7 +1892,7 @@ def _resolve_ast_deps(
 ) -> tuple[tuple[Path, ...], str]:
     """Resolve pruned, normalized, symbol-level AST-transitive ``sleek.*`` deps + explicit ``dep_files``.
 
-    - Comments, whitespace, line numbers, and unused docstrings are stripped via ``ast.dump``.
+    - Comments, whitespace, line numbers, and unused docstrings are stripped via ``ast.unparse``.
     - For the 5 high-blast shared helper modules, hashes only the transitive intra-file closure of
       referenced top-level symbols (falling back cleanly to the full normalized module hash on any
       dynamic construct, ``import *``, escaping module alias, unknown symbol, or ``SyntaxError``).
@@ -2591,153 +3100,371 @@ def _compile_external_aot(
     fresh: bool = False,
     max_glibc: tuple[int, int] = (2, 39),
     with_sass: bool | None = None,
+    allow_spill: bool = False,
 ) -> AotArtifact:
-    """Compile an ``ExternalKernel`` on CPU into the content-addressed AOT ``.so`` cache."""
+    """Compile (or fetch from disk cache / ``offline_index.json``) an ``ExternalKernel`` on CPU.
+
+    Cache keys are purely content-addressed from canonical spec metadata and normalized builder
+    source (plus ``cutlass`` / ``ptxas`` versions when online) — never calling ``source_hash()``.
+    Under ``SLEEK_AOT_OFFLINE=1`` / ``SLEEK_PRECOMPILED_ONLY=1``, resolves exclusively via
+    ``offline_index.json`` with zero ``cutlass`` imports, zero ``ptxas`` calls, and zero builds.
+    """
+    from . import _capture
+    from ._errors import CaptureError
     from .dsl._core.base import default_card_for
-    from .dsl._core.paths import source_hash
     from .dsl.external import ExternalKernel
 
-    t0 = time.perf_counter()
     pname = str(ext.name)
-    tc_sig = _toolchain_sig_no_import()
+    eff_target = str(target)
+    eff_allow_spill = bool(allow_spill)
     eff_with_sass = _resolve_with_sass(with_sass)
     root = Path(cache_dir) if cache_dir is not None else default_aot_cache_dir()
-    stage = Path(tempfile.mkdtemp(prefix=f"sleek_ext_aot_{pname}_"))
-    try:
-        ext_for_tgt = ExternalKernel(
-            ext.name,
-            ext.compile_fn,
-            target=str(target),
-            contract=ext.contract,
-            symbol=ext.symbol,
-            oracle_fn=None,
-            control_compile_fn=ext.control_compile_fn,
-            family=ext.family,
-            inputs_fn=getattr(ext, "inputs_fn", None),
-            default_dims=getattr(ext, "default_dims", None),
-            default_scalars=getattr(ext, "default_scalars", None),
-            checks=getattr(ext, "checks", None),
+    target_dir = _safe_entry_dir(root, eff_target, "external.target")
+    _safe_entry_dir(target_dir, pname, "external.name")
+
+    spec_hash = _external_spec_hash(ext, target=eff_target, allow_spill=eff_allow_spill)
+    logical_key = _external_logical_key(name=pname, target=eff_target, spec_hash=spec_hash)
+
+    def _entry_paths(edir: Path) -> tuple[Path, Path, Path, Path, Path]:
+        return (
+            edir / "aot_meta.json",
+            edir / f"{pname}.so",
+            edir / f"{pname}.h",
+            edir / f"{pname}.manifest.json",
+            edir / f"{pname}.ptx",
         )
-        b = ext_for_tgt.build(stage)
-        so_src = b.so_path
-        hdr_src = b.hdr_path
-        man_src = stage / f"{pname}.manifest.json"
-        if so_src is None or not Path(so_src).is_file():
-            if b.obj_path is not None and Path(b.obj_path).is_file():
-                cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-                if not cc:
-                    raise RuntimeError("No C linker (cc/gcc/clang) found to link ExternalKernel .so")
-                so_src = stage / f"{pname}.so"
-                subprocess.run([cc, "-shared", "-o", str(so_src), str(b.obj_path)], check=True, capture_output=True)
-            else:
-                raise RuntimeError(
-                    f"ExternalKernel({pname!r}).compile_fn must return 'so' (or 'obj') + 'hdr' via compile_cute_to_so() "
-                    "to run on sleek.remote"
-                )
-        if hdr_src is None or not Path(hdr_src).is_file():
-            raise RuntimeError(f"ExternalKernel({pname!r}): missing exported C header ('hdr') for sleek.remote")
-        if not man_src.is_file():
+
+    def _check_ext_spill(meta_obj: Mapping[str, Any]) -> None:
+        if eff_allow_spill:
+            return
+        sb = meta_obj.get("stack_bytes")
+        if not _is_zero_spill(sb):
             raise RuntimeError(
-                f"ExternalKernel({pname!r}): missing {man_src.name} (use sleek.dsl.external.compile_cute_to_so)"
+                f"_compile_external_aot({pname!r}, {eff_target}): cached artifact is not "
+                f"verified 0 B-spill (STACK={sb!r}; pass allow_spill=True only if intentionally permitted)"
             )
 
-        glibc_str = check_glibc_max(so_src, max_ver=max_glibc)
-        regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources_for_publish(
-            Path(so_src), with_sass=eff_with_sass
-        )
-        prog_hash = f"ext:{b.norm[:16]}"
-        plan_hash = f"ext:{b.bag[:16]}"
-        ckey = _aot_cache_key(pname, target, prog_hash, plan_hash, tc_sig)
-
-        entry_dir = root / target / f"{pname}_{ckey}"
-        meta_file = entry_dir / "aot_meta.json"
-        so_file = entry_dir / f"{pname}.so"
-        hdr_file = entry_dir / f"{pname}.h"
-        man_file = entry_dir / f"{pname}.manifest.json"
-        ptx_file = entry_dir / f"{pname}.ptx"
-        ptx_src = _materialize_stage_ptx(stage, pname)
-        if ptx_src is None and getattr(b, "ptx_paths", None):
-            p0 = Path(b.ptx_paths[0])
-            if p0.is_file():
-                ptx_src = p0
-
-        card = default_card_for(target)
-        sh = source_hash()
-        meta = {
-            "schema": "sleek.aot.v1",
-            "kind": "external",
-            "name": pname,
-            "target": target,
-            "card": card,
-            "program_hash": prog_hash,
-            "plan_hash": plan_hash,
-            "toolchain_sig": tc_sig,
-            "cache_key": ckey,
-            "ptx_norm": b.norm,
-            "ptx_bag": b.bag,
-            "lint": b.lint_dict,
-            "max_glibc": glibc_str,
-            "dsl_version": "external",
-            "source_hash": sh,
-            "regs": regs,
-            "stack_bytes": stack_bytes,
-            "insn_counts": insn_counts,
-            "total_instructions": total_insns,
-            "device_elfs": dev_elfs,
-            "sass_available": sass_avail,
-        }
-        pairs: list[tuple[Path, Path]] = [(Path(so_src), so_file), (Path(hdr_src), hdr_file), (Path(man_src), man_file)]
-        if ptx_src is not None and ptx_src.is_file():
-            pairs.append((ptx_src, ptx_file))
-        with _aot_entry_lock(entry_dir):
-            _atomic_publish_entry(entry_dir, tuple(pairs), meta_file, meta)
-        elapsed = round(time.perf_counter() - t0, 3)
-        art_out = AotArtifact(
-            name=pname,
-            target=target,
-            card=card,
-            program_hash=prog_hash,
-            plan_hash=plan_hash,
-            toolchain_sig=tc_sig,
-            cache_key=ckey,
-            so_path=so_file,
-            header_path=hdr_file,
-            manifest_path=man_file,
-            ptx_norm=b.norm,
-            ptx_bag=b.bag,
-            lint=b.lint_dict,
-            max_glibc=glibc_str,
-            compile_s=elapsed,
-            cached=False,
-            dsl_version="external",
-            source_hash=sh,
-            regs=regs,
-            stack_bytes=stack_bytes,
-            insn_counts=insn_counts,
-            total_instructions=total_insns,
-            device_elfs=dev_elfs,
-            sass_available=sass_avail,
-            ptx_path=(ptx_file if ptx_file.is_file() else None),
-        )
+    def _record_ext(res_art: AotArtifact) -> AotArtifact:
         _record_aot_event(
             {
                 "kind": "external",
                 "name": pname,
-                "target": target,
-                "cache_key": ckey,
-                "entry_dir": entry_dir.name,
-                "so_path": str(so_file),
-                "cached": False,
+                "target": eff_target,
+                "cache_key": res_art.cache_key,
+                "logical_key": logical_key,
+                "spec_hash": spec_hash,
+                "entry_dir": res_art.so_path.parent.name,
+                "so_path": str(res_art.so_path),
+                "cached": bool(res_art.cached),
+                "program_hash": res_art.program_hash,
+                "plan_hash": res_art.plan_hash,
+                "toolchain_sig": res_art.toolchain_sig,
+                "regs": res_art.regs,
+                "stack_bytes": res_art.stack_bytes,
+                "allow_spill": eff_allow_spill,
+            }
+        )
+        return res_art
+
+    def _meta_matches(meta_obj: Any, expected_ckey: str) -> bool:
+        return (
+            isinstance(meta_obj, dict)
+            and meta_obj.get("kind") == "external"
+            and meta_obj.get("name") == pname
+            and meta_obj.get("target") == eff_target
+            and meta_obj.get("cache_key") == expected_ckey
+            and meta_obj.get("spec_hash") == spec_hash
+            and isinstance(meta_obj.get("allow_spill"), bool)
+            and meta_obj["allow_spill"] is eff_allow_spill
+        )
+
+    def _load_hit(
+        edir: Path,
+        meta_obj: dict[str, Any],
+        expected_ckey: str,
+        *,
+        is_offline: bool = False,
+        holds_lock: bool = False,
+    ) -> AotArtifact:
+        cm, cs, ch, cf, cp = _entry_paths(edir)
+        _check_ext_spill(meta_obj)
+        if (not is_offline) and _capture.depth == 0 and eff_with_sass and not meta_obj.get("sass_available"):
+            meta_obj = _heal_meta_resources(meta_obj, cs, cm, with_sass=True, holds_lock=holds_lock)
+        return _record_ext(
+            _artifact_from_meta(
+                meta=meta_obj,
+                name=pname,
+                target=eff_target,
+                program_hash=str(meta_obj.get("program_hash", f"ext:{spec_hash[:16]}")),
+                plan_hash=str(meta_obj.get("plan_hash", f"ext:{expected_ckey[:16]}")),
+                toolchain_sig=str(meta_obj.get("toolchain_sig", "unknown")),
+                cache_key=expected_ckey,
+                so_path=cs,
+                header_path=ch,
+                manifest_path=cf,
+                requested_target=eff_target,
+                ptx_path=(cp if cp.is_file() else None),
+            )
+        )
+
+    # 1. Offline / precompiled-only path: resolve strictly via offline_index.json
+    #    (ZERO cutlass imports, ZERO ptxas calls, ZERO source_hash(), ZERO subprocess spawns).
+    offline, offline_flag = _is_offline_mode()
+    if offline:
+        if fresh:
+            raise RuntimeError(
+                f"{offline_flag}: cannot force fresh=True recompile for external kernel "
+                f"name={pname!r}, target={eff_target!r}, cache_dir={root}"
+            )
+        idx_path = offline_index_path(root, eff_target)
+        idx_entries = _load_offline_index(idx_path)
+        pinned = idx_entries.get(logical_key)
+        if isinstance(pinned, dict):
+            pinned_kind = str(pinned.get("kind") or "")
+            pinned_name = str(pinned.get("name") or "")
+            pinned_spec = str(pinned.get("spec_hash") or "")
+            if pinned_kind == "external" and pinned_name == pname:
+                if pinned_spec != spec_hash:
+                    raise RuntimeError(
+                        f"{offline_flag}: pinned offline_index entry for {pname!r} ({eff_target}) "
+                        f"in {idx_path} does not match current spec_hash "
+                        f"(expected={spec_hash[:12]}, pinned={pinned_spec[:12] or 'none'}); "
+                        "refusing to load stale kernel"
+                    )
+                p_dir_name = str(pinned.get("entry_dir") or "")
+                p_ckey = str(pinned.get("cache_key") or "")
+                if p_dir_name and p_ckey:
+                    cand_dir = _safe_entry_dir(target_dir, p_dir_name, "offline_index.entry_dir")
+                    cm, cs, ch, cf, _cp = _entry_paths(cand_dir)
+                    if cm.is_file() and cs.is_file() and ch.is_file() and cf.is_file():
+                        try:
+                            meta = json.loads(cm.read_text(encoding="utf-8"))
+                        except (OSError, ValueError, TypeError):
+                            meta = None
+                        if _meta_matches(meta, p_ckey):
+                            return _load_hit(cand_dir, meta, p_ckey, is_offline=True)
+        if _capture.depth > 0:
+            raise CaptureError(
+                f"cannot compile/load external kernel {pname!r} ({eff_target}): "
+                "not cached during CUDA Graph capture; warm up outside sleek.cuda.graph(...) first"
+            )
+        raise RuntimeError(
+            f"{offline_flag}: precompiled external AOT artifact not found for name={pname!r}, "
+            f"target={eff_target!r}, cache_dir={root} (spec={spec_hash[:12]})"
+        )
+
+    # 2. Online mode: include toolchain versions in cache_key (never source_hash()).
+    from .dsl._device.compile import cute_ext_compile_disabled, divmod_semantics
+
+    cver, pver, tc_sig, acf_tag = _toolchain_info_no_import()
+    eff_divmod = divmod_semantics()
+    ext_disabled = cute_ext_compile_disabled()
+    ckey = _external_aot_cache_key(
+        name=pname,
+        target=eff_target,
+        spec_hash=spec_hash,
+        allow_spill=eff_allow_spill,
+        cutlass_ver=cver,
+        ptxas_ver=pver,
+        divmod_semantics_mode=eff_divmod,
+        disable_ext_compile=ext_disabled,
+        acf_tag=acf_tag,
+    )
+    entry_dir = _safe_entry_dir(target_dir, f"{pname}_{ckey}", "external.entry_dir")
+    meta_file, so_file, hdr_file, man_file, ptx_file = _entry_paths(entry_dir)
+
+    def _try_load_cached(*, holds_lock: bool = False) -> AotArtifact | None:
+        if not (meta_file.is_file() and so_file.is_file() and hdr_file.is_file() and man_file.is_file()):
+            return None
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if not _meta_matches(meta, ckey):
+            return None
+        return _load_hit(entry_dir, meta, ckey, holds_lock=holds_lock)
+
+    # Fast lock-free cache hit BEFORE touching workers or importing cutlass
+    if not fresh:
+        hit = _try_load_cached()
+        if hit is not None:
+            return hit
+
+    if _capture.depth > 0:
+        raise CaptureError(
+            f"cannot compile/load external kernel {pname!r} ({eff_target}): "
+            "not cached during CUDA Graph capture; warm up outside sleek.cuda.graph(...) first"
+        )
+
+    def _compile_and_publish(t0: float, *, holds_lock: bool) -> AotArtifact:
+        stage = Path(tempfile.mkdtemp(prefix=f"sleek_ext_aot_{pname}_"))
+        try:
+            ext_for_tgt = ExternalKernel(
+                ext.name,
+                ext.compile_fn,
+                target=eff_target,
+                contract=ext.contract,
+                symbol=ext.symbol,
+                oracle_fn=None,
+                control_compile_fn=ext.control_compile_fn,
+                family=ext.family,
+                inputs_fn=getattr(ext, "inputs_fn", None),
+                default_dims=getattr(ext, "default_dims", None),
+                default_scalars=getattr(ext, "default_scalars", None),
+                checks=getattr(ext, "checks", None),
+            )
+            b = ext_for_tgt.build(stage)
+            so_src = b.so_path
+            hdr_src = b.hdr_path
+            man_src = stage / f"{pname}.manifest.json"
+            if so_src is None or not Path(so_src).is_file():
+                if b.obj_path is not None and Path(b.obj_path).is_file():
+                    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+                    if not cc:
+                        raise RuntimeError("No C linker (cc/gcc/clang) found to link ExternalKernel .so")
+                    so_src = stage / f"{pname}.so"
+                    subprocess.run([cc, "-shared", "-o", str(so_src), str(b.obj_path)], check=True, capture_output=True)
+                else:
+                    raise RuntimeError(
+                        f"ExternalKernel({pname!r}).compile_fn must return 'so' (or 'obj') + 'hdr' via compile_cute_to_so() "
+                        "to run on sleek.remote"
+                    )
+            if hdr_src is None or not Path(hdr_src).is_file():
+                raise RuntimeError(f"ExternalKernel({pname!r}): missing exported C header ('hdr') for sleek.remote")
+            if not man_src.is_file():
+                raise RuntimeError(
+                    f"ExternalKernel({pname!r}): missing {man_src.name} (use sleek.dsl.external.compile_cute_to_so)"
+                )
+
+            if getattr(b, "lint", None) == "fail":
+                raise RuntimeError(
+                    f"_compile_external_aot({pname!r}, {eff_target}): sleek-ptx fence_lint FAILED "
+                    f"({getattr(b, 'fenced', 0)}/{getattr(b, 'releases', 0)} fenced)"
+                )
+            if getattr(b, "pdl_lint", None) == "fail":
+                raise RuntimeError(
+                    f"_compile_external_aot({pname!r}, {eff_target}): sleek-ptx pdl_lint FAILED "
+                    f"(waits={getattr(b, 'pdl_wait_count', 0)}, launches={getattr(b, 'pdl_launch_count', 0)})"
+                )
+            glibc_str = check_glibc_max(so_src, max_ver=max_glibc)
+            regs, stack_bytes, insn_counts, total_insns, dev_elfs, sass_avail = _inspect_so_resources_for_publish(
+                Path(so_src), with_sass=eff_with_sass
+            )
+            if (not eff_allow_spill) and (not _is_zero_spill(stack_bytes)):
+                raise RuntimeError(
+                    f"_compile_external_aot({pname!r}, {eff_target}): local-memory stack spill or unverified stack "
+                    f"(STACK={stack_bytes!r} B; requires verified 0 B stack or pass allow_spill=True)"
+                )
+
+            prog_hash = f"ext:{b.norm[:16]}"
+            plan_hash = f"ext:{b.bag[:16]}"
+            ptx_src = _materialize_stage_ptx(stage, pname)
+            if ptx_src is None:
+                bp = getattr(b, "ptx_path", None)
+                if bp is not None and Path(bp).is_file():
+                    ptx_src = Path(bp)
+                elif getattr(b, "ptx_paths", None):
+                    p0 = Path(b.ptx_paths[0])
+                    if p0.is_file():
+                        ptx_src = p0
+
+            card = default_card_for(eff_target)
+            meta: dict[str, Any] = {
+                "schema": "sleek.aot.v2",
+                "kind": "external",
+                "name": pname,
+                "target": eff_target,
+                "card": card,
                 "program_hash": prog_hash,
                 "plan_hash": plan_hash,
                 "toolchain_sig": tc_sig,
+                "cache_key": ckey,
+                "logical_key": logical_key,
+                "spec_hash": spec_hash,
+                "allow_spill": eff_allow_spill,
+                "ptx_norm": b.norm,
+                "ptx_bag": b.bag,
+                "lint": b.lint_dict,
+                "max_glibc": glibc_str,
+                "dsl_version": "external",
+                "source_hash": "",
                 "regs": regs,
                 "stack_bytes": stack_bytes,
+                "insn_counts": insn_counts,
+                "total_instructions": total_insns,
+                "device_elfs": dev_elfs,
+                "sass_available": sass_avail,
             }
-        )
-        return art_out
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
+            pairs: list[tuple[Path, Path]] = [
+                (Path(so_src), so_file),
+                (Path(hdr_src), hdr_file),
+                (man_src, man_file),
+            ]
+            if ptx_src is not None and ptx_src.is_file():
+                pairs.append((ptx_src, ptx_file))
+            idx_entry = {
+                "kind": "external",
+                "name": pname,
+                "cache_key": ckey,
+                "entry_dir": entry_dir.name,
+                "spec_hash": spec_hash,
+                "allow_spill": eff_allow_spill,
+                "stack_bytes": stack_bytes,
+            }
+            if holds_lock:
+                _atomic_publish_entry(entry_dir, tuple(pairs), meta_file, meta)
+                _update_offline_index(root, eff_target, logical_key, idx_entry)
+            else:
+                with _aot_entry_lock(entry_dir):
+                    _atomic_publish_entry(entry_dir, tuple(pairs), meta_file, meta)
+                    _update_offline_index(root, eff_target, logical_key, idx_entry)
+
+            elapsed = round(time.perf_counter() - t0, 3)
+            art_out = AotArtifact(
+                name=pname,
+                target=eff_target,
+                card=card,
+                program_hash=prog_hash,
+                plan_hash=plan_hash,
+                toolchain_sig=tc_sig,
+                cache_key=ckey,
+                so_path=so_file,
+                header_path=hdr_file,
+                manifest_path=man_file,
+                ptx_norm=b.norm,
+                ptx_bag=b.bag,
+                lint=b.lint_dict,
+                max_glibc=glibc_str,
+                compile_s=elapsed,
+                cached=False,
+                dsl_version="external",
+                source_hash="",
+                regs=regs,
+                stack_bytes=stack_bytes,
+                insn_counts=insn_counts,
+                total_instructions=total_insns,
+                device_elfs=dev_elfs,
+                sass_available=sass_avail,
+                ptx_path=(ptx_file if ptx_file.is_file() else None),
+            )
+            return _record_ext(art_out)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+    t0 = time.perf_counter()
+    if not fresh:
+        with _aot_entry_lock(entry_dir):
+            hit = _try_load_cached(holds_lock=True)
+            if hit is not None:
+                return hit
+            if _capture.depth > 0:
+                raise CaptureError(
+                    f"cannot compile/load external kernel {pname!r} ({eff_target}): "
+                    "not cached during CUDA Graph capture; warm up outside sleek.cuda.graph(...) first"
+                )
+            return _compile_and_publish(t0, holds_lock=True)
+
+    return _compile_and_publish(t0, holds_lock=False)
 
 
 def compile_program_aot(
@@ -2750,6 +3477,7 @@ def compile_program_aot(
     max_glibc: tuple[int, int] = (2, 39),
     catalog: str | Path | None = None,
     with_sass: bool | None = None,
+    allow_spill: bool = False,
 ) -> AotArtifact:
     """Compile (or fetch from cache) a portable C-ABI ``.so`` artifact for ``prog_or_name`` on CPU.
 
@@ -2781,6 +3509,7 @@ def compile_program_aot(
             fresh=fresh,
             max_glibc=max_glibc,
             with_sass=with_sass,
+            allow_spill=allow_spill,
         )
     target = resolve_compile_target(prog, requested_target)
     if _is_program_obj(prog):

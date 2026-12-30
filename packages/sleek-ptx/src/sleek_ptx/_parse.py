@@ -29,6 +29,9 @@ WARPSYNC = re.compile(r"^bar\.warp\.sync\b")
 TMA_LOAD = re.compile(r"^cp\.async\.bulk\.tensor\.[^ ]*\.shared::c[a-z]*\.global\.[^ ]*mbarrier::complete_tx")
 BULK_LOAD = re.compile(r"^cp\.async\.bulk\.shared::c[a-z]*\.global\.[^ ]*mbarrier::complete_tx")
 BARSYNC = re.compile(r"^(bar|barrier)(\.cta)?\.sync\b")
+BAR_SMEM_WRITE = re.compile(
+    r"^(?:(?:st\.(?!async\b)|red\.(?!async\b)|atom\.)(?:[a-zA-Z0-9_.:]*\.)?shared\b|stmatrix\.)"
+)
 ARRIVE = re.compile(r"^mbarrier\.arrive(?!\.expect_tx|_drop)\b[^ ]*")
 EXPECT = re.compile(r"^mbarrier\.arrive\.expect_tx\b")
 TRYWAIT = re.compile(r"^mbarrier\.(try_wait|test_wait)\b")

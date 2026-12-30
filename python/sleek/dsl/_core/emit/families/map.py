@@ -5,7 +5,17 @@ from __future__ import annotations
 
 from ... import expr as _expr
 from ...base import EmitError, dt
-from .common import _args, _graph_stores, _leaf_names, _params
+from .common import (
+    _args,
+    _check_unhandled_aux_2d,
+    _graph_stores,
+    _is_aux_2d_input,
+    _is_row_broadcast_2d,
+    _leaf_names,
+    _params,
+    _row_read_expr,
+    _size_hints_map,
+)
 
 
 def _mx_fmt_info(dtype):
@@ -48,6 +58,8 @@ def emit_map_cols(w, prog, plan, tensors, scalars):
     butterfly steps, derives the 8 scales, stores the 8 scale bytes (lane 0) at the 128 x 4 blocked offset of
     (column, row block) and its own rows' codes (8 B) using 64-bit byte-pointer indexing."""
     inputs, stores, _, _ = _graph_stores(prog, plan)
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores], size_hints, prog.where)
     has_e4m3 = any(st.sf is not None and st.out.dtype == dt.e4m3 for st in stores)
     has_e5m2 = any(st.sf is not None and st.out.dtype == dt.e5m2 for st in stores)
     if has_e4m3:
@@ -130,12 +142,12 @@ def emit_map_cols(w, prog, plan, tensors, scalars):
                                 f"p0_{g.name} + cutlass.Int64(r) * s0b_{g.name}, "
                                 f"cutlass.AddressSpace.gmem, assumed_align={align_g}), cute.make_layout((8,))), rx_{g.name})"
                             )
-                        elif g.dims == ("R",):
-                            w(f"rv_{g.name} = {g.name}[row]")
+                        elif g.dims == ("R",) or _is_row_broadcast_2d(g, size_hints):
+                            w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
                     names = _leaf_names(prog, "map", lambda g: f"rx_{g.name}.load()", inputs=inputs)
                     memo = {}
                     ckw = ({"contract": str(plan["map.contract"]).split("+")[0], "contract_sub": str(plan["map.contract"]).endswith("+sub"), "scalar_rows": True}
-                           if plan.get("map.contract") else {})
+                           if plan.get("map.contract") else {"scalar_rows": True})
                     for st in stores:
                         o = st.out
                         n = o.name
@@ -279,6 +291,8 @@ def _emit_map_tail(w, prog, plan, tensors, scalars, inputs, stores, e, rows_x, c
     """Emit map kernel with 128-bit aligned vectorized full groups + predicated scalar tail / strided-view fallback."""
     if any(st.sf is not None for st in stores) or any(g.seg for g in inputs):
         raise EmitError("E-FAMILY", "map.tail with MX8 outputs or segmented inputs: not built", prog.where, "drop map.tail")
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores], size_hints, prog.where)
     w("I32 = cutlass.Int32")
     w("U64 = cutlass.Uint64")
     w("tidx, _, _ = cute.arch.thread_idx()")
@@ -311,7 +325,9 @@ def _emit_map_tail(w, prog, plan, tensors, scalars, inputs, stores, e, rows_x, c
                 vec_tensors.append((g, "full"))
             elif g.dims == ("C",):
                 vec_tensors.append((g, "col"))
-            elif len(g.dims) == 2 and g.dims[1].startswith(("Q", "K")):
+            elif _is_row_broadcast_2d(g, size_hints):
+                w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
+            elif _is_aux_2d_input(g) or (len(g.dims) == 2 and g.dims[1].startswith(("Q", "K"))):
                 continue
             else:
                 w(f"rv_{g.name} = {g.name}[row]")
@@ -425,6 +441,8 @@ def emit_map(w, prog, plan, tensors, scalars):
     use_tail = bool(plan.get("map.tail"))
     use_clamp = bool(plan.get("map.clamp_index"))
     inputs, stores, _, _ = _graph_stores(prog, plan)
+    size_hints = _size_hints_map(prog)
+    _check_unhandled_aux_2d(inputs, [st.node for st in stores], size_hints, prog.where)
     has_e4m3 = any(st.sf is not None and st.out.dtype == dt.e4m3 for st in stores)
     has_e5m2 = any(st.sf is not None and st.out.dtype == dt.e5m2 for st in stores)
     if has_e4m3:
@@ -498,7 +516,9 @@ def emit_map(w, prog, plan, tensors, scalars):
                         elif g.dims == ("C",):
                             w(f"rx_{g.name} = cute.make_rmem_tensor((ELEMS,), {g.name}.element_type)")
                             w(f"cute.autovec_copy(cute.zipped_divide({g.name}, (ELEMS,))[None, grp], rx_{g.name})")
-                        elif len(g.dims) == 2 and g.dims[1].startswith(("Q", "K")):
+                        elif _is_row_broadcast_2d(g, size_hints):
+                            w(f"rv_{g.name} = {_row_read_expr(g, size_hints)}")
+                        elif _is_aux_2d_input(g) or (len(g.dims) == 2 and g.dims[1].startswith(("Q", "K"))):
                             continue
                         else:
                             w(f"rv_{g.name} = {g.name}[row]")

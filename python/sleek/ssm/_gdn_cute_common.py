@@ -15,7 +15,7 @@ from typing import Any
 
 import numpy as np
 
-from .. import _capture
+from .. import _capture, _native
 from .._aot import ScalarAotLauncher, compile_cute_factory_aot, load_aot_cobject
 from .._errors import CaptureError
 from ..ptx import dtype_name, supports_pdl
@@ -30,6 +30,7 @@ _VALID_GDP_STEP_DV = (16, 32, 64, 128)
 _VALID_STATE_REC_BV_TILES = (16, 32)
 _IO_DTYPES = ("bfloat16", "float16")
 _FP32_OR_BF16 = ("float32", "bfloat16", "float16")
+_STEP_STATE_DTYPES = ("float32", "bfloat16")
 
 _DELTA_CUTE_MOD = "sleek.ssm._delta_cute"
 _DELTA_CUTE_FILE = str(Path(__file__).with_name("_delta_cute.py"))
@@ -43,15 +44,28 @@ _F32 = ctypes.c_float
 _LAUNCHER_CACHE: dict[tuple[Any, ...], ScalarAotLauncher] = {}
 _LAUNCHER_LOCK = threading.Lock()
 
-# Pre-built C-ABI scalar argument tuples matching the 16 unified CuTe DSL @cute.jit launchers
+# Pre-built C-ABI scalar argument tuples matching the unified CuTe DSL @cute.jit launchers
 _ARG_STEP = (_U64,) * 13 + (_F32,) * 3 + (_U32,) * 4
+_STEP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    ("uint64_t",) * 13 + ("float",) * 3 + ("uint32_t",) * 4
+)
+_ARG_STEP_SLOTS = (_U64,) * 13 + (_F32,) * 3 + (_U32,) * 4 + (_U64, _U32)
+_STEP_SLOTS_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    ("uint64_t",) * 13 + ("float",) * 3 + ("uint32_t",) * 4 + ("uint64_t", "uint32_t")
+)
 _ARG_GATES = (_U64,) * 6 + (_U32,) * 3 + (_F32,) + (_U32,) * 2
 _ARG_PACK_VKQ = (_U64,) * 4 + (_U32,) * 6
 _ARG_CUMSUM = (_U64,) * 5 + (_U32,) * 4
+_CUMSUM_EXPECTED_PARAM_TYPES: tuple[str, ...] = ("uint64_t",) * 5 + ("uint32_t",) * 4
 _ARG_CHUNK_A = (_U64,) * 5 + (_U32,) * 6
 _ARG_TRI_INV = (_U64, _U32)
 _ARG_CHUNK_TX = (_U64,) * 9 + (_U32,) * 6
 _ARG_STATE_REC = (_U64,) * 8 + (_U32,) * 6
+_STATE_REC_EXPECTED_PARAM_TYPES: tuple[str, ...] = ("uint64_t",) * 8 + ("uint32_t",) * 6
+_ARG_STATE_REC_SLOTS = (_U64,) * 8 + (_U32,) * 6 + (_U64, _U32, _U32)
+_STATE_REC_SLOTS_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    ("uint64_t",) * 8 + ("uint32_t",) * 6 + ("uint64_t", "uint32_t", "uint32_t")
+)
 _ARG_CHUNK_OUT = (_U64,) * 7 + (_F32,) + (_U32,) * 6
 _ARG_BWD_DU = (_U64,) * 7 + (_F32,) + (_U32,) * 6
 _ARG_BWD_REC = (_U64,) * 10 + (_U32,) * 6
@@ -139,6 +153,7 @@ __all__ = [
     "_validate_gdp_step_dv",
     "_validate_io_dtype",
     "_validate_state_rec_bv_tile",
+    "_validate_step_state_dtype",
     "_validate_target",
 ]
 
@@ -178,6 +193,13 @@ def _validate_io_dtype(dt: Any, name: str, fn_name: str) -> str:
     norm = dtype_name(dt)
     if norm not in _IO_DTYPES:
         raise TypeError(f"{fn_name}: {name} must be bfloat16 or float16, got {norm}")
+    return norm
+
+
+def _validate_step_state_dtype(dt: Any, name: str, fn_name: str) -> str:
+    norm = dtype_name(dt)
+    if norm not in _STEP_STATE_DTYPES:
+        raise TypeError(f"{fn_name}: {name} must be float32 or bfloat16, got {norm}")
     return norm
 
 
@@ -283,8 +305,33 @@ def _ptr(t: Any) -> int:
 
 
 def _check_ptr_align(name: str, buf: Any, align: int, fn_name: str) -> None:
-    if align > 1 and (_ptr(buf) % align) != 0:
+    if align <= 1 or buf is None:
+        return
+    numel_fn = getattr(buf, "numel", None)
+    if callable(numel_fn) and int(numel_fn()) == 0:
+        return
+    if (_ptr(buf) % align) != 0:
         raise ValueError(f"{fn_name}: {name} pointer must be {align}-byte aligned")
+
+
+def _device_ordinal() -> int:
+    if hasattr(_native, "primary_device_ordinal"):
+        return int(_native.primary_device_ordinal())
+    return 0
+
+
+def _verify_expected_param_types(cobj: Any, expected_param_types: tuple[str, ...], name: str) -> None:
+    params = list(getattr(cobj, "params", ()))
+    toks = [p.strip().split() for p in params if p.strip()]
+    tys = tuple(" ".join(t[:-1]) if len(t) > 1 else t[0] for t in toks)
+    if not tys or tys[-1] != "cudaStream_t":
+        raise RuntimeError(f"Expected trailing cudaStream_t param in {name}, got {params!r}")
+    got = tys[:-1]
+    if got != expected_param_types:
+        raise RuntimeError(
+            f"CuTe AOT C-ABI mismatch for {name}: expected param types "
+            f"{expected_param_types!r}, got {got!r}"
+        )
 
 
 def _get_launcher(
@@ -293,9 +340,13 @@ def _get_launcher(
     compile_fn: Any,
     arg_types: tuple[type, ...],
     name: str,
+    expected_param_types: tuple[str, ...] | None = None,
 ) -> ScalarAotLauncher:
-    hit = _LAUNCHER_CACHE.get(key)
+    full_key = (_device_ordinal(), *key)
+    hit = _LAUNCHER_CACHE.get(full_key)
     if hit is not None:
+        if expected_param_types is not None:
+            _verify_expected_param_types(hit._cobj, expected_param_types, name)
         return hit
     if _capture.depth:
         raise CaptureError(
@@ -303,13 +354,17 @@ def _get_launcher(
             "run one eager warmup call outside sleek.cuda.graph(...)"
         )
     with _LAUNCHER_LOCK:
-        hit = _LAUNCHER_CACHE.get(key)
+        hit = _LAUNCHER_CACHE.get(full_key)
         if hit is not None:
+            if expected_param_types is not None:
+                _verify_expected_param_types(hit._cobj, expected_param_types, name)
             return hit
         art = compile_fn()
         cobj = load_aot_cobject(art)
+        if expected_param_types is not None:
+            _verify_expected_param_types(cobj, expected_param_types, name)
         launcher = ScalarAotLauncher(cobj, arg_types, name=name)
-        _LAUNCHER_CACHE[key] = launcher
+        _LAUNCHER_CACHE[full_key] = launcher
         return launcher
 
 
@@ -362,24 +417,33 @@ def _chunk_cumsum_aot_spec(
     has_doc_id: bool,
     pad_resets_state: bool,
     pdl: bool,
+    keep_start_gate: bool = False,
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     doc_f = bool(has_doc_id)
     pr = bool(pad_resets_state) and doc_f
+    ksg = bool(keep_start_gate)
+    if ksg and pr:
+        raise ValueError("_chunk_cumsum_aot_spec: keep_start_gate=True is incompatible with pad_resets_state=True")
+    ksg_eff = ksg and doc_f
     use_pdl = bool(pdl) and supports_pdl(target)
-    name = f"delta_cumsum_c{C}_nh{nh}_g{_dt_tag(g_dt)}_b{_dt_tag(b_dt)}{_doc_tag(doc_f, pr)}{_pdl_tag(use_pdl)}"
+    ksg_tag = "_ksg" if ksg_eff else ""
+    name = f"delta_cumsum_c{C}_nh{nh}_g{_dt_tag(g_dt)}_b{_dt_tag(b_dt)}{_doc_tag(doc_f, pr)}{ksg_tag}{_pdl_tag(use_pdl)}"
+    fk: dict[str, Any] = {
+        "chunk_size": C,
+        "n_h": nh,
+        "g_dtype": g_dt,
+        "beta_dtype": b_dt,
+        "has_doc_id": doc_f,
+        "pad_resets_state": pr,
+        "pdl": use_pdl,
+    }
+    if ksg_eff:
+        fk["keep_start_gate"] = True
     return _make_delta_spec(
         _DELTA_CUTE_MOD,
         "make_delta_chunk_cumsum_kernel",
-        {
-            "chunk_size": C,
-            "n_h": nh,
-            "g_dtype": g_dt,
-            "beta_dtype": b_dt,
-            "has_doc_id": doc_f,
-            "pad_resets_state": pr,
-            "pdl": use_pdl,
-        },
+        fk,
         target=target,
         name=name,
         mod_file=_DELTA_CUTE_FILE,
@@ -397,6 +461,7 @@ def _compile_chunk_cumsum_aot(
     has_doc_id: bool,
     pad_resets_state: bool,
     pdl: bool,
+    keep_start_gate: bool = False,
 ):
     return _compile_delta_spec(
         _chunk_cumsum_aot_spec(
@@ -408,6 +473,7 @@ def _compile_chunk_cumsum_aot(
             has_doc_id=has_doc_id,
             pad_resets_state=pad_resets_state,
             pdl=pdl,
+            keep_start_gate=keep_start_gate,
         )
     )
 
@@ -573,28 +639,49 @@ def _state_rec_aot_spec(
     pad_resets_state: bool,
     pdl: bool,
     bv_tile: int = 32,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    state_dtype: str = "float32",
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     doc_f = bool(has_doc_id)
     pr = bool(pad_resets_state) and doc_f
+    slots_f = bool(has_slot_ids)
+    ds_f = bool(doc_state)
+    if ds_f and (not doc_f or pr):
+        raise ValueError("_state_rec_aot_spec: doc_state=True requires has_doc_id=True and pad_resets_state=False")
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", "_state_rec_aot_spec")
     use_pdl = bool(pdl) and supports_pdl(target)
     bv = _validate_state_rec_bv_tile(bv_tile, "_state_rec_aot_spec")
     bv_tag = "" if bv == 32 else f"_bv{bv}"
-    name = f"delta_rec_c{C}_k{DK}_v{DV}_nh{nh}{bv_tag}{_io_tag(io_dt)}{_doc_tag(doc_f, pr)}{_pdl_tag(use_pdl)}"
+    st_tag = "_sbf16" if st_norm == "bfloat16" else ""
+    ds_tag = "_doc_state" if ds_f else ""
+    slots_tag = "_slots" if slots_f else ""
+    name = (
+        f"delta_rec_c{C}_k{DK}_v{DV}_nh{nh}{bv_tag}{_io_tag(io_dt)}"
+        f"{_doc_tag(doc_f, pr)}{st_tag}{ds_tag}{slots_tag}{_pdl_tag(use_pdl)}"
+    )
+    fk: dict[str, Any] = {
+        "chunk_size": C,
+        "d_k": DK,
+        "d_v": DV,
+        "n_h": nh,
+        "io_dtype": io_dt,
+        "has_doc_id": doc_f,
+        "pad_resets_state": pr,
+        "pdl": use_pdl,
+        "bv_tile": bv,
+    }
+    if slots_f:
+        fk["has_slot_ids"] = True
+    if ds_f:
+        fk["doc_state"] = True
+    if st_norm != "float32":
+        fk["state_dtype"] = st_norm
     return _make_delta_spec(
         _DELTA_CUTE_MOD,
         "make_delta_state_recurrence_kernel",
-        {
-            "chunk_size": C,
-            "d_k": DK,
-            "d_v": DV,
-            "n_h": nh,
-            "io_dtype": io_dt,
-            "has_doc_id": doc_f,
-            "pad_resets_state": pr,
-            "pdl": use_pdl,
-            "bv_tile": bv,
-        },
+        fk,
         target=target,
         name=name,
         mod_file=_DELTA_CUTE_FILE,
@@ -614,6 +701,9 @@ def _compile_state_rec_aot(
     pad_resets_state: bool,
     pdl: bool,
     bv_tile: int = 32,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    state_dtype: str = "float32",
 ):
     return _compile_delta_spec(
         _state_rec_aot_spec(
@@ -627,6 +717,9 @@ def _compile_state_rec_aot(
             pad_resets_state=pad_resets_state,
             pdl=pdl,
             bv_tile=bv_tile,
+            has_slot_ids=has_slot_ids,
+            doc_state=doc_state,
+            state_dtype=state_dtype,
         )
     )
 
@@ -711,12 +804,16 @@ def _delta_step_aot_spec(
     norm_before_gate: bool,
     norm_w_dt: str,
     pdl: bool,
+    has_slot_ids: bool = False,
+    state_dtype: str = "float32",
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     commit_f = bool(commit_state)
     fused_f = bool(fused_gates)
     gnorm_f = bool(gated_norm)
     nbg_f = bool(norm_before_gate) and gnorm_f
+    slots_f = bool(has_slot_ids)
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", "_delta_step_aot_spec")
     use_pdl = bool(pdl) and supports_pdl(target)
     eff_gp = gate_param_dt if fused_f else "float32"
     eff_nw = norm_w_dt if gnorm_f else "bfloat16"
@@ -725,28 +822,36 @@ def _delta_step_aot_spec(
         + (("gn" if nbg_f else "g") if gnorm_f else "")
         + ("" if commit_f else "_ro")
     )
+    slots_tag = "_slots" if slots_f else ""
+    st_tag = "_sbf16" if st_norm == "bfloat16" else ""
     name = (
         f"delta_step_{mtag}_k{DK}_v{DV}_nh{nh}{_io_tag(io_dt)}"
-        f"_g{_dt_tag(g_dt)}_b{_dt_tag(b_dt)}_gp{_dt_tag(eff_gp)}_nw{_dt_tag(eff_nw)}{_pdl_tag(use_pdl)}"
+        f"_g{_dt_tag(g_dt)}_b{_dt_tag(b_dt)}_gp{_dt_tag(eff_gp)}_nw{_dt_tag(eff_nw)}"
+        f"{st_tag}{slots_tag}{_pdl_tag(use_pdl)}"
     )
+    fk: dict[str, Any] = {
+        "d_k": DK,
+        "d_v": DV,
+        "n_h": nh,
+        "io_dtype": io_dt,
+        "g_dtype": g_dt,
+        "beta_dtype": b_dt,
+        "commit_state": commit_f,
+        "fused_gates": fused_f,
+        "gate_param_dtype": eff_gp,
+        "gated_norm": gnorm_f,
+        "norm_before_gate": nbg_f,
+        "norm_w_dtype": eff_nw,
+        "pdl": use_pdl,
+    }
+    if slots_f:
+        fk["has_slot_ids"] = True
+    if st_norm != "float32":
+        fk["state_dtype"] = st_norm
     return _make_delta_spec(
         _DELTA_CUTE_MOD,
         "make_delta_step_kernel",
-        {
-            "d_k": DK,
-            "d_v": DV,
-            "n_h": nh,
-            "io_dtype": io_dt,
-            "g_dtype": g_dt,
-            "beta_dtype": b_dt,
-            "commit_state": commit_f,
-            "fused_gates": fused_f,
-            "gate_param_dtype": eff_gp,
-            "gated_norm": gnorm_f,
-            "norm_before_gate": nbg_f,
-            "norm_w_dtype": eff_nw,
-            "pdl": use_pdl,
-        },
+        fk,
         target=target,
         name=name,
         mod_file=_DELTA_CUTE_FILE,
@@ -770,6 +875,8 @@ def _compile_delta_step_aot(
     norm_before_gate: bool,
     norm_w_dt: str,
     pdl: bool,
+    has_slot_ids: bool = False,
+    state_dtype: str = "float32",
 ):
     return _compile_delta_spec(
         _delta_step_aot_spec(
@@ -787,6 +894,8 @@ def _compile_delta_step_aot(
             norm_before_gate=norm_before_gate,
             norm_w_dt=norm_w_dt,
             pdl=pdl,
+            has_slot_ids=has_slot_ids,
+            state_dtype=state_dtype,
         )
     )
 
@@ -1266,18 +1375,42 @@ def _compile_bwd_reduce_gqa_aot(target: str, *, DK: int, io_dt: str, pdl: bool):
 
 
 def _get_chunk_cumsum_launcher(
-    target: str, C: int, nh: int, g_dt: str, b_dt: str, has_doc_id: bool, pad_resets_state: bool, pdl: bool
+    target: str,
+    C: int,
+    nh: int,
+    g_dt: str,
+    b_dt: str,
+    has_doc_id: bool,
+    pad_resets_state: bool,
+    pdl: bool,
+    *,
+    keep_start_gate: bool = False,
 ) -> ScalarAotLauncher:
-    pr = bool(pad_resets_state) and bool(has_doc_id)
+    doc_f = bool(has_doc_id)
+    pr = bool(pad_resets_state) and doc_f
+    ksg = bool(keep_start_gate)
+    if ksg and pr:
+        raise ValueError("_get_chunk_cumsum_launcher: keep_start_gate=True is incompatible with pad_resets_state=True")
+    ksg_eff = ksg and doc_f
     use_pdl = bool(pdl) and supports_pdl(target)
-    key = ("cumsum", target, C, nh, g_dt, b_dt, bool(has_doc_id), pr, use_pdl)
+    base_key: tuple[Any, ...] = ("cumsum", target, C, nh, g_dt, b_dt, doc_f, pr, use_pdl)
+    key = (*base_key, True) if ksg_eff else base_key
     return _get_launcher(
         key,
         compile_fn=lambda: _compile_chunk_cumsum_aot(
-            target, C=C, nh=nh, g_dt=g_dt, b_dt=b_dt, has_doc_id=has_doc_id, pad_resets_state=pr, pdl=use_pdl
+            target,
+            C=C,
+            nh=nh,
+            g_dt=g_dt,
+            b_dt=b_dt,
+            has_doc_id=doc_f,
+            pad_resets_state=pr,
+            pdl=use_pdl,
+            keep_start_gate=ksg_eff,
         ),
         arg_types=_ARG_CUMSUM,
-        name="delta_chunk_cumsum",
+        name=("delta_chunk_cumsum_ksg" if ksg_eff else "delta_chunk_cumsum"),
+        expected_param_types=_CUMSUM_EXPECTED_PARAM_TYPES,
     )
 
 
@@ -1335,11 +1468,27 @@ def _get_state_rec_launcher(
     pad_resets_state: bool,
     pdl: bool,
     bv_tile: int = 32,
+    *,
+    has_slot_ids: bool = False,
+    doc_state: bool = False,
+    state_dtype: str = "float32",
 ) -> ScalarAotLauncher:
-    pr = bool(pad_resets_state) and bool(has_doc_id)
+    doc_f = bool(has_doc_id)
+    pr = bool(pad_resets_state) and doc_f
+    slots_f = bool(has_slot_ids)
+    ds_f = bool(doc_state)
+    if ds_f and (not doc_f or pr):
+        raise ValueError("_get_state_rec_launcher: doc_state=True requires has_doc_id=True and pad_resets_state=False")
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", "_get_state_rec_launcher")
     use_pdl = bool(pdl) and supports_pdl(target)
     bv = _validate_state_rec_bv_tile(bv_tile, "_get_state_rec_launcher")
-    key = ("state_rec", target, C, DK, DV, nh, io_dt, bool(has_doc_id), pr, use_pdl, bv)
+    use_ext_abi = slots_f or ds_f
+    base_key: tuple[Any, ...] = ("state_rec", target, C, DK, DV, nh, io_dt, doc_f, pr, use_pdl, bv)
+    key = (
+        base_key
+        if (not slots_f and not ds_f and st_norm == "float32")
+        else (*base_key, slots_f, ds_f, st_norm)
+    )
     return _get_launcher(
         key,
         compile_fn=lambda: _compile_state_rec_aot(
@@ -1349,13 +1498,19 @@ def _get_state_rec_launcher(
             DV=DV,
             nh=nh,
             io_dt=io_dt,
-            has_doc_id=has_doc_id,
+            has_doc_id=doc_f,
             pad_resets_state=pr,
             pdl=use_pdl,
             bv_tile=bv,
+            has_slot_ids=slots_f,
+            doc_state=ds_f,
+            state_dtype=st_norm,
         ),
-        arg_types=_ARG_STATE_REC,
-        name="delta_state_recurrence",
+        arg_types=(_ARG_STATE_REC_SLOTS if use_ext_abi else _ARG_STATE_REC),
+        name=("delta_state_recurrence_varlen" if use_ext_abi else "delta_state_recurrence"),
+        expected_param_types=(
+            _STATE_REC_SLOTS_EXPECTED_PARAM_TYPES if use_ext_abi else _STATE_REC_EXPECTED_PARAM_TYPES
+        ),
     )
 
 
@@ -1391,14 +1546,18 @@ def _get_delta_step_launcher(
     gated_norm: bool = False,
     norm_before_gate: bool = False,
     norm_w_dt: str | None = None,
+    has_slot_ids: bool = False,
+    state_dtype: str = "float32",
 ) -> ScalarAotLauncher:
     fused_f = bool(fused_gates)
     gnorm_f = bool(gated_norm)
     nbg_f = bool(norm_before_gate) and gnorm_f
+    slots_f = bool(has_slot_ids)
+    st_norm = _validate_step_state_dtype(state_dtype, "state_dtype", "_get_delta_step_launcher")
     use_pdl = bool(pdl) and supports_pdl(target)
     eff_gp = (io_dt if gate_param_dt is None else gate_param_dt) if fused_f else "float32"
     eff_nw = (io_dt if norm_w_dt is None else norm_w_dt) if gnorm_f else "bfloat16"
-    key = (
+    base_key: tuple[Any, ...] = (
         "step",
         target,
         DK,
@@ -1415,6 +1574,7 @@ def _get_delta_step_launcher(
         eff_nw,
         use_pdl,
     )
+    key = base_key if (not slots_f and st_norm == "float32") else (*base_key, slots_f, st_norm)
     return _get_launcher(
         key,
         compile_fn=lambda: _compile_delta_step_aot(
@@ -1432,9 +1592,12 @@ def _get_delta_step_launcher(
             norm_before_gate=nbg_f,
             norm_w_dt=eff_nw,
             pdl=use_pdl,
+            has_slot_ids=slots_f,
+            state_dtype=st_norm,
         ),
-        arg_types=_ARG_STEP,
-        name="delta_step",
+        arg_types=(_ARG_STEP_SLOTS if slots_f else _ARG_STEP),
+        name=("delta_step_slots" if slots_f else "delta_step"),
+        expected_param_types=(_STEP_SLOTS_EXPECTED_PARAM_TYPES if slots_f else _STEP_EXPECTED_PARAM_TYPES),
     )
 
 

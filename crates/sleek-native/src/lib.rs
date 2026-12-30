@@ -536,6 +536,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graph_ops::dual_capture_diff, m)?)?;
     m.add_function(wrap_pyfunction!(streams::capture_keep, m)?)?;
     m.add_function(wrap_pyfunction!(streams::capturing_node_count, m)?)?;
+    m.add_function(wrap_pyfunction!(streams::stream_capture_id, m)?)?;
     m.add_class::<centry::CEntry>()?;
     m.add_class::<centry::CEntryBatch>()?;
     m.add_class::<ffi::DLMeta>()?;

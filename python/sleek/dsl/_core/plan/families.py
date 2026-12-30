@@ -1096,4 +1096,17 @@ def extent_rules(prog, fields):
         else:
             out.append(("C", cols, vec, f"lane l reads the row's {vec}-element chunks l, l + 32, ..." if vec > 1 else
                         "any row length: lane l reads elements l, l + 32, ..."))
+    sh_map = dict(g.size_hints) if g.size_hints else {}
+    seen_rb: set[str] = set()
+    for vid in g.ir_input_order:
+        gv = g.values.get(vid)
+        if gv is None or gv.role != "input" or gv.kind != "data":
+            continue
+        vdims = tuple(gv.vtype.shape)
+        if len(vdims) == 2 and vdims[0] == "R" and vdims[1] not in ("C", "G") and sh_map.get(vdims[1]) == 1:
+            d = vdims[1]
+            if d not in seen_rb:
+                seen_rb.add(d)
+                dname = g.dim_name(d)
+                out.append((d, dname, 1, f"row-broadcast 2-D input: trailing dim {dname} is fixed to 1", 1))
     return tuple(out)

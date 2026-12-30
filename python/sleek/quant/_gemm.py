@@ -12,6 +12,7 @@ from .._tensor_checks import (
     _allocation_stream,
     _bump_version,
     _check_cuda_tensor,
+    _check_primary_cuda_device,
     _check_same_cuda_device,
     _check_writable,
     _pick_stream_ref,
@@ -26,6 +27,7 @@ from ..ptx import (
     resolve_stream,
     resolve_target,
     supports_pdl,
+    supports_v8_256b,
 )
 from ._common import (
     _MAX_GRID_X,
@@ -573,4 +575,322 @@ def list_quant_gemm_aot_specs(
                     ),
                     _reduce_export_name(kind, "bfloat16", b_dt, epi, eff_pdl),
                 )
+    specs.extend(list_multi_linear_gemm_aot_specs(eff_target, pdl=eff_pdl, cache_dir=cache_dir))
     return specs
+
+
+# ---------------------------------------------------------------------------
+# Descriptor-Driven Mixed-Format Multi-Linear Tensor-Core GEMM + Split-K
+# ---------------------------------------------------------------------------
+
+
+def _active_device_ordinal() -> int:
+    from .. import _native
+
+    if hasattr(_native, "primary_device_ordinal"):
+        return int(_native.primary_device_ordinal())
+    return 0
+
+
+def _multi_linear_gemm_export_name(tile_m: int, split_k: bool, pdl: bool) -> str:
+    sk_tag = "_sk" if split_k else ""
+    return f"sleek_multi_linear_gemm_m{tile_m}{sk_tag}{_quant_pdl_tag(pdl)}"
+
+
+def _multi_linear_splitk_reduce_export_name(pdl: bool) -> str:
+    return f"sleek_multi_linear_splitk_reduce{_quant_pdl_tag(pdl)}"
+
+
+def multi_linear_gemm_scratch_shape(total_ctas: int, M: int, split_k: int) -> tuple[int, int, int]:
+    """Return FP32 scratch shape ``(split_k, M, total_ctas * 64)`` for :func:`multi_linear_gemm` Split-K."""
+    fn = "multi_linear_gemm_scratch_shape"
+    for nm, val in (("total_ctas", total_ctas), ("M", M), ("split_k", split_k)):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise TypeError(f"{fn}: {nm} must be an int >= 1, got {type(val).__name__} ({val!r})")
+        if val < 1:
+            raise ValueError(f"{fn}: {nm} must be >= 1, got {val}")
+    return (int(split_k), int(M), int(total_ctas) * 64)
+
+
+def _get_multi_linear_gemm_runner(
+    target: str,
+    tile_m: int,
+    *,
+    split_k: bool = False,
+    pdl: bool = True,
+) -> QuantAotLauncher:
+    tm = _validate_tile_m(tile_m, "_get_multi_linear_gemm_runner")
+    is_sk = bool(split_k)
+    eff_target = str(resolve_target(target))
+    use_pdl = bool(pdl) and supports_pdl(eff_target)
+    use_l2 = supports_v8_256b(eff_target)
+    ename = _multi_linear_gemm_export_name(tm, is_sk, use_pdl)
+    dev_ord = _active_device_ordinal()
+    return get_quant_runner(
+        ("multi_linear_gemm", dev_ord, eff_target, tm, is_sk, use_pdl, use_l2),
+        _CUTE_GEMM_MOD,
+        "make_multi_linear_gemm_kernel",
+        dict(tile_m=tm, split_k=is_sk, pdl=use_pdl, l2_256b=use_l2),
+        target=eff_target,
+        export_name=ename,
+        mod_file=_CUTE_GEMM_FILE,
+    )
+
+
+def _get_multi_linear_splitk_reduce_runner(
+    target: str,
+    *,
+    pdl: bool = True,
+) -> QuantAotLauncher:
+    eff_target = str(resolve_target(target))
+    use_pdl = bool(pdl) and supports_pdl(eff_target)
+    ename = _multi_linear_splitk_reduce_export_name(use_pdl)
+    dev_ord = _active_device_ordinal()
+    return get_quant_runner(
+        ("multi_linear_splitk_reduce", dev_ord, eff_target, use_pdl),
+        _CUTE_GEMM_MOD,
+        "make_multi_linear_splitk_reduce_kernel",
+        dict(pdl=use_pdl),
+        target=eff_target,
+        export_name=ename,
+        mod_file=_CUTE_GEMM_FILE,
+    )
+
+
+def list_multi_linear_gemm_aot_specs(
+    target: str,
+    *,
+    pdl: bool | None = None,
+    cache_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return CuTe AOT factory spec dicts for :func:`multi_linear_gemm` + Split-K reducer (7 specs)."""
+    eff_target = str(resolve_target(target))
+    eff_pdl = (True if pdl is None else bool(pdl)) and supports_pdl(eff_target)
+    use_l2 = supports_v8_256b(eff_target)
+    specs: list[dict[str, Any]] = []
+
+    def _add(qualname: str, fk: dict[str, Any], name: str) -> None:
+        s: dict[str, Any] = {
+            "mod_name": _CUTE_GEMM_MOD,
+            "qualname": qualname,
+            "factory_kwargs": fk,
+            "target": eff_target,
+            "name": name,
+            "allow_spill": False,
+            "mod_file": str(_CUTE_GEMM_FILE),
+        }
+        if cache_dir is not None:
+            s["cache_dir"] = str(cache_dir)
+        specs.append(s)
+
+    for tm in _VALID_TILE_MS:
+        for is_sk in (False, True):
+            _add(
+                "make_multi_linear_gemm_kernel",
+                dict(tile_m=tm, split_k=is_sk, pdl=eff_pdl, l2_256b=use_l2),
+                _multi_linear_gemm_export_name(tm, is_sk, eff_pdl),
+            )
+    _add(
+        "make_multi_linear_splitk_reduce_kernel",
+        dict(pdl=eff_pdl),
+        _multi_linear_splitk_reduce_export_name(eff_pdl),
+    )
+    return specs
+
+
+def launch_multi_linear_gemm(
+    x: Any,
+    desc_gpu: Any,
+    total_ctas: int,
+    n_segs: int,
+    *,
+    M: int | None = None,
+    split_k: int = 1,
+    scratch: Any = None,
+    keep_tensors: tuple[Any, ...] | list[Any] = (),
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> None:
+    """Launch descriptor-driven mixed-format multi-linear TC GEMM (+ optional Split-K reduction)."""
+    fn = "multi_linear_gemm"
+    if len(x.shape) != 2:
+        raise ValueError(f"{fn}: expected 2-D x[M, K], got {tuple(x.shape)}")
+    for nm, t, allowed in (("x", x, ("bfloat16",)), ("desc_gpu", desc_gpu, ("uint64", "int64"))):
+        if not getattr(t, "is_cuda", False):
+            raise TypeError(f"{fn}: {nm} must live on CUDA")
+        if hasattr(t, "is_contiguous") and not t.is_contiguous():
+            raise ValueError(f"{fn}: {nm} must be contiguous")
+        dt = dtype_name(t)
+        if dt not in allowed:
+            raise TypeError(f"{fn}: {nm} must have dtype in {allowed}, got {dt!r}")
+    Mx, K = int(x.shape[0]), int(x.shape[1])
+    if K <= 0 or (K % 32) != 0:
+        raise ValueError(f"{fn}: requires K > 0 and K % 32 == 0, got K={K}")
+    if M is None:
+        m_eff = Mx
+    elif isinstance(M, bool) or not isinstance(M, int):
+        raise TypeError(f"{fn}: M must be an int in 0..{Mx}, got {type(M).__name__}")
+    else:
+        m_eff = int(M)
+    if m_eff < 0 or m_eff > Mx:
+        raise ValueError(f"{fn}: M={m_eff} out of range [0, {Mx}]")
+    if isinstance(total_ctas, bool) or not isinstance(total_ctas, int):
+        raise TypeError(f"{fn}: total_ctas must be an int, got {type(total_ctas).__name__}")
+    if isinstance(n_segs, bool) or not isinstance(n_segs, int):
+        raise TypeError(f"{fn}: n_segs must be an int, got {type(n_segs).__name__}")
+    t_ctas = int(total_ctas)
+    ns = int(n_segs)
+    if ns > 0 and int(desc_gpu.numel()) < ns * 8:
+        raise ValueError(f"{fn}: desc_gpu numel {int(desc_gpu.numel())} < required {ns * 8} for n_segs={ns}")
+    if m_eff > 0:
+        _check_ptr_align("x", x, 16, fn)
+    if ns > 0:
+        _check_ptr_align("desc_gpu", desc_gpu, 8, fn)
+
+    if isinstance(split_k, bool) or not isinstance(split_k, int):
+        raise TypeError(f"{fn}: split_k must be an int in 1..{_MAX_GRID_YZ}, got {type(split_k).__name__}")
+    sk = int(split_k)
+    if sk < 1 or sk > _MAX_GRID_YZ:
+        raise ValueError(f"{fn}: split_k must be in 1..{_MAX_GRID_YZ}, got {sk}")
+    if sk > 1 and ((K % 64) != 0 or K < sk * 64):
+        raise ValueError(f"{fn}: explicit split_k={sk} requires K % 64 == 0 and K >= {sk * 64}, got K={K}")
+
+    extra_keep = tuple(t for t in keep_tensors if t is not None)
+    dev_items: list[tuple[str, Any]] = [("x", x), ("desc_gpu", desc_gpu)]
+    if scratch is not None:
+        _check_cuda_tensor("scratch", scratch, ("float32",), fn)
+        _check_ptr_align("scratch", scratch, 4, fn)
+        _check_writable("scratch", scratch, fn)
+        dev_items.append(("scratch", scratch))
+    for i, kt in enumerate(extra_keep):
+        if getattr(kt, "is_cuda", False):
+            dev_items.append((f"keep_tensors[{i}]", kt))
+    dev_idx = _check_same_cuda_device(dev_items, fn)
+    _check_primary_cuda_device(dev_idx, fn)
+
+    if m_eff == 0 or t_ctas <= 0 or ns <= 0:
+        return
+    if m_eff > _MAX_U32 or K > _MAX_U32 or ns > _MAX_U32 or t_ctas > _MAX_U32:
+        raise ValueError(
+            f"{fn}: M, K, n_segs, total_ctas must fit in uint32, "
+            f"got M={m_eff}, K={K}, n_segs={ns}, total_ctas={t_ctas}"
+        )
+
+    tile_m = 16 if m_eff <= 16 else (32 if m_eff <= 32 else 64)
+    grid_x = t_ctas
+    grid_y = (m_eff + tile_m - 1) // tile_m
+    if grid_x > _MAX_GRID_X or grid_y > _MAX_GRID_YZ:
+        raise ValueError(
+            f"{fn}: launch grid ({grid_x}, {grid_y}) exceeds CUDA limits "
+            f"(grid_x <= {_MAX_GRID_X}, grid_y <= {_MAX_GRID_YZ})"
+        )
+    if sk > 1:
+        red_grid_y = (m_eff + 3) // 4
+        if red_grid_y > _MAX_GRID_YZ:
+            raise ValueError(
+                f"{fn}: reducer launch grid ({grid_x}, {red_grid_y}) exceeds CUDA limits "
+                f"(grid_y <= {_MAX_GRID_YZ})"
+            )
+
+    stream_ref = _pick_stream_ref(dev_items)
+    eff_target = str(resolve_target(target))
+    eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+    st_handle = resolve_stream_handle(ref=stream_ref, stream=eff_stream)
+    use_pdl = bool(pdl) and supports_pdl(eff_target)
+
+    if sk == 1:
+        runner = _get_multi_linear_gemm_runner(eff_target, tile_m, split_k=False, pdl=use_pdl)
+        keep_all = (*extra_keep, desc_gpu, x)
+        if _capture.depth > 0:
+            _capture.keep(*keep_all)
+        with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+            for t in keep_all:
+                _record_foreign_stream(t, foreign_ext)
+        runner.launch(
+            st_handle,
+            tensor_ptr_u64(x),
+            tensor_ptr_u64(desc_gpu),
+            0,
+            m_eff,
+            K,
+            ns,
+            t_ctas,
+            1,
+            grid_x,
+            grid_y,
+            1,
+            keep_tensors=keep_all,
+        )
+        return
+
+    need_shape = multi_linear_gemm_scratch_shape(t_ctas, m_eff, sk)
+    need_elems = need_shape[0] * need_shape[1] * need_shape[2]
+    scratch_buf = scratch
+    if scratch_buf is not None:
+        if int(scratch_buf.numel()) < need_elems:
+            raise ValueError(
+                f"{fn}: scratch has {int(scratch_buf.numel())} float32 elements, "
+                f"but split_k={sk}, M={m_eff}, total_ctas={t_ctas} requires at least {need_elems}"
+            )
+        for nm, buf in (("x", x), ("desc_gpu", desc_gpu)):
+            if _ranges_overlap(scratch_buf, buf):
+                raise ValueError(f"{fn}: scratch must not alias or overlap {nm}")
+        for i, kt in enumerate(extra_keep):
+            if kt is not scratch_buf and getattr(kt, "is_cuda", False) and _ranges_overlap(scratch_buf, kt):
+                raise ValueError(f"{fn}: scratch must not alias or overlap keep_tensors[{i}]")
+    elif _capture.depth > 0:
+        raise CaptureError(
+            f"{fn}: explicit split_k={sk} requires a pre-allocated float32 'scratch' "
+            f"of shape {need_shape} ({need_elems} elements) during CUDA Graph capture"
+        )
+
+    # Resolve BOTH Stage-1 and Stage-2 runners BEFORE Stage-1 launch!
+    runner_sk = _get_multi_linear_gemm_runner(eff_target, tile_m, split_k=True, pdl=use_pdl)
+    runner_red = _get_multi_linear_splitk_reduce_runner(eff_target, pdl=use_pdl)
+
+    with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+        if scratch_buf is None:
+            scratch_buf = alloc_like(stream_ref, need_shape, dtype="float32")
+            _record_foreign_stream(scratch_buf, foreign_ext)
+        keep_all = (*extra_keep, desc_gpu, x)
+        for t in keep_all:
+            _record_foreign_stream(t, foreign_ext)
+        if scratch is not None:
+            _record_foreign_stream(scratch_buf, foreign_ext)
+
+    keep_with_scratch = (*keep_all, scratch_buf)
+    if _capture.depth > 0:
+        _capture.keep(*keep_with_scratch)
+
+    scratch_u64 = tensor_ptr_u64(scratch_buf)
+    desc_u64 = tensor_ptr_u64(desc_gpu)
+    red_grid_y = (m_eff + 3) // 4
+    runner_sk.launch(
+        st_handle,
+        tensor_ptr_u64(x),
+        desc_u64,
+        scratch_u64,
+        m_eff,
+        K,
+        ns,
+        t_ctas,
+        sk,
+        grid_x,
+        grid_y,
+        sk,
+        keep_tensors=keep_with_scratch,
+    )
+    runner_red.launch(
+        st_handle,
+        scratch_u64,
+        desc_u64,
+        m_eff,
+        t_ctas,
+        ns,
+        sk,
+        grid_x,
+        red_grid_y,
+        keep_tensors=keep_with_scratch,
+    )
+    _bump_version(scratch_buf)

@@ -138,7 +138,9 @@ class PagedWorkspace:
         else:
             ones_hd = None
 
-        kv_cls = sleek.PagedKVCache
+        from sleek.paged_kv import PagedKVCache
+
+        kv_cls = PagedKVCache
         kv_caches = tuple(
             kv_cls.allocate(
                 num_blocks=int(num_blocks),
