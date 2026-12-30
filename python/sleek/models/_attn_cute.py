@@ -27,13 +27,14 @@ resolves lazy ``cutlass`` annotations cleanly on Python 3.14. Zero top-level ``c
 
 import ctypes
 import math
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 from .. import _capture, _native
 from .._aot import AotArtifact, compile_cute_factory_aot, load_aot_cobject, precompile_cute_factories
-from .._hosted_launch import _stream_handle_or_none
+from .._hosted_launch import _is_torch_tensor, _record_torch_tensors_stream, _stream_handle_or_none
 from .._tensor_checks import (
     _bump_version,
     _check_cuda_tensor,
@@ -41,6 +42,7 @@ from .._tensor_checks import (
     _check_same_cuda_device,
     _check_writable,
     _pick_stream_ref,
+    _ranges_overlap,
 )
 from ..ptx import (
     resolve_stream,
@@ -1307,7 +1309,7 @@ def make_gqa_decode_merge_kernel(pdl: bool = True):
 
 
 def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
-    """Build ``@cute.jit`` factory for causal GQA prefill / verify (supports scalar ``q_offset`` and ``pos_dev``)."""
+    """Build ``@cute.jit`` factory for batched causal GQA prefill / verify (scalar ``q_offset`` or ``pos_dev``)."""
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
@@ -1331,6 +1333,11 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
         hd: cutlass.Uint32,
         qoff_in: cutlass.Uint32,
         tkv_cap: cutlass.Uint32,
+        B: cutlass.Uint32,
+        pos_per_batch: cutlass.Uint32,
+        kv_batch_stride: cutlass.Uint64,
+        kv_head_stride: cutlass.Uint64,
+        kv_tok_stride: cutlass.Uint64,
         scale: cutlass.Float32,
     ):
         smem = cutlass.utils.SmemAllocator()
@@ -1339,27 +1346,29 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_wait()
 
-        q_idx_i, row_i, _ = cute.arch.block_idx()
+        q_idx_i, row_i, b_i = cute.arch.block_idx()
         tid_i, _, _ = cute.arch.thread_idx()
         q_idx = cutlass.Uint32(q_idx_i)
         row = cutlass.Uint32(row_i)
+        b = cutlass.Uint32(b_i)
         tid = cutlass.Uint32(tid_i)
 
-        if (q_idx < hq) & (row < T):
+        if (q_idx < hq) & (row < T) & (b < B):
             lane = tid & cutlass.Uint32(31)
             warp = tid >> cutlass.Uint32(5)
             in_d = tid < hd
 
             gqa = hq // hkv
             kv_idx = q_idx // gqa
-            qd = hq * hd
-            kvd = hkv * hd
-            qcol = q_idx * hd + tid
-            kvcol = kv_idx * hd + tid
+            qd64 = cutlass.Uint64(hq) * cutlass.Uint64(hd)
+            qcol64 = cutlass.Uint64(q_idx) * cutlass.Uint64(hd) + cutlass.Uint64(tid)
+            q_row64 = cutlass.Uint64(b) * cutlass.Uint64(T) + cutlass.Uint64(row)
+            qo_off = (q_row64 * qd64 + qcol64) << cutlass.Uint64(1)
 
             qoff_s = cutlass.Int32(qoff_in)
             if pos_dev_ptr != cutlass.Uint64(0):
-                qoff_s = op.ld_g_s32(pos_dev_ptr)
+                p_idx = cutlass.select_(pos_per_batch != cutlass.Uint32(0), b, cutlass.Uint32(0))
+                qoff_s = op.ld_g_s32(pos_dev_ptr + (cutlass.Uint64(p_idx) << cutlass.Uint64(2)))
             qoff_nn = cutlass.select_(qoff_s < cutlass.Int32(0), cutlass.Uint32(0), cutlass.Uint32(qoff_s))
             t_end_64 = cutlass.Uint64(qoff_nn) + cutlass.Uint64(row) + cutlass.Uint64(1)
             tkv_64 = cutlass.Uint64(tkv_cap)
@@ -1367,17 +1376,20 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
 
             f_q = cutlass.Float32(0.0)
             if in_d:
-                q_off = (cutlass.Uint64(row) * cutlass.Uint64(qd) + cutlass.Uint64(qcol)) << cutlass.Uint64(1)
-                f_q = op.unpack_bf16_u16(op.ld_g_u16(q_ptr + q_off)) * scale
+                f_q = op.unpack_bf16_u16(op.ld_g_u16(q_ptr + qo_off)) * scale
 
             f_acc = cutlass.Float32(0.0)
             f_m = cutlass.Float32(-math.inf)
             f_l = cutlass.Float32(0.0)
 
-            kv_init = cutlass.Uint64(kvcol) << cutlass.Uint64(1)
+            kv_init = (
+                cutlass.Uint64(b) * kv_batch_stride
+                + cutlass.Uint64(kv_idx) * kv_head_stride
+                + cutlass.Uint64(tid)
+            ) << cutlass.Uint64(1)
             kp = kc_ptr + kv_init
             vp = vc_ptr + kv_init
-            tstr_b = cutlass.Uint64(kvd) << cutlass.Uint64(1)
+            tstr_b = kv_tok_stride << cutlass.Uint64(1)
             for idx in cutlass.range(cutlass.Int32(t_end), unroll=1):
                 prod = cutlass.Float32(0.0)
                 hv = cutlass.Uint16(0)
@@ -1418,8 +1430,7 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
             if in_d:
                 inv_l = cutlass.select_(f_l > cutlass.Float32(0.0), op.rcp_rn_f32(f_l), cutlass.Float32(0.0))
                 hv_out = op.pack_bf16_u16(f_acc * inv_l)
-                o_off = (cutlass.Uint64(row) * cutlass.Uint64(qd) + cutlass.Uint64(qcol)) << cutlass.Uint64(1)
-                op.st_g_u16(out_ptr + o_off, hv_out)
+                op.st_g_u16(out_ptr + qo_off, hv_out)
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_launch_dependents()
@@ -1437,9 +1448,15 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
         hd: cutlass.Uint32,
         qoff_in: cutlass.Uint32,
         tkv_cap: cutlass.Uint32,
+        B: cutlass.Uint32,
+        pos_per_batch: cutlass.Uint32,
+        kv_batch_stride: cutlass.Uint64,
+        kv_head_stride: cutlass.Uint64,
+        kv_tok_stride: cutlass.Uint64,
         scale: cutlass.Float32,
         grid_x: cutlass.Int32,
         grid_y: cutlass.Int32,
+        grid_z: cutlass.Int32,
         stream: cuda_driver.CUstream,
     ):
         _gqa_prefill_kernel(
@@ -1454,9 +1471,14 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
             hd,
             qoff_in,
             tkv_cap,
+            B,
+            pos_per_batch,
+            kv_batch_stride,
+            kv_head_stride,
+            kv_tok_stride,
             scale,
         ).launch(
-            grid=(grid_x, grid_y, 1),
+            grid=(grid_x, grid_y, grid_z),
             block=(128, 1, 1),
             stream=stream,
             use_pdl=use_pdl,
@@ -1474,9 +1496,15 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
         cutlass.Uint32(128),
         cutlass.Uint32(0),
         cutlass.Uint32(64),
+        cutlass.Uint32(1),
+        cutlass.Uint32(0),
+        cutlass.Uint64(0),
+        cutlass.Uint64(128),
+        cutlass.Uint64(256),
         cutlass.Float32(0.1),
         cutlass.Int32(8),
         cutlass.Int32(16),
+        cutlass.Int32(1),
         cuda_driver.CUstream(0),
     )
     return _launch, fake_args, {"pdl": use_pdl, "l2_256b": use_l2}
@@ -1557,6 +1585,24 @@ class _ScalarAotRunner:
         self._entry(arr_addr, self._n_total)
         if c_ret.value:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed with cudaError {c_ret.value}")
+        if sys.modules.get("torch") is not None:
+            torch_tensors: list[Any] | None = None
+            seen_ids: set[int] | None = None
+            for cand in keep_tensors:
+                if cand is not None and _is_torch_tensor(cand) and getattr(cand, "is_cuda", True) is not False:
+                    cid = id(cand)
+                    if torch_tensors is None:
+                        torch_tensors = [cand]
+                        seen_ids = {cid}
+                    elif cid not in seen_ids:  # type: ignore[operator]
+                        seen_ids.add(cid)  # type: ignore[union-attr]
+                        torch_tensors.append(cand)
+            if torch_tensors is not None:
+                _record_torch_tensors_stream(
+                    tuple(torch_tensors),
+                    st_h,
+                    getattr(torch_tensors[0], "device", None),
+                )
 
 
 _RUNNER_LOCK = threading.Lock()
@@ -1650,9 +1696,10 @@ def _resolve_kv_cache_strides(
         if batch_size != 1:
             raise ValueError(f"{fn}: 2D/3D k_cache {k_shape} only supports B == 1; pass 4D cache for B={batch_size}")
         max_seq = k_shape[0]
-        if int(k_cache.numel()) != max_seq * num_kv_heads * head_dim:
+        if k_shape not in ((max_seq, num_kv_heads * head_dim), (max_seq, num_kv_heads, head_dim)):
             raise ValueError(
-                f"{fn}: k_cache numel {int(k_cache.numel())} != max_seq * hkv * HD = {max_seq * num_kv_heads * head_dim}"
+                f"{fn}: 2D/3D k_cache shape {k_shape} != expected ({max_seq}, {num_kv_heads * head_dim}) "
+                f"or ({max_seq}, {num_kv_heads}, {head_dim})"
             )
         return max_seq, 0, head_dim, num_kv_heads * head_dim
     raise ValueError(f"{fn}: k_cache must be 2D/3D (B=1) or 4D (B>=1), got shape {k_shape}")
@@ -1665,6 +1712,29 @@ def _resolve_pos_per_batch(pos_dev: Any, batch_size: int, fn: str) -> int:
     if pn == batch_size:
         return 1
     raise ValueError(f"{fn}: pos_dev numel {pn} must be 1 or B={batch_size}")
+
+
+def _check_no_overlap(
+    outputs: tuple[tuple[str, Any], ...],
+    inputs: tuple[tuple[str, Any], ...],
+    fn: str,
+) -> None:
+    for i, (out_name, out_t) in enumerate(outputs):
+        if out_t is None:
+            continue
+        for other_name, other_t in outputs[i + 1 :]:
+            if other_t is not None and _ranges_overlap(out_t, other_t):
+                raise ValueError(f"{fn}: {out_name} must not alias or overlap {other_name} in memory")
+        for in_name, in_t in inputs:
+            if in_t is not None and _ranges_overlap(out_t, in_t):
+                raise ValueError(f"{fn}: {out_name} must not alias or overlap {in_name} in memory")
+
+
+def _check_ptr_align(name: str, t: Any, align: int, fn: str) -> None:
+    if t is None or int(t.numel()) == 0:
+        return
+    if (int(t.data_ptr()) & (align - 1)) != 0:
+        raise ValueError(f"{fn}: {name} data_ptr must be {align}-byte aligned")
 
 
 # ---------------------------------------------------------------------------
@@ -1699,6 +1769,14 @@ def kv_write(
     items = (("k_in", k_in), ("v_in", v_in), ("pos_dev", pos_dev), ("k_cache", k_cache), ("v_cache", v_cache))
     dev_idx = _check_same_cuda_device(items, fn)
     _check_primary_cuda_device(dev_idx, fn)
+    _check_no_overlap(
+        (("k_cache", k_cache), ("v_cache", v_cache)),
+        (("k_in", k_in), ("v_in", v_in), ("pos_dev", pos_dev)),
+        fn,
+    )
+    for nm, t in (("k_in", k_in), ("v_in", v_in), ("k_cache", k_cache), ("v_cache", v_cache)):
+        _check_ptr_align(nm, t, 2, fn)
+    _check_ptr_align("pos_dev", pos_dev, 4, fn)
 
     k_shape = tuple(int(v) for v in k_cache.shape)
     v_shape = tuple(int(v) for v in v_cache.shape)
@@ -1853,6 +1931,11 @@ def gqa_decode_fused(
     )
     dev_idx = _check_same_cuda_device(items, fn)
     _check_primary_cuda_device(dev_idx, fn)
+    _check_no_overlap(
+        (("k_cache", k_cache), ("v_cache", v_cache), ("out", out)),
+        (("q", q), ("k_cur", k_cur), ("v_cur", v_cur), ("pos_dev", pos_dev)),
+        fn,
+    )
 
     q_numel = int(q.numel())
     if q_numel == 0 or (q_numel % (hq * HD)) != 0:
@@ -1868,10 +1951,11 @@ def gqa_decode_fused(
 
     align_mask = 15 if HD == 128 else 7
     for nm, t in (("q", q), ("k_cur", k_cur), ("v_cur", v_cur), ("k_cache", k_cache), ("v_cache", v_cache)):
-        if (int(t.data_ptr()) & align_mask) != 0:
+        if int(t.numel()) > 0 and (int(t.data_ptr()) & align_mask) != 0:
             raise ValueError(f"{fn}: {nm} data_ptr must be {align_mask + 1}-byte aligned for HD={HD}")
-    if (int(out.data_ptr()) & (7 if HD == 128 else 3)) != 0:
+    if int(out.numel()) > 0 and (int(out.data_ptr()) & (7 if HD == 128 else 3)) != 0:
         raise ValueError(f"{fn}: out data_ptr must be {8 if HD == 128 else 4}-byte aligned for HD={HD}")
+    _check_ptr_align("pos_dev", pos_dev, 4, fn)
 
     max_seq, b_stride, h_stride, t_stride = _resolve_kv_cache_strides(
         k_cache, v_cache, batch_size=B, num_kv_heads=hkv, head_dim=HD, kv_layout=kv_layout, fn=fn
@@ -1970,6 +2054,15 @@ def gqa_decode_split_merge(
     )
     dev_idx = _check_same_cuda_device(items, fn)
     _check_primary_cuda_device(dev_idx, fn)
+    _check_no_overlap(
+        (("part_o", part_o), ("part_ml", part_ml), ("out", out)),
+        (("q", q), ("k_cache", k_cache), ("v_cache", v_cache), ("pos_dev", pos_dev)),
+        fn,
+    )
+    for nm, t in (("q", q), ("k_cache", k_cache), ("v_cache", v_cache), ("out", out)):
+        _check_ptr_align(nm, t, 2, fn)
+    for nm, t in (("pos_dev", pos_dev), ("part_o", part_o), ("part_ml", part_ml)):
+        _check_ptr_align(nm, t, 4, fn)
 
     q_numel = int(q.numel())
     if q_numel == 0 or (q_numel % (hq * HD)) != 0:
@@ -2062,32 +2155,44 @@ def gqa_prefill_launch(
     q_offset: int = 0,
     pos_dev: Any = None,
     scale: float | None = None,
+    kv_layout: str = "bhsd",
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> Any:
-    """Launch the portable CuTe DSL causal GQA prefill / multi-token verify kernel."""
+    """Launch the portable CuTe DSL causal GQA prefill / multi-token verify kernel (2D/3D ``B=1`` or 4D ``B>=1``)."""
     fn = "sleek.models.attention.prefill"
+    for arg_name, arg_val in (
+        ("num_heads", num_heads),
+        ("num_kv_heads", num_kv_heads),
+        ("head_dim", head_dim),
+        ("q_offset", q_offset),
+    ):
+        if isinstance(arg_val, bool) or not isinstance(arg_val, int):
+            raise ValueError(f"{fn}: {arg_name} must be an int, got {arg_val!r}")
     hq = int(num_heads)
     hkv = int(num_kv_heads)
     HD = int(head_dim)
+    qoff = int(q_offset)
     if HD <= 0 or HD > 128:
         raise ValueError(f"{fn}: head_dim must be in (0, 128], got {HD}")
     if hq <= 0 or hkv <= 0 or (hq % hkv) != 0:
         raise ValueError(f"{fn}: num_heads={hq} must be a positive multiple of num_kv_heads={hkv}")
-    if pos_dev is None and (isinstance(q_offset, bool) or not isinstance(q_offset, int) or q_offset < 0):
-        raise ValueError(f"{fn}: q_offset must be a non-negative int, got {q_offset!r}")
+    if hq > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: num_heads={hq} exceeds limit ({0x7FFFFFFF})")
+    if qoff < 0 or qoff > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: q_offset must be in [0, {0x7FFFFFFF}], got {qoff}")
+    use_pdev = pos_dev is not None
+    if use_pdev and qoff != 0:
+        raise ValueError(f"{fn}: q_offset must be 0 when pos_dev is provided, got q_offset={qoff}")
 
     _check_cuda_tensor("q", q, ("bfloat16",), fn)
     _check_cuda_tensor("k_cache", k_cache, ("bfloat16",), fn)
     _check_cuda_tensor("v_cache", v_cache, ("bfloat16",), fn)
     _check_cuda_tensor("out", out, ("bfloat16",), fn)
     _check_writable("out", out, fn)
-    use_pdev = pos_dev is not None
     if use_pdev:
         _check_cuda_tensor("pos_dev", pos_dev, ("int32", "uint32"), fn)
-        if int(pos_dev.numel()) != 1:
-            raise ValueError(f"{fn}: pos_dev numel must be 1, got {int(pos_dev.numel())}")
     items = (
         ("q", q),
         ("k_cache", k_cache),
@@ -2098,24 +2203,82 @@ def gqa_prefill_launch(
     dev_idx = _check_same_cuda_device(items, fn)
     _check_primary_cuda_device(dev_idx, fn)
 
-    if len(q.shape) not in (2, 3):
-        raise ValueError(f"{fn}: q must be 2D [T, H_q*D] or 3D [T, H_q, D], got {tuple(int(v) for v in q.shape)}")
-    T = int(q.shape[0])
-    if int(q.numel()) != T * hq * HD:
-        raise ValueError(f"{fn}: q numel {int(q.numel())} != T * num_heads * head_dim = {T * hq * HD}")
-    if int(out.numel()) != T * hq * HD:
-        raise ValueError(f"{fn}: out numel {int(out.numel())} != T * num_heads * head_dim = {T * hq * HD}")
+    _check_no_overlap(
+        (("out", out),),
+        (("q", q), ("k_cache", k_cache), ("v_cache", v_cache), ("pos_dev", pos_dev)),
+        fn,
+    )
+    for nm, t in (("q", q), ("k_cache", k_cache), ("v_cache", v_cache), ("out", out)):
+        _check_ptr_align(nm, t, 2, fn)
+    if use_pdev:
+        _check_ptr_align("pos_dev", pos_dev, 4, fn)
+
+    q_shape = tuple(int(v) for v in q.shape)
+    out_shape = tuple(int(v) for v in out.shape)
     k_shape = tuple(int(v) for v in k_cache.shape)
     v_shape = tuple(int(v) for v in v_cache.shape)
-    if k_shape != v_shape or len(k_shape) not in (2, 3):
-        raise ValueError(f"{fn}: k_cache/v_cache must have matching 2D/3D shapes, got {k_shape} vs {v_shape}")
-    tkv_cap = k_shape[0]
-    if int(k_cache.numel()) != tkv_cap * hkv * HD:
-        raise ValueError(f"{fn}: k_cache numel {int(k_cache.numel())} != tkv * H_kv * D = {tkv_cap * hkv * HD}")
-    if T == 0:
+    if k_shape != v_shape:
+        raise ValueError(f"{fn}: k_cache shape {k_shape} != v_cache shape {v_shape}")
+
+    if len(k_shape) in (2, 3):
+        B = 1
+        tkv_cap = k_shape[0]
+        if k_shape not in ((tkv_cap, hkv * HD), (tkv_cap, hkv, HD)):
+            raise ValueError(
+                f"{fn}: 2D/3D k_cache shape {k_shape} != expected ({tkv_cap}, {hkv * HD}) "
+                f"or ({tkv_cap}, {hkv}, {HD})"
+            )
+        if len(q_shape) not in (2, 3):
+            raise ValueError(
+                f"{fn}: 2D/3D k_cache expects 2D [T, H_q*D] or 3D [T, H_q, D] q, got {q_shape}"
+            )
+        T = q_shape[0]
+        if q_shape not in ((T, hq * HD), (T, hq, HD)):
+            raise ValueError(
+                f"{fn}: q shape {q_shape} != expected ({T}, {hq * HD}) or ({T}, {hq}, {HD})"
+            )
+        if out_shape not in ((T, hq * HD), (T, hq, HD)):
+            raise ValueError(
+                f"{fn}: out shape {out_shape} != expected ({T}, {hq * HD}) or ({T}, {hq}, {HD})"
+            )
+        if use_pdev and int(pos_dev.numel()) != 1:
+            raise ValueError(f"{fn}: pos_dev numel must be 1 for 2D/3D k_cache, got {int(pos_dev.numel())}")
+        b_stride = 0
+        h_stride = HD
+        t_stride = hkv * HD
+        pos_per_batch = 0
+    elif len(k_shape) == 4:
+        B = k_shape[0]
+        tkv_cap, b_stride, h_stride, t_stride = _resolve_kv_cache_strides(
+            k_cache, v_cache, batch_size=B, num_kv_heads=hkv, head_dim=HD, kv_layout=kv_layout, fn=fn
+        )
+        if len(q_shape) not in (3, 4):
+            raise ValueError(
+                f"{fn}: 4D k_cache expects 3D [B, T, H_q*D] or 4D [B, T, H_q, D] q, got {q_shape}"
+            )
+        T = q_shape[1]
+        if q_shape not in ((B, T, hq * HD), (B, T, hq, HD)):
+            raise ValueError(
+                f"{fn}: q shape {q_shape} != expected ({B}, {T}, {hq * HD}) or ({B}, {T}, {hq}, {HD})"
+            )
+        if out_shape not in ((B, T, hq * HD), (B, T, hq, HD)):
+            raise ValueError(
+                f"{fn}: out shape {out_shape} != expected ({B}, {T}, {hq * HD}) or ({B}, {T}, {hq}, {HD})"
+            )
+        pos_per_batch = _resolve_pos_per_batch(pos_dev, B, fn) if use_pdev else 0
+    else:
+        raise ValueError(f"{fn}: k_cache must be 2D/3D (B=1) or 4D (B>=1), got shape {k_shape}")
+
+    if T > 65535:
+        raise ValueError(f"{fn}: T={T} exceeds grid_y limit (65535)")
+    if B > 65535:
+        raise ValueError(f"{fn}: B={B} exceeds grid_z limit (65535)")
+    if tkv_cap > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: k_cache sequence capacity {tkv_cap} exceeds limit ({0x7FFFFFFF})")
+    if B == 0 or T == 0:
         return out
-    if not use_pdev and tkv_cap < int(q_offset) + T:
-        raise ValueError(f"{fn}: k_cache rows ({tkv_cap}) < q_offset + T ({int(q_offset) + T})")
+    if not use_pdev and tkv_cap < qoff + T:
+        raise ValueError(f"{fn}: k_cache rows ({tkv_cap}) < q_offset + T ({qoff + T})")
     if use_pdev and tkv_cap < T:
         raise ValueError(f"{fn}: k_cache rows ({tkv_cap}) < T ({T})")
 
@@ -2128,7 +2291,7 @@ def gqa_prefill_launch(
         ("gqa_prefill", eff_target, use_pdl, use_l2),
         "make_gqa_prefill_kernel",
         {"pdl": use_pdl, "l2_256b": use_l2},
-        f"sleek_attn_gqa_prefill{_pdl_tag(use_pdl)}",
+        f"sleek_attn_gqa_prefill_v2{_pdl_tag(use_pdl)}",
         eff_target,
     )
     runner.launch(
@@ -2143,11 +2306,17 @@ def gqa_prefill_launch(
         hq,
         hkv,
         HD,
-        0 if use_pdev else int(q_offset),
+        0 if use_pdev else qoff,
         int(tkv_cap),
+        int(B),
+        int(pos_per_batch),
+        int(b_stride),
+        int(h_stride),
+        int(t_stride),
         sc,
         hq,
         int(T),
+        int(B),
     )
     _bump_version(out)
     return out
@@ -2189,7 +2358,7 @@ def list_attention_aot_specs(
         (
             "make_gqa_prefill_kernel",
             {"pdl": eff_pdl, "l2_256b": use_l2},
-            f"sleek_attn_gqa_prefill{tag}",
+            f"sleek_attn_gqa_prefill_v2{tag}",
         ),
     )
     specs: list[dict[str, Any]] = []

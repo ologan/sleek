@@ -18,17 +18,12 @@ from typing import Any
 from ._config import LintConfig, default_cache_dir, discover_pyproject, load_config
 from ._py_engine import collect_paths, git_diff_changed_lines, lint_source_text, run_lint
 from ._py_rules import docstring_node_ids, find_raw_ptx_hits, source_contains_raw_ptx_entry
-from ._reporters import format_github, format_json, format_report, format_sarif, format_text
+from ._reporters import _default_tool_version, format_github, format_json, format_report, format_sarif, format_text
 from ._rules import ALL_RULES, LINT_RULES, PROFILES, LintRule, get_rule, list_rules
 
 
 def _sleek_version() -> str:
-    try:
-        import importlib.metadata
-
-        return importlib.metadata.version("ologan-sleek")
-    except Exception:
-        return "0.3.0"
+    return _default_tool_version()
 
 
 def check(

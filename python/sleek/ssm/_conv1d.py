@@ -35,13 +35,18 @@ from __future__ import annotations
 
 import ctypes
 import math
+import sys
 import threading
 from typing import Any
 
 from .. import _capture, _native
 from .._aot import AotArtifact, load_aot_cobject
 from .._errors import CaptureError
-from .._hosted_launch import _stream_handle_or_none
+from .._hosted_launch import (
+    _is_torch_tensor,
+    _record_torch_tensors_stream,
+    _stream_handle_or_none,
+)
 from ..ptx import (
     alloc_like,
     dtype_name,
@@ -96,6 +101,7 @@ from ._fwd import (
     _record_foreign_stream,
     _require_int_dim,
     _resolve_consistent_stream,
+    _tensor_byte_range,
     _validate_grid_x,
 )
 
@@ -129,8 +135,173 @@ _PARAM_CTYPE: dict[str, type] = {
     "cudaStream_t": ctypes.c_void_p,
 }
 
+_FWD_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_BWD_FUSED_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_BWD_REDUCE_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_BWD_DX_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_BWD_DW_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+)
+
+_STEP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_EXTRACT_STATE_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+)
+
+_L2NORM_STEP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "float",
+    "int32_t",
+    "int32_t",
+)
+
+_L2_NORMALIZE_STRIDED_WARP_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "float",
+    "int32_t",
+)
+
+_L2_NORMALIZE_STRIDED_CTA_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "float",
+    "int32_t",
+    "int32_t",
+)
+
+_COPY_COL_SLICE_EXPECTED_PARAM_TYPES: tuple[str, ...] = (
+    "uint64_t",
+    "uint64_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "uint32_t",
+    "int32_t",
+    "int32_t",
+)
+
 _RUNNER_CACHE_LOCK = threading.Lock()
 _RUNNER_CACHE: dict[tuple[Any, ...], "_Conv1dAotLauncher"] = {}
+
+
+def _check_ptr_align(name: str, t: Any, align: int, fn_name: str) -> None:
+    if t is None:
+        return
+    numel_fn = getattr(t, "numel", None)
+    if callable(numel_fn):
+        n_el = int(numel_fn())
+    else:
+        n_el = math.prod(int(d) for d in getattr(t, "shape", ()))
+    if n_el > 0 and (int(t.data_ptr()) % align) != 0:
+        raise ValueError(f"{fn_name}: {name} pointer must be {align}-byte aligned")
 
 
 def _parse_param_kinds(params: list[str]) -> tuple[tuple[str, type], ...]:
@@ -160,6 +331,10 @@ def _ptr_u64(t: Any) -> int:
     return int(t.data_ptr())
 
 
+def _is_same_state_buffer(a: Any, b: Any) -> bool:
+    return _tensor_byte_range(a) == _tensor_byte_range(b) and dtype_name(a) == dtype_name(b)
+
+
 class _Conv1dAotLauncher:
     """Zero-allocation thread-local C-ABI launcher for a Layer-2 CuTe-AOT compiled kernel."""
 
@@ -175,7 +350,13 @@ class _Conv1dAotLauncher:
         "_tls",
     )
 
-    def __init__(self, artifact: AotArtifact, cobj: Any) -> None:
+    def __init__(
+        self,
+        artifact: AotArtifact,
+        cobj: Any,
+        *,
+        expected_param_types: tuple[str, ...] | None = None,
+    ) -> None:
         self.artifact = artifact
         self.name = artifact.name
         self.target = artifact.target
@@ -184,6 +365,13 @@ class _Conv1dAotLauncher:
         specs = _parse_param_kinds(list(cobj.params))
         if not specs or specs[-1][0] != "cudaStream_t":
             raise RuntimeError(f"Expected trailing cudaStream_t param in {artifact.name}, got {cobj.params!r}")
+        if expected_param_types is not None:
+            got_types = tuple(c_ty for c_ty, _ in specs[:-1])
+            if got_types != expected_param_types:
+                raise RuntimeError(
+                    f"CuTe AOT C-ABI mismatch for {artifact.name}: expected param types "
+                    f"{expected_param_types!r}, got {got_types!r}"
+                )
         self._param_specs = specs
         self._n_user_args = len(specs) - 1
         self._n_total_args = len(specs) + 1  # [&arg0, ..., &stream, &ret]
@@ -224,12 +412,31 @@ class _Conv1dAotLauncher:
         holders, ret, _arr, addr = self._get_tls_slot()
         for i, val in enumerate(args):
             holders[i].value = val
-        holders[self._n_user_args].value = int(stream_handle) if stream_handle else 0
+        st_h = int(stream_handle) if stream_handle else 0
+        holders[self._n_user_args].value = st_h
         ret.value = 0
         self._entry(addr, self._n_total_args)
         rc = int(ret.value)
         if rc:
             raise RuntimeError(f"CuTe AOT kernel {self.name} launch failed with cudaError {rc}")
+        if sys.modules.get("torch") is not None:
+            torch_tensors: list[Any] | None = None
+            seen_ids: set[int] | None = None
+            for cand in keep_tensors:
+                if cand is not None and _is_torch_tensor(cand) and getattr(cand, "is_cuda", True) is not False:
+                    cid = id(cand)
+                    if torch_tensors is None:
+                        torch_tensors = [cand]
+                        seen_ids = {cid}
+                    elif cid not in seen_ids:  # type: ignore[operator]
+                        seen_ids.add(cid)  # type: ignore[union-attr]
+                        torch_tensors.append(cand)
+            if torch_tensors is not None:
+                _record_torch_tensors_stream(
+                    tuple(torch_tensors),
+                    st_h,
+                    getattr(torch_tensors[0], "device", None),
+                )
 
 
 def _get_runner(
@@ -238,9 +445,18 @@ def _get_runner(
     qualname: str,
     factory_kwargs: dict[str, Any],
     export_name: str,
+    *,
+    expected_param_types: tuple[str, ...] | None = None,
 ) -> _Conv1dAotLauncher:
     runner = _RUNNER_CACHE.get(cache_key)
     if runner is not None:
+        if expected_param_types is not None:
+            got_types = tuple(c_ty for c_ty, _ in runner._param_specs[:-1])
+            if got_types != expected_param_types:
+                raise RuntimeError(
+                    f"CuTe AOT C-ABI mismatch for {runner.name}: expected param types "
+                    f"{expected_param_types!r}, got {got_types!r}"
+                )
         return runner
     if _capture.depth > 0:
         raise CaptureError(
@@ -250,6 +466,13 @@ def _get_runner(
     with _RUNNER_CACHE_LOCK:
         runner = _RUNNER_CACHE.get(cache_key)
         if runner is not None:
+            if expected_param_types is not None:
+                got_types = tuple(c_ty for c_ty, _ in runner._param_specs[:-1])
+                if got_types != expected_param_types:
+                    raise RuntimeError(
+                        f"CuTe AOT C-ABI mismatch for {runner.name}: expected param types "
+                        f"{expected_param_types!r}, got {got_types!r}"
+                    )
             return runner
         art = _compile_conv1d_aot(
             qualname,
@@ -258,7 +481,7 @@ def _get_runner(
             name=export_name,
         )
         cobj = load_aot_cobject(art)
-        runner = _Conv1dAotLauncher(art, cobj)
+        runner = _Conv1dAotLauncher(art, cobj, expected_param_types=expected_param_types)
         _RUNNER_CACHE[cache_key] = runner
         return runner
 
@@ -340,8 +563,11 @@ def _get_fwd_kernel(
     silu: bool,
     has_doc_id: bool,
     vec2: bool = False,
+    has_state_in: bool = False,
+    state_in_dtype: str | None = None,
 ) -> _Conv1dAotLauncher:
     eff_b_dt = b_dt if has_bias else w_dt
+    use_state_in = bool(has_state_in)
     tgt, qual, kw, ename = _fwd_aot_spec(
         target,
         kernel_size=kernel_size,
@@ -351,13 +577,49 @@ def _get_fwd_kernel(
         bias_dtype=eff_b_dt,
         silu=silu,
         has_doc_id=has_doc_id,
+        has_state_in=use_state_in,
+        state_in_dtype=state_in_dtype,
         vec2=vec2,
         allow_f16=True,
     )
-    ckey = ("fwd_cute", tgt, kernel_size, x_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_doc_id), bool(vec2))
-    runner = _get_runner(ckey, tgt, qual, kw, ename)
+    eff_st_in_dt = str(kw["state_in_dtype"])
+    ckey = (
+        "fwd_cute",
+        tgt,
+        kernel_size,
+        x_dt,
+        w_dt,
+        bool(has_bias),
+        eff_b_dt,
+        bool(silu),
+        bool(has_doc_id),
+        use_state_in,
+        eff_st_in_dt,
+        bool(vec2),
+    )
+    runner = _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_FWD_EXPECTED_PARAM_TYPES,
+    )
     if vec2:
-        _WARMED_VEC2_FWD.add((tgt, kernel_size, x_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_doc_id)))
+        _WARMED_VEC2_FWD.add(
+            (
+                tgt,
+                kernel_size,
+                x_dt,
+                w_dt,
+                bool(has_bias),
+                eff_b_dt,
+                bool(silu),
+                bool(has_doc_id),
+                use_state_in,
+                eff_st_in_dt,
+            )
+        )
     return runner
 
 
@@ -385,7 +647,14 @@ def _get_bwd_fused_kernel(
         vec2=vec2,
     )
     ckey = ("bwd_fused_cute", tgt, kernel_size, x_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_doc_id), bool(vec2))
-    runner = _get_runner(ckey, tgt, qual, kw, ename)
+    runner = _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_BWD_FUSED_EXPECTED_PARAM_TYPES,
+    )
     if vec2:
         _WARMED_VEC2_FUSED.add(
             (tgt, kernel_size, x_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_doc_id))
@@ -409,7 +678,14 @@ def _get_bwd_reduce_kernel(
         dbias_dtype=eff_db_dt,
     )
     ckey = ("bwd_reduce_cute", tgt, kernel_size, bool(has_bias), dw_dt, eff_db_dt)
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_BWD_REDUCE_EXPECTED_PARAM_TYPES,
+    )
 
 
 def _get_bwd_dx_kernel(
@@ -438,7 +714,14 @@ def _get_bwd_dx_kernel(
         allow_f16=True,
     )
     ckey = ("bwd_dx_cute", tgt, kernel_size, x_dt, w_dt, eff_has_bias, eff_b_dt, bool(silu), bool(has_doc_id), bool(vec2))
-    runner = _get_runner(ckey, tgt, qual, kw, ename)
+    runner = _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_BWD_DX_EXPECTED_PARAM_TYPES,
+    )
     if vec2:
         _WARMED_VEC2_DX.add((tgt, kernel_size, x_dt, w_dt, eff_has_bias, eff_b_dt, bool(silu), bool(has_doc_id)))
     return runner
@@ -472,7 +755,14 @@ def _get_bwd_dw_kernel(
         dbias_dtype=eff_db_dt,
     )
     ckey = ("bwd_dw_cute", tgt, kernel_size, x_dt, eff_w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_doc_id), dw_dt, eff_db_dt)
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_BWD_DW_EXPECTED_PARAM_TYPES,
+    )
 
 
 def _get_step_kernel(
@@ -503,7 +793,14 @@ def _get_step_kernel(
         pdl=pdl,
     )
     ckey = ("step_cute", tgt, kernel_size, x_dt, st_dt, w_dt, bool(has_bias), eff_b_dt, bool(silu), bool(has_reset), bool(commit_state), bool(kw["pdl"]))
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_STEP_EXPECTED_PARAM_TYPES,
+    )
 
 
 def _get_extract_state_kernel(
@@ -511,10 +808,28 @@ def _get_extract_state_kernel(
     x_dt: str,
     st_dt: str,
     pdl: bool,
+    has_state_in: bool = False,
+    state_in_dtype: str | None = None,
 ) -> _Conv1dAotLauncher:
-    tgt, qual, kw, ename = _extract_state_aot_spec(target, dtype=x_dt, state_dtype=st_dt, pdl=pdl)
-    ckey = ("extract_state_cute", tgt, x_dt, st_dt, bool(kw["pdl"]))
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    use_state_in = bool(has_state_in)
+    tgt, qual, kw, ename = _extract_state_aot_spec(
+        target,
+        dtype=x_dt,
+        state_dtype=st_dt,
+        has_state_in=use_state_in,
+        state_in_dtype=state_in_dtype,
+        pdl=pdl,
+    )
+    eff_st_in_dt = str(kw["state_in_dtype"])
+    ckey = ("extract_state_cute", tgt, x_dt, st_dt, use_state_in, eff_st_in_dt, bool(kw["pdl"]))
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_EXTRACT_STATE_EXPECTED_PARAM_TYPES,
+    )
 
 
 def _get_conv1d_l2norm_step_kernel(
@@ -526,7 +841,14 @@ def _get_conv1d_l2norm_step_kernel(
 ) -> _Conv1dAotLauncher:
     tgt, qual, kw, ename = _l2norm_step_aot_spec(target, kernel_size=kernel_size, dk=dk, silu=silu, pdl=pdl)
     ckey = ("conv1d_l2norm_step_cute", tgt, kernel_size, dk, bool(silu), bool(kw["pdl"]))
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_L2NORM_STEP_EXPECTED_PARAM_TYPES,
+    )
 
 
 def _get_l2_normalize_strided_kernel(
@@ -540,7 +862,19 @@ def _get_l2_normalize_strided_kernel(
         target, dtype=in_dt, out_dtype=out_dt, head_dim=head_dim, pdl=pdl
     )
     ckey = ("l2_normalize_strided_cute", tgt, in_dt, out_dt, head_dim, bool(kw["pdl"]))
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    expected_param_types = (
+        _L2_NORMALIZE_STRIDED_WARP_EXPECTED_PARAM_TYPES
+        if head_dim is not None
+        else _L2_NORMALIZE_STRIDED_CTA_EXPECTED_PARAM_TYPES
+    )
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=expected_param_types,
+    )
 
 
 def _get_copy_col_slice_kernel(
@@ -550,7 +884,14 @@ def _get_copy_col_slice_kernel(
 ) -> _Conv1dAotLauncher:
     tgt, qual, kw, ename = _copy_col_slice_aot_spec(target, dtype=dt, pdl=pdl)
     ckey = ("copy_col_slice_cute", tgt, dt, bool(kw["pdl"]))
-    return _get_runner(ckey, tgt, qual, kw, ename)
+    return _get_runner(
+        ckey,
+        tgt,
+        qual,
+        kw,
+        ename,
+        expected_param_types=_COPY_COL_SLICE_EXPECTED_PARAM_TYPES,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -795,7 +1136,8 @@ class Conv1dBwdWorkspace:
 
         checked: list[tuple[str, Any]] = []
         for name, buf, shape, want_dts in specs:
-            _check_cuda_tensor(f"bwd_workspace.{name}", buf, want_dts, fn)
+            buf_dt = _check_cuda_tensor(f"bwd_workspace.{name}", buf, want_dts, fn)
+            _check_ptr_align(f"bwd_workspace.{name}", buf, _elem_bytes(buf_dt), fn)
             _check_writable(f"bwd_workspace.{name}", buf, fn)
             if tuple(int(v) for v in buf.shape) != shape:
                 raise ValueError(
@@ -843,6 +1185,7 @@ def causal_conv1d(
     *,
     silu: bool = True,
     doc_id: Any = None,
+    conv_state_in: Any = None,
     conv_state_out: Any = None,
     out: Any = None,
     target: str | None = None,
@@ -857,8 +1200,11 @@ def causal_conv1d(
       - ``silu``: apply fused numerically stable SiLU activation ``u * sigmoid(u)`` (default ``True``).
       - ``doc_id``: optional ``int32[B, T]`` packed document IDs; positions with ``doc_id < 0``
         output ``0.0`` and taps crossing ``doc_id`` boundaries are treated as ``0.0``.
+      - ``conv_state_in``: optional ``[B, K - 1, D]`` (or ``[K - 1, D]`` when ``B == 1``) initial
+        conv history prepended before ``x[:, 0, :]`` (not supported with ``doc_id``).
       - ``conv_state_out``: optional pre-allocated ``[B, K - 1, D]`` (or ``[K - 1, D]`` when ``B == 1``)
-        buffer populated with the post-prefill tail state of ``x`` (zero-padded when ``T < K - 1``).
+        buffer populated with the post-prefill tail state of ``x`` (carrying over ``conv_state_in``
+        when ``T < K - 1``; may alias ``conv_state_in`` if exact same buffer and dtype).
       - ``out``: optional pre-allocated ``[B, T, D]`` output matching ``x.dtype`` (0 allocs ->
         ``CUDAGraph``-capturable).
     """
@@ -876,7 +1222,9 @@ def causal_conv1d(
         raise ValueError(f"{fn}: batch_size ({B}) exceeds CUDA gridDim.z limit {_MAX_GRID_Z}")
 
     x_dt = _check_cuda_tensor("x", x, _FP32_BF16_F16, fn)
+    _check_ptr_align("x", x, _elem_bytes(x_dt), fn)
     w_dt = _check_cuda_tensor("weight", weight, _FP32_BF16_F16, fn)
+    _check_ptr_align("weight", weight, _elem_bytes(w_dt), fn)
 
     read_inputs: list[tuple[str, Any]] = [("x", x), ("weight", weight)]
 
@@ -886,6 +1234,7 @@ def causal_conv1d(
         if len(bias.shape) != 1 or int(bias.shape[0]) != D:
             raise ValueError(f"{fn}: bias must have shape ({D},), got {tuple(bias.shape)}")
         b_dt = _check_cuda_tensor("bias", bias, _FP32_BF16_F16, fn)
+        _check_ptr_align("bias", bias, _elem_bytes(b_dt), fn)
         read_inputs.append(("bias", bias))
 
     has_doc_id = doc_id is not None
@@ -893,24 +1242,44 @@ def causal_conv1d(
         if len(doc_id.shape) != 2 or tuple(int(v) for v in doc_id.shape) != (B, T):
             raise ValueError(f"{fn}: doc_id must have shape {(B, T)}, got {tuple(doc_id.shape)}")
         _check_cuda_tensor("doc_id", doc_id, ("int32",), fn)
+        _check_ptr_align("doc_id", doc_id, 4, fn)
         read_inputs.append(("doc_id", doc_id))
 
+    valid_st_shapes = ((B, K - 1, D), (K - 1, D)) if B == 1 else ((B, K - 1, D),)
+    expected_st_desc = f"{(B, K - 1, D)} or {(K - 1, D)}" if B == 1 else f"{(B, K - 1, D)}"
+
+    has_state_in = conv_state_in is not None
+    st_in_dt = x_dt
+    if has_state_in:
+        if has_doc_id:
+            raise ValueError(f"{fn}: conv_state_in is not supported when doc_id is provided")
+        st_in_shape = tuple(int(v) for v in conv_state_in.shape)
+        if st_in_shape not in valid_st_shapes:
+            raise ValueError(
+                f"{fn}: conv_state_in shape {st_in_shape} != expected {expected_st_desc}"
+            )
+        st_in_dt = _check_cuda_tensor("conv_state_in", conv_state_in, _FP32_BF16_F16, fn)
+        _check_ptr_align("conv_state_in", conv_state_in, _elem_bytes(st_in_dt), fn)
+        read_inputs.append(("conv_state_in", conv_state_in))
+
+    st_out_dt = x_dt
     if conv_state_out is not None:
         if has_doc_id:
             raise ValueError(f"{fn}: conv_state_out is not supported when doc_id is provided")
         st_shape = tuple(int(v) for v in conv_state_out.shape)
-        valid_st_shapes = ((B, K - 1, D), (K - 1, D)) if B == 1 else ((B, K - 1, D),)
         if st_shape not in valid_st_shapes:
             raise ValueError(
-                f"{fn}: conv_state_out shape {st_shape} != expected {(B, K - 1, D)}"
+                f"{fn}: conv_state_out shape {st_shape} != expected {expected_st_desc}"
             )
-        _check_cuda_tensor("conv_state_out", conv_state_out, _FP32_BF16_F16, fn)
+        st_out_dt = _check_cuda_tensor("conv_state_out", conv_state_out, _FP32_BF16_F16, fn)
+        _check_ptr_align("conv_state_out", conv_state_out, _elem_bytes(st_out_dt), fn)
         _check_writable("conv_state_out", conv_state_out, fn)
 
     if out is not None:
         if tuple(int(v) for v in out.shape) != (B, T, D):
             raise ValueError(f"{fn}: out shape {tuple(out.shape)} != expected {(B, T, D)}")
         _check_cuda_tensor("out", out, (x_dt,), fn)
+        _check_ptr_align("out", out, _elem_bytes(x_dt), fn)
         _check_writable("out", out, fn)
 
     dev_items: list[tuple[str, Any]] = [*read_inputs]
@@ -928,6 +1297,8 @@ def causal_conv1d(
     if conv_state_out is not None:
         for name, buf in read_inputs:
             if _ranges_overlap(conv_state_out, buf):
+                if name == "conv_state_in" and _is_same_state_buffer(conv_state_in, conv_state_out):
+                    continue
                 raise ValueError(f"{fn}: conv_state_out must not alias or overlap {name} in memory")
         if out is not None and _ranges_overlap(conv_state_out, out):
             raise ValueError(f"{fn}: conv_state_out and out must not alias or overlap in memory")
@@ -945,10 +1316,26 @@ def causal_conv1d(
             _record_foreign_stream(out, foreign_ext)
 
     eff_b_dt = b_dt if has_bias else w_dt
-    fwd_v2_key = (eff_target, K, x_dt, w_dt, has_bias, eff_b_dt, bool(silu), has_doc_id)
+    eff_st_in_dt = st_in_dt if has_state_in else x_dt
+    fwd_v2_key = (
+        eff_target,
+        K,
+        x_dt,
+        w_dt,
+        has_bias,
+        eff_b_dt,
+        bool(silu),
+        has_doc_id,
+        has_state_in,
+        eff_st_in_dt,
+    )
+    st_in_aligned = (not has_state_in) or (
+        (int(conv_state_in.data_ptr()) % (8 if st_in_dt == "float32" else 4)) == 0
+    )
     use_vec2 = (
         _PREFER_VEC2_FWD
         and ((not _capture.depth) or (fwd_v2_key in _WARMED_VEC2_FWD))
+        and st_in_aligned
         and _can_use_vec2(D, x_dt, [int(x.data_ptr()), int(out.data_ptr())])
     )
     block_d = 64 if use_vec2 else _BLOCK_D
@@ -956,13 +1343,45 @@ def causal_conv1d(
     split_t, tile_t = _choose_fwd_split_t(B, T, D, block_d=block_d)
     _validate_grid_x(grid_d, "fwd", fn)
 
-    runner = _get_fwd_kernel(eff_target, K, x_dt, w_dt, has_bias, b_dt, bool(silu), has_doc_id, vec2=use_vec2)
-    runner.launch(
-        _stream_handle(eff_stream),
+    ext_grid_x = 0
+    if conv_state_out is not None:
+        ext_grid_x = (D + 255) // 256
+        _validate_grid_x(ext_grid_x, "extract_state", fn)
+
+    # Pre-resolve BOTH Stage-1 and Stage-2 runners before launching Stage 1 so a cold
+    # Stage-2 miss during CUDA Graph capture fails atomically with zero partial nodes.
+    fwd_runner = _get_fwd_kernel(
+        eff_target,
+        K,
+        x_dt,
+        w_dt,
+        has_bias,
+        b_dt,
+        bool(silu),
+        has_doc_id,
+        vec2=use_vec2,
+        has_state_in=has_state_in,
+        state_in_dtype=eff_st_in_dt,
+    )
+    ext_runner = None
+    if conv_state_out is not None:
+        ext_runner = _get_extract_state_kernel(
+            eff_target,
+            x_dt,
+            st_out_dt,
+            supports_pdl(eff_target),
+            has_state_in=has_state_in,
+            state_in_dtype=(st_in_dt if has_state_in else st_out_dt),
+        )
+
+    sh = _stream_handle(eff_stream)
+    fwd_runner.launch(
+        sh,
         _ptr_u64(x),
         _ptr_u64(weight),
         _ptr_u64(bias) if has_bias else 0,
         _ptr_u64(doc_id) if has_doc_id else 0,
+        _ptr_u64(conv_state_in) if has_state_in else 0,
         _ptr_u64(out),
         int(T),
         int(D),
@@ -970,18 +1389,31 @@ def causal_conv1d(
         int(grid_d),
         int(split_t),
         int(B),
-        keep_tensors=(x, weight, bias if has_bias else None, doc_id if has_doc_id else None, out),
+        keep_tensors=(
+            x,
+            weight,
+            bias if has_bias else None,
+            doc_id if has_doc_id else None,
+            conv_state_in if has_state_in else None,
+            out,
+        ),
     )
     _bump_version(out)
-    if conv_state_out is not None:
-        causal_conv1d_extract_state(
-            x,
-            conv_state_out,
-            kernel_size=K,
-            target=eff_target,
-            stream=eff_stream,
-            pdl=True,
+    if ext_runner is not None:
+        ext_runner.launch(
+            sh,
+            _ptr_u64(x),
+            _ptr_u64(conv_state_in) if has_state_in else 0,
+            _ptr_u64(conv_state_out),
+            int(B),
+            int(T),
+            int(D),
+            int(K - 1),
+            int(ext_grid_x),
+            int(B),
+            keep_tensors=(x, conv_state_in if has_state_in else None, conv_state_out),
         )
+        _bump_version(conv_state_out)
     return out
 
 
@@ -1026,8 +1458,11 @@ def causal_conv1d_bwd(
         raise ValueError(f"{fn}: batch_size ({B}) exceeds CUDA gridDim.z limit {_MAX_GRID_Z}")
 
     x_dt = _check_cuda_tensor("x", x, _FP32_BF16_F16, fn)
+    _check_ptr_align("x", x, _elem_bytes(x_dt), fn)
     _check_cuda_tensor("dy", dy, (x_dt,), fn)
+    _check_ptr_align("dy", dy, _elem_bytes(x_dt), fn)
     w_dt = _check_cuda_tensor("weight", weight, _FP32_BF16_F16, fn)
+    _check_ptr_align("weight", weight, _elem_bytes(w_dt), fn)
 
     read_inputs: list[tuple[str, Any]] = [("dy", dy), ("x", x), ("weight", weight)]
 
@@ -1037,6 +1472,7 @@ def causal_conv1d_bwd(
         if len(bias.shape) != 1 or int(bias.shape[0]) != D:
             raise ValueError(f"{fn}: bias must have shape ({D},), got {tuple(bias.shape)}")
         b_dt = _check_cuda_tensor("bias", bias, _FP32_BF16_F16, fn)
+        _check_ptr_align("bias", bias, _elem_bytes(b_dt), fn)
         read_inputs.append(("bias", bias))
 
     has_doc_id = doc_id is not None
@@ -1044,6 +1480,7 @@ def causal_conv1d_bwd(
         if len(doc_id.shape) != 2 or tuple(int(v) for v in doc_id.shape) != (B, T):
             raise ValueError(f"{fn}: doc_id must have shape {(B, T)}, got {tuple(doc_id.shape)}")
         _check_cuda_tensor("doc_id", doc_id, ("int32",), fn)
+        _check_ptr_align("doc_id", doc_id, 4, fn)
         read_inputs.append(("doc_id", doc_id))
 
     provided_written: list[tuple[str, Any]] = []
@@ -1291,8 +1728,11 @@ def causal_conv1d_step(
 
     commit_f = bool(commit_state)
     x_dt = _check_cuda_tensor("x_t", x_t, _FP32_BF16_F16, fn)
+    _check_ptr_align("x_t", x_t, _elem_bytes(x_dt), fn)
     w_dt = _check_cuda_tensor("weight", weight, _FP32_BF16_F16, fn)
+    _check_ptr_align("weight", weight, _elem_bytes(w_dt), fn)
     st_dt = _check_cuda_tensor("conv_state", conv_state, _FP32_BF16_F16, fn)
+    _check_ptr_align("conv_state", conv_state, _elem_bytes(st_dt), fn)
     if commit_f:
         _check_writable("conv_state", conv_state, fn)
 
@@ -1304,6 +1744,7 @@ def causal_conv1d_step(
         if len(bias.shape) != 1 or int(bias.shape[0]) != D:
             raise ValueError(f"{fn}: bias must have shape ({D},), got {tuple(bias.shape)}")
         b_dt = _check_cuda_tensor("bias", bias, _FP32_BF16_F16, fn)
+        _check_ptr_align("bias", bias, _elem_bytes(b_dt), fn)
         step_inputs.append(("bias", bias))
 
     has_reset = reset_flag is not None
@@ -1313,12 +1754,14 @@ def causal_conv1d_step(
                 f"{fn}: reset_flag must have shape ({B},), got {tuple(reset_flag.shape)}"
             )
         _check_cuda_tensor("reset_flag", reset_flag, ("int32",), fn)
+        _check_ptr_align("reset_flag", reset_flag, 4, fn)
         step_inputs.append(("reset_flag", reset_flag))
 
     if out is not None:
         if tuple(int(v) for v in out.shape) != (B, D):
             raise ValueError(f"{fn}: out shape {tuple(out.shape)} != expected {(B, D)}")
         _check_cuda_tensor("out", out, (x_dt,), fn)
+        _check_ptr_align("out", out, _elem_bytes(x_dt), fn)
         _check_writable("out", out, fn)
 
     dev_items: list[tuple[str, Any]] = [*step_inputs, ("conv_state", conv_state)]
@@ -1391,14 +1834,21 @@ def causal_conv1d_extract_state(
     x: Any,
     conv_state: Any = None,
     *,
+    conv_state_in: Any = None,
     kernel_size: int | None = None,
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> Any:
-    """Extract the last ``K - 1`` pre-conv rows of ``x[B, T, D]`` (or ``[T, D]``) into ``conv_state[B, K - 1, D]``."""
+    """Extract the last ``K - 1`` pre-conv rows of ``x[B, T, D]`` (or ``[T, D]``) into ``conv_state[B, K - 1, D]``.
+
+    When ``conv_state_in`` is provided and ``T < K - 1``, shifts ``conv_state_in`` left by ``T``
+    and appends ``x`` (race-free even when ``conv_state`` aliases ``conv_state_in``).
+    When ``T == 0`` with ``conv_state_in``, copies ``conv_state_in`` into ``conv_state``.
+    """
     fn = "causal_conv1d_extract_state"
     x_dt = _check_cuda_tensor("x", x, _FP32_BF16_F16, fn)
+    _check_ptr_align("x", x, _elem_bytes(x_dt), fn)
     x_shape = tuple(int(v) for v in x.shape)
     if len(x_shape) == 3:
         B, T, D = x_shape
@@ -1411,60 +1861,98 @@ def causal_conv1d_extract_state(
         raise ValueError(f"{fn}: invalid x shape {x_shape}")
     if B > _MAX_GRID_Z:
         raise ValueError(f"{fn}: batch_size ({B}) exceeds CUDA gridDim.z limit {_MAX_GRID_Z}")
+    if T > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: seq_len ({T}) exceeds int32 limit {0x7FFFFFFF}")
+    if D > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: channels ({D}) exceeds int32 limit {0x7FFFFFFF}")
 
     if kernel_size is None:
-        if conv_state is None:
-            raise ValueError(f"{fn}: kernel_size is required when conv_state is None")
-        st_shape_raw = tuple(int(v) for v in conv_state.shape)
+        if conv_state is not None:
+            st_src_name, st_src = "conv_state", conv_state
+        elif conv_state_in is not None:
+            st_src_name, st_src = "conv_state_in", conv_state_in
+        else:
+            raise ValueError(
+                f"{fn}: kernel_size is required when both conv_state and conv_state_in are None"
+            )
+        st_shape_raw = tuple(int(v) for v in st_src.shape)
         if len(st_shape_raw) not in (2, 3):
-            raise ValueError(f"{fn}: conv_state must be 3-D [B, K-1, D] (or 2-D for B=1), got {st_shape_raw}")
+            raise ValueError(
+                f"{fn}: {st_src_name} must be 3-D [B, K-1, D] (or 2-D for B=1), got {st_shape_raw}"
+            )
         K = _validate_kernel_size(st_shape_raw[-2] + 1, fn)
     else:
         K = _validate_kernel_size(kernel_size, fn)
     km1 = K - 1
+    valid_shapes = ((B, km1, D), (km1, D)) if B == 1 else ((B, km1, D),)
+    expected_st_desc = f"{(B, km1, D)} or {(km1, D)}" if B == 1 else f"{(B, km1, D)}"
 
     dev_items: list[tuple[str, Any]] = [("x", x)]
-    st_dt = x_dt
+    has_state_in = conv_state_in is not None
+    st_in_dt = x_dt
+    if has_state_in:
+        st_in_dt = _check_cuda_tensor("conv_state_in", conv_state_in, _FP32_BF16_F16, fn)
+        _check_ptr_align("conv_state_in", conv_state_in, _elem_bytes(st_in_dt), fn)
+        st_in_shape = tuple(int(v) for v in conv_state_in.shape)
+        if st_in_shape not in valid_shapes:
+            raise ValueError(f"{fn}: conv_state_in shape {st_in_shape} != expected {expected_st_desc}")
+        dev_items.append(("conv_state_in", conv_state_in))
+
+    st_dt = st_in_dt if has_state_in else x_dt
     if conv_state is not None:
         st_dt = _check_cuda_tensor("conv_state", conv_state, _FP32_BF16_F16, fn)
+        _check_ptr_align("conv_state", conv_state, _elem_bytes(st_dt), fn)
         _check_writable("conv_state", conv_state, fn)
         st_shape = tuple(int(v) for v in conv_state.shape)
-        valid_shapes = ((B, km1, D), (km1, D)) if B == 1 else ((B, km1, D),)
         if st_shape not in valid_shapes:
-            raise ValueError(f"{fn}: conv_state shape {st_shape} != expected {(B, km1, D)}")
+            raise ValueError(f"{fn}: conv_state shape {st_shape} != expected {expected_st_desc}")
         dev_items.append(("conv_state", conv_state))
 
     dev_idx = _check_same_cuda_device(dev_items, fn)
     _check_primary_cuda_device(dev_idx, fn)
-    if conv_state is not None and _ranges_overlap(x, conv_state):
-        raise ValueError(f"{fn}: conv_state must not alias or overlap x in memory")
+    if conv_state is not None:
+        if _ranges_overlap(x, conv_state):
+            raise ValueError(f"{fn}: conv_state must not alias or overlap x in memory")
+        if has_state_in and _ranges_overlap(conv_state_in, conv_state):
+            if not _is_same_state_buffer(conv_state_in, conv_state):
+                raise ValueError(
+                    f"{fn}: conv_state must not alias or partially overlap conv_state_in in memory"
+                )
 
+    alloc_ref = _pick_stream_ref(dev_items)
     eff_target = str(resolve_target(target))
-    eff_stream = _resolve_consistent_stream(_pick_stream_ref(dev_items), stream)
+    eff_stream = _resolve_consistent_stream(alloc_ref, stream)
     use_pdl = bool(pdl) and supports_pdl(eff_target)
 
     if conv_state is None:
         if _capture.depth:
             raise CaptureError(f"{fn}: 'conv_state' must be pre-allocated during CUDA Graph capture")
-        with _allocation_stream(x, eff_stream) as foreign_ext:
-            conv_state = alloc_like(x, (B, km1, D), dtype=x_dt)
+        with _allocation_stream(alloc_ref, eff_stream) as foreign_ext:
+            conv_state = alloc_like(alloc_ref, (B, km1, D), dtype=st_dt)
             _record_foreign_stream(conv_state, foreign_ext)
 
     grid_x = (D + 255) // 256
     _validate_grid_x(grid_x, "extract_state", fn)
-    runner = _get_extract_state_kernel(eff_target, x_dt, st_dt, use_pdl)
+    runner = _get_extract_state_kernel(
+        eff_target,
+        x_dt,
+        st_dt,
+        use_pdl,
+        has_state_in=has_state_in,
+        state_in_dtype=(st_in_dt if has_state_in else st_dt),
+    )
     runner.launch(
         _stream_handle(eff_stream),
         _ptr_u64(x),
+        _ptr_u64(conv_state_in) if has_state_in else 0,
         _ptr_u64(conv_state),
         int(B),
         int(T),
         int(D),
         int(km1),
         int(grid_x),
-        int(km1),
         int(B),
-        keep_tensors=(x, conv_state),
+        keep_tensors=(x, conv_state_in if has_state_in else None, conv_state),
     )
     _bump_version(conv_state)
     return conv_state
@@ -1492,11 +1980,17 @@ def causal_conv1d_l2norm_step(
     """Fused batched (``B >= 1``) causal depthwise conv1d step (+ SiLU) + warp-shuffle L2-norm for ``k`` and ``q``."""
     fn = "causal_conv1d_l2norm_step"
     _check_cuda_tensor("vkq_in", vkq_in, ("bfloat16",), fn)
+    _check_ptr_align("vkq_in", vkq_in, 2, fn)
     _check_cuda_tensor("conv_w", conv_w, ("bfloat16",), fn)
+    _check_ptr_align("conv_w", conv_w, 2, fn)
     _check_cuda_tensor("conv_state", conv_state, ("bfloat16",), fn)
+    _check_ptr_align("conv_state", conv_state, 2, fn)
     _check_cuda_tensor("v_out", v_out, ("bfloat16",), fn)
+    _check_ptr_align("v_out", v_out, 2, fn)
     _check_cuda_tensor("k_out", k_out, ("bfloat16",), fn)
+    _check_ptr_align("k_out", k_out, 2, fn)
     _check_cuda_tensor("q_out", q_out, ("bfloat16",), fn)
+    _check_ptr_align("q_out", q_out, 2, fn)
 
     commit_f = bool(commit_state)
     if commit_f:
@@ -1647,6 +2141,7 @@ def l2_normalize_strided(
     """L2-normalize ``num_heads`` slices of length ``head_dim`` from ``src[..., col_offset : col_offset + H*D]``."""
     fn = "l2_normalize_strided"
     in_dt = _check_cuda_tensor("src", src, _FP32_BF16_F16, fn)
+    _check_ptr_align("src", src, _elem_bytes(in_dt), fn)
     src_shape = tuple(int(v) for v in src.shape)
     if len(src_shape) < 2:
         raise ValueError(f"{fn}: src must be at least 2-D [..., src_stride], got {src_shape}")
@@ -1669,6 +2164,7 @@ def l2_normalize_strided(
     out_dt = in_dt
     if dst is not None:
         out_dt = _check_cuda_tensor("dst", dst, _FP32_BF16_F16, fn)
+        _check_ptr_align("dst", dst, _elem_bytes(out_dt), fn)
         _check_writable("dst", dst, fn)
         if int(dst.numel()) != M * H * D:
             raise ValueError(f"{fn}: dst numel {int(dst.numel())} != M * H * D = {M * H * D}")
@@ -1762,6 +2258,7 @@ def copy_col_slice(
     """Copy contiguous column slice ``src[..., col_offset : col_offset + width] -> dst[..., :width]``."""
     fn = "copy_col_slice"
     dt = _check_cuda_tensor("src", src, _FP32_BF16_F16, fn)
+    _check_ptr_align("src", src, _elem_bytes(dt), fn)
     src_shape = tuple(int(v) for v in src.shape)
     if len(src_shape) < 2:
         raise ValueError(f"{fn}: src must be at least 2-D [..., src_stride], got {src_shape}")
@@ -1775,6 +2272,7 @@ def copy_col_slice(
     dev_items: list[tuple[str, Any]] = [("src", src)]
     if dst is not None:
         _check_cuda_tensor("dst", dst, (dt,), fn)
+        _check_ptr_align("dst", dst, _elem_bytes(dt), fn)
         _check_writable("dst", dst, fn)
         if int(dst.numel()) != M * w:
             raise ValueError(f"{fn}: dst numel {int(dst.numel())} != M * width = {M * w}")

@@ -337,6 +337,65 @@ class GDPWorkspace:
                 if _ranges_overlap(b1, b2):
                     raise ValueError(f"{fn}: {n1} and {n2} must not alias or overlap in memory")
 
+    def slice_for(self, batch_size: int, seq_len: int) -> "GDPWorkspace":
+        """Return a zero-copy ``GDPWorkspace`` view for ``(batch_size, seq_len)`` (0 allocs, ``CUDAGraph``-safe).
+
+        Requires ``batch_size * nchunks_need <= self.batch_size * self.nchunks`` with the same
+        ``(nheads_v, d_k, d_v, n_h, chunk_size, io_dtype)``. Works identically on contiguous
+        ``sleek.Tensor`` and ``torch.Tensor`` buffers.
+        """
+        fn = "GDPWorkspace.slice_for"
+        B, T, _, Hv, DK, DV, nh, C, nc = _validate_gdp_dims(
+            batch_size,
+            seq_len,
+            self.nheads_v,
+            self.nheads_v,
+            self.d_k,
+            self.d_v,
+            self.n_h,
+            self.chunk_size,
+            fn,
+        )
+        cap_chunks = self.batch_size * self.nchunks
+        need_chunks = B * nc
+        if need_chunks > cap_chunks:
+            raise ValueError(
+                f"{fn}: requested batch_size * nchunks = {B} * {nc} = {need_chunks} "
+                f"exceeds workspace capacity {self.batch_size} * {self.nchunks} = {cap_chunks} "
+                f"(B_cap={self.batch_size}, T_cap={self.seq_len}, n_h={nh}, C={C})"
+            )
+
+        def _slice_buf(name: str, buf: Any, tail: tuple[int, ...]) -> Any:
+            if hasattr(buf, "is_contiguous") and not buf.is_contiguous():
+                raise ValueError(f"{fn}: workspace.{name} must be contiguous for zero-copy slicing")
+            need = need_chunks
+            for d in tail:
+                need *= d
+            sliced = buf.reshape(-1)[:need].reshape(B, nc, *tail)
+            if need > 0 and int(sliced.data_ptr()) != int(buf.data_ptr()):
+                raise RuntimeError(
+                    f"{fn}: workspace.{name} slice_for failed zero-copy invariant "
+                    f"(sliced ptr {int(sliced.data_ptr()):#x} != base ptr {int(buf.data_ptr()):#x})"
+                )
+            return sliced
+
+        return type(self)(
+            batch_size=B,
+            seq_len=T,
+            nheads_v=Hv,
+            d_k=DK,
+            d_v=DV,
+            n_h=nh,
+            chunk_size=C,
+            io_dtype=self.io_dtype,
+            g_cumsum=_slice_buf("g_cumsum", self.g_cumsum, (Hv, C)),
+            beta_eff=_slice_buf("beta_eff", self.beta_eff, (Hv, C)),
+            t_mat=_slice_buf("t_mat", self.t_mat, (Hv, C, C)),
+            w_mat=_slice_buf("w_mat", self.w_mat, (Hv, C, DK)),
+            u_corr=_slice_buf("u_corr", self.u_corr, (Hv, C, DV)),
+            h_states=_slice_buf("h_states", self.h_states, (Hv, DK, DV)),
+        )
+
     @property
     def nbytes(self) -> int:
         return sum(int(b.numel()) * int(b.element_size()) for _, b in self._named_buffers())

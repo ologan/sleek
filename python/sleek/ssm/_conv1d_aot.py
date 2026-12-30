@@ -96,6 +96,8 @@ def _fwd_aot_spec(
     bias_dtype: str | None = None,
     silu: bool = True,
     has_doc_id: bool = False,
+    has_state_in: bool = False,
+    state_in_dtype: str | None = None,
     vec2: bool = False,
     pdl: bool = True,
     fn_name: str = "conv1d_aot_spec",
@@ -107,13 +109,23 @@ def _fwd_aot_spec(
     x_dt = dt_val(dtype, "dtype", fn_name)
     w_dt = dt_val(x_dt if weight_dtype is None else weight_dtype, "weight_dtype", fn_name)
     b_dt = dt_val(w_dt if bias_dtype is None else bias_dtype, "bias_dtype", fn_name)
+    st_in_dt = dt_val(x_dt if state_in_dtype is None else state_in_dtype, "state_in_dtype", fn_name)
+    use_doc = bool(has_doc_id)
+    use_state_in = bool(has_state_in)
+    if use_doc and use_state_in:
+        raise ValueError(f"{fn_name}: has_state_in=True is not supported with has_doc_id=True")
     eff_b_dt = b_dt if has_bias else w_dt
+    eff_st_in_dt = st_in_dt if use_state_in else x_dt
     use_pdl = bool(pdl) and supports_pdl(tgt)
     b_tag = f"_b{eff_b_dt}" if has_bias else ""
     silu_tag = "_silu" if silu else ""
-    doc_tag = "_doc" if has_doc_id else ""
+    doc_tag = "_doc" if use_doc else ""
+    si_tag = f"_si{eff_st_in_dt}" if use_state_in else ""
     v2_tag = "_v2" if vec2 else ""
-    ename = f"sleek_causal_conv1d_fwd_k{K}_{x_dt}_w{w_dt}{b_tag}{silu_tag}{doc_tag}{v2_tag}{_pdl_tag(use_pdl)}"
+    ename = (
+        f"sleek_causal_conv1d_fwd_k{K}_{x_dt}_w{w_dt}{b_tag}{silu_tag}"
+        f"{doc_tag}{si_tag}{v2_tag}{_pdl_tag(use_pdl)}"
+    )
     kw = {
         "kernel_size": K,
         "dtype": x_dt,
@@ -121,7 +133,9 @@ def _fwd_aot_spec(
         "has_bias": bool(has_bias),
         "bias_dtype": eff_b_dt,
         "silu": bool(silu),
-        "has_doc_id": bool(has_doc_id),
+        "has_doc_id": use_doc,
+        "has_state_in": use_state_in,
+        "state_in_dtype": eff_st_in_dt,
         "vec2": bool(vec2),
         "pdl": use_pdl,
     }
@@ -339,16 +353,28 @@ def _extract_state_aot_spec(
     *,
     dtype: str = "bfloat16",
     state_dtype: str | None = None,
+    has_state_in: bool = False,
+    state_in_dtype: str | None = None,
     pdl: bool = True,
 ) -> tuple[str, str, dict[str, Any], str]:
     fn = "conv1d_aot_spec('extract_state')"
     tgt = _validate_target(target)
     x_dt = _validate_conv_dtype(dtype, "dtype", fn)
     st_dt = _validate_conv_dtype(x_dt if state_dtype is None else state_dtype, "state_dtype", fn)
+    st_in_dt = _validate_conv_dtype(st_dt if state_in_dtype is None else state_in_dtype, "state_in_dtype", fn)
+    use_state_in = bool(has_state_in)
+    eff_st_in_dt = st_in_dt if use_state_in else st_dt
     use_pdl = bool(pdl) and supports_pdl(tgt)
     st_tag = f"_st{st_dt}" if st_dt != x_dt else ""
-    ename = f"sleek_causal_conv1d_extract_state_{x_dt}{st_tag}{_pdl_tag(use_pdl)}"
-    kw = {"dtype": x_dt, "state_dtype": st_dt, "pdl": use_pdl}
+    si_tag = f"_si{eff_st_in_dt}" if use_state_in else ""
+    ename = f"sleek_causal_conv1d_extract_state_{x_dt}{st_tag}{si_tag}{_pdl_tag(use_pdl)}"
+    kw = {
+        "dtype": x_dt,
+        "state_dtype": st_dt,
+        "has_state_in": use_state_in,
+        "state_in_dtype": eff_st_in_dt,
+        "pdl": use_pdl,
+    }
     return tgt, "make_causal_conv1d_extract_state_kernel", kw, ename
 
 

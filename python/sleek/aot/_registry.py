@@ -109,6 +109,13 @@ _BUILTIN_ENTRIES: tuple[AotSpecEntry, ...] = (
         description="Model attention kernels",
     ),
     AotSpecEntry(
+        name="models_embedding",
+        module="sleek.models._embed_cute",
+        specs_attr="list_embedding_aot_specs",
+        precompile_attr="precompile_embedding_kernels",
+        description="Model embedding, reranker, and bidirectional encoder kernels",
+    ),
+    AotSpecEntry(
         name="models_dsl_ops",
         module="sleek.models._dsl_ops",
         specs_attr="",

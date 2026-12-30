@@ -175,17 +175,28 @@ class InferenceWorkspace:
     nope_cos_sin: sleek.Tensor | None = None
     ones_hd: sleek.Tensor | None = None
     rope_attention_factor: float = 1.0
+    last_token_only: bool = False
     generation: int = field(default_factory=lambda: next(_WS_GEN))
     _graph_cache: dict[tuple[int, int, bool, bool], sleek.cuda.CUDAGraph] = field(default_factory=dict, repr=False)
     _while_graph_cache: dict[tuple, object] = field(default_factory=dict, repr=False)
-    _prefill_graph_cache: dict[tuple[int, int, int, bool, int], sleek.cuda.CUDAGraph] = field(
+    _prefill_graph_cache: dict[tuple[int, int, int, bool, int, bool], sleek.cuda.CUDAGraph] = field(
         default_factory=dict, repr=False
     )
 
     @classmethod
-    def allocate(cls, cfg: TransformerConfig, *, max_seq: int = 512, max_prefill: int = 256,
-                 n_splits: int = 8, device: str = "cuda") -> "InferenceWorkspace":
+    def allocate(
+        cls,
+        cfg: TransformerConfig,
+        *,
+        max_seq: int = 512,
+        max_prefill: int = 256,
+        n_splits: int = 8,
+        device: str = "cuda",
+        last_token_only: bool = False,
+    ) -> "InferenceWorkspace":
         bf16 = sleek.bfloat16
+        last_tok_only = bool(last_token_only)
+        logits_rows = 1 if last_tok_only else max_prefill
         _, attn_factor = compute_rope_inv_freq(
             cfg.head_dim,
             cfg.rope_theta,
@@ -226,7 +237,7 @@ class InferenceWorkspace:
             up=sleek.empty((max_prefill, cfg.intermediate_size), dtype=bf16, device=device),
             swiglu=sleek.empty((max_prefill, cfg.intermediate_size), dtype=bf16, device=device),
             down=sleek.empty((max_prefill, cfg.hidden_size), dtype=bf16, device=device),
-            logits=sleek.empty((max_prefill, cfg.vocab_size), dtype=bf16, device=device),
+            logits=sleek.empty((logits_rows, cfg.vocab_size), dtype=bf16, device=device),
             part_o=sleek.empty((cfg.num_attention_heads * n_splits, cfg.head_dim), dtype=sleek.float32, device=device),
             part_ml=sleek.empty((cfg.num_attention_heads * n_splits, 2), dtype=sleek.float32, device=device),
             cur_tok=sleek.zeros((1,), dtype=sleek.int32, device=device),
@@ -236,6 +247,7 @@ class InferenceWorkspace:
             nope_cos_sin=nope_tbl,
             ones_hd=ones_hd,
             rope_attention_factor=float(attn_factor),
+            last_token_only=last_tok_only,
         )
 
 
@@ -278,6 +290,11 @@ class CausalLM:
         generation_config: GenerationConfig | None = None,
         model_dir: str | os.PathLike[str] | None = None,
     ):
+        if weights.lm_head is None:
+            raise ValueError(
+                "CausalLM requires lm_head weights; load weights with include_lm_head=True "
+                "or use a backbone-only model class"
+            )
         self.cfg = cfg
         self.weights = weights
         self.generation_config = generation_config or GenerationConfig(
@@ -349,9 +366,41 @@ class CausalLM:
         """Proposal 3.1: prefill ALWAYS calls the matrix-multiply kernel explicitly (no silent M == 1 switch)."""
         layers_mod.linear_gemm_bf16(x, w, y, cache=self._lcache, tag=("gemm",) + tag_prefix)
 
-    def _prefill_body(self, t_len: int, ws: InferenceWorkspace, *, use_tc: bool = True, window: int = 0) -> sleek.Tensor:
+    @staticmethod
+    def _validate_prefill_logits_capacity(
+        t_len: int,
+        ws: InferenceWorkspace,
+        *,
+        last_token_only: bool,
+    ) -> None:
+        logits_rows = int(ws.logits.shape[0])
+        if not last_token_only and t_len > 1 and (ws.last_token_only or logits_rows < t_len):
+            raise ValueError(
+                f"prefill with last_token_only=False and prompt length {t_len} requires workspace logits "
+                f"capacity >= {t_len}, but workspace has logits shape {tuple(ws.logits.shape)} "
+                f"(last_token_only={ws.last_token_only}); pass last_token_only=True or allocate "
+                f"InferenceWorkspace(..., last_token_only=False)"
+            )
+        required_rows = 1 if last_token_only else t_len
+        if logits_rows < required_rows:
+            raise ValueError(
+                f"workspace logits capacity {logits_rows} is smaller than required rows {required_rows} "
+                f"(last_token_only={last_token_only})"
+            )
+
+    def _prefill_body(
+        self,
+        t_len: int,
+        ws: InferenceWorkspace,
+        *,
+        use_tc: bool = True,
+        window: int = 0,
+        last_token_only: bool = False,
+    ) -> sleek.Tensor:
         """100% CUDAGraph-capturable prefill body assuming ``ws.prompt_buf[:t_len]`` is already populated."""
         cfg = self.cfg
+        last_tok_only = bool(last_token_only)
+        self._validate_prefill_logits_capacity(t_len, ws, last_token_only=last_tok_only)
         ws.pos_dev.zero_()
 
         wg, wsg = self.weights.generation, ws.generation
@@ -369,7 +418,7 @@ class CausalLM:
         up = ws.up[:t_len]
         sw = ws.swiglu[:t_len]
         dn = ws.down[:t_len]
-        lg = ws.logits[:t_len]
+        lg = ws.logits[:1] if last_tok_only else ws.logits[:t_len]
 
         layers_mod.embed_gather_bf16(
             ws.prompt_buf[:t_len], self.weights.embed_tokens, h0,
@@ -465,17 +514,32 @@ class CausalLM:
                 h1, dn, h0, t_len=t_len, cols=cfg.hidden_size, cache=self._lcache, tag=("pf_add1", wg, wsg, t_len, i),
             )
 
-        layers_mod.rms_norm_infer(
-            h0, self.weights.norm, normed, eps=cfg.rms_norm_eps,
-            t_len=t_len, cols=cfg.hidden_size, cache=self._lcache, tag=("pf_rms_f", wg, wsg, t_len),
-        )
-        self._prefill_linear(("pf_lm", wg, wsg, t_len), normed, self.weights.lm_head, lg)
+        lm_head = self.weights.lm_head
+        if lm_head is None:
+            raise ValueError("CausalLM requires lm_head weights; load weights with include_lm_head=True")
+        if last_tok_only:
+            h_last = h0[t_len - 1 : t_len]
+            layers_mod.rms_linear_gemv_bf16(
+                h_last, self.weights.norm, lm_head, lg, eps=cfg.rms_norm_eps,
+                n_dim=cfg.vocab_size, k_dim=cfg.hidden_size,
+                cache=self._lcache, tag=("pf_lm_last", wg, wsg, t_len),
+            )
+            last_logits = lg
+            argmax_tag: tuple = ("pf_argmax_last", wg, wsg)
+        else:
+            layers_mod.rms_norm_infer(
+                h0, self.weights.norm, normed, eps=cfg.rms_norm_eps,
+                t_len=t_len, cols=cfg.hidden_size, cache=self._lcache, tag=("pf_rms_f", wg, wsg, t_len),
+            )
+            self._prefill_linear(("pf_lm", wg, wsg, t_len), normed, lm_head, lg)
+            last_logits = lg[t_len - 1 : t_len]
+            argmax_tag = ("pf_argmax", wg, wsg, t_len)
         # Seed device decode state from last prompt token's logits: writes cur_tok & out_tokens[t_len-1], sets pos_dev = t_len
         ws.pos_dev.fill_(t_len - 1)
         layers_mod.argmax_step_bf16(
-            lg[t_len - 1:t_len], ws.cur_tok, ws.pos_dev, ws.out_tokens,
+            last_logits, ws.cur_tok, ws.pos_dev, ws.out_tokens,
             vocab_size=cfg.vocab_size, max_out=ws.kv_cache.max_seq,
-            cache=self._lcache, tag=("pf_argmax", wg, wsg, t_len),
+            cache=self._lcache, tag=argmax_tag,
         )
         return lg
 
@@ -487,29 +551,46 @@ class CausalLM:
         *,
         use_tc: bool = True,
         window: int = 0,
+        last_token_only: bool = False,
     ) -> sleek.cuda.CUDAGraph:
         """Capture (or retrieve from cache) a prefill ``CUDAGraph`` for prompt length ``t_len``."""
-        key = (self.weights.generation, ws.generation, int(t_len), bool(use_tc), int(window))
+        t_len_i = int(t_len)
+        if t_len_i <= 0 or t_len_i > ws.max_prefill or t_len_i > ws.kv_cache.max_seq:
+            raise ValueError(f"prompt length {t_len_i} outside [1, min({ws.max_prefill}, {ws.kv_cache.max_seq})]")
+        last_tok_only = bool(last_token_only)
+        self._validate_prefill_logits_capacity(t_len_i, ws, last_token_only=last_tok_only)
+        key = (self.weights.generation, ws.generation, t_len_i, bool(use_tc), int(window), last_tok_only)
         cached = ws._prefill_graph_cache.get(key)
         if cached is not None:
             return cached
         g = sleek.cuda.CUDAGraph()
         with sleek.cuda.stream(stream):
-            self._prefill_body(int(t_len), ws, use_tc=use_tc, window=window)
+            self._prefill_body(t_len_i, ws, use_tc=use_tc, window=window, last_token_only=last_tok_only)
             stream.synchronize()
             with sleek.cuda.graph(g, stream=stream):
-                self._prefill_body(int(t_len), ws, use_tc=use_tc, window=window)
+                self._prefill_body(t_len_i, ws, use_tc=use_tc, window=window, last_token_only=last_tok_only)
             g.upload(stream)
             stream.synchronize()
         ws._prefill_graph_cache[key] = g
         return g
 
-    def prefill(self, token_ids: np.ndarray | list[int], ws: InferenceWorkspace, *,
-                use_tc: bool = True, window: int = 0, use_graph: bool = False) -> sleek.Tensor:
+    def prefill(
+        self,
+        token_ids: np.ndarray | list[int],
+        ws: InferenceWorkspace,
+        *,
+        use_tc: bool = True,
+        window: int = 0,
+        use_graph: bool = False,
+        last_token_only: bool = False,
+    ) -> sleek.Tensor:
         """Run full causal prefill over ``token_ids`` (length ``T <= ws.max_prefill``), populating ``ws.kv_cache``.
 
-        Returns view ``ws.logits[:T]`` (``BF16[T, vocab_size]``) and initializes ``ws.pos_dev = T`` and
-        ``ws.cur_tok = argmax(logits[T - 1])`` ready for CUDAGraph decode steps!
+        When ``last_token_only=False`` (default), projects all ``T`` positions and returns view
+        ``ws.logits[:T]`` (``BF16[T, vocab_size]``). When ``last_token_only=True``, projects only the
+        final token's post-norm hidden state into ``ws.logits[:1]`` (``BF16[1, vocab_size]``), avoiding
+        ``[T, H] @ lm_head.T`` compute and enabling 1-row logits workspaces. In both modes, initializes
+        ``ws.pos_dev = T`` and ``ws.cur_tok = argmax(last_logits)`` ready for CUDAGraph decode steps.
         Set ``use_graph=True`` to capture/replay the prefill body as an uploaded ``CUDAGraph`` (helpful on
         launch-bound short prompts).
         """
@@ -517,17 +598,23 @@ class CausalLM:
         t_len = int(toks_np.shape[0])
         if t_len <= 0 or t_len > ws.max_prefill or t_len > ws.kv_cache.max_seq:
             raise ValueError(f"prompt length {t_len} outside [1, min({ws.max_prefill}, {ws.kv_cache.max_seq})]")
+        last_tok_only = bool(last_token_only)
+        self._validate_prefill_logits_capacity(t_len, ws, last_token_only=last_tok_only)
         ws.prompt_buf[:t_len].copy_(sleek.from_numpy(toks_np))
         if use_graph:
             cur_s = sleek.cuda.current_stream()
             if cur_s.cuda_stream == 0:
                 cap_s = sleek.cuda.Stream()
-                g = self.capture_prefill_graph(t_len, ws, cap_s, use_tc=use_tc, window=window)
+                g = self.capture_prefill_graph(
+                    t_len, ws, cap_s, use_tc=use_tc, window=window, last_token_only=last_tok_only
+                )
             else:
-                g = self.capture_prefill_graph(t_len, ws, cur_s, use_tc=use_tc, window=window)
+                g = self.capture_prefill_graph(
+                    t_len, ws, cur_s, use_tc=use_tc, window=window, last_token_only=last_tok_only
+                )
             g.replay()
-            return ws.logits[:t_len]
-        return self._prefill_body(t_len, ws, use_tc=use_tc, window=window)
+            return ws.logits[:1] if last_tok_only else ws.logits[:t_len]
+        return self._prefill_body(t_len, ws, use_tc=use_tc, window=window, last_token_only=last_tok_only)
 
     def decode_step(self, ws: InferenceWorkspace, *, use_fused: bool = True,
                     use_pdl: bool | None = None) -> sleek.Tensor:
@@ -567,6 +654,9 @@ class CausalLM:
                     f"allocate workspace with max_seq <= {lw_win} or use prefill"
                 )
 
+        lm_head = self.weights.lm_head
+        if lm_head is None:
+            raise ValueError("CausalLM requires lm_head weights; load weights with include_lm_head=True")
         layers_mod.embed_gather_bf16(
             ws.cur_tok, self.weights.embed_tokens, h0,
             t_len=1, cols=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dc_emb", wg, wsg, pt),
@@ -650,7 +740,7 @@ class CausalLM:
                     kernel_fn=kfn, cache=self._lcache, tag=("dcf_dres", wg, wsg, i, pt),
                 )
             layers_mod.rms_linear_gemv_bf16(
-                h0, self.weights.norm, self.weights.lm_head, lg, eps=cfg.rms_norm_eps,
+                h0, self.weights.norm, lm_head, lg, eps=cfg.rms_norm_eps,
                 n_dim=cfg.vocab_size, k_dim=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dcf_lm", wg, wsg, pt),
             )
         else:
@@ -738,7 +828,7 @@ class CausalLM:
                 h0, self.weights.norm, normed, eps=cfg.rms_norm_eps,
                 t_len=1, cols=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dcu_rms_f", wg, wsg, pt),
             )
-            layers_mod.linear_gemv_bf16(normed, self.weights.lm_head, lg, n_dim=cfg.vocab_size, k_dim=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dcu_lm", wg, wsg, pt))
+            layers_mod.linear_gemv_bf16(normed, lm_head, lg, n_dim=cfg.vocab_size, k_dim=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dcu_lm", wg, wsg, pt))
 
         layers_mod.argmax_step_bf16(
             lg, ws.cur_tok, ws.pos_dev, ws.out_tokens,
@@ -872,11 +962,11 @@ class CausalLM:
 
         st = sleek.cuda.Stream()
         with sleek.cuda.stream(st):
-            lg = self.prefill(prompt, ws, use_tc=use_tc)
+            lg = self.prefill(prompt, ws, use_tc=use_tc, last_token_only=True)
             st.synchronize()
             if need_host_select:
                 first_tok = sample_next_token(
-                    self._bf16_row_to_f32(lg[t_len - 1 : t_len]),
+                    self._bf16_row_to_f32(lg[:1]),
                     do_sample=eff_sample,
                     temperature=eff_temp,
                     top_k=eff_topk,
@@ -984,7 +1074,7 @@ class CausalLM:
             )
         st = sleek.cuda.Stream()
         with sleek.cuda.stream(st):
-            self.prefill(prompt, ws, use_tc=use_tc)
+            self.prefill(prompt, ws, use_tc=use_tc, last_token_only=True)
             if eff_max == 1:
                 st.synchronize()
                 return [int(ws.out_tokens[t_len - 1 : t_len].cpu().numpy()[0])]

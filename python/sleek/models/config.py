@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -18,6 +19,29 @@ SUPPORTED_MODEL_TYPES: frozenset[str] = frozenset({
     "mistral",
 })
 
+SUPPORTED_ENCODER_MODEL_TYPES: tuple[str, ...] = ("bert", "roberta", "xlm-roberta")
+
+_ENCODER_FIELD_DEFAULTS: dict[str, dict[str, int]] = {
+    "bert": {
+        "pad_token_id": 0,
+        "cls_token_id": 101,
+        "sep_token_id": 102,
+        "type_vocab_size": 2,
+    },
+    "roberta": {
+        "pad_token_id": 1,
+        "cls_token_id": 0,
+        "sep_token_id": 2,
+        "type_vocab_size": 1,
+    },
+    "xlm-roberta": {
+        "pad_token_id": 1,
+        "cls_token_id": 0,
+        "sep_token_id": 2,
+        "type_vocab_size": 1,
+    },
+}
+
 SUPPORTED_ROPE_TYPES: frozenset[str] = frozenset({
     "default",
     "linear",
@@ -30,6 +54,57 @@ SUPPORTED_QK_NORMS: frozenset[str | None] = frozenset({
     "rmsnorm_learned",
     "l2_post_rope",
 })
+
+
+def _resolve_config_json_path(path: str | os.PathLike[str]) -> Path:
+    from .hf import resolve_hf_model
+
+    raw_p = os.fspath(path)
+    resolved = resolve_hf_model(path, local_files_only=True) if not os.path.exists(raw_p) else Path(raw_p)
+    p = Path(os.fspath(resolved))
+    if p.is_dir():
+        p = p / "config.json"
+    if not p.is_file():
+        raise FileNotFoundError(f"config.json not found at {p}")
+    return p
+
+
+def detect_model_type(path: str | os.PathLike[str]) -> str | None:
+    """Return ``model_type`` from ``config.json`` at ``path`` (dir, file, or cached HF repo), or ``None`` if absent."""
+    cfg_path = _resolve_config_json_path(path)
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{cfg_path}: config.json must be a JSON object, got {type(raw).__name__}")
+    mt = raw.get("model_type")
+    if mt is None:
+        return None
+    if not isinstance(mt, str) or not mt.strip():
+        raise ValueError(f"{cfg_path}: invalid model_type {mt!r}")
+    return mt
+
+
+def is_encoder_config_dir(path: str | os.PathLike[str]) -> bool:
+    """Return ``True`` iff ``path`` resolves to a ``config.json`` with a supported bidirectional encoder ``model_type``."""
+    try:
+        mt = detect_model_type(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return mt in SUPPORTED_ENCODER_MODEL_TYPES
+
+
+def _strict_int(val, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an int, got {val!r}")
+    return int(val)
+
+
+def _strict_float(val, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite float, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return f
 
 
 def _parse_eos_ids(raw_val) -> tuple[int, tuple[int, ...]]:
@@ -113,6 +188,7 @@ class TransformerConfig:
     mlp_key_prefix: str = "mlp"
     sliding_window: int | None = None
     layer_types: tuple[str, ...] | None = None
+    pad_token_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.model_type not in SUPPORTED_MODEL_TYPES:
@@ -121,6 +197,19 @@ class TransformerConfig:
             )
         if not self.eos_token_ids:
             object.__setattr__(self, "eos_token_ids", (int(self.eos_token_id),))
+        if self.pad_token_id is not None and (
+            isinstance(self.pad_token_id, bool)
+            or not isinstance(self.pad_token_id, int)
+            or self.pad_token_id < 0
+        ):
+            raise ValueError(f"pad_token_id must be a non-negative int or None, got {self.pad_token_id!r}")
+        if (
+            isinstance(self.rms_norm_eps, bool)
+            or not isinstance(self.rms_norm_eps, (int, float))
+            or not math.isfinite(float(self.rms_norm_eps))
+            or float(self.rms_norm_eps) <= 0.0
+        ):
+            raise ValueError(f"rms_norm_eps must be a positive finite float, got {self.rms_norm_eps!r}")
         if self.mlp_bias:
             raise ValueError("mlp_bias=True is not supported by sleek.models.CausalLM")
         if self.hidden_act != "silu":
@@ -216,13 +305,10 @@ class TransformerConfig:
 
     @classmethod
     def from_hf_json(cls, path: str | os.PathLike[str]) -> "TransformerConfig":
-        from .hf import resolve_hf_model
-
-        resolved = resolve_hf_model(path, local_files_only=True) if not os.path.exists(os.fspath(path)) else path
-        p = os.fspath(resolved)
-        if os.path.isdir(p):
-            p = os.path.join(p, "config.json")
-        raw = json.loads(Path(p).read_text(encoding="utf-8"))
+        cfg_path = _resolve_config_json_path(path)
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{cfg_path}: config.json must be a JSON object, got {type(raw).__name__}")
         model_type = str(raw.get("model_type", "llama"))
         if model_type not in SUPPORTED_MODEL_TYPES:
             raise ValueError(
@@ -330,6 +416,8 @@ class TransformerConfig:
 
         bos = 1 if raw.get("bos_token_id") is None else int(raw["bos_token_id"])
         eos_first, eos_all = _parse_eos_ids(raw.get("eos_token_id"))
+        pad_raw = raw.get("pad_token_id")
+        pad_token_id = None if pad_raw is None else _strict_int(pad_raw, "pad_token_id")
         return cls(
             vocab_size=int(raw["vocab_size"]),
             hidden_size=hidden,
@@ -356,4 +444,182 @@ class TransformerConfig:
             mlp_key_prefix=mlp_prefix,
             sliding_window=sliding_window,
             layer_types=layer_types,
+            pad_token_id=pad_token_id,
         )
+
+
+@dataclass(frozen=True)
+class EncoderConfig:
+    """Explicit bidirectional encoder configuration parsed directly from Hugging Face ``config.json``.
+
+    Supports ``bert``, ``roberta``, and ``xlm-roberta`` encoders with absolute position embeddings.
+    """
+
+    vocab_size: int
+    hidden_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    intermediate_size: int
+    max_position_embeddings: int = 512
+    type_vocab_size: int | None = None
+    layer_norm_eps: float = 1e-12
+    hidden_act: str = "gelu"
+    pad_token_id: int | None = None
+    cls_token_id: int | None = None
+    sep_token_id: int | None = None
+    position_embedding_type: str = "absolute"
+    model_type: str = "bert"
+
+    def __post_init__(self) -> None:
+        if self.model_type not in SUPPORTED_ENCODER_MODEL_TYPES:
+            raise ValueError(
+                f"unsupported encoder model_type {self.model_type!r} "
+                f"(supported: {list(SUPPORTED_ENCODER_MODEL_TYPES)})"
+            )
+        defaults = _ENCODER_FIELD_DEFAULTS[self.model_type]
+        for fname in ("type_vocab_size", "pad_token_id", "cls_token_id", "sep_token_id"):
+            if getattr(self, fname) is None:
+                object.__setattr__(self, fname, defaults[fname])
+        for fname in (
+            "vocab_size",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "intermediate_size",
+            "max_position_embeddings",
+            "type_vocab_size",
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{fname} must be a positive int, got {val!r}")
+        if self.hidden_size % self.num_attention_heads != 0:
+            raise ValueError(
+                f"hidden_size ({self.hidden_size}) must be divisible by "
+                f"num_attention_heads ({self.num_attention_heads})"
+            )
+        if self.position_embedding_type != "absolute":
+            raise ValueError(
+                f"unsupported position_embedding_type {self.position_embedding_type!r} "
+                "(only 'absolute' is supported)"
+            )
+        if self.hidden_act != "gelu":
+            raise ValueError(
+                f"unsupported encoder hidden_act {self.hidden_act!r} (only 'gelu' is supported)"
+            )
+        if (
+            isinstance(self.layer_norm_eps, bool)
+            or not isinstance(self.layer_norm_eps, (int, float))
+            or not math.isfinite(float(self.layer_norm_eps))
+            or float(self.layer_norm_eps) <= 0.0
+        ):
+            raise ValueError(f"layer_norm_eps must be a positive finite float, got {self.layer_norm_eps!r}")
+        for tok_field in ("pad_token_id", "cls_token_id", "sep_token_id"):
+            val = getattr(self, tok_field)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{tok_field} must be a non-negative int, got {val!r}")
+        if self.max_sequence_length < 1:
+            raise ValueError(
+                f"max_position_embeddings ({self.max_position_embeddings}) must be > "
+                f"position_id_offset ({self.position_id_offset}) for model_type={self.model_type!r}"
+            )
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def position_id_offset(self) -> int:
+        """Starting position ID for non-padding tokens (``pad_token_id + 1`` for RoBERTa/XLM-RoBERTa, ``0`` for BERT)."""
+        if self.model_type in ("roberta", "xlm-roberta"):
+            assert self.pad_token_id is not None
+            return int(self.pad_token_id) + 1
+        return 0
+
+    @property
+    def max_sequence_length(self) -> int:
+        """Maximum usable sequence length given ``position_id_offset``."""
+        return self.max_position_embeddings - self.position_id_offset
+
+    @classmethod
+    def from_json(cls, path: str | os.PathLike[str]) -> "EncoderConfig":
+        cfg_path = _resolve_config_json_path(path)
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{cfg_path}: config.json must be a JSON object, got {type(raw).__name__}")
+        raw_mt = raw.get("model_type", "bert")
+        if not isinstance(raw_mt, str):
+            raise ValueError(f"{cfg_path}: invalid model_type {raw_mt!r}")
+        model_type = raw_mt
+        if model_type not in SUPPORTED_ENCODER_MODEL_TYPES:
+            raise ValueError(
+                f"unsupported encoder model_type {model_type!r} "
+                f"(supported: {list(SUPPORTED_ENCODER_MODEL_TYPES)})"
+            )
+        for req in ("vocab_size", "hidden_size", "num_hidden_layers", "num_attention_heads", "intermediate_size"):
+            if raw.get(req) is None:
+                raise ValueError(f"{cfg_path}: missing required field {req!r}")
+        raw_act = raw.get("hidden_act")
+        if raw_act is not None and not isinstance(raw_act, str):
+            raise ValueError(f"{cfg_path}: hidden_act must be a string, got {raw_act!r}")
+        raw_pos_type = raw.get("position_embedding_type")
+        if raw_pos_type is not None and not isinstance(raw_pos_type, str):
+            raise ValueError(f"{cfg_path}: position_embedding_type must be a string, got {raw_pos_type!r}")
+        defaults = _ENCODER_FIELD_DEFAULTS[model_type]
+        raw_cls = raw.get("cls_token_id")
+        if raw_cls is not None:
+            cls_token_id = _strict_int(raw_cls, "cls_token_id")
+        elif model_type in ("roberta", "xlm-roberta"):
+            raw_bos = raw.get("bos_token_id")
+            cls_token_id = (
+                _strict_int(raw_bos, "bos_token_id")
+                if raw_bos is not None and not isinstance(raw_bos, (list, tuple))
+                else defaults["cls_token_id"]
+            )
+        else:
+            cls_token_id = defaults["cls_token_id"]
+        raw_sep = raw.get("sep_token_id")
+        if raw_sep is not None:
+            sep_token_id = _strict_int(raw_sep, "sep_token_id")
+        elif model_type in ("roberta", "xlm-roberta"):
+            raw_eos = raw.get("eos_token_id")
+            sep_token_id = (
+                _strict_int(raw_eos, "eos_token_id")
+                if raw_eos is not None and not isinstance(raw_eos, (list, tuple))
+                else defaults["sep_token_id"]
+            )
+        else:
+            sep_token_id = defaults["sep_token_id"]
+        return cls(
+            model_type=model_type,
+            vocab_size=_strict_int(raw["vocab_size"], "vocab_size"),
+            hidden_size=_strict_int(raw["hidden_size"], "hidden_size"),
+            num_hidden_layers=_strict_int(raw["num_hidden_layers"], "num_hidden_layers"),
+            num_attention_heads=_strict_int(raw["num_attention_heads"], "num_attention_heads"),
+            intermediate_size=_strict_int(raw["intermediate_size"], "intermediate_size"),
+            max_position_embeddings=(
+                512
+                if raw.get("max_position_embeddings") is None
+                else _strict_int(raw["max_position_embeddings"], "max_position_embeddings")
+            ),
+            type_vocab_size=(
+                defaults["type_vocab_size"]
+                if raw.get("type_vocab_size") is None
+                else _strict_int(raw["type_vocab_size"], "type_vocab_size")
+            ),
+            layer_norm_eps=(
+                1e-12
+                if raw.get("layer_norm_eps") is None
+                else _strict_float(raw["layer_norm_eps"], "layer_norm_eps")
+            ),
+            hidden_act="gelu" if raw_act is None else raw_act,
+            pad_token_id=(
+                defaults["pad_token_id"]
+                if raw.get("pad_token_id") is None
+                else _strict_int(raw["pad_token_id"], "pad_token_id")
+            ),
+            cls_token_id=cls_token_id,
+            sep_token_id=sep_token_id,
+            position_embedding_type="absolute" if not raw_pos_type else raw_pos_type,
+        )
+
+    from_hf_json = from_json

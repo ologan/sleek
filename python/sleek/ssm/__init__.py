@@ -1231,6 +1231,7 @@ def _step_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) ->
         conv1d_aot_spec("step", tgt, kernel_size=2, dtype="float16", silu=False, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
         # Post-prefill Conv1D tail-state extraction
         conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", has_state_in=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("extract_state", tgt, dtype="float16", pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("extract_state", tgt, dtype="float32", pdl=use_pdl, cache_dir=cache_dir),
         # Fused batched Conv1D + warp-shuffle L2-norm step
@@ -1277,6 +1278,8 @@ def _conv1d_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) 
     return [
         conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_state_in=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("fwd", tgt, kernel_size=4, dtype="bfloat16", has_bias=False, silu=True, has_state_in=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_fused", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=False, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_fused", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, vec2=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("bwd_reduce", tgt, kernel_size=4, has_bias=True, dw_dtype="float32", dbias_dtype="float32", pdl=use_pdl, cache_dir=cache_dir),
@@ -1284,6 +1287,7 @@ def _conv1d_family_specs(tgt: str, use_pdl: bool, cache_dir: str | Path | None) 
         conv1d_aot_spec("bwd_dw", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("step", tgt, kernel_size=4, dtype="bfloat16", has_bias=True, silu=True, commit_state=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", pdl=use_pdl, cache_dir=cache_dir),
+        conv1d_aot_spec("extract_state", tgt, dtype="bfloat16", has_state_in=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_step", tgt, kernel_size=4, dk=64, silu=True, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_strided", tgt, dtype="bfloat16", head_dim=64, pdl=use_pdl, cache_dir=cache_dir),
         conv1d_aot_spec("l2norm_strided", tgt, dtype="bfloat16", head_dim=None, pdl=use_pdl, cache_dir=cache_dir),

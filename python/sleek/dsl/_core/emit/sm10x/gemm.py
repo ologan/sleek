@@ -2111,6 +2111,7 @@ def emit_tcgen05_from_spec(
                 w("cute.arch.cluster_arrive_relaxed()")
                 w("cute.arch.cluster_wait()")
             if spec.use_pdl:
+                w("cute.arch.cp_async_bulk_wait_group(0, read=False)")
                 w("cute.arch.griddepcontrol_launch_dependents()")
     w("")
     w("def make_kernel(allow_racy=False):")

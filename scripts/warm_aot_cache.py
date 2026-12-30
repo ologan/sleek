@@ -35,6 +35,7 @@ FULL_TARGETS: tuple[str, ...] = ("sm_120a", "sm_100f", "sm_100a", "sm_103f")
 
 ALL_SUITES: tuple[str, ...] = (
     "attention",
+    "embedding",
     "autograd",
     "ssm",
     "quant",
@@ -61,7 +62,10 @@ TEST_FILE_SUITE_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("test_paged_kv", ("paged_kv",)),
     ("test_tma_reduce", ("tma_reduce",)),
     ("test_fp8_attn", ("fp8_attention",)),
-    ("test_models", ("attention", "serving", "adapters")),
+    ("test_embedding", ("embedding", "attention")),
+    ("test_reranker", ("embedding", "attention")),
+    ("test_encoder", ("embedding", "attention")),
+    ("test_models", ("attention", "embedding", "serving", "adapters")),
     ("test_serving", ("serving",)),
 )
 
@@ -117,6 +121,11 @@ def collect_aot_specs(
             from sleek.models._attn_cute import list_attention_aot_specs
 
             raw.extend(list_attention_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
+
+        if "embedding" in suite_set:
+            from sleek.models._embed_cute import list_embedding_aot_specs
+
+            raw.extend(list_embedding_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
 
         if "autograd" in suite_set:
             for dt_x in ("bfloat16", "float16"):

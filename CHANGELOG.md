@@ -7,6 +7,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Added
+
+- **Zero-PyTorch Native Text Embeddings & Reranking (`sleek.models`):**
+  - Added `TextEmbeddingModel`, `EmbeddingWorkspace`, `CrossEncoderReranker`, and `BidirectionalEncoder` (`bert`, `roberta`, `xlm-roberta` with HF `pad_token_id + 1` position offsets and `max_sequence_length`), Matryoshka `dim` truncation prior to FP32 L2 normalization, zero KV cache, zero full `lm_head`, and 6 `models_embedding` CuTe AOT kernels (`0 B` spills).
+- **OpenAI-Compatible Embeddings Endpoint (`sleek.models.serve`):**
+  - Added `POST /v1/embeddings` on `SleekServingServer` supporting string, list, and token-ID `input`, `dimensions`, `encoding_format: "float" | "base64"`, `max_embedding_batch`, a dedicated GPU scheduler thread, and both embeddings-only and co-served modes.
+- **Stateful `causal_conv1d`, Batched GQA Prefill & `GDPWorkspace` (`sleek.ssm`, `sleek.models`):**
+  - Added zero-copy `causal_conv1d(..., conv_state_in=...)` and race-free `T < K - 1` `causal_conv1d_extract_state` (150 AOT variants, `0 B` spills).
+  - Added batched 4D `pos_dev` `sleek.models.attention.prefill` (`sleek_attn_gqa_prefill_v2`, `0 B` spills) and `GDPWorkspace.slice_for`.
+- **Tokenizer Compatibility & Optional Extra (`sleek.models.serve.tokenizer`, `ologan-sleek[tokenizer]`):**
+  - Added dual `tokenizers 0.x` & `1.0+` (`CompiledTokenizer`) support, `SimpleJsonTokenizer` support for `WordPiece`, `SentencePiece`, `TemplateProcessing`, and `RobertaProcessing`, and the optional `ologan-sleek[tokenizer]` extra (`tokenizers>=0.20,<2`, also included in `ologan-sleek[all]`).
+
+### Fixed
+
+- **Dynamic `sleek.lint` Version Tracking (`sleek.lint`):**
+  - Updated `sleek.lint` to report `tool_version` dynamically from `sleek.__version__` / `report["version"]`, removing hardcoded `"0.3.0"` defaults.
+- **C-ABI Guards in `causal_conv1d` Launchers (`sleek.ssm._conv1d`):**
+  - Added explicit `expected_param_types` C-ABI guards across all 11 CuTe AOT launchers in `sleek.ssm._conv1d`.
+- **SM10x PDL Drain Ordering (`sleek.dsl`):**
+  - Added `cp.async.bulk.wait_group(0, read=False)` drain before `griddepcontrol.launch_dependents` in `sm10x` dense and grouped GEMM emitters (`SLK-PDL-003` clean on `sm_100f`).
+- **Skills & Public Adversarial Catalogs (`.agents/skills/`):**
+  - Updated bundled `.agents/skills/` and public adversarial catalogs covering `cuEventQuery` in global capture and odd-offset `u8[1:].view(...)` pointer alignment.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added

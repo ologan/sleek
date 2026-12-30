@@ -16,6 +16,7 @@ from .._tensor_checks import (
     _allocation_stream,
     _bump_version,
     _pick_stream_ref,
+    _ranges_overlap,
     _record_foreign_stream,
 )
 from ..ptx import alloc_like, resolve_stream, resolve_target
@@ -227,43 +228,71 @@ def prefill(
     use_tc: bool = True,
     pos_dev: sleek.Tensor | None = None,
     use_hosted_tc: bool | None = None,
+    kv_layout: str = "bhsd",
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> sleek.Tensor:
-    """Causal GQA prefill / multi-token verify attention: ``q[T, H_q*D], k[TKV, H_kv*D], v[TKV, H_kv*D] -> out[T, H_q*D]``.
+    """Causal GQA prefill / multi-token verify attention (2D/3D ``B=1`` or 4D batched ``B>=1``).
 
-    - When ``pos_dev is None``, ``use_hosted_tc`` (defaulting to ``use_tc``) is True, and
-      ``head_dim in (64, 128)`` with ``T >= 16`` (or explicit ``lse`` / ``window != 0``),
+    - 2D/3D ``B=1`` caches: ``q[T, H_q*D]`` (or ``[T, H_q, D]``), ``k/v[TKV, H_kv*D]`` (or ``[TKV, H_kv, D]``).
+    - 4D batched ``B>=1`` caches: ``q[B, T, H_q*D]`` (or ``[B, T, H_q, D]``), ``k/v`` in ``"bhsd"``
+      ``[B, H_kv, TKV, D]`` or ``"bshd"`` ``[B, TKV, H_kv, D]``, supporting lockstep ``pos_dev[1]``,
+      per-sequence ``pos_dev[B]``, or scalar ``q_offset``.
+    - When ``pos_dev is None``, ``k.ndim == 2``, ``use_hosted_tc`` (defaulting to ``use_tc``) is True,
+      and ``head_dim in (64, 128)`` with ``T >= 16`` (or explicit ``lse`` / ``window != 0``),
       dispatches the verified Tensor-Core FlashAttention kernel (``attn_prefill_tc_gqa_d64`` /
-      ``d128``) along the ``htgt -> TARGETS[t].parent`` chain (e.g.
-      ``sm_103a -> sm_103f -> sm_100f``, ``sm_100a -> sm_100f``, ``sm_121a -> sm_120a``) with
-      capture-safe fallback to the portable CuTe DSL Layer-2 AOT kernel when ``window == 0``.
-    - When ``pos_dev is not None`` (100% ``CUDAGraph``-safe verify), ``T < 16`` (without
+      ``d128``) along the ``htgt -> TARGETS[t].parent`` chain with capture-safe fallback to the
+      portable CuTe DSL Layer-2 AOT kernel when ``window == 0``.
+    - When ``k.ndim == 4``, ``pos_dev is not None`` (100% ``CUDAGraph``-safe), ``T < 16`` (without
       ``lse``/``window``), ``head_dim not in (64, 128)``, or ``use_tc=False``, dispatches directly
       to the portable CuTe DSL Layer-2 AOT kernel (``window == 0`` only).
     """
-    t_len = int(q.shape[0])
-    sc = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
-    eff_use_tc = bool(use_tc) if use_hosted_tc is None else bool(use_hosted_tc)
-
+    fn = "sleek.models.attention.prefill"
+    for arg_name, arg_val in (
+        ("num_heads", num_heads),
+        ("num_kv_heads", num_kv_heads),
+        ("head_dim", head_dim),
+        ("q_offset", q_offset),
+    ):
+        if isinstance(arg_val, bool) or not isinstance(arg_val, int):
+            raise ValueError(f"{fn}: {arg_name} must be an int, got {arg_val!r}")
+    if head_dim <= 0:
+        raise ValueError(f"{fn}: head_dim must be > 0, got {head_dim}")
+    if num_heads <= 0 or num_kv_heads <= 0 or (num_heads % num_kv_heads) != 0:
+        raise ValueError(f"{fn}: num_heads={num_heads} must be a positive multiple of num_kv_heads={num_kv_heads}")
+    if q_offset < 0 or q_offset > 0x7FFFFFFF:
+        raise ValueError(f"{fn}: q_offset must be in [0, {0x7FFFFFFF}], got {q_offset}")
+    if pos_dev is not None and q_offset != 0:
+        raise ValueError(f"{fn}: q_offset must be 0 when pos_dev is provided, got q_offset={q_offset}")
+    if isinstance(window, bool) or not isinstance(window, int) or window < 0:
+        raise ValueError(f"{fn}: window must be a non-negative int, got {window!r}")
     if pos_dev is not None and window != 0:
         raise ValueError(f"prefill with pos_dev does not support sliding window={window}")
-    if pos_dev is None and (isinstance(q_offset, bool) or not isinstance(q_offset, int) or q_offset < 0):
-        raise ValueError(f"prefill: q_offset must be a non-negative int, got {q_offset!r}")
+
+    t_len = int(q.shape[1]) if (k.ndim == 4 and q.ndim >= 2) else (int(q.shape[0]) if q.ndim >= 1 else 0)
+    sc = (1.0 / math.sqrt(head_dim)) if scale is None else float(scale)
+    eff_use_tc = bool(use_tc) if use_hosted_tc is None else bool(use_hosted_tc)
 
     want_hosted_tc = (
         pos_dev is None
         and eff_use_tc
         and t_len > 0
         and head_dim in (64, 128)
-        and q.ndim == 2
         and k.ndim == 2
+        and q.ndim == 2
         and v.ndim == 2
         and out.ndim == 2
         and (t_len >= 16 or window != 0 or lse is not None)
     )
     if want_hosted_tc:
+        for src_name, src_t in (("q", q), ("k", k), ("v", v)):
+            if _ranges_overlap(out, src_t):
+                raise ValueError(f"{fn}: out must not alias or overlap {src_name} in memory")
+        if lse is not None:
+            for other_name, other_t in (("out", out), ("q", q), ("k", k), ("v", v)):
+                if _ranges_overlap(lse, other_t):
+                    raise ValueError(f"{fn}: lse must not alias or overlap {other_name} in memory")
         kname = "attn_prefill_tc_gqa_d64" if head_dim == 64 else "attn_prefill_tc_gqa_d128"
         hk = _try_hosted_tc_kernel(kname, target)
         if hk is None and _capture.depth > 0 and (window != 0 or lse is not None):
@@ -338,6 +367,7 @@ def prefill(
         q_offset=q_offset,
         pos_dev=pos_dev,
         scale=sc,
+        kv_layout=kv_layout,
         target=target,
         stream=stream,
         pdl=pdl,

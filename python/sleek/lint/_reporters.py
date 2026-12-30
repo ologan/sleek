@@ -12,6 +12,24 @@ from sleek_ptx import to_sarif
 from ._rules import ALL_RULES
 
 
+def _default_tool_version() -> str:
+    """Resolve the active Sleek version dynamically (preferring ``sleek.__version__``)."""
+    try:
+        import sleek
+
+        ver = getattr(sleek, "__version__", None)
+        if ver:
+            return str(ver)
+    except Exception:
+        pass
+    try:
+        import importlib.metadata
+
+        return importlib.metadata.version("ologan-sleek")
+    except Exception:
+        return "0.0.0"
+
+
 def format_text(report: dict[str, Any], *, concise: bool = False) -> str:
     lines: list[str] = []
     findings = report.get("findings") or []
@@ -70,15 +88,20 @@ def format_json(report: dict[str, Any]) -> str:
 def format_sarif(
     report: dict[str, Any],
     *,
-    tool_version: str = "0.3.0",
+    tool_version: str | None = None,
     active_rules: Sequence[Any] | None = None,
 ) -> str:
     findings = report.get("findings") or []
     rules = list(active_rules) if active_rules is not None else list(ALL_RULES.values())
+    if tool_version is not None:
+        resolved_version = tool_version
+    else:
+        rep_ver = report.get("version")
+        resolved_version = rep_ver.strip() if isinstance(rep_ver, str) and rep_ver.strip() else _default_tool_version()
     log = to_sarif(
         findings,
         tool_name="sleek-lint",
-        tool_version=tool_version,
+        tool_version=resolved_version,
         rules=rules,
         extra_rules=ALL_RULES,
         default_tags=("sleek", "lint"),
@@ -87,7 +110,7 @@ def format_sarif(
     return json.dumps(log, indent=2)
 
 
-def format_report(report: dict[str, Any], fmt: str = "text", *, tool_version: str = "0.3.0") -> str:
+def format_report(report: dict[str, Any], fmt: str = "text", *, tool_version: str | None = None) -> str:
     kind = str(fmt).strip().lower()
     if kind == "concise":
         return format_text(report, concise=True)

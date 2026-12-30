@@ -31,11 +31,14 @@ Two readers, for two jobs:
 `read_header(path)` returns the validated header alone; `evict` and `residency` are page-cache tools for
 measuring a load cold or warm.
 """
+import fnmatch
 import json
 import os
 import struct
 import sys
 import tempfile
+from collections.abc import Callable, Collection
+from pathlib import Path
 
 import numpy as np
 
@@ -341,6 +344,79 @@ def _cast_host_for_copy(src: Tensor, dst_dt) -> Tensor | None:
     return Tensor._host(_Base(None, arr), arr, dst_dt)
 
 
+def _make_key_matcher(ignore_keys: Collection[str] | Callable[[str], bool] | None) -> Callable[[str], bool] | None:
+    """Compile an optional ``ignore_keys`` collection (exact names or glob patterns) or predicate into a callable."""
+    if ignore_keys is None:
+        return None
+    if callable(ignore_keys):
+        return lambda name: bool(ignore_keys(name))
+    if isinstance(ignore_keys, (str, bytes)) or not isinstance(ignore_keys, Collection):
+        raise TypeError(
+            "ignore_keys must be a collection of tensor names/patterns, a callable predicate, or None"
+        )
+    exact: set[str] = set()
+    patterns: list[str] = []
+    for item in ignore_keys:
+        if not isinstance(item, str):
+            raise TypeError(f"ignore_keys entries must be str, got {type(item).__name__}")
+        if any(ch in item for ch in ("*", "?", "[")):
+            patterns.append(item)
+        else:
+            exact.add(item)
+    if not exact and not patterns:
+        return None
+    if not patterns:
+        return lambda name: name in exact
+    if not exact:
+        return lambda name: any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+    return lambda name: name in exact or any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
+def _validate_relative_shard_path(rel, idx_path: str, field: str) -> str:
+    """Validate a relative shard path from ``model.safetensors.index.json`` without resolving symlinks."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        raise FlatFileError(idx_path, field, f"invalid relative shard path {rel!r}")
+    if os.path.isabs(rel) or rel.startswith(("/", "\\")) or Path(rel).is_absolute():
+        raise FlatFileError(idx_path, field, f"absolute shard path is forbidden: {rel!r}")
+    parts = Path(rel.replace("\\", "/")).parts
+    if not parts or ".." in parts:
+        raise FlatFileError(idx_path, field, f"path traversal in shard path is forbidden: {rel!r}")
+    return rel
+
+
+def _safetensors_shard_files(path) -> list[str]:
+    """Resolve a safetensors file or Hugging Face checkpoint directory to its ordered list of shard file paths."""
+    root = os.fspath(path)
+    idx_path = os.path.join(root, "model.safetensors.index.json")
+    single_path = os.path.join(root, "model.safetensors")
+    if os.path.isfile(root):
+        return [root]
+    if os.path.isfile(idx_path):
+        try:
+            with open(idx_path, encoding="utf-8") as fh:
+                idx = json.loads(fh.read())
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FlatFileError(idx_path, "index", f"not valid JSON ({exc})") from None
+        if not isinstance(idx, dict):
+            raise FlatFileError(idx_path, "index", f"a JSON object is required, got {type(idx).__name__}")
+        wmap = idx.get("weight_map")
+        if not isinstance(wmap, dict) or not wmap:
+            raise FlatFileError(idx_path, "weight_map", "missing or empty weight_map")
+        shards: list[str] = []
+        seen: set[str] = set()
+        for key, shard in wmap.items():
+            if not isinstance(key, str) or not key:
+                raise FlatFileError(idx_path, "weight_map", f"invalid tensor key {key!r}")
+            rel = _validate_relative_shard_path(shard, idx_path, f"weight_map[{key!r}]")
+            if rel not in seen:
+                seen.add(rel)
+                shards.append(os.path.join(root, rel))
+        return shards
+    if os.path.isfile(single_path):
+        return [single_path]
+    raise FileNotFoundError(f"no model.safetensors or model.safetensors.index.json in {root}")
+
+
 def load_safetensors_dir(
     path,
     *,
@@ -350,6 +426,7 @@ def load_safetensors_dir(
     strict=True,
     allow_tied_aliases=None,
     cast_dtypes=False,
+    ignore_keys: Collection[str] | Callable[[str], bool] | None = None,
 ):
     """Load a Hugging Face safetensors checkpoint directory (single ``model.safetensors`` or sharded
     ``model.safetensors.index.json``) with zero PyTorch / zero pickle.
@@ -362,25 +439,16 @@ def load_safetensors_dir(
     "model.embed_tokens.weight"}``): if an alias key is present in the checkpoint alongside its
     canonical weight, it is accepted if and only if its dtype, shape, and raw bytes are bit-equal to
     the canonical tensor; otherwise ``FlatFileError`` is raised.
+    ``ignore_keys`` accepts an optional collection of tensor names / glob patterns (e.g.
+    ``("lm_head.weight", "pooler.*")``) or a predicate ``Callable[[str], bool]``: matching keys are
+    explicitly excluded (ignored under ``strict=True`` without triggering dtype or unexpected-key
+    errors when ``into`` is provided, and omitted from the returned dict when ``into is None``).
     When ``cast_dtypes=True``, floating-point checkpoint tensors (e.g. ``F32``/``F16``) are rounded
     on host to match ``dst.dtype`` (e.g. ``BF16``) instead of raising a dtype mismatch error.
     """
+    should_ignore = _make_key_matcher(ignore_keys)
     root = os.fspath(path)
-    idx_path = os.path.join(root, "model.safetensors.index.json")
-    single_path = os.path.join(root, "model.safetensors")
-    if os.path.isfile(root):
-        shard_files = [root]
-    elif os.path.isfile(idx_path):
-        with open(idx_path, encoding="utf-8") as fh:
-            idx = json.loads(fh.read())
-        wmap = idx.get("weight_map")
-        if not isinstance(wmap, dict) or not wmap:
-            raise FlatFileError(idx_path, "weight_map", "missing or empty weight_map")
-        shard_files = [os.path.join(root, s) for s in dict.fromkeys(wmap.values())]
-    elif os.path.isfile(single_path):
-        shard_files = [single_path]
-    else:
-        raise FileNotFoundError(f"no model.safetensors or model.safetensors.index.json in {root}")
+    shard_files = _safetensors_shard_files(root)
 
     flats = [read(sf, threads=threads, strict_align=strict_align) for sf in shard_files]
     tensors = {}
@@ -393,7 +461,9 @@ def load_safetensors_dir(
             b, end = fl._entries[name]["data_offsets"]
             raw_views[name] = fl._buffer[b:end]
     if into is None:
-        return tensors
+        if should_ignore is None:
+            return tensors
+        return {name: t for name, t in tensors.items() if not should_ignore(name)}
     missing = sorted(set(into) - set(tensors))
     if missing:
         raise FlatFileError(root, "names", f"missing expected tensor(s): {missing}")
@@ -401,6 +471,8 @@ def load_safetensors_dir(
         aliases = dict(allow_tied_aliases or ())
         unexpected = []
         for extra in sorted(set(tensors) - set(into)):
+            if should_ignore is not None and should_ignore(extra):
+                continue
             canon = aliases.get(extra)
             if canon is not None and canon in tensors:
                 t_ext, t_can = tensors[extra], tensors[canon]

@@ -21,6 +21,7 @@ from ._ignore import parse_ignores
 from ._internal import _compile_word_list, check_internal_python, check_internal_shell
 from ._ptx_bridge import PTX_ARTIFACT_SUFFIXES, check_ptx_path, is_ptx_artifact
 from ._py_rules import run_python_rules
+from ._reporters import _default_tool_version
 from ._rules import ALL_RULES, get_rule
 
 _HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -311,7 +312,7 @@ def run_lint(
     paths: Iterable[str | Path],
     cfg: LintConfig,
     *,
-    tool_version: str = "0.3.0",
+    tool_version: str | None = None,
     fix: bool = False,
     unsafe_fixes: bool = False,
     diff_ref: str | None = None,
@@ -321,7 +322,8 @@ def run_lint(
 ) -> dict[str, Any]:
     """Run unified ``sleek lint`` across ``paths`` and return a structured report dict."""
     t0 = time.perf_counter()
-    cache = LintCache(cfg, tool_version=tool_version)
+    resolved_version = _default_tool_version() if tool_version is None else tool_version
+    cache = LintCache(cfg, tool_version=resolved_version)
     word_patterns = _compile_word_list(cfg) if cfg.profile == "internal" else []
 
     changed_map: dict[Path, set[int]] | None = None
@@ -571,7 +573,7 @@ def run_lint(
         "ok": errors == 0,
         "profile": cfg.profile,
         "strict": cfg.strict,
-        "version": tool_version,
+        "version": resolved_version,
         "summary": {
             "files_scanned": len(target_files),
             "cache_hits": cache_hits,

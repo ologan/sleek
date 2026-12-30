@@ -37,6 +37,7 @@ from .http import (
     _MAX_STOP_SEQUENCES,
     _MAX_U32,
     ServerConfig,
+    _EmbeddingSubmission,
     _HttpRequestError,
     _PendingSubmission,
     _SleekHTTPServer,

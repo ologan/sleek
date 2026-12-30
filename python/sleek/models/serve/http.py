@@ -3,6 +3,7 @@
 """OpenAI-compatible stdlib ``ThreadingHTTPServer`` frontend, request validation, and SSE framing."""
 from __future__ import annotations
 
+import base64
 import hmac
 import json
 import math
@@ -17,6 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
+import numpy as np
+
+from sleek._errors import OutOfMemoryError
+
+from ..hf import _compile_rust_tokenizer
 from .tokenizer import (
     _IncrementalTextDecoder,
     _tok_apply_chat_template,
@@ -39,6 +45,7 @@ class ServerConfig:
     max_request_bytes: int = 4 * 1024 * 1024  # 4 MiB
     default_max_tokens: int = 64
     max_tokens_limit: int = 4096
+    max_embedding_batch: int = 2048
     request_timeout_s: float = 300.0
     socket_timeout_s: float = 30.0
     close_engine: bool = False
@@ -52,6 +59,12 @@ class ServerConfig:
             raise ValueError(f"ServerConfig.default_max_tokens must be >= 1, got {self.default_max_tokens!r}")
         if isinstance(self.max_tokens_limit, bool) or self.max_tokens_limit < 1:
             raise ValueError(f"ServerConfig.max_tokens_limit must be >= 1, got {self.max_tokens_limit!r}")
+        if (
+            isinstance(self.max_embedding_batch, bool)
+            or not isinstance(self.max_embedding_batch, int)
+            or self.max_embedding_batch < 1
+        ):
+            raise ValueError(f"ServerConfig.max_embedding_batch must be >= 1, got {self.max_embedding_batch!r}")
         if (
             isinstance(self.request_timeout_s, bool)
             or not isinstance(self.request_timeout_s, (int, float))
@@ -99,6 +112,21 @@ class _PendingSubmission:
 class _StatsRequest:
     event: threading.Event = field(default_factory=threading.Event)
     result: dict[str, Any] | None = None
+
+
+@dataclass
+class _EmbeddingSubmission:
+    inputs: list[str] | list[list[int]]
+    is_token_ids: bool
+    dimensions: int | None
+    submitted_at: float = field(default_factory=time.monotonic)
+    done_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    embeddings: Any = None
+    prompt_tokens: int | None = None
+    error: BaseException | None = None
+    cancelled: bool = False
+    shutting_down: bool = False
 
 
 # ------------------------------------------------------------------------------ Request Validation Helpers
@@ -520,7 +548,9 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ Method Routing
 
-    _KNOWN_ROUTES = frozenset({"/health", "/metrics", "/v1/models", "/v1/completions", "/v1/chat/completions"})
+    _KNOWN_ROUTES = frozenset(
+        {"/health", "/metrics", "/v1/models", "/v1/completions", "/v1/chat/completions", "/v1/embeddings"}
+    )
 
     def _handle_unsupported_method(self) -> None:
         path = urlsplit(self.path).path
@@ -553,7 +583,7 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path = parts.path
         close_conn = self._has_request_body_headers()
-        if path in ("/v1/completions", "/v1/chat/completions"):
+        if path in ("/v1/completions", "/v1/chat/completions", "/v1/embeddings"):
             self._send_error_json(
                 405,
                 f"Method GET not allowed for {path}.",
@@ -598,7 +628,7 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
                 close_connection=True,
             )
             return
-        if path not in ("/v1/completions", "/v1/chat/completions"):
+        if path not in ("/v1/completions", "/v1/chat/completions", "/v1/embeddings"):
             self._send_error_json(404, f"Unknown endpoint: {path}", code="not_found", close_connection=True)
             return
         if not self._check_auth(path):
@@ -618,8 +648,10 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/v1/completions":
             self._handle_completions(body)
-        else:
+        elif path == "/v1/chat/completions":
             self._handle_chat_completions(body)
+        else:
+            self._handle_embeddings(body)
 
     # ------------------------------------------------------------------ Generation Handlers
 
@@ -636,6 +668,14 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_completions(self, body: dict[str, Any]) -> None:
         srv = self.server.sleek_server
+        if srv._engine is None:
+            self._send_error_json(
+                501,
+                "Text generation engine is not configured on this server.",
+                err_type="invalid_request_error",
+                code="not_implemented",
+            )
+            return
         try:
             if "prompt" not in body or body["prompt"] is None:
                 raise _HttpRequestError(400, "Missing required field 'prompt'.")
@@ -694,6 +734,14 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_chat_completions(self, body: dict[str, Any]) -> None:
         srv = self.server.sleek_server
+        if srv._engine is None:
+            self._send_error_json(
+                501,
+                "Text generation engine is not configured on this server.",
+                err_type="invalid_request_error",
+                code="not_implemented",
+            )
+            return
         try:
             messages = _normalize_chat_messages(body.get("messages"))
             try:
@@ -774,7 +822,7 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
             err = first_ev.error
             if isinstance(err, ValueError):
                 self._send_error_json(400, str(err))
-            elif isinstance(err, MemoryError):
+            elif isinstance(err, (MemoryError, OutOfMemoryError)):
                 self._send_error_json(503, str(err), err_type="server_error", code="kv_cache_exhausted")
             else:
                 self._send_error_json(500, str(err), err_type="server_error")
@@ -801,7 +849,7 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
                     except queue.Empty:
                         continue
                     if ev.kind == "error":
-                        status = 503 if isinstance(ev.error, MemoryError) else 500
+                        status = 503 if isinstance(ev.error, (MemoryError, OutOfMemoryError)) else 500
                         self._send_error_json(status, str(ev.error), err_type="server_error")
                         return
                     if ev.kind == "cancelled":
@@ -974,3 +1022,289 @@ class _SleekRequestHandler(BaseHTTPRequestHandler):
             self._write_sse_frame("[DONE]")
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             srv.cancel_request(handle)
+
+    # ------------------------------------------------------------------ Embeddings Handler
+
+    def _embedding_vocab_limit(self, srv: "SleekServingServer") -> int | None:
+        emb = srv._embedding_model
+        if emb is None:
+            return None
+        limits: list[int] = []
+        emb_config = getattr(emb, "config", None)
+        emb_cfg = getattr(emb, "cfg", None)
+        for cand in (
+            getattr(emb_config, "vocab_size", None) if emb_config is not None else None,
+            getattr(emb_cfg, "vocab_size", None) if emb_cfg is not None else None,
+            getattr(emb, "vocab_size", None),
+            getattr(getattr(emb, "tokenizer", None), "vocab_size", None),
+        ):
+            if _is_strict_int(cand) and cand > 0:
+                limits.append(int(cand))
+        return min(limits) if limits else None
+
+    def _embedding_hidden_size(self, srv: "SleekServingServer") -> int | None:
+        emb = srv._embedding_model
+        if emb is None:
+            return None
+        emb_config = getattr(emb, "config", None)
+        emb_cfg = getattr(emb, "cfg", None)
+        for cand in (
+            getattr(emb, "hidden_size", None),
+            getattr(emb_config, "hidden_size", None) if emb_config is not None else None,
+            getattr(emb_cfg, "hidden_size", None) if emb_cfg is not None else None,
+        ):
+            if _is_strict_int(cand) and cand > 0:
+                return int(cand)
+        return None
+
+    def _validate_embedding_token_id(self, tok: Any, label: str, vocab_limit: int | None) -> int:
+        if not _is_strict_int(tok):
+            raise _HttpRequestError(400, f"{label} must be an integer token ID.")
+        tok_i = int(tok)
+        if tok_i < 0 or tok_i > _MAX_U32 or (vocab_limit is not None and tok_i >= vocab_limit):
+            upper = vocab_limit if vocab_limit is not None else (_MAX_U32 + 1)
+            raise _HttpRequestError(400, f"{label} token ID {tok_i} out of range [0, {upper}).")
+        return tok_i
+
+    def _validate_embedding_request(
+        self,
+        srv: "SleekServingServer",
+        body: dict[str, Any],
+    ) -> tuple[list[str] | list[list[int]], bool, int | None, str]:
+        if "input" not in body or body["input"] is None:
+            raise _HttpRequestError(400, "Missing required field 'input'.")
+        raw_input = body["input"]
+        vocab_limit = self._embedding_vocab_limit(srv)
+
+        inputs: list[str] | list[list[int]]
+        is_token_ids: bool
+        if isinstance(raw_input, str):
+            _validate_utf8_text(raw_input, "'input'")
+            if not raw_input:
+                raise _HttpRequestError(400, "'input' must be a non-empty string.")
+            inputs = [raw_input]
+            is_token_ids = False
+        elif isinstance(raw_input, list):
+            if not raw_input:
+                raise _HttpRequestError(
+                    400,
+                    "'input' must be a non-empty string, list of strings, or token ID sequence(s).",
+                )
+            first = raw_input[0]
+            if isinstance(first, str):
+                if len(raw_input) > srv.config.max_embedding_batch:
+                    raise _HttpRequestError(
+                        400,
+                        f"'input' batch size ({len(raw_input)}) exceeds max_embedding_batch "
+                        f"({srv.config.max_embedding_batch}).",
+                    )
+                str_items: list[str] = []
+                for idx, item in enumerate(raw_input):
+                    if not isinstance(item, str):
+                        raise _HttpRequestError(
+                            400,
+                            f"input[{idx}] must be a string (mixed input types are not allowed).",
+                        )
+                    _validate_utf8_text(item, f"input[{idx}]")
+                    if not item:
+                        raise _HttpRequestError(400, f"input[{idx}] must be a non-empty string.")
+                    str_items.append(item)
+                inputs = str_items
+                is_token_ids = False
+            elif _is_strict_int(first):
+                inputs = [
+                    [self._validate_embedding_token_id(tok, f"input[{idx}]", vocab_limit) for idx, tok in enumerate(raw_input)]
+                ]
+                is_token_ids = True
+            elif isinstance(first, list):
+                if len(raw_input) > srv.config.max_embedding_batch:
+                    raise _HttpRequestError(
+                        400,
+                        f"'input' batch size ({len(raw_input)}) exceeds max_embedding_batch "
+                        f"({srv.config.max_embedding_batch}).",
+                    )
+                seq_items: list[list[int]] = []
+                for idx, seq in enumerate(raw_input):
+                    if not isinstance(seq, list):
+                        raise _HttpRequestError(
+                            400,
+                            f"input[{idx}] must be a list of integer token IDs (mixed input types are not allowed).",
+                        )
+                    if not seq:
+                        raise _HttpRequestError(400, f"input[{idx}] token ID list must be non-empty.")
+                    seq_items.append(
+                        [
+                            self._validate_embedding_token_id(tok, f"input[{idx}][{j}]", vocab_limit)
+                            for j, tok in enumerate(seq)
+                        ]
+                    )
+                inputs = seq_items
+                is_token_ids = True
+            else:
+                raise _HttpRequestError(
+                    400,
+                    "'input' must be a non-empty string, list of strings, list of ints, or list of lists of ints.",
+                )
+        else:
+            raise _HttpRequestError(
+                400,
+                "'input' must be a non-empty string, list of strings, list of ints, or list of lists of ints.",
+            )
+
+        raw_model = body.get("model")
+        if raw_model is not None:
+            if not isinstance(raw_model, str):
+                raise _HttpRequestError(400, "'model' must be a string or null.")
+            _validate_utf8_text(raw_model, "'model'")
+
+        raw_dims = body.get("dimensions")
+        if raw_dims is None:
+            dimensions: int | None = None
+        elif not _is_strict_int(raw_dims) or raw_dims < 1:
+            raise _HttpRequestError(400, "'dimensions' must be a positive integer or null.")
+        else:
+            dimensions = int(raw_dims)
+            emb_hidden = self._embedding_hidden_size(srv)
+            if emb_hidden is not None and dimensions > emb_hidden:
+                raise _HttpRequestError(
+                    400,
+                    f"'dimensions' ({dimensions}) exceeds model hidden_size ({emb_hidden}).",
+                )
+
+        raw_fmt = body.get("encoding_format", "float")
+        if raw_fmt is None:
+            encoding_format = "float"
+        elif isinstance(raw_fmt, str) and raw_fmt in ("float", "base64"):
+            encoding_format = raw_fmt
+        else:
+            raise _HttpRequestError(400, "'encoding_format' must be 'float' or 'base64'.")
+
+        return inputs, is_token_ids, dimensions, encoding_format
+
+    def _count_embedding_prompt_tokens(
+        self,
+        srv: "SleekServingServer",
+        inputs: list[str] | list[list[int]],
+        *,
+        is_token_ids: bool,
+    ) -> int:
+        if is_token_ids:
+            return sum(len(seq) for seq in inputs)
+        emb_tok = getattr(srv._embedding_model, "tokenizer", None)
+        tok = emb_tok if emb_tok is not None else srv.tokenizer
+        if tok is None:
+            return 0
+        if not callable(getattr(tok, "encode", None)):
+            if not callable(getattr(tok, "compile", None)):
+                return 0
+            tok = _compile_rust_tokenizer(tok)
+        total = 0
+        for text in inputs:
+            assert isinstance(text, str)
+            total += len(_tok_encode(tok, text))
+        return total
+
+    def _handle_embeddings(self, body: dict[str, Any]) -> None:
+        srv = self.server.sleek_server
+        if srv._embedding_model is None:
+            self._send_error_json(
+                501,
+                "Embedding model is not configured on this server.",
+                err_type="invalid_request_error",
+                code="not_implemented",
+            )
+            return
+
+        try:
+            inputs, is_token_ids, dimensions, encoding_format = self._validate_embedding_request(srv, body)
+        except _HttpRequestError as exc:
+            self._send_error_json(exc.status, exc.message, err_type=exc.err_type, code=exc.code)
+            return
+
+        deadline = time.monotonic() + srv.config.request_timeout_s
+        try:
+            handle = srv.submit_embedding(
+                inputs=inputs,
+                is_token_ids=is_token_ids,
+                dimensions=dimensions,
+            )
+        except RuntimeError as exc:
+            self._send_error_json(503, str(exc), err_type="server_error", code="service_unavailable")
+            return
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0 or not handle.done_event.wait(timeout=rem):
+            srv.cancel_embedding(handle)
+            self._send_error_json(504, "Embedding request timed out waiting for scheduler.", err_type="timeout_error")
+            return
+
+        if handle.cancelled:
+            self._send_error_json(503, "Embedding request cancelled before execution.", err_type="server_error")
+            return
+        if handle.error is not None:
+            err = handle.error
+            if handle.shutting_down:
+                self._send_error_json(503, str(err), err_type="server_error", code="service_unavailable")
+            elif isinstance(err, ValueError):
+                self._send_error_json(400, str(err))
+            elif isinstance(err, (MemoryError, OutOfMemoryError)):
+                self._send_error_json(503, str(err), err_type="server_error", code="out_of_memory")
+            else:
+                self._send_error_json(500, str(err), err_type="server_error")
+            return
+
+        try:
+            arr = np.asarray(handle.embeddings, dtype=np.float32)
+        except (TypeError, ValueError, RuntimeError) as exc:
+            self._send_error_json(500, f"Embedding model returned invalid output: {exc}", err_type="server_error")
+            return
+        if arr.ndim != 2 or arr.shape[0] != len(inputs) or arr.shape[1] < 1:
+            self._send_error_json(
+                500,
+                f"Embedding model returned shape {arr.shape}, expected ({len(inputs)}, D>=1).",
+                err_type="server_error",
+            )
+            return
+        if dimensions is not None and arr.shape[1] != dimensions:
+            self._send_error_json(
+                500,
+                f"Embedding model returned dimension {arr.shape[1]}, expected {dimensions}.",
+                err_type="server_error",
+            )
+            return
+        if not np.all(np.isfinite(arr)):
+            self._send_error_json(
+                500,
+                "Embedding model returned non-finite (NaN/Inf) embedding values.",
+                err_type="server_error",
+            )
+            return
+
+        if handle.prompt_tokens is not None:
+            prompt_tokens = int(handle.prompt_tokens)
+        else:
+            try:
+                prompt_tokens = self._count_embedding_prompt_tokens(srv, inputs, is_token_ids=is_token_ids)
+            except (UnicodeEncodeError, ValueError, TypeError, OverflowError) as exc:
+                self._send_error_json(400, f"Failed to count prompt tokens: {exc}")
+                return
+
+        data: list[dict[str, Any]] = []
+        for idx in range(arr.shape[0]):
+            vec = arr[idx]
+            if encoding_format == "base64":
+                encoded: Any = base64.b64encode(np.asarray(vec, dtype="<f4").tobytes()).decode("ascii")
+            else:
+                encoded = vec.tolist()
+            data.append({"object": "embedding", "index": idx, "embedding": encoded})
+
+        eff_model_id = srv.embedding_model_id or srv.config.model_id
+        self._send_json(
+            200,
+            {
+                "object": "list",
+                "data": data,
+                "model": eff_model_id,
+                "usage": {"prompt_tokens": prompt_tokens, "total_tokens": prompt_tokens},
+            },
+        )

@@ -1111,6 +1111,7 @@ def emit_tcgen05_grouped_gemm(w, prog, plan, tensors, scalars) -> None:
                 w("cute.arch.cluster_arrive_relaxed()")
                 w("cute.arch.cluster_wait()")
             if use_pdl:
+                w("cute.arch.cp_async_bulk_wait_group(0, read=False)")
                 w("cute.arch.griddepcontrol_launch_dependents()")
         w("")
         w("@cute.jit")

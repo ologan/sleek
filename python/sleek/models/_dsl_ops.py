@@ -23,8 +23,10 @@ from .._errors import CaptureError
 from .._tensor_checks import (
     _allocation_stream,
     _check_cuda_tensor,
+    _check_primary_cuda_device,
     _check_same_cuda_device,
     _check_writable,
+    _is_exact_same_buffer,
     _pick_stream_ref,
     _ranges_overlap,
     _record_foreign_stream,
@@ -35,9 +37,11 @@ __all__ = [
     "BF16_GEMV_EPILOGUES",
     "adaln_rmsnorm_bf16",
     "bf16_gemv_dsl",
+    "bias_gelu_bf16",
     "clear_dsl_op_cache",
     "copy_col_slice_bf16",
     "embed_gather_bf16",
+    "encoder_embed_layernorm_bf16",
     "gated_rmsnorm_bf16",
     "linear_bf16",
     "list_model_dsl_programs",
@@ -45,6 +49,7 @@ __all__ = [
     "precompile_model_dsl_ops",
     "relu2_bf16",
     "res_add_adaln_rmsnorm_bf16",
+    "res_add_bias_layernorm_bf16",
     "res_add_rmsnorm_bf16",
     "residual_gate_add_bf16",
     "rms_norm_bf16",
@@ -576,7 +581,60 @@ def _build_map_program(target: str, *, kind: str, pdl: bool) -> Any:
         def _prog(src: BF16[M, D]):
             return {"dst": BF16(src)}
         return _prog
+    if kind == "bias_gelu":
+        @kernel(name=f"mdl_bias_gelu_bf16{p_tag}", target=target, pins=tail_pins)
+        def _prog(x: BF16[M, D], bias: BF16[D]):
+            return {"out": BF16(stdlib.gelu(f32(x) + f32(bias)))}
+        return _prog
+    if kind == "gelu":
+        @kernel(name=f"mdl_gelu_bf16{p_tag}", target=target, pins=tail_pins)
+        def _prog(x: BF16[M, D]):
+            return {"out": BF16(stdlib.gelu(f32(x)))}
+        return _prog
     raise ValueError(f"unsupported DSL map kind {kind!r}")
+
+
+def _build_res_add_bias_layernorm_program(target: str, *, has_bias: bool, pdl: bool) -> Any:
+    """Declarative fused ``(x + [bias] + residual) -> FP32 LayerNorm -> BF16`` ``@kernel``."""
+    from sleek.dsl import BF16, F32, dims, ex, f32, kernel
+
+    M, D = dims(M=None, D=None)
+    b_tag = "_bias" if has_bias else ""
+    p_tag = "_pdl" if pdl else ""
+    name = f"mdl_res_add{b_tag}_layernorm_bf16{p_tag}"
+    pins = [({"row.threads": 256, "pdl": bool(pdl)}, "fused res_add + LayerNorm")]
+    if has_bias:
+        @kernel(name=name, target=target, pins=pins)
+        def _prog(
+            x: BF16[M, D],
+            residual: BF16[M, D],
+            bias: BF16[D],
+            ln_w: BF16[D],
+            ln_b: BF16[D],
+            eps: F32.scalar,
+        ):
+            u = f32(x) + f32(bias) + f32(residual)
+            mean = ex.mean(u, axis=-1, keepdims=True)
+            diff = u - mean
+            rstd = ex.rsqrt(ex.mean(diff * diff, axis=-1, keepdims=True) + eps)
+            return {"out": BF16(diff * rstd * f32(ln_w) + f32(ln_b))}
+        return _prog
+
+    @kernel(name=name, target=target, pins=pins)
+    def _prog(
+        x: BF16[M, D],
+        residual: BF16[M, D],
+        ln_w: BF16[D],
+        ln_b: BF16[D],
+        eps: F32.scalar,
+    ):
+        u = f32(x) + f32(residual)
+        mean = ex.mean(u, axis=-1, keepdims=True)
+        diff = u - mean
+        rstd = ex.rsqrt(ex.mean(diff * diff, axis=-1, keepdims=True) + eps)
+        return {"out": BF16(diff * rstd * f32(ln_w) + f32(ln_b))}
+
+    return _prog
 
 
 def _build_loop_state_update_program(target: str, *, has_exit_gate: bool, pdl: bool) -> Any:
@@ -1483,6 +1541,190 @@ def loop_state_update_bf16(
     return out
 
 
+def encoder_embed_layernorm_bf16(
+    token_ids: Any,
+    positions: Any,
+    token_type_ids: Any,
+    word_emb: Any,
+    pos_emb: Any,
+    type_emb: Any,
+    ln_w: Any,
+    ln_b: Any,
+    out: Any = None,
+    eps: float = 1e-12,
+    *,
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> Any:
+    """Fused ``word + pos + token_type`` embedding gather + FP32 LayerNorm -> BF16 (handles ``token_type_ids=None`` or int)."""
+    from ._embed_cute import encoder_embed_layernorm_bf16 as _cute_encoder_embed_layernorm_bf16
+
+    return _cute_encoder_embed_layernorm_bf16(
+        token_ids,
+        positions,
+        token_type_ids,
+        word_emb,
+        pos_emb,
+        type_emb,
+        ln_w,
+        ln_b,
+        out,
+        eps,
+        target=target,
+        stream=stream,
+        pdl=pdl,
+    )
+
+
+def res_add_bias_layernorm_bf16(
+    x: Any,
+    residual: Any,
+    bias: Any,
+    ln_w: Any,
+    ln_b: Any,
+    out: Any = None,
+    eps: float = 1e-12,
+    *,
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> Any:
+    """Declarative fused ``(x + [bias] + residual) -> FP32 LayerNorm -> BF16`` (``bias`` optional)."""
+    fn = "res_add_bias_layernorm_bf16"
+    if isinstance(eps, bool) or not isinstance(eps, (int, float)):
+        raise ValueError(f"{fn}: eps must be a finite positive float, got {type(eps).__name__} ({eps!r})")
+    eps_f = float(eps)
+    if not math.isfinite(eps_f) or eps_f <= 0.0:
+        raise ValueError(f"{fn}: eps must be finite and > 0, got {eps!r}")
+    _check_cuda_contig("x", x, "bfloat16", fn)
+    _check_cuda_contig("residual", residual, "bfloat16", fn)
+    _check_cuda_contig("ln_w", ln_w, "bfloat16", fn)
+    _check_cuda_contig("ln_b", ln_b, "bfloat16", fn)
+    if len(x.shape) == 0:
+        raise ValueError(f"{fn}: x must be at least 1-D, got 0-D")
+    if tuple(int(v) for v in x.shape) != tuple(int(v) for v in residual.shape):
+        raise ValueError(f"{fn}: x shape {tuple(x.shape)} != residual shape {tuple(residual.shape)}")
+    x2, _ = _as_2d(x)
+    r2, _ = _as_2d(residual)
+    M, D = int(x2.shape[0]), int(x2.shape[1])
+    if tuple(int(v) for v in ln_w.shape) != (D,) or tuple(int(v) for v in ln_b.shape) != (D,):
+        raise ValueError(f"{fn}: ln_w/ln_b shapes must be ({D},), got {tuple(ln_w.shape)}/{tuple(ln_b.shape)}")
+
+    has_bias = bias is not None
+    items: list[tuple[str, Any]] = [("x", x), ("residual", residual), ("ln_w", ln_w), ("ln_b", ln_b)]
+    if has_bias:
+        _check_cuda_contig("bias", bias, "bfloat16", fn)
+        if tuple(int(v) for v in bias.shape) != (D,):
+            raise ValueError(f"{fn}: bias shape {tuple(bias.shape)} != ({D},)")
+        items.append(("bias", bias))
+
+    if out is not None:
+        _check_cuda_contig("out", out, "bfloat16", fn)
+        _check_writable("out", out, fn)
+        if tuple(int(v) for v in out.shape) != tuple(int(v) for v in x.shape):
+            raise ValueError(f"{fn}: out shape {tuple(out.shape)} != x shape {tuple(x.shape)}")
+        items.append(("out", out))
+
+    dev_idx = _check_same_cuda_device(items, fn)
+    _check_primary_cuda_device(dev_idx, fn)
+    eff_stream = resolve_stream(ref=_pick_stream_ref(items), stream=stream)
+
+    if out is None:
+        if _capture.depth > 0:
+            raise CaptureError(f"{fn}: 'out' must be pre-allocated during CUDA Graph capture")
+        with _allocation_stream(x, eff_stream) as foreign_ext:
+            out = alloc_like(x, tuple(int(v) for v in x.shape), dtype="bfloat16")
+            _record_foreign_stream(out, foreign_ext)
+    elif M > 0 and D > 0:
+        for nm, buf in (("bias", bias), ("ln_w", ln_w), ("ln_b", ln_b)):
+            if buf is not None and _ranges_overlap(out, buf):
+                raise ValueError(f"{fn}: out must not overlap broadcast input {nm}")
+        for nm, buf in (("x", x), ("residual", residual)):
+            if _ranges_overlap(out, buf) and not _is_exact_same_buffer(out, buf):
+                raise ValueError(f"{fn}: out must not partially overlap {nm} (only exact in-place allowed)")
+
+    if M == 0 or D == 0:
+        return out
+    o2, _ = _as_2d(out)
+    eff_target, use_pdl = _resolve_target_pdl(target, pdl)
+    ck = _get_compiled(
+        ("res_add_bias_layernorm", has_bias, use_pdl),
+        eff_target,
+        lambda tgt: _build_res_add_bias_layernorm_program(tgt, has_bias=has_bias, pdl=use_pdl),
+    )
+    kw: dict[str, Any] = {"x": x2, "residual": r2, "ln_w": ln_w, "ln_b": ln_b, "out": o2, "eps": eps_f}
+    if has_bias:
+        kw["bias"] = bias
+    ck(stream=eff_stream, **kw)
+    return out
+
+
+def bias_gelu_bf16(
+    x: Any,
+    bias: Any,
+    out: Any = None,
+    *,
+    target: str | None = None,
+    stream: Any = None,
+    pdl: bool = True,
+) -> Any:
+    """Declarative fused ``(x + [bias]) -> exact erf FP32 GELU -> BF16`` (``bias`` optional)."""
+    fn = "bias_gelu_bf16"
+    _check_cuda_contig("x", x, "bfloat16", fn)
+    if len(x.shape) == 0:
+        raise ValueError(f"{fn}: x must be at least 1-D, got 0-D")
+    x2, _ = _as_2d(x)
+    M, D = int(x2.shape[0]), int(x2.shape[1])
+
+    has_bias = bias is not None
+    items: list[tuple[str, Any]] = [("x", x)]
+    if has_bias:
+        _check_cuda_contig("bias", bias, "bfloat16", fn)
+        if tuple(int(v) for v in bias.shape) != (D,):
+            raise ValueError(f"{fn}: bias shape {tuple(bias.shape)} != ({D},)")
+        items.append(("bias", bias))
+
+    if out is not None:
+        _check_cuda_contig("out", out, "bfloat16", fn)
+        _check_writable("out", out, fn)
+        if tuple(int(v) for v in out.shape) != tuple(int(v) for v in x.shape):
+            raise ValueError(f"{fn}: out shape {tuple(out.shape)} != x shape {tuple(x.shape)}")
+        items.append(("out", out))
+
+    dev_idx = _check_same_cuda_device(items, fn)
+    _check_primary_cuda_device(dev_idx, fn)
+    eff_stream = resolve_stream(ref=_pick_stream_ref(items), stream=stream)
+
+    if out is None:
+        if _capture.depth > 0:
+            raise CaptureError(f"{fn}: 'out' must be pre-allocated during CUDA Graph capture")
+        with _allocation_stream(x, eff_stream) as foreign_ext:
+            out = alloc_like(x, tuple(int(v) for v in x.shape), dtype="bfloat16")
+            _record_foreign_stream(out, foreign_ext)
+    elif M > 0 and D > 0:
+        if bias is not None and _ranges_overlap(out, bias):
+            raise ValueError(f"{fn}: out must not overlap broadcast input bias")
+        if _ranges_overlap(out, x) and not _is_exact_same_buffer(out, x):
+            raise ValueError(f"{fn}: out must not partially overlap x (only exact in-place allowed)")
+
+    if M == 0 or D == 0:
+        return out
+    o2, _ = _as_2d(out)
+    eff_target, use_pdl = _resolve_target_pdl(target, pdl)
+    kind = "bias_gelu" if has_bias else "gelu"
+    ck = _get_compiled(
+        ("map", kind, use_pdl),
+        eff_target,
+        lambda tgt: _build_map_program(tgt, kind=kind, pdl=use_pdl),
+    )
+    if has_bias:
+        ck(stream=eff_stream, x=x2, bias=bias, out=o2)
+    else:
+        ck(stream=eff_stream, x=x2, out=o2)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 3. Offline AOT Precompilation Inventory (Gate 1 Air-Gapped Bundling)
 # ---------------------------------------------------------------------------
@@ -1559,6 +1801,13 @@ def list_model_dsl_programs(
                 _build_gated_rmsnorm_program(eff_target, norm_before_gate=nbg, pdl=use_pdl),
             )
         )
+    for has_bias in (False, True):
+        progs.append(
+            (
+                ("res_add_bias_layernorm", has_bias, use_pdl),
+                _build_res_add_bias_layernorm_program(eff_target, has_bias=has_bias, pdl=use_pdl),
+            )
+        )
 
     # 3. Vectorized tail-predicated map / gather ops
     for kind in (
@@ -1570,6 +1819,8 @@ def list_model_dsl_programs(
         "row_bias_add",
         "row_mul",
         "copy_col_slice",
+        "bias_gelu",
+        "gelu",
     ):
         progs.append((("map", kind, use_pdl), _build_map_program(eff_target, kind=kind, pdl=use_pdl)))
 

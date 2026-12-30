@@ -1,17 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 OLOGAN Inc. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""Pure-stdlib Hugging Face ``tokenizer.json`` BPE fallback and incremental UTF-8/stop decoder."""
+"""Pure-stdlib Hugging Face ``tokenizer.json`` BPE/Unigram/WordPiece fallback and incremental UTF-8/stop decoder."""
 from __future__ import annotations
 
 import json
+import operator
 import os
 import re
 import threading
+import unicodedata
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from ..hf import Tokenizer, resolve_hf_model
+from ..hf import (
+    Tokenizer,
+    _compile_rust_tokenizer,
+    _is_v1_compiled_tokenizer,
+    _rust_encode_pair,
+    resolve_hf_model,
+)
 
 
 @runtime_checkable
@@ -66,6 +74,17 @@ def _extract_special_str(val: Any) -> str:
     return str(val)
 
 
+def _flatten_normalizers(node: Any) -> list[dict[str, Any]]:
+    if not isinstance(node, dict):
+        return []
+    if node.get("type") == "Sequence":
+        out: list[dict[str, Any]] = []
+        for sub in node.get("normalizers") or ():
+            out.extend(_flatten_normalizers(sub))
+        return out
+    return [node]
+
+
 def _flatten_pretokenizers(node: Any) -> list[dict[str, Any]]:
     if not isinstance(node, dict):
         return []
@@ -99,23 +118,215 @@ def _flatten_post_processors(node: Any) -> list[dict[str, Any]]:
     return [node]
 
 
+def _is_cjk_char(cp: int) -> bool:
+    return (
+        (0x4E00 <= cp <= 0x9FFF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x20000 <= cp <= 0x2A6DF)
+        or (0x2A700 <= cp <= 0x2B73F)
+        or (0x2B740 <= cp <= 0x2B81F)
+        or (0x2B820 <= cp <= 0x2CEAF)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0x2F800 <= cp <= 0x2FA1F)
+    )
+
+
+def _is_bert_whitespace(ch: str) -> bool:
+    if ch in (" ", "\t", "\n", "\r"):
+        return True
+    return unicodedata.category(ch) == "Zs"
+
+
+def _is_bert_control(ch: str) -> bool:
+    if ch in ("\t", "\n", "\r"):
+        return False
+    return unicodedata.category(ch).startswith("C")
+
+
+def _is_bert_punctuation(ch: str) -> bool:
+    cp = ord(ch)
+    if (33 <= cp <= 47) or (58 <= cp <= 64) or (91 <= cp <= 96) or (123 <= cp <= 126):
+        return True
+    return unicodedata.category(ch).startswith("P")
+
+
+def _bert_normalize(
+    text: str,
+    *,
+    clean_text: bool = True,
+    handle_chinese_chars: bool = True,
+    strip_accents: bool | None = None,
+    lowercase: bool = True,
+) -> str:
+    """Apply Hugging Face ``BertNormalizer`` rules using Python stdlib ``unicodedata``."""
+    if clean_text:
+        cleaned: list[str] = []
+        for ch in text:
+            cp = ord(ch)
+            if cp == 0 or cp == 0xFFFD or _is_bert_control(ch):
+                continue
+            cleaned.append(" " if _is_bert_whitespace(ch) else ch)
+        text = "".join(cleaned)
+    if handle_chinese_chars:
+        padded: list[str] = []
+        for ch in text:
+            if _is_cjk_char(ord(ch)):
+                padded.append(" ")
+                padded.append(ch)
+                padded.append(" ")
+            else:
+                padded.append(ch)
+        text = "".join(padded)
+    do_strip = lowercase if strip_accents is None else bool(strip_accents)
+    if do_strip:
+        text = "".join(ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn")
+    if lowercase:
+        text = text.lower()
+    return text
+
+
+def _apply_normalizers(text: str, normalizers: Sequence[dict[str, Any]]) -> str:
+    for norm in normalizers:
+        ntype = norm.get("type")
+        if ntype == "BertNormalizer":
+            text = _bert_normalize(
+                text,
+                clean_text=bool(norm.get("clean_text", True)),
+                handle_chinese_chars=bool(norm.get("handle_chinese_chars", True)),
+                strip_accents=norm.get("strip_accents"),
+                lowercase=bool(norm.get("lowercase", True)),
+            )
+        elif ntype == "Lowercase":
+            text = text.lower()
+        elif ntype == "StripAccents":
+            text = "".join(ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn")
+        elif ntype in ("NFC", "NFD", "NFKC", "NFKD"):
+            text = unicodedata.normalize(ntype, text)
+    return text
+
+
+def _bert_pretokenize(text: str) -> list[str]:
+    """Apply Hugging Face ``BertPreTokenizer`` (whitespace split + isolate every punctuation char)."""
+    tokens: list[str] = []
+    for ws_tok in text.split():
+        cur: list[str] = []
+        for ch in ws_tok:
+            if _is_bert_punctuation(ch):
+                if cur:
+                    tokens.append("".join(cur))
+                    cur.clear()
+                tokens.append(ch)
+            else:
+                cur.append(ch)
+        if cur:
+            tokens.append("".join(cur))
+    return tokens
+
+
+def _compile_hf_split_regex(raw_pattern: str) -> re.Pattern[str] | None:
+    """Translate common HF ``Split`` regex patterns (including ``\\p{L}``/``\\p{N}``) into stdlib ``re``."""
+    pat = raw_pattern
+    pat = pat.replace(r"[^\r\n\p{L}\p{N}]", r"(?:[^\r\n\w]|_)")
+    pat = pat.replace(r"[^\s\p{L}\p{N}]", r"(?:[^\s\w]|_)")
+    # Only replace standalone \p{L} / \p{N} OUTSIDE [...] character classes; refuse unsupported class syntax.
+    out: list[str] = []
+    in_class = False
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "\\" and i + 1 < n:
+            if not in_class and pat.startswith(r"\p{L}", i):
+                out.append(r"[^\W\d_]")
+                i += 5
+                continue
+            if not in_class and pat.startswith(r"\p{N}", i):
+                out.append(r"\d")
+                i += 5
+                continue
+            if pat.startswith(r"\p{", i):
+                return None
+            out.append(pat[i : i + 2])
+            i += 2
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+        elif ch == "]" and in_class:
+            in_class = False
+        out.append(ch)
+        i += 1
+    try:
+        return re.compile("".join(out))
+    except re.error:
+        return None
+
+
+def _split_isolated(pattern: re.Pattern[str], text: str) -> list[str]:
+    out: list[str] = []
+    pos = 0
+    for m in pattern.finditer(text):
+        s, e = m.span()
+        if s > pos:
+            out.append(text[pos:s])
+        if e > s:
+            out.append(text[s:e])
+        pos = e
+    if pos < len(text):
+        out.append(text[pos:])
+    return out
+
+
+def _resolve_template_special(spec: dict[str, Any], special_map: dict[str, Any], vocab: dict[str, int]) -> list[int]:
+    key = spec.get("id")
+    if not isinstance(key, str):
+        return []
+    entry = special_map.get(key) if isinstance(special_map, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get("ids"), list):
+        return [int(x) for x in entry["ids"] if isinstance(x, int) and not isinstance(x, bool)]
+    if key in vocab:
+        return [int(vocab[key])]
+    return []
+
+
+def _parse_bert_proc_token(entry: Any, vocab: dict[str, int]) -> int | None:
+    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+        tid = entry[1]
+        if isinstance(tid, int) and not isinstance(tid, bool) and tid >= 0:
+            return int(tid)
+        if isinstance(entry[0], str) and entry[0] in vocab:
+            return int(vocab[entry[0]])
+    elif isinstance(entry, str) and entry in vocab:
+        return int(vocab[entry])
+    return None
+
+
 def _extract_post_processor_specials(
     post_processor: Any,
     vocab: dict[str, int],
     config: dict[str, Any],
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Extract prefix/suffix special token IDs from HF ``post_processor`` or ``tokenizer_config.json``."""
+    """Extract single-sequence prefix/suffix special token IDs from HF ``post_processor`` or ``tokenizer_config.json``."""
     prefix_ids: list[int] = []
     suffix_ids: list[int] = []
-    found_template = False
+    found_proc = False
 
     for proc in _flatten_post_processors(post_processor):
-        if proc.get("type") != "TemplateProcessing":
+        ptype = proc.get("type")
+        if ptype in ("BertProcessing", "RobertaProcessing"):
+            found_proc = True
+            cls_id = _parse_bert_proc_token(proc.get("cls"), vocab)
+            sep_id = _parse_bert_proc_token(proc.get("sep"), vocab)
+            if cls_id is not None:
+                prefix_ids.append(cls_id)
+            if sep_id is not None:
+                suffix_ids.append(sep_id)
+            continue
+        if ptype != "TemplateProcessing":
             continue
         single = proc.get("single")
         if not isinstance(single, list):
             continue
-        found_template = True
+        found_proc = True
         special_map = proc.get("special_tokens") or {}
         seen_seq = False
         for item in single:
@@ -127,22 +338,14 @@ def _extract_post_processor_specials(
             spec = item.get("SpecialToken")
             if not isinstance(spec, dict):
                 continue
-            key = spec.get("id")
-            if not isinstance(key, str):
-                continue
-            resolved: list[int] = []
-            entry = special_map.get(key) if isinstance(special_map, dict) else None
-            if isinstance(entry, dict) and isinstance(entry.get("ids"), list):
-                resolved = [int(x) for x in entry["ids"] if isinstance(x, int) and not isinstance(x, bool)]
-            elif key in vocab:
-                resolved = [int(vocab[key])]
+            resolved = _resolve_template_special(spec, special_map, vocab)
             if resolved:
                 if not seen_seq:
                     prefix_ids.extend(resolved)
                 else:
                     suffix_ids.extend(resolved)
 
-    if not found_template and isinstance(config, dict):
+    if not found_proc and isinstance(config, dict):
         if config.get("add_bos_token") is True:
             bos = _extract_special_str(config.get("bos_token"))
             if bos and bos in vocab:
@@ -153,6 +356,73 @@ def _extract_post_processor_specials(
                 suffix_ids.append(int(vocab[eos]))
 
     return tuple(prefix_ids), tuple(suffix_ids)
+
+
+def _extract_pair_post_processor_specials(
+    post_processor: Any,
+    vocab: dict[str, int],
+    single_prefix: tuple[int, ...],
+    single_suffix: tuple[int, ...],
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], set[int]]:
+    """Extract pair ``(prefix, mid, suffix)`` special IDs and any processor-declared special IDs."""
+    pair_prefix: list[int] = []
+    pair_mid: list[int] = []
+    pair_suffix: list[int] = []
+    extra_specials: set[int] = set()
+    found_pair = False
+
+    for proc in _flatten_post_processors(post_processor):
+        ptype = proc.get("type")
+        if ptype in ("BertProcessing", "RobertaProcessing"):
+            found_pair = True
+            cls_id = _parse_bert_proc_token(proc.get("cls"), vocab)
+            sep_id = _parse_bert_proc_token(proc.get("sep"), vocab)
+            if cls_id is not None:
+                pair_prefix.append(cls_id)
+                extra_specials.add(cls_id)
+            if sep_id is not None:
+                pair_mid.append(sep_id)
+                if ptype == "RobertaProcessing":
+                    pair_mid.append(sep_id)
+                pair_suffix.append(sep_id)
+                extra_specials.add(sep_id)
+            continue
+        if ptype != "TemplateProcessing":
+            continue
+        special_map = proc.get("special_tokens") or {}
+        if isinstance(special_map, dict):
+            for entry in special_map.values():
+                if isinstance(entry, dict) and isinstance(entry.get("ids"), list):
+                    for x in entry["ids"]:
+                        if isinstance(x, int) and not isinstance(x, bool):
+                            extra_specials.add(int(x))
+        pair_items = proc.get("pair")
+        if not isinstance(pair_items, list):
+            continue
+        found_pair = True
+        seq_count = 0
+        for item in pair_items:
+            if not isinstance(item, dict):
+                continue
+            if "Sequence" in item:
+                seq_count += 1
+                continue
+            spec = item.get("SpecialToken")
+            if not isinstance(spec, dict):
+                continue
+            resolved = _resolve_template_special(spec, special_map, vocab)
+            if resolved:
+                extra_specials.update(resolved)
+                if seq_count == 0:
+                    pair_prefix.extend(resolved)
+                elif seq_count == 1:
+                    pair_mid.extend(resolved)
+                else:
+                    pair_suffix.extend(resolved)
+
+    if not found_pair:
+        return single_prefix, (), single_suffix, extra_specials
+    return tuple(pair_prefix), tuple(pair_mid), tuple(pair_suffix), extra_specials
 
 
 def _normalize_chat_template_value(raw_ct: Any) -> str | None:
@@ -171,7 +441,7 @@ def _normalize_chat_template_value(raw_ct: Any) -> str | None:
 
 
 class SimpleJsonTokenizer:
-    """Pure-stdlib Hugging Face ``tokenizer.json`` fallback (ByteLevel / Metaspace BPE & Unigram).
+    """Pure-stdlib Hugging Face ``tokenizer.json`` fallback (ByteLevel / Metaspace BPE, Unigram & WordPiece).
 
     Used automatically when the optional Rust ``tokenizers`` package is not installed, or directly in
     zero-dependency deployments and unit tests.
@@ -191,14 +461,28 @@ class SimpleJsonTokenizer:
         unk_token: str | None = None,
         prefix_special_ids: Sequence[int] = (),
         suffix_special_ids: Sequence[int] = (),
+        pair_prefix_special_ids: Sequence[int] | None = None,
+        pair_mid_special_ids: Sequence[int] | None = None,
+        pair_suffix_special_ids: Sequence[int] | None = None,
+        extra_special_ids: Sequence[int] = (),
+        has_post_processor: bool = False,
+        wordpiece: bool = False,
+        continuing_subword_prefix: str = "##",
+        max_input_chars_per_word: int = 100,
+        normalizers: Sequence[dict[str, Any]] = (),
+        bert_pretokenizer: bool = False,
+        wordpiece_cleanup: bool = True,
+        split_patterns: Sequence[re.Pattern[str]] = (),
         config: dict[str, Any] | None = None,
         model_dir: Path | None = None,
     ) -> None:
         if not isinstance(vocab, dict) or not vocab:
             raise ValueError("SimpleJsonTokenizer requires a non-empty 'vocab' mapping.")
+        if isinstance(max_input_chars_per_word, bool) or not isinstance(max_input_chars_per_word, int) or max_input_chars_per_word < 0:
+            raise ValueError(f"max_input_chars_per_word must be a non-negative int, got {max_input_chars_per_word!r}")
         self._vocab: dict[str, int] = {str(k): int(v) for k, v in vocab.items()}
         self._id_to_token: dict[int, str] = {v: k for k, v in self._vocab.items()}
-        self._special_ids: set[int] = set()
+        self._special_ids: set[int] = {int(x) for x in extra_special_ids}
         self._added_map: dict[str, int] = {}
 
         for entry in added_tokens:
@@ -231,11 +515,19 @@ class SimpleJsonTokenizer:
                 self._bpe_ranks[(str(item[0]), str(item[1]))] = rank
 
         self._max_vocab_len: int = max((len(k) for k in self._vocab), default=1)
-        self._byte_level = bool(byte_level)
+        self._has_post_processor = bool(has_post_processor)
+        self._wordpiece_mode = bool(wordpiece)
+        self._continuing_subword_prefix = str(continuing_subword_prefix)
+        self._max_input_chars_per_word = int(max_input_chars_per_word)
+        self._normalizers: tuple[dict[str, Any], ...] = tuple(dict(n) for n in normalizers)
+        self._bert_pretokenizer = bool(bert_pretokenizer or wordpiece)
+        self._wordpiece_cleanup = bool(wordpiece_cleanup)
+        self._split_patterns: tuple[re.Pattern[str], ...] = tuple(split_patterns)
+        self._byte_level = False if self._wordpiece_mode else bool(byte_level)
         self._add_prefix_space = bool(add_prefix_space)
         self._use_regex = bool(use_regex)
         self._individual_digits = bool(individual_digits)
-        self._metaspace_char = metaspace_char
+        self._metaspace_char = None if self._wordpiece_mode else metaspace_char
 
         self.config: dict[str, Any] = dict(config or {})
         self.model_dir = model_dir
@@ -252,10 +544,21 @@ class SimpleJsonTokenizer:
                 None, self._vocab, self.config
             )
 
+        self._pair_prefix_special_ids: tuple[int, ...] = (
+            self._prefix_special_ids if pair_prefix_special_ids is None else tuple(int(x) for x in pair_prefix_special_ids)
+        )
+        self._pair_mid_special_ids: tuple[int, ...] = (
+            () if pair_mid_special_ids is None else tuple(int(x) for x in pair_mid_special_ids)
+        )
+        self._pair_suffix_special_ids: tuple[int, ...] = (
+            self._suffix_special_ids if pair_suffix_special_ids is None else tuple(int(x) for x in pair_suffix_special_ids)
+        )
+
         unk_str = unk_token if unk_token is not None else _extract_special_str(self.config.get("unk_token"))
         self._unk_id: int = self._vocab.get(unk_str, 0) if unk_str else 0
 
         self._bpe_cache: dict[str, tuple[str, ...]] = {}
+        self._wp_cache: dict[str, tuple[int, ...]] = {}
         self._cache_lock = threading.Lock()
         self._vocab_size = max(
             len(self._vocab),
@@ -271,12 +574,32 @@ class SimpleJsonTokenizer:
     ) -> "SimpleJsonTokenizer":
         tok_path = Path(tokenizer_json)
         data = json.loads(tok_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"SimpleJsonTokenizer.from_file: expected JSON object in {tok_path}, got {type(data).__name__}"
+            )
         cfg: dict[str, Any] = {}
         cfg_path = Path(config_json) if config_json is not None else (tok_path.parent / "tokenizer_config.json")
         if cfg_path.is_file():
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_cfg, dict):
+                raise ValueError(
+                    f"SimpleJsonTokenizer.from_file: expected JSON object in {cfg_path}, got {type(raw_cfg).__name__}"
+                )
+            cfg = raw_cfg
 
-        model_sec = data.get("model") or {}
+        raw_model_sec = data.get("model")
+        if raw_model_sec is None:
+            model_sec: dict[str, Any] = {}
+        elif isinstance(raw_model_sec, dict):
+            model_sec = raw_model_sec
+        else:
+            raise ValueError(
+                f"SimpleJsonTokenizer.from_file: 'model' must be a JSON object in {tok_path}, "
+                f"got {type(raw_model_sec).__name__}"
+            )
+        model_type = str(model_sec.get("type") or "")
+        is_wordpiece = model_type == "WordPiece"
         raw_vocab = model_sec.get("vocab")
         if isinstance(raw_vocab, list):
             # Unigram-style [[piece, score], ...] fallback
@@ -288,8 +611,18 @@ class SimpleJsonTokenizer:
         if not vocab:
             raise ValueError(f"SimpleJsonTokenizer.from_file: empty or missing model.vocab in {tok_path}")
         merges = model_sec.get("merges") or ()
-        added_tokens = data.get("added_tokens") or ()
+        raw_added = data.get("added_tokens")
+        if raw_added is None:
+            added_tokens: Sequence[dict[str, Any]] = ()
+        elif isinstance(raw_added, list):
+            added_tokens = raw_added
+        else:
+            raise ValueError(
+                f"SimpleJsonTokenizer.from_file: 'added_tokens' must be a list in {tok_path}, "
+                f"got {type(raw_added).__name__}"
+            )
 
+        norms = _flatten_normalizers(data.get("normalizer"))
         pretoks = _flatten_pretokenizers(data.get("pre_tokenizer"))
         decs = _flatten_decoders(data.get("decoder"))
 
@@ -298,10 +631,24 @@ class SimpleJsonTokenizer:
         use_regex = True
         individual_digits = False
         metaspace_char: str | None = None
+        bert_pretokenizer = is_wordpiece
+        split_patterns: list[re.Pattern[str]] = []
+        raw_wp_prefix = model_sec.get("continuing_subword_prefix")
+        wp_prefix = "##" if raw_wp_prefix is None else str(raw_wp_prefix)
+        raw_wp_max = model_sec.get("max_input_chars_per_word")
+        if raw_wp_max is None:
+            wp_max_chars = 100
+        elif isinstance(raw_wp_max, bool) or not isinstance(raw_wp_max, int):
+            raise ValueError(f"max_input_chars_per_word must be an int, got {raw_wp_max!r}")
+        else:
+            wp_max_chars = int(raw_wp_max)
+        wp_cleanup = True
 
         for pt in pretoks:
             ptype = pt.get("type")
-            if ptype == "ByteLevel":
+            if ptype == "BertPreTokenizer":
+                bert_pretokenizer = True
+            elif ptype == "ByteLevel":
                 byte_level = True
                 add_prefix_space = bool(pt.get("add_prefix_space", False))
                 use_regex = bool(pt.get("use_regex", True))
@@ -315,11 +662,24 @@ class SimpleJsonTokenizer:
                     add_prefix_space = bool(pt["add_prefix_space"])
                 else:
                     add_prefix_space = True
+            elif ptype == "Split" and not pt.get("invert", False) and pt.get("behavior", "Isolated") == "Isolated":
+                pat_obj = pt.get("pattern")
+                if isinstance(pat_obj, dict):
+                    if isinstance(pat_obj.get("Regex"), str):
+                        compiled = _compile_hf_split_regex(pat_obj["Regex"])
+                        if compiled is not None:
+                            split_patterns.append(compiled)
+                    elif isinstance(pat_obj.get("String"), str):
+                        split_patterns.append(re.compile(re.escape(pat_obj["String"])))
 
         for dec in decs:
             dtype = dec.get("type")
             if dtype == "ByteLevel":
                 byte_level = True
+            elif dtype == "WordPiece":
+                if dec.get("prefix") is not None:
+                    wp_prefix = str(dec["prefix"])
+                wp_cleanup = bool(dec.get("cleanup", True))
             elif dtype == "Metaspace" and metaspace_char is None:
                 metaspace_char = str(dec.get("replacement", "▁"))
                 if "prepend_scheme" in dec and dec["prepend_scheme"] is not None:
@@ -331,10 +691,21 @@ class SimpleJsonTokenizer:
         for entry in added_tokens:
             if isinstance(entry, dict) and isinstance(entry.get("content"), str) and entry.get("id") is not None:
                 combined_vocab.setdefault(entry["content"], int(entry["id"]))
+        post_proc = data.get("post_processor")
+        has_post_proc = any(
+            proc.get("type") in ("BertProcessing", "RobertaProcessing", "TemplateProcessing")
+            for proc in _flatten_post_processors(post_proc)
+        )
         prefix_special_ids, suffix_special_ids = _extract_post_processor_specials(
-            data.get("post_processor"),
+            post_proc,
             combined_vocab,
             cfg,
+        )
+        pair_prefix, pair_mid, pair_suffix, extra_specials = _extract_pair_post_processor_specials(
+            post_proc,
+            combined_vocab,
+            prefix_special_ids,
+            suffix_special_ids,
         )
 
         return cls(
@@ -349,6 +720,18 @@ class SimpleJsonTokenizer:
             unk_token=model_sec.get("unk_token"),
             prefix_special_ids=prefix_special_ids,
             suffix_special_ids=suffix_special_ids,
+            pair_prefix_special_ids=pair_prefix,
+            pair_mid_special_ids=pair_mid,
+            pair_suffix_special_ids=pair_suffix,
+            extra_special_ids=sorted(extra_specials),
+            has_post_processor=has_post_proc,
+            wordpiece=is_wordpiece,
+            continuing_subword_prefix=wp_prefix,
+            max_input_chars_per_word=wp_max_chars,
+            normalizers=norms,
+            bert_pretokenizer=bert_pretokenizer,
+            wordpiece_cleanup=wp_cleanup,
+            split_patterns=split_patterns,
             config=cfg,
             model_dir=tok_path.parent,
         )
@@ -373,6 +756,17 @@ class SimpleJsonTokenizer:
     @property
     def vocab_size(self) -> int:
         return self._vocab_size
+
+    def token_to_id(self, token: str) -> int | None:
+        if not isinstance(token, str):
+            raise TypeError(f"token must be a str, got {type(token).__name__}")
+        tid = self._added_map.get(token, self._vocab.get(token))
+        return None if tid is None else int(tid)
+
+    def id_to_token(self, token_id: int) -> str | None:
+        if isinstance(token_id, bool):
+            raise TypeError(f"token_id must be an int, got {type(token_id).__name__}")
+        return self._id_to_token.get(operator.index(token_id))
 
     def _bpe(self, piece: str) -> tuple[str, ...]:
         if not piece:
@@ -445,10 +839,72 @@ class SimpleJsonTokenizer:
             self._bpe_cache[piece] = res
         return res
 
+    def _wordpiece(self, word: str) -> tuple[int, ...]:
+        if not word:
+            return ()
+        with self._cache_lock:
+            cached = self._wp_cache.get(word)
+        if cached is not None:
+            return cached
+
+        if len(word) > self._max_input_chars_per_word:
+            res: tuple[int, ...] = (self._unk_id,)
+        else:
+            vocab = self._vocab
+            whole = vocab.get(word)
+            if whole is not None:
+                res = (whole,)
+            else:
+                prefix = self._continuing_subword_prefix
+                start = 0
+                n = len(word)
+                out: list[int] = []
+                is_bad = False
+                while start < n:
+                    end = n
+                    matched_id: int | None = None
+                    while start < end:
+                        cand = word[start:end] if start == 0 else (prefix + word[start:end])
+                        tid = vocab.get(cand)
+                        if tid is not None:
+                            matched_id = tid
+                            break
+                        end -= 1
+                    if matched_id is None:
+                        is_bad = True
+                        break
+                    out.append(matched_id)
+                    start = end
+                res = (self._unk_id,) if is_bad else tuple(out)
+
+        with self._cache_lock:
+            if len(self._wp_cache) >= 16384:
+                self._wp_cache.clear()
+            self._wp_cache[word] = res
+        return res
+
     def _encode_segment(self, text: str, *, is_start: bool = True) -> list[int]:
         if not text:
             return []
+        if self._normalizers:
+            text = _apply_normalizers(text, self._normalizers)
+            if not text:
+                return []
+
+        if self._wordpiece_mode:
+            words = _bert_pretokenize(text) if self._bert_pretokenizer else text.split()
+            wp_ids: list[int] = []
+            for w in words:
+                wp_ids.extend(self._wordpiece(w))
+            return wp_ids
+
         pieces: list[str] = [text]
+        for pat in self._split_patterns:
+            split_next: list[str] = []
+            for p in pieces:
+                split_next.extend(_split_isolated(pat, p))
+            pieces = split_next
+
         if self._individual_digits:
             split_digits: list[str] = []
             for p in pieces:
@@ -494,34 +950,54 @@ class SimpleJsonTokenizer:
                 ids.append(self._vocab.get(tok, self._unk_id))
         return ids
 
-    def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
+    def _encode_raw(self, text: str) -> list[int]:
         if not text:
             return []
         if self._added_re is None:
-            ids = self._encode_segment(text, is_start=True)
-        else:
-            ids = []
-            at_start = True
-            for chunk in self._added_re.split(text):
-                if not chunk:
-                    continue
-                added_id = self._added_map.get(chunk)
-                if added_id is not None:
-                    ids.append(added_id)
-                else:
-                    ids.extend(self._encode_segment(chunk, is_start=at_start))
-                at_start = False
-
-        if add_special_tokens:
-            if self._prefix_special_ids:
-                pref = list(self._prefix_special_ids)
-                if ids[: len(pref)] != pref:
-                    ids = pref + ids
-            if self._suffix_special_ids:
-                suff = list(self._suffix_special_ids)
-                if ids[-len(suff) :] != suff:
-                    ids = ids + suff
+            return self._encode_segment(text, is_start=True)
+        ids: list[int] = []
+        at_start = True
+        for chunk in self._added_re.split(text):
+            if not chunk:
+                continue
+            added_id = self._added_map.get(chunk)
+            if added_id is not None:
+                ids.append(added_id)
+            else:
+                ids.extend(self._encode_segment(chunk, is_start=at_start))
+            at_start = False
         return ids
+
+    def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
+        orig_ids = self._encode_raw(text)
+        if not add_special_tokens:
+            return orig_ids
+        if self._has_post_processor:
+            return list(self._prefix_special_ids) + orig_ids + list(self._suffix_special_ids)
+        ids = list(orig_ids)
+        if self._prefix_special_ids:
+            pref = list(self._prefix_special_ids)
+            if orig_ids[: len(pref)] != pref:
+                ids = pref + ids
+        if self._suffix_special_ids:
+            suff = list(self._suffix_special_ids)
+            if orig_ids[-len(suff) :] != suff:
+                ids = ids + suff
+        return ids
+
+    def encode_pair(self, text_a: str, text_b: str, *, add_special_tokens: bool = True) -> list[int]:
+        """Encode a sequence pair ``(text_a, text_b)`` applying pair post-processing when ``add_special_tokens=True``."""
+        ids_a = self._encode_raw(text_a)
+        ids_b = self._encode_raw(text_b)
+        if not add_special_tokens:
+            return ids_a + ids_b
+        return (
+            list(self._pair_prefix_special_ids)
+            + ids_a
+            + list(self._pair_mid_special_ids)
+            + ids_b
+            + list(self._pair_suffix_special_ids)
+        )
 
     def decode(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
         toks: list[str] = []
@@ -535,6 +1011,26 @@ class SimpleJsonTokenizer:
 
         if not toks:
             return ""
+
+        if self._wordpiece_mode:
+            joined = " ".join(toks)
+            if self._continuing_subword_prefix:
+                joined = joined.replace(f" {self._continuing_subword_prefix}", "")
+            if self._wordpiece_cleanup:
+                for src, dst in (
+                    (" .", "."),
+                    (" ?", "?"),
+                    (" !", "!"),
+                    (" ,", ","),
+                    (" ' ", "'"),
+                    (" n't", "n't"),
+                    (" 'm", "'m"),
+                    (" 's", "'s"),
+                    (" 've", "'ve"),
+                    (" 're", "'re"),
+                ):
+                    joined = joined.replace(src, dst)
+            return joined
 
         if self._byte_level:
             out_parts: list[str] = []
@@ -617,6 +1113,26 @@ class SimpleJsonTokenizer:
         return rendered
 
 
+class _RustTokenizerAdapter(Tokenizer):
+    """Thin adapter over ``sleek.models.hf.Tokenizer`` preserving spec/compiled handles."""
+
+    def __init__(self, inner: Tokenizer) -> None:
+        if not isinstance(inner, Tokenizer):
+            raise TypeError(f"_RustTokenizerAdapter requires a Tokenizer, got {type(inner).__name__!r}")
+        self._spec = inner.spec
+        self._tok = inner.raw
+        self._tuple_pair: bool = bool(
+            getattr(inner, "_tuple_pair", _is_v1_compiled_tokenizer(inner.spec, inner.raw))
+        )
+        self.config: dict[str, Any] = dict(inner.config)
+        self.model_dir = inner.model_dir
+        self.chat_template: str | None = inner.chat_template
+        self.bos_token: str = inner.bos_token
+        self.eos_token: str = inner.eos_token
+        self.pad_token: str = inner.pad_token
+        self._inner = inner
+
+
 def load_serving_tokenizer(
     repo_or_dir: str | os.PathLike[str],
     *,
@@ -624,14 +1140,15 @@ def load_serving_tokenizer(
     local_files_only: bool = False,
     cache_dir: str | os.PathLike[str] | None = None,
 ) -> Tokenizer | SimpleJsonTokenizer:
-    """Load Rust ``Tokenizer`` when installed, falling back transparently to stdlib ``SimpleJsonTokenizer``."""
+    """Load Rust ``Tokenizer`` (adapted with ``encode_pair``) when installed, falling back to ``SimpleJsonTokenizer``."""
     try:
-        return Tokenizer.from_pretrained(
+        tok = Tokenizer.from_pretrained(
             repo_or_dir,
             revision=revision,
             local_files_only=local_files_only,
             cache_dir=cache_dir,
         )
+        return _RustTokenizerAdapter(tok)
     except ImportError:
         return SimpleJsonTokenizer.from_pretrained(
             repo_or_dir,
@@ -642,14 +1159,77 @@ def load_serving_tokenizer(
 
 
 def _tok_encode(tokenizer: Any, text: str) -> list[int]:
-    return [int(x) for x in tokenizer.encode(text)]
+    if not callable(getattr(tokenizer, "encode", None)) and callable(getattr(tokenizer, "compile", None)):
+        tokenizer = _compile_rust_tokenizer(tokenizer)
+    enc = tokenizer.encode(text)
+    ids = enc.ids if hasattr(enc, "ids") else enc
+    return [int(x) for x in ids]
+
+
+def _is_raw_rust_tokenizer(obj: Any) -> bool:
+    if callable(getattr(obj, "compile", None)):
+        return True
+    cls = type(obj)
+    mod = getattr(cls, "__module__", "")
+    return mod == "tokenizers" or mod.startswith("tokenizers.") or cls.__name__ == "CompiledTokenizer"
+
+
+def _tok_encode_pair(tokenizer: Any, text_a: str, text_b: str, *, add_special_tokens: bool = True) -> list[int]:
+    fn = getattr(tokenizer, "encode_pair", None)
+    if callable(fn):
+        try:
+            enc = fn(text_a, text_b, add_special_tokens=add_special_tokens)
+        except TypeError:
+            enc = fn(text_a, text_b)
+        ids = enc.ids if hasattr(enc, "ids") else enc
+        return [int(x) for x in ids]
+
+    raw_obj = getattr(tokenizer, "raw", None)
+    if raw_obj is None and _is_raw_rust_tokenizer(tokenizer):
+        raw_obj = tokenizer
+    if raw_obj is not None and (
+        callable(getattr(raw_obj, "encode", None)) or callable(getattr(raw_obj, "compile", None))
+    ):
+        compiled = _compile_rust_tokenizer(raw_obj)
+        tuple_pair = getattr(tokenizer, "_tuple_pair", None)
+        if tuple_pair is None:
+            tuple_pair = _is_v1_compiled_tokenizer(raw_obj, compiled)
+        enc = _rust_encode_pair(
+            compiled,
+            text_a,
+            text_b,
+            add_special_tokens=add_special_tokens,
+            tuple_pair=bool(tuple_pair),
+        )
+        ids = enc.ids if hasattr(enc, "ids") else enc
+        return [int(x) for x in ids]
+
+    def _enc(s: str, *, add_spec: bool) -> list[int]:
+        try:
+            enc_s = tokenizer.encode(s, add_special_tokens=add_spec)
+        except TypeError:
+            enc_s = tokenizer.encode(s)
+        ids_s = enc_s.ids if hasattr(enc_s, "ids") else enc_s
+        return [int(x) for x in ids_s]
+
+    if add_special_tokens:
+        return _enc(text_a, add_spec=True) + _enc(text_b, add_spec=False)
+    return _enc(text_a, add_spec=False) + _enc(text_b, add_spec=False)
 
 
 def _tok_decode(tokenizer: Any, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
+    if not callable(getattr(tokenizer, "decode", None)) and callable(getattr(tokenizer, "compile", None)):
+        tokenizer = tokenizer.compile()
+    if not callable(getattr(tokenizer, "decode", None)):
+        raise TypeError(
+            f"Expected a tokenizer with callable .decode() (or .compile() returning one), "
+            f"got {type(tokenizer).__name__!r}"
+        )
+    ids = [int(x) for x in token_ids]
     try:
-        return str(tokenizer.decode(list(token_ids), skip_special_tokens=skip_special_tokens))
+        return str(tokenizer.decode(ids, skip_special_tokens=skip_special_tokens))
     except TypeError:
-        return str(tokenizer.decode(list(token_ids)))
+        return str(tokenizer.decode(ids))
 
 
 def _tok_apply_chat_template(tokenizer: Any, messages: list[dict[str, str]]) -> str:
@@ -677,6 +1257,13 @@ class _IncrementalTextDecoder:
     """
 
     def __init__(self, tokenizer: Any, stop_sequences: Sequence[str] = ()) -> None:
+        if not callable(getattr(tokenizer, "decode", None)) and callable(getattr(tokenizer, "compile", None)):
+            tokenizer = tokenizer.compile()
+        if not callable(getattr(tokenizer, "decode", None)):
+            raise TypeError(
+                f"Expected a tokenizer with callable .decode() (or .compile() returning one), "
+                f"got {type(tokenizer).__name__!r}"
+            )
         self._tokenizer = tokenizer
         self._stops: tuple[str, ...] = tuple(dict.fromkeys(s for s in stop_sequences if s))
         self.token_ids: list[int] = []

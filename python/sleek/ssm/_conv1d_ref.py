@@ -26,6 +26,7 @@ def _compute_preact_f64(
     w_arr: np.ndarray,
     bias_arr: np.ndarray | None,
     doc_arr: np.ndarray | None,
+    state_in_arr: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     B, T, D = x_arr.shape
     K = w_arr.shape[1]
@@ -40,13 +41,20 @@ def _compute_preact_f64(
         if s == 0:
             x_tap = np.where(valid_pos[:, :, None], x_arr, 0.0) if valid_pos is not None else x_arr
             u = u + x_tap * w_arr[None, None, :, k]
-        elif s < T:
-            if doc_arr is not None and valid_pos is not None:
-                same_doc = valid_pos[:, s:] & (doc_arr[:, s:] == doc_arr[:, : T - s])
-                x_slice = np.where(same_doc[:, :, None], x_arr[:, : T - s, :], 0.0)
-            else:
-                x_slice = x_arr[:, : T - s, :]
-            u[:, s:, :] = u[:, s:, :] + x_slice * w_arr[None, None, :, k]
+        else:
+            if state_in_arr is not None:
+                n_st = min(s, T)
+                u[:, :n_st, :] = (
+                    u[:, :n_st, :]
+                    + state_in_arr[:, k : k + n_st, :] * w_arr[None, None, :, k]
+                )
+            if s < T:
+                if doc_arr is not None and valid_pos is not None:
+                    same_doc = valid_pos[:, s:] & (doc_arr[:, s:] == doc_arr[:, : T - s])
+                    x_slice = np.where(same_doc[:, :, None], x_arr[:, : T - s, :], 0.0)
+                else:
+                    x_slice = x_arr[:, : T - s, :]
+                u[:, s:, :] = u[:, s:, :] + x_slice * w_arr[None, None, :, k]
 
     return u, valid_pos
 
@@ -58,7 +66,9 @@ def causal_conv1d_reference_f64(
     *,
     silu: bool = True,
     doc_id: np.ndarray | None = None,
-) -> np.ndarray:
+    conv_state_in: np.ndarray | None = None,
+    return_final_state: bool = False,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """Exact pure-NumPy ``float64`` forward oracle for channel-last ``[B, T, D]`` causal conv1d."""
     fn = "causal_conv1d_reference_f64"
     x_arr = np.asarray(x, dtype=np.float64)
@@ -81,7 +91,25 @@ def causal_conv1d_reference_f64(
             raise ValueError(f"{fn}: bias must have shape {(D,)}, got {bias_arr.shape}")
     doc_arr = _validate_doc_id_np(doc_id, B, T, fn)
 
-    u, valid_pos = _compute_preact_f64(x_arr, w_arr, bias_arr, doc_arr)
+    if doc_arr is not None and conv_state_in is not None:
+        raise ValueError(f"{fn}: conv_state_in is not supported when doc_id is provided")
+    if doc_arr is not None and return_final_state:
+        raise ValueError(f"{fn}: return_final_state=True is not supported when doc_id is provided")
+
+    state_in_arr: np.ndarray | None = None
+    if conv_state_in is not None:
+        st_raw = np.asarray(conv_state_in, dtype=np.float64)
+        if st_raw.shape == (B, K - 1, D):
+            state_in_arr = st_raw
+        elif B == 1 and st_raw.shape == (K - 1, D):
+            state_in_arr = st_raw[None, :, :]
+        else:
+            raise ValueError(
+                f"{fn}: conv_state_in must have shape {(B, K - 1, D)}"
+                f"{f' or {(K - 1, D)}' if B == 1 else ''}, got {st_raw.shape}"
+            )
+
+    u, valid_pos = _compute_preact_f64(x_arr, w_arr, bias_arr, doc_arr, state_in_arr)
     if silu:
         sig, _ = _sigmoid_f64(u)
         with np.errstate(invalid="ignore"):
@@ -91,7 +119,19 @@ def causal_conv1d_reference_f64(
 
     if valid_pos is not None:
         y = np.where(valid_pos[:, :, None], y, 0.0)
-    return y
+    if not return_final_state:
+        return y
+
+    km1 = K - 1
+    next_state = np.zeros((B, km1, D), dtype=np.float64)
+    if km1 > 0:
+        if T >= km1:
+            next_state[...] = x_arr[:, T - km1 :, :]
+        else:
+            if state_in_arr is not None:
+                next_state[:, : km1 - T, :] = state_in_arr[:, T:, :]
+            next_state[:, km1 - T :, :] = x_arr
+    return y, next_state
 
 
 def causal_conv1d_bwd_reference_f64(

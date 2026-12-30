@@ -15,16 +15,88 @@ from typing import Any
 from sleek import cuda as sleek_cuda
 
 from ._engine import ContinuousBatchEngine
-from ..hf import resolve_hf_model
+from ..hf import _compile_rust_tokenizer, resolve_hf_model
 from ..transformer import CausalLM
 from .http import (
     ServerConfig,
+    _EmbeddingSubmission,
     _PendingSubmission,
     _SleekHTTPServer,
     _StatsRequest,
     _TokenEvent,
+    _is_strict_int,
 )
 from .tokenizer import load_serving_tokenizer
+
+
+def _compile_tokenizer_once(tokenizer: Any) -> Any:
+    if not callable(getattr(tokenizer, "encode", None)) and callable(getattr(tokenizer, "compile", None)):
+        return _compile_rust_tokenizer(tokenizer)
+    return tokenizer
+
+
+def _encode_text_with_specials(enc_tok: Any, text: str) -> list[int]:
+    try:
+        enc = enc_tok.encode(text, add_special_tokens=True)
+    except TypeError:
+        enc = enc_tok.encode(text)
+    ids = enc.ids if hasattr(enc, "ids") else enc
+    return [int(x) for x in ids]
+
+
+def _resolve_embedding_max_len(model: Any, *, is_token_ids: bool) -> int:
+    ws = getattr(model, "workspace", None)
+    ws_max_seq = getattr(ws, "max_seq", None) if ws is not None else None
+    ws_max_tokens = getattr(ws, "max_tokens", None) if ws is not None else None
+    if is_token_ids:
+        return max(8192, int(ws_max_seq)) if (_is_strict_int(ws_max_seq) and ws_max_seq > 0) else 8192
+    caps = [8192]
+    if _is_strict_int(ws_max_seq) and ws_max_seq > 0:
+        caps.append(int(ws_max_seq))
+    if _is_strict_int(ws_max_tokens) and ws_max_tokens > 0:
+        caps.append(int(ws_max_tokens))
+    return min(caps)
+
+
+def _tokenize_for_embedding_model(
+    tokenizer: Any,
+    inputs: list[str],
+    *,
+    is_encoder: bool,
+    cfg: Any,
+    max_len: int | None,
+    pooling: str | None = None,
+) -> list[list[int]]:
+    enc_tok = _compile_tokenizer_once(tokenizer)
+    sep_raw = getattr(cfg, "sep_token_id", None) if cfg is not None else None
+    sep_id = int(sep_raw) if _is_strict_int(sep_raw) else None
+    eos_raw = getattr(cfg, "eos_token_id", None) if cfg is not None else None
+    eos_id = int(eos_raw) if _is_strict_int(eos_raw) else None
+    want_eos = (not is_encoder) and (pooling == "last_token") and (eos_id is not None)
+
+    out_seqs: list[list[int]] = []
+    for text in inputs:
+        ids = _encode_text_with_specials(enc_tok, text)
+        if is_encoder:
+            if max_len is not None and len(ids) > max_len:
+                if sep_id is not None and ids[-1] == sep_id and max_len >= 2:
+                    ids = ids[: max_len - 1] + [sep_id]
+                else:
+                    ids = ids[:max_len]
+        elif max_len is not None and len(ids) > max_len:
+            if want_eos:
+                assert eos_id is not None
+                ids = ids[: max_len - 1] + [eos_id]
+            else:
+                ids = ids[:max_len]
+        elif want_eos and (not ids or ids[-1] != eos_id):
+            assert eos_id is not None
+            if max_len is not None and len(ids) >= max_len:
+                ids = ids[: max_len - 1] + [eos_id]
+            else:
+                ids = ids + [eos_id]
+        out_seqs.append(ids)
+    return out_seqs
 
 
 def _server_facade_attr(name: str, default: Any) -> Any:
@@ -37,19 +109,27 @@ class SleekServingServer:
     """OpenAI-compatible stdlib HTTP/SSE serving server with a single dedicated GPU scheduler thread.
 
     All calls into ``engine`` (``add_request``, ``step``, ``stats``, cancellation, and optional
-    ``close``) execute exclusively on the single background scheduler thread, eliminating cross-thread
-    CUDA / engine races while ``ThreadingHTTPServer`` handles concurrent HTTP/SSE connections.
+    ``close``) and ``embedding_model`` (``embed`` / ``embed_ids`` / ``encode`` and optional
+    ``close``) execute exclusively on the single background scheduler thread, eliminating
+    cross-thread CUDA / engine races while ``ThreadingHTTPServer`` handles concurrent HTTP/SSE
+    connections.
     """
 
     def __init__(
         self,
-        engine: Any,
-        tokenizer: Any,
+        engine: Any | None = None,
+        tokenizer: Any = None,
         config: ServerConfig | None = None,
         *,
         close_engine: bool | None = None,
         model_id: str | None = None,
+        embedding_model: Any | None = None,
+        embedding_model_id: str | None = None,
     ) -> None:
+        if engine is None and embedding_model is None:
+            raise ValueError("SleekServingServer requires at least one of 'engine' or 'embedding_model'.")
+        if engine is not None and tokenizer is None:
+            raise ValueError("SleekServingServer requires 'tokenizer' when 'engine' is provided.")
         cfg = config if config is not None else ServerConfig()
         if close_engine is not None or model_id is not None:
             cfg = replace(
@@ -57,14 +137,25 @@ class SleekServingServer:
                 model_id=cfg.model_id if model_id is None else str(model_id),
                 close_engine=cfg.close_engine if close_engine is None else bool(close_engine),
             )
+        if embedding_model_id is not None:
+            norm_emb_id = str(embedding_model_id).strip()
+            if not norm_emb_id:
+                raise ValueError("embedding_model_id must be a non-empty string when provided.")
+            self.embedding_model_id: str | None = norm_emb_id
+        elif embedding_model is not None:
+            self.embedding_model_id = cfg.model_id
+        else:
+            self.embedding_model_id = None
+
         self.config: ServerConfig = cfg
         self._engine = engine
+        self._embedding_model = embedding_model
         self.tokenizer = tokenizer
 
-        ws = getattr(engine, "ws", None)
+        ws = getattr(engine, "ws", None) if engine is not None else None
         self.engine_max_seq: int | None = int(ws.max_seq) if ws is not None and hasattr(ws, "max_seq") else None
-        raw_eos = getattr(engine, "_eos_ids", None)
-        if raw_eos is None:
+        raw_eos = getattr(engine, "_eos_ids", None) if engine is not None else None
+        if raw_eos is None and engine is not None:
             e_cfg = getattr(engine, "cfg", None)
             raw_eos = getattr(e_cfg, "eos_token_ids", ()) if e_cfg is not None else ()
         self._eos_ids: frozenset[int] = frozenset(int(x) for x in (raw_eos or ()))
@@ -75,6 +166,7 @@ class SleekServingServer:
         self._sched_lock = threading.Lock()
         self._sched_cond = threading.Condition(self._sched_lock)
         self._pending_submissions: collections.deque[_PendingSubmission] = collections.deque()
+        self._pending_embeddings: collections.deque[_EmbeddingSubmission] = collections.deque()
         self._stats_requests: collections.deque[_StatsRequest] = collections.deque()
         self._active_handles: dict[int, _PendingSubmission] = {}
 
@@ -102,6 +194,30 @@ class SleekServingServer:
         self._httpd: _SleekHTTPServer | None = None
         self._bound_host: str = cfg.host
         self._bound_port: int = cfg.port
+
+    @classmethod
+    def from_embedding_model(
+        cls,
+        embedding_model: Any,
+        config: ServerConfig | None = None,
+        *,
+        tokenizer: Any = None,
+        model_id: str | None = None,
+        embedding_model_id: str | None = None,
+        close_engine: bool | None = None,
+    ) -> "SleekServingServer":
+        """Construct an embeddings-only ``SleekServingServer`` (``engine=None``)."""
+        if embedding_model is None:
+            raise ValueError("embedding_model must not be None.")
+        return cls(
+            engine=None,
+            tokenizer=tokenizer,
+            config=config,
+            close_engine=close_engine,
+            model_id=model_id,
+            embedding_model=embedding_model,
+            embedding_model_id=embedding_model_id,
+        )
 
     # ------------------------------------------------------------------ Properties
 
@@ -135,6 +251,7 @@ class SleekServingServer:
             if self._engine_closed:
                 raise RuntimeError("Cannot restart SleekServingServer after its engine has been closed.")
             self._stopping = False
+            self._scheduler_error = None
             self._stop_event.clear()
             self._ready_event.clear()
             self._started_mono = time.monotonic()
@@ -230,12 +347,17 @@ class SleekServingServer:
             if self._engine_closed:
                 return
             self._engine_closed = True
-            close_fn = getattr(self._engine, "close", None)
-            if callable(close_fn):
-                try:
-                    close_fn()
-                except Exception:
-                    pass
+            for obj in (self._engine, self._embedding_model):
+                if obj is None:
+                    continue
+                if obj is self._embedding_model and self._embedding_model is self._engine:
+                    continue
+                close_fn = getattr(obj, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
 
     def __enter__(self) -> "SleekServingServer":
         return self.start()
@@ -255,6 +377,8 @@ class SleekServingServer:
         top_p: float,
         seed: int | None,
     ) -> _PendingSubmission:
+        if self._engine is None:
+            raise ValueError("No generation engine is configured on this server.")
         handle = _PendingSubmission(
             prompt_ids=list(prompt_ids),
             max_tokens=int(max_tokens),
@@ -270,6 +394,32 @@ class SleekServingServer:
             self._sched_cond.notify()
         return handle
 
+    def submit_embedding(
+        self,
+        *,
+        inputs: list[str] | list[list[int]],
+        is_token_ids: bool,
+        dimensions: int | None,
+    ) -> _EmbeddingSubmission:
+        if self._embedding_model is None:
+            raise ValueError("No embedding_model is configured on this server.")
+        handle = _EmbeddingSubmission(
+            inputs=inputs,
+            is_token_ids=bool(is_token_ids),
+            dimensions=dimensions,
+        )
+        with self._sched_cond:
+            if self._stopping:
+                raise RuntimeError("Server is shutting down and not accepting new requests.")
+            self._pending_embeddings.append(handle)
+            self._sched_cond.notify()
+        return handle
+
+    def cancel_embedding(self, handle: _EmbeddingSubmission) -> None:
+        handle.cancel_event.set()
+        with self._sched_cond:
+            self._sched_cond.notify()
+
     def cancel_request(self, handle: _PendingSubmission, *, reason: str = "cancelled") -> None:
         if reason == "stop":
             handle.completed_by_stop = True
@@ -278,6 +428,8 @@ class SleekServingServer:
             self._sched_cond.notify()
 
     def _get_engine_stats(self, *, refresh: bool = True) -> dict[str, Any]:
+        if self._engine is None:
+            return {}
         sched_thread = self._sched_thread
         if refresh and sched_thread is not None and sched_thread.is_alive() and not self._stopping:
             req = _StatsRequest()
@@ -308,7 +460,7 @@ class SleekServingServer:
         tok_decoded = int(est.get("total_tokens_decoded", 0))
 
         with self._sched_lock:
-            pending_subs = len(self._pending_submissions)
+            pending_subs = len(self._pending_submissions) + len(self._pending_embeddings)
         with self._metrics_lock:
             req_total = self._requests_total
             req_active = self._requests_active
@@ -317,8 +469,13 @@ class SleekServingServer:
             ttft_cnt = self._ttft_count
             tpot_cnt = self._tpot_count
 
+        display_model = (
+            self.config.model_id
+            if self._engine is not None
+            else (self.embedding_model_id or self.config.model_id)
+        )
         return {
-            "model": self.config.model_id,
+            "model": display_model,
             "weights_dtype": weights_dtype,
             "active_requests": req_active,
             "pending_submissions": pending_subs,
@@ -354,15 +511,22 @@ class SleekServingServer:
         }
 
     def models_payload(self) -> dict[str, Any]:
+        ids: list[str] = []
+        if self._engine is not None:
+            ids.append(self.config.model_id)
+        if self._embedding_model is not None and self.embedding_model_id is not None:
+            if self.embedding_model_id not in ids:
+                ids.append(self.embedding_model_id)
         return {
             "object": "list",
             "data": [
                 {
-                    "id": self.config.model_id,
+                    "id": mid,
                     "object": "model",
                     "created": self._created_ts,
                     "owned_by": "sleek",
                 }
+                for mid in ids
             ],
         }
 
@@ -430,6 +594,8 @@ class SleekServingServer:
     # ------------------------------------------------------------------ Scheduler Thread (Owns ALL Engine Calls)
 
     def _safe_engine_stats(self) -> dict[str, Any]:
+        if self._engine is None:
+            return {}
         stats_fn = getattr(self._engine, "stats", None)
         if not callable(stats_fn):
             return {}
@@ -487,6 +653,8 @@ class SleekServingServer:
             reqs.pop(rid, None)
 
     def _engine_has_pending(self) -> bool:
+        if self._engine is None:
+            return False
         fn = getattr(self._engine, "has_pending_work", None)
         if callable(fn):
             return bool(fn())
@@ -504,25 +672,173 @@ class SleekServingServer:
             sr.result = dict(snap)
             sr.event.set()
 
+    def _invoke_embedding_model(
+        self,
+        inputs: list[str] | list[list[int]],
+        *,
+        is_token_ids: bool,
+        dimensions: int | None,
+    ) -> tuple[Any, int | None]:
+        model = self._embedding_model
+        if model is None:
+            raise ValueError("No embedding_model is configured on this server.")
+        prep_fn = getattr(model, "_prepare_token_sequences", None)
+        encode_fn = getattr(model, "encode", None)
+
+        if is_token_ids:
+            embed_ids_fn = getattr(model, "embed_ids", None)
+            if callable(embed_ids_fn):
+                return embed_ids_fn(inputs, dimensions=dimensions), None
+            if callable(prep_fn) and callable(encode_fn):
+                eff_max_len = _resolve_embedding_max_len(model, is_token_ids=True)
+                pooling = str(
+                    getattr(model, "default_pooling", None)
+                    or ("cls" if bool(getattr(model, "is_encoder", False)) else "last_token")
+                )
+                seqs = prep_fn(
+                    inputs,
+                    pooling=pooling,
+                    max_length=eff_max_len,
+                    instruction=None,
+                    add_eos=None,
+                )
+                prompt_tokens = sum(len(s) for s in seqs)
+                out = encode_fn(
+                    seqs,
+                    dim=dimensions,
+                    normalize=True,
+                    return_device=False,
+                    dtype="float32",
+                    add_eos=False,
+                    max_length=eff_max_len,
+                )
+                return out, prompt_tokens
+            if callable(encode_fn):
+                return encode_fn(inputs, dim=dimensions, normalize=True, return_device=False, dtype="float32"), None
+            encode_ids_fn = getattr(model, "encode_token_ids", None)
+            if callable(encode_ids_fn):
+                prompt_tokens = sum(len(s) for s in inputs)
+                out = encode_ids_fn(inputs, dim=dimensions, normalize=True, return_device=False, dtype="float32")
+                return out, prompt_tokens
+            raise ValueError("Configured embedding_model does not support token ID inputs.")
+
+        embed_fn = getattr(model, "embed", None)
+        if callable(embed_fn):
+            return embed_fn(inputs, dimensions=dimensions), None
+        if callable(prep_fn) and callable(encode_fn):
+            eff_max_len = _resolve_embedding_max_len(model, is_token_ids=False)
+            is_encoder = bool(getattr(model, "is_encoder", False))
+            pooling = str(getattr(model, "default_pooling", None) or ("cls" if is_encoder else "last_token"))
+            model_tok = getattr(model, "tokenizer", None)
+            if model_tok is None:
+                if self.tokenizer is None:
+                    raise ValueError(
+                        "Configured embedding_model has no tokenizer configured "
+                        "(pass token IDs or configure a server tokenizer)."
+                    )
+                model_cfg = getattr(model, "config", None)
+                if model_cfg is None:
+                    model_cfg = getattr(model, "cfg", None)
+                seqs = _tokenize_for_embedding_model(
+                    self.tokenizer,
+                    inputs,  # type: ignore[arg-type]
+                    is_encoder=is_encoder,
+                    cfg=model_cfg,
+                    max_len=eff_max_len,
+                    pooling=pooling,
+                )
+            else:
+                seqs = prep_fn(
+                    inputs,
+                    pooling=pooling,
+                    max_length=eff_max_len,
+                    instruction=None,
+                    add_eos=None,
+                )
+            prompt_tokens = sum(len(s) for s in seqs)
+            out = encode_fn(
+                seqs,
+                dim=dimensions,
+                normalize=True,
+                return_device=False,
+                dtype="float32",
+                add_eos=False,
+                max_length=eff_max_len,
+            )
+            return out, prompt_tokens
+        if callable(encode_fn):
+            return encode_fn(inputs, dim=dimensions, normalize=True, return_device=False, dtype="float32"), None
+        encode_ids_fn = getattr(model, "encode_token_ids", None)
+        if callable(encode_ids_fn):
+            tok = getattr(model, "tokenizer", None)
+            if tok is None:
+                tok = self.tokenizer
+            if tok is None:
+                raise ValueError("Configured embedding_model only accepts token ID inputs (no tokenizer configured).")
+            ws = getattr(model, "workspace", None)
+            caps: list[int] = []
+            if ws is not None:
+                for attr in ("max_seq", "max_tokens"):
+                    val = getattr(ws, attr, None)
+                    if _is_strict_int(val) and val > 0:
+                        caps.append(int(val))
+            eff_max_len_enc: int | None = min(caps) if caps else None
+            model_cfg = getattr(model, "config", None)
+            if model_cfg is None:
+                model_cfg = getattr(model, "cfg", None)
+            seqs = _tokenize_for_embedding_model(
+                tok,
+                inputs,  # type: ignore[arg-type]
+                is_encoder=True,
+                cfg=model_cfg,
+                max_len=eff_max_len_enc,
+            )
+            prompt_tokens = sum(len(s) for s in seqs)
+            out = encode_ids_fn(seqs, dim=dimensions, normalize=True, return_device=False, dtype="float32")
+            return out, prompt_tokens
+        raise TypeError("Configured embedding_model must implement embed()/embed_ids() or encode().")
+
+    def _run_embedding_on_scheduler(self, handle: _EmbeddingSubmission) -> None:
+        if handle.cancel_event.is_set():
+            handle.cancelled = True
+            handle.done_event.set()
+            return
+        try:
+            handle.embeddings, handle.prompt_tokens = self._invoke_embedding_model(
+                handle.inputs,
+                is_token_ids=handle.is_token_ids,
+                dimensions=handle.dimensions,
+            )
+        except Exception as exc:
+            handle.error = exc
+        finally:
+            handle.done_event.set()
+
     def _scheduler_loop(self) -> None:
         pending_batch: collections.deque[_PendingSubmission] = collections.deque()
         stats_waiters: list[_StatsRequest] = []
+        graceful_stop = False
         try:
             self._publish_stats_snapshot([])
             self._ready_event.set()
 
             while True:
-                # 1. Drain pending submissions and stats waiters
+                # 1. Drain pending generation submissions and stats waiters; pop at most 1 embedding
+                #    submission per tick so len(self._pending_embeddings) stays exact for /health.
                 had_new_subs = False
+                emb_handle: _EmbeddingSubmission | None = None
                 with self._sched_cond:
                     while self._pending_submissions:
                         pending_batch.append(self._pending_submissions.popleft())
+                        had_new_subs = True
+                    if self._pending_embeddings and not self._stopping:
+                        emb_handle = self._pending_embeddings.popleft()
                         had_new_subs = True
                     while self._stats_requests:
                         stats_waiters.append(self._stats_requests.popleft())
                     stopping = self._stopping
 
-                # 2. Admit newly submitted requests into engine
+                # 2. Admit newly submitted generation requests into engine
                 while pending_batch:
                     handle = pending_batch.popleft()
                     if stopping or handle.cancel_event.is_set():
@@ -530,6 +846,14 @@ class SleekServingServer:
                             _TokenEvent(
                                 kind="cancelled" if handle.cancel_event.is_set() else "error",
                                 error=None if handle.cancel_event.is_set() else RuntimeError("Server shutting down."),
+                            )
+                        )
+                        continue
+                    if self._engine is None:
+                        handle.out_queue.put(
+                            _TokenEvent(
+                                kind="error",
+                                error=ValueError("No generation engine is configured on this server."),
                             )
                         )
                         continue
@@ -555,7 +879,7 @@ class SleekServingServer:
                         self._requests_active = len(self._active_handles)
                     handle.out_queue.put(_TokenEvent(kind="accepted"))
 
-                # 3. Process cancelled handles before running a GPU step
+                # 3. Process cancelled generation handles before running a GPU step
                 cancelled_rids = [rid for rid, h in self._active_handles.items() if h.cancel_event.is_set()]
                 for rid in cancelled_rids:
                     h = self._active_handles.pop(rid)
@@ -570,16 +894,31 @@ class SleekServingServer:
 
                 # 4. Handle shutdown
                 if stopping:
+                    graceful_stop = True
                     for rid, h in list(self._active_handles.items()):
                         self._cancel_engine_request(rid)
                         h.out_queue.put(_TokenEvent(kind="error", error=RuntimeError("Server shutting down.")))
                     self._active_handles.clear()
+                    draining_emb: list[_EmbeddingSubmission] = []
+                    with self._sched_lock:
+                        while self._pending_embeddings:
+                            draining_emb.append(self._pending_embeddings.popleft())
+                    for emb_h in draining_emb:
+                        emb_h.shutting_down = True
+                        emb_h.error = RuntimeError("Server shutting down.")
+                        emb_h.done_event.set()
                     self._publish_stats_snapshot(stats_waiters)
                     stats_waiters = []
                     break
 
+                # 4b. Run at most one embedding request per iteration to interleave fairly with generation
+                did_embedding = False
+                if emb_handle is not None:
+                    self._run_embedding_on_scheduler(emb_handle)
+                    did_embedding = True
+
                 # 5. Execute one continuous-batching GPU step if work exists
-                if self._active_handles or self._engine_has_pending():
+                if self._engine is not None and (self._active_handles or self._engine_has_pending()):
                     try:
                         emitted = self._engine.step()
                     except Exception as exc:
@@ -683,6 +1022,15 @@ class SleekServingServer:
                     stats_waiters = []
                     continue
 
+                if did_embedding:
+                    with self._sched_lock:
+                        has_more_emb = bool(self._pending_embeddings)
+                    if has_more_emb:
+                        if stats_waiters:
+                            self._publish_stats_snapshot(stats_waiters)
+                            stats_waiters = []
+                        continue
+
                 # 6. Idle: fulfill any stats waiters, then block until woken by submission/cancel/stats/stop
                 if stats_waiters or cancelled_rids or had_new_subs:
                     self._publish_stats_snapshot(stats_waiters)
@@ -692,6 +1040,7 @@ class SleekServingServer:
                     if (
                         not self._stopping
                         and not self._pending_submissions
+                        and not self._pending_embeddings
                         and not self._stats_requests
                         and not self._active_handles
                     ):
@@ -699,7 +1048,20 @@ class SleekServingServer:
         except Exception as exc:
             self._scheduler_error = exc
         finally:
-            stop_err = RuntimeError("server scheduler stopped")
+            draining_emb_final: list[_EmbeddingSubmission] = []
+            with self._sched_cond:
+                graceful_stop = graceful_stop or self._stopping
+                self._stopping = True
+                while self._pending_submissions:
+                    sub = self._pending_submissions.popleft()
+                    pending_batch.append(sub)
+                while self._pending_embeddings:
+                    draining_emb_final.append(self._pending_embeddings.popleft())
+                while self._stats_requests:
+                    stats_waiters.append(self._stats_requests.popleft())
+                self._sched_cond.notify_all()
+
+            stop_err = RuntimeError("Server shutting down." if graceful_stop else "server scheduler stopped")
             active_items = list(self._active_handles.items())
             self._active_handles.clear()
             for rid, h in active_items:
@@ -713,18 +1075,14 @@ class SleekServingServer:
                 pending_h = pending_batch.popleft()
                 pending_h.out_queue.put(_TokenEvent(kind="error", error=stop_err))
 
+            for emb_h in draining_emb_final:
+                emb_h.shutting_down = graceful_stop
+                emb_h.error = stop_err
+                emb_h.done_event.set()
+
             with self._metrics_lock:
                 self._requests_active = 0
                 cached_snap = dict(self._cached_engine_stats)
-
-            with self._sched_cond:
-                self._stopping = True
-                while self._pending_submissions:
-                    sub = self._pending_submissions.popleft()
-                    sub.out_queue.put(_TokenEvent(kind="error", error=stop_err))
-                while self._stats_requests:
-                    stats_waiters.append(self._stats_requests.popleft())
-                self._sched_cond.notify_all()
 
             for sr in stats_waiters:
                 sr.result = dict(cached_snap)
