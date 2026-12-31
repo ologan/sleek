@@ -63,6 +63,7 @@ class _AotCObjectRunner:
     def __init__(self, obj: Any, name: str) -> None:
         self.obj = obj
         self.name = name
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(obj)
         schema: list[tuple[str, Any, bool, bool]] = []
         # Wrapper params end with `cudaStream_t stream`.
         for p in obj.params[:-1]:
@@ -133,6 +134,13 @@ class _AotCObjectRunner:
         self.obj.entry(arr_addr, n_ptrs)
         if c_ret.value:
             raise RuntimeError(f"{self.name}: AOT kernel launch failed with CUDA error {c_ret.value}")
+        if capturing:
+            _capture.record_kernel_launch(
+                self.name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_handle,
+            )
 
 
 def _get_serving_runner(

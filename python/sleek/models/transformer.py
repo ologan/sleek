@@ -177,7 +177,9 @@ class InferenceWorkspace:
     rope_attention_factor: float = 1.0
     last_token_only: bool = False
     generation: int = field(default_factory=lambda: next(_WS_GEN))
-    _graph_cache: dict[tuple[int, int, bool, bool], sleek.cuda.CUDAGraph] = field(default_factory=dict, repr=False)
+    _graph_cache: dict[tuple[int, int, bool, bool, int, int, int], sleek.cuda.CUDAGraph] = field(
+        default_factory=dict, repr=False
+    )
     _while_graph_cache: dict[tuple, object] = field(default_factory=dict, repr=False)
     _prefill_graph_cache: dict[tuple[int, int, int, bool, int, bool], sleek.cuda.CUDAGraph] = field(
         default_factory=dict, repr=False
@@ -195,6 +197,8 @@ class InferenceWorkspace:
         last_token_only: bool = False,
     ) -> "InferenceWorkspace":
         bf16 = sleek.bfloat16
+        if isinstance(n_splits, bool) or not isinstance(n_splits, int) or n_splits < 1:
+            raise ValueError(f"n_splits must be a positive integer (not bool), got {n_splits!r}")
         last_tok_only = bool(last_token_only)
         logits_rows = 1 if last_tok_only else max_prefill
         _, attn_factor = compute_rope_inv_freq(
@@ -616,6 +620,28 @@ class CausalLM:
             return ws.logits[:1] if last_tok_only else ws.logits[:t_len]
         return self._prefill_body(t_len, ws, use_tc=use_tc, window=window, last_token_only=last_tok_only)
 
+    def _validate_decode_splits(self, ws: InferenceWorkspace) -> tuple[int, int, int]:
+        """Pure-integer, capture-safe validation of ``ws.n_splits`` against ``ws.part_o``/``ws.part_ml``."""
+        raw_ns = ws.n_splits
+        if isinstance(raw_ns, bool) or not isinstance(raw_ns, int) or raw_ns < 1:
+            raise ValueError(f"ws.n_splits must be a positive integer (not bool), got {raw_ns!r}")
+        ns = int(raw_ns)
+        if ws.part_o is None or ws.part_ml is None:
+            raise ValueError("ws.part_o and ws.part_ml must be allocated for decode_step")
+        need_rows = int(self.cfg.num_attention_heads) * ns
+        po_shape = tuple(int(d) for d in ws.part_o.shape)
+        pml_shape = tuple(int(d) for d in ws.part_ml.shape)
+        if len(po_shape) < 2 or po_shape[0] < need_rows or po_shape[1] < int(self.cfg.head_dim):
+            raise ValueError(
+                f"ws.part_o shape {po_shape} too small for n_splits={ns} "
+                f"(need >= ({need_rows}, {int(self.cfg.head_dim)}))"
+            )
+        if len(pml_shape) < 2 or pml_shape[0] < need_rows or pml_shape[1] < 2:
+            raise ValueError(
+                f"ws.part_ml shape {pml_shape} too small for n_splits={ns} (need >= ({need_rows}, 2))"
+            )
+        return ns, int(ws.part_o.data_ptr()), int(ws.part_ml.data_ptr())
+
     def decode_step(self, ws: InferenceWorkspace, *, use_fused: bool = True,
                     use_pdl: bool | None = None) -> sleek.Tensor:
         """One 100% CUDAGraph-capturable autoregressive decode step (reads ``ws.cur_tok[0]`` and ``ws.pos_dev[0]``).
@@ -633,6 +659,7 @@ class CausalLM:
         pt = 1 if pdl else 0
         cfg = self.cfg
         wg, wsg = self.weights.generation, ws.generation
+        ns, po_ptr, pml_ptr = self._validate_decode_splits(ws)
         h0 = ws.h0[:1]
         h1 = ws.h1[:1]
         normed = ws.normed[:1]
@@ -715,16 +742,16 @@ class CausalLM:
                     interleaved=bool(inter), t_len=1, kernel_fn=kfn, cache=self._lcache, tag=("dcf_rope", wg, wsg, i, pt),
                 )
                 self._run_cached(
-                    ("dcf_as", wg, wsg, i, pt), k_split,
+                    ("dcf_as", wg, wsg, i, pt, ns, po_ptr, pml_ptr), k_split,
                     q=qr, k_cache=ws.kv_cache.k[i], v_cache=ws.kv_cache.v[i], pos_dev=ws.pos_dev,
                     part_o=ws.part_o, part_ml=ws.part_ml,
                     h_q=cfg.num_attention_heads, h_kv=cfg.num_key_value_heads,
-                    head_dim=cfg.head_dim, n_splits=ws.n_splits, scale=sc,
+                    head_dim=cfg.head_dim, n_splits=ns, scale=sc,
                 )
                 self._run_cached(
-                    ("dcf_am", wg, wsg, i, pt), k_merge,
+                    ("dcf_am", wg, wsg, i, pt, ns, po_ptr, pml_ptr), k_merge,
                     part_o=ws.part_o, part_ml=ws.part_ml, o=ao,
-                    h_q=cfg.num_attention_heads, head_dim=cfg.head_dim, n_splits=ws.n_splits,
+                    h_q=cfg.num_attention_heads, head_dim=cfg.head_dim, n_splits=ns,
                 )
                 layers_mod.linear_gemv_residual_bf16(
                     ao, lw.o_proj, h0, h1, n_dim=cfg.hidden_size, k_dim=cfg.q_dim,
@@ -802,16 +829,16 @@ class CausalLM:
                     interleaved=bool(inter), t_len=1, kernel_fn=kfn, cache=self._lcache, tag=("dcu_rope", wg, wsg, i, pt),
                 )
                 self._run_cached(
-                    ("dcu_as", wg, wsg, i, pt), k_split,
+                    ("dcu_as", wg, wsg, i, pt, ns, po_ptr, pml_ptr), k_split,
                     q=qr, k_cache=ws.kv_cache.k[i], v_cache=ws.kv_cache.v[i], pos_dev=ws.pos_dev,
                     part_o=ws.part_o, part_ml=ws.part_ml,
                     h_q=cfg.num_attention_heads, h_kv=cfg.num_key_value_heads,
-                    head_dim=cfg.head_dim, n_splits=ws.n_splits, scale=sc,
+                    head_dim=cfg.head_dim, n_splits=ns, scale=sc,
                 )
                 self._run_cached(
-                    ("dcu_am", wg, wsg, i, pt), k_merge,
+                    ("dcu_am", wg, wsg, i, pt, ns, po_ptr, pml_ptr), k_merge,
                     part_o=ws.part_o, part_ml=ws.part_ml, o=ao,
-                    h_q=cfg.num_attention_heads, head_dim=cfg.head_dim, n_splits=ws.n_splits,
+                    h_q=cfg.num_attention_heads, head_dim=cfg.head_dim, n_splits=ns,
                 )
                 layers_mod.linear_gemv_bf16(ao, lw.o_proj, op, n_dim=cfg.hidden_size, k_dim=cfg.q_dim, kernel_fn=kfn, cache=self._lcache, tag=("dcu_o", wg, wsg, i, pt))
                 layers_mod.residual_add_bf16(h0, op, h1, t_len=1, cols=cfg.hidden_size, kernel_fn=kfn, cache=self._lcache, tag=("dcu_add0", wg, wsg, i, pt))
@@ -851,7 +878,8 @@ class CausalLM:
                              use_fused: bool = True, use_pdl: bool | None = None) -> sleek.cuda.CUDAGraph:
         """Capture (or retrieve from generation-keyed cache) one full decode step into an uploaded ``CUDAGraph``."""
         pdl = self._resolve_pdl(use_pdl)
-        key = (self.weights.generation, ws.generation, bool(use_fused), pdl)
+        n_splits, po_ptr, pml_ptr = self._validate_decode_splits(ws)
+        key = (self.weights.generation, ws.generation, bool(use_fused), pdl, n_splits, po_ptr, pml_ptr)
         cached = ws._graph_cache.get(key)
         if cached is not None:
             return cached
@@ -887,8 +915,9 @@ class CausalLM:
         from sleek.graph.conditional import build_decode_while_graph
 
         pdl = self._resolve_pdl(use_pdl)
+        n_splits, po_ptr, pml_ptr = self._validate_decode_splits(ws)
         eos_key = tuple(sorted({int(x) for x in eos_ids}))
-        key = (self.weights.generation, ws.generation, bool(use_fused), pdl, eos_key)
+        key = (self.weights.generation, ws.generation, bool(use_fused), pdl, n_splits, po_ptr, pml_ptr, eos_key)
         cached = ws._while_graph_cache.get(key)
         if cached is not None:
             return cached

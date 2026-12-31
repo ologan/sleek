@@ -20,7 +20,7 @@ from sleek import _capture, _native
 from sleek._aot import dsl_ptx_for, precompile_cute_factories
 from sleek._errors import CaptureError
 from sleek.cuda import CUDAGraph, Event, graph, synchronize
-from sleek.ptx import supports_v8_256b
+from sleek.ptx import supports_l2_256b_hint
 
 _COMPILE_TARGETS = ("sm_120a", "sm_100f")
 
@@ -140,7 +140,7 @@ def _check_ptx_strict(art, label: str, *, expect_pdl: bool = True) -> str:
 
 
 def test_build_multi_linear_desc_rows_per_cta_and_fmt_ids():
-    """Preserve fmt_id mapping (0=BF16, 1=MXFP8, 2=NVFP4) and support rows_per_cta in (4, 64)."""
+    """Preserve fmt_id mapping (0=BF16, 1=MXFP8, 2=NVFP4) and support rows_per_cta in (4, 32, 64)."""
     assert Q._MULTI_FMT_TO_ID["bf16"] == 0
     assert Q._MULTI_FMT_TO_ID["bfloat16"] == 0
     assert Q._MULTI_FMT_TO_ID["mxfp8"] == 1
@@ -161,13 +161,19 @@ def test_build_multi_linear_desc_rows_per_cta_and_fmt_ids():
     assert int(d4[2, 6]) == 0x50000 + 111 * 2
     assert int(d4[0, 2]) == 201
 
+    d32, t32 = Q.build_multi_linear_desc(segs, rows_per_cta=32)
+    assert t32 == 1 + 3 + 1
+    assert (int(d32[0, 0] & 0xFFFFFFFF), int(d32[0, 0] >> 32)) == (0, 1)
+    assert (int(d32[1, 0] & 0xFFFFFFFF), int(d32[1, 0] >> 32)) == (1, 4)
+    assert (int(d32[2, 0] & 0xFFFFFFFF), int(d32[2, 0] >> 32)) == (4, 5)
+
     d64, t64 = Q.build_multi_linear_desc(segs, rows_per_cta=64)
     assert t64 == 1 + 2 + 1
     assert (int(d64[0, 0] & 0xFFFFFFFF), int(d64[0, 0] >> 32)) == (0, 1)
     assert (int(d64[1, 0] & 0xFFFFFFFF), int(d64[1, 0] >> 32)) == (1, 3)
     assert (int(d64[2, 0] & 0xFFFFFFFF), int(d64[2, 0] >> 32)) == (3, 4)
 
-    for bad in (0, -4, 32, 128):
+    for bad in (0, -4, 16, 128):
         with pytest.raises(ValueError, match="rows_per_cta"):
             Q.build_multi_linear_desc(segs, rows_per_cta=bad)
     with pytest.raises(TypeError, match="rows_per_cta"):
@@ -175,8 +181,9 @@ def test_build_multi_linear_desc_rows_per_cta_and_fmt_ids():
 
 
 def test_multi_linear_gemm_scratch_shape_and_aot_specs_cpu():
-    """Verify scratch shape, 7-spec bundle, pre-Hopper PDL clamp, v8_256b L2 gating, and dedup under include_gemm."""
+    """Verify scratch shape, 12-spec bundle, pre-Hopper PDL clamp, L2::256B gating, and dedup under include_gemm."""
     assert Q.multi_linear_gemm_scratch_shape(7, 16, 4) == (4, 16, 448)
+    assert Q.multi_linear_gemm_scratch_shape(7, 16, 4, rows_per_cta=32) == (4, 16, 224)
     with pytest.raises(ValueError, match="total_ctas"):
         Q.multi_linear_gemm_scratch_shape(0, 16, 2)
     with pytest.raises(TypeError, match="split_k"):
@@ -184,10 +191,10 @@ def test_multi_linear_gemm_scratch_shape_and_aot_specs_cpu():
 
     for tgt in ("sm_80", "sm_89", "sm_100f", "sm_100a", "sm_103f", "sm_120a"):
         specs = Q.list_multi_linear_gemm_aot_specs(tgt, pdl=True)
-        assert len(specs) == 7
+        assert len(specs) == 12
         names = [s["name"] for s in specs]
-        assert len(set(names)) == 7
-        want_l2 = supports_v8_256b(tgt)
+        assert len(set(names)) == 12
+        want_l2 = supports_l2_256b_hint(tgt)
         for s in specs:
             assert s["allow_spill"] is False
             if s["qualname"] == "make_multi_linear_gemm_kernel":
@@ -200,9 +207,9 @@ def test_multi_linear_gemm_scratch_shape_and_aot_specs_cpu():
                 assert not s["name"].endswith("_nopdl")
 
         gemm_bundle = Q.list_quant_gemm_aot_specs(tgt)
-        assert len(gemm_bundle) == 77
+        assert len(gemm_bundle) == 94
         gemm_names = [s["name"] for s in gemm_bundle]
-        assert len(set(gemm_names)) == 77
+        assert len(set(gemm_names)) == 94
         assert set(names).issubset(set(gemm_names))
 
     # precompile_quant_kernels includes multi_linear_gemm ONLY under include_gemm=True
@@ -214,8 +221,8 @@ def test_multi_linear_gemm_scratch_shape_and_aot_specs_cpu():
         assert not any(n.startswith("sleek_multi_linear_gemm") for n in captured)
         captured.clear()
         Q.precompile_quant_kernels("sm_120a", include_gemm=True, include_gemv=False, include_multi_linear=False)
-        assert sum(n.startswith("sleek_multi_linear_gemm") for n in captured) == 6
-        assert sum(n.startswith("sleek_multi_linear_splitk_reduce") for n in captured) == 1
+        assert sum(n.startswith("sleek_multi_linear_gemm") for n in captured) == 10
+        assert sum(n.startswith("sleek_multi_linear_splitk_reduce") for n in captured) == 2
         assert len(captured) == len(set(captured))
     finally:
         Q.precompile_cute_factories = orig_pc  # type: ignore[assignment]
@@ -313,7 +320,7 @@ def test_multi_linear_gemm_validation_device_key_and_capture_safety_cpu(monkeypa
         # Warm Stage-1 Split-K, cold Stage-2 reducer: must raise CaptureError BEFORE Stage-1 launch!
         l_sk, c_sk = _mk_launcher("sk")
         l_red, c_red = _mk_launcher("red")
-        _cute_ops._QUANT_RUNNER_CACHE[("multi_linear_gemm", 0, "sm_120a", 16, True, True, False)] = l_sk
+        _cute_ops._QUANT_RUNNER_CACHE[("multi_linear_gemm", 0, "sm_120a", 16, True, True, True)] = l_sk
         launches.clear()
         with pytest.raises(CaptureError):
             Q.multi_linear_gemm(x, desc, 4, 3, split_k=2, scratch=ws, keep_tensors=(keep_out,), target="sm_120a")
@@ -372,20 +379,20 @@ def test_multi_linear_gemm_validation_device_key_and_capture_safety_cpu(monkeypa
 
 @pytest.mark.compile
 def test_multi_linear_gemm_compile_zero_spill_and_ptx_strict():
-    """Compile all 7 multi_linear_gemm specs on sm_120a & sm_100f (0 B spills, SLK-BAR-002 & SLK-PDL-003 clean)."""
+    """Compile all 12 multi_linear_gemm specs on sm_120a & sm_100f (0 B spills, SLK-BAR-002 & SLK-PDL-003 clean)."""
     all_specs: list[dict] = []
     for tgt in _COMPILE_TARGETS:
         specs = Q.list_multi_linear_gemm_aot_specs(tgt, pdl=True)
-        assert len(specs) == 7
+        assert len(specs) == 12
         all_specs.extend(specs)
 
     arts = precompile_cute_factories(all_specs)
-    assert len(arts) == 14
+    assert len(arts) == 24
     for sp, art in zip(all_specs, arts, strict=True):
         label = f"{sp['target']}:{sp['name']}"
         ptx = _check_ptx_strict(art, label, expect_pdl=True)
         if sp["qualname"] == "make_multi_linear_gemm_kernel":
-            if supports_v8_256b(sp["target"]):
+            if supports_l2_256b_hint(sp["target"]):
                 assert "L2::256B" in ptx, f"expected L2::256B in {label}"
             else:
                 assert "L2::256B" not in ptx, f"unexpected L2::256B in {label}"

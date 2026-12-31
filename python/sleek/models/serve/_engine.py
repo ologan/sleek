@@ -660,11 +660,15 @@ class ContinuousBatchEngine:
         return g
 
     def close(self) -> None:
-        """Destroy captured decode ``CUDAGraph`` immediately (safe before closing ``ProcessGroup`` / ``MulticastRank``)."""
-        g = self._decode_graph
+        """Destroy captured decode ``CUDAGraph`` and release all active KV blocks (idempotent)."""
+        g = getattr(self, "_decode_graph", None)
         self._decode_graph = None
-        if g is not None:
-            g.reset()
+        try:
+            if g is not None:
+                g.reset()
+        finally:
+            if getattr(self, "ws", None) is not None and getattr(self, "_requests", None) is not None:
+                self.reset()
 
     def __enter__(self) -> "ContinuousBatchEngine":
         return self

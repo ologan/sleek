@@ -1383,9 +1383,9 @@ class BidirectionalEncoder:
     ) -> sleek.cuda.CUDAGraph:
         """Capture (or retrieve from cache) an uploaded ``B=1`` bucket ``CUDAGraph`` sharing ``workspace`` (0 B extra VRAM).
 
-        Fail-closed PDL policy: ``linear_bf16`` may dispatch to ``splitk_bf16_gemm`` or hosted
-        ``bf16_gemm`` which do not emit ``griddepcontrol.wait``, so graph edges remain standard
-        dependency edges (never calling ``upgrade_pdl_edges()`` on mixed graphs).
+        Fail-closed PDL policy: ``linear_bf16`` may dispatch to hosted ``bf16_gemm`` (or
+        ``splitk_bf16_gemm(..., pdl=False)``) which do not emit ``griddepcontrol.wait``, so graph
+        edges remain standard dependency edges (never calling ``upgrade_pdl_edges()`` on mixed graphs).
         """
         ws = self.workspace
         key = (

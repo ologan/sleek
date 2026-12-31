@@ -87,15 +87,19 @@ _DOC_BLOCK_MASK_SPECS: tuple[tuple[str, str, tuple[type, ...]], ...] = (
 class _BlockMaskLauncher:
     """Thread-safe zero-allocation C-ABI scalar caller for an exported CuTe AOT ``_CObject``."""
 
-    __slots__ = ("_arg_types", "_cobj", "_entry", "_n_args", "_name", "_tls")
+    __slots__ = ("_arg_types", "_cobj", "_entry", "_n_args", "_name", "_tls", "_capture", "_pdl_safe", "_pdl_reason")
 
     def __init__(self, cobj: Any, arg_types: tuple[type, ...], *, name: str) -> None:
+        from ... import _capture
+
         self._cobj = cobj
         self._entry = cobj.entry
         self._arg_types = arg_types
         self._n_args = len(arg_types) + 2
         self._name = name
         self._tls = threading.local()
+        self._capture = _capture
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
 
     def launch(self, stream_handle: int, *values: Any) -> None:
         tls = self._tls
@@ -113,12 +117,23 @@ class _BlockMaskLauncher:
         slots, stream_slot, ret_slot, _arr, arr_addr = st
         for slot, val in zip(slots, values, strict=True):
             slot.value = val
-        stream_slot.value = int(stream_handle) if stream_handle else 0
+        st_h = int(stream_handle) if stream_handle else 0
+        stream_slot.value = st_h
         ret_slot.value = 0
         self._entry(arr_addr, self._n_args)
         rc = int(ret_slot.value)
         if rc:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed (cudaError {rc})")
+        cap = getattr(self, "_capture", None)
+        if cap is None:
+            from ... import _capture as cap
+        if cap.depth > 0:
+            cap.record_kernel_launch(
+                self._name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
 
 
 def _normalize_target(target: str) -> str:

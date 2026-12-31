@@ -878,6 +878,14 @@ def launch_moe_update_bias(
         cobj.entry(ctypes.addressof(args_arr), 6)
         if c_ret.value:
             raise RuntimeError(f"moe_update_bias_: Layer-2 AOT launch failed with cudaError {c_ret.value}")
+        if _capture.depth > 0:
+            pdl_safe, pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
+            _capture.record_kernel_launch(
+                "moe_update_bias_",
+                pdl_safe=pdl_safe,
+                reason=pdl_reason,
+                stream_handle=st_handle,
+            )
         _bump_version(score_bias)
         if foreign_ext is not None:
             _record_foreign_stream(score_bias, foreign_ext)

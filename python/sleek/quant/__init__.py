@@ -82,7 +82,9 @@ from ._gemm import (
     _get_mxfp8_gemm_runner as _get_mxfp8_gemm_runner,
     _get_nvfp4_modelopt_gemm_runner as _get_nvfp4_modelopt_gemm_runner,
     _get_quant_splitk_reduce_runner as _get_quant_splitk_reduce_runner,
+    choose_multi_linear_split_k,
     choose_quant_gemm_config,
+    choose_quant_gemm_tile_n,
     launch_multi_linear_gemm,
     launch_quant_gemm,
     list_multi_linear_gemm_aot_specs,
@@ -405,11 +407,12 @@ def _should_use_quant_gemv(
     if M <= 4:
         return True
     if M <= 8:
-        # Cold-L2 Blackwell crossover (sm_120a): NVFP4 SIMT e2m1 decode hits an occupancy/SM-pipe
-        # cliff at b_tile=8 (M=5..8), where Tier-2 Split-K TC GEMM (tile_m=16) wins 1.10x-2.06x
-        # across N>=256, K>=256. MXFP8 e4m3 decode stays faster on SMEM GEMV through M=8.
+        # Cold-L2 Blackwell crossover (sm_120a): both NVFP4 and MXFP8 SIMT b_tile=8 GEMV hit a
+        # warp-issue/barrier cliff at M=5..8, where Tier-2 Split-K TC GEMM (tile_m=16, P1-1..P1-3)
+        # wins across all N>=256, K>=256 (+8% to +124%). Explicit split_k=1 stays on SMEM GEMV
+        # above to guarantee 0-bit self-speculative verify parity.
         if (
-            kind == "nvfp4_modelopt"
+            kind in ("nvfp4_modelopt", "mxfp8")
             and can_split_k
             and x_dt in ("bfloat16", "float16")
             and N >= 256
@@ -872,6 +875,8 @@ def mxfp8_linear_infer(
 # Heterogeneous Single-Launch Mixed-Format Multi-Linear GEMV (BF16 + MXFP8 + NVFP4)
 # ---------------------------------------------------------------------------
 
+MULTI_LINEAR_GEMV_MAX_M: int = 4
+
 _MULTI_FMT_TO_ID: dict[Any, int] = {
     0: 0,
     "bf16": 0,
@@ -881,6 +886,47 @@ _MULTI_FMT_TO_ID: dict[Any, int] = {
     2: 2,
     "nvfp4": 2,
 }
+
+
+def _choose_multi_linear_gemm_rpc(M: int, total_n: int | None) -> int:
+    """Shared GEMM tile-N (``32`` vs ``64``) selector for :func:`choose_multi_linear_rows_per_cta` and :class:`MultiLinearGroup`."""
+    if total_n is not None and (
+        (M <= 8 and total_n <= 16384) or (M <= 32 and total_n <= 6144) or (M <= 64 and total_n <= 512)
+    ):
+        return 32
+    return 64
+
+
+def choose_multi_linear_rows_per_cta(
+    M: int,
+    *,
+    verify: bool = False,
+    total_n: int | None = None,
+) -> int:
+    """Return optimal ``rows_per_cta`` for mixed-format multi-linear dispatch (``4``=GEMV, ``32``/``64``=GEMM).
+
+    Routes decode ``M <= 4`` (and ``verify=True`` up to ``M <= 8`` for 0-bit parity) to
+    :func:`multi_linear_gemv` (``4``). Above that cutoff, returns ``32`` for small-batch wide
+    groups (``M <= 8, total_n <= 16384``), medium-width groups (``M <= 32, total_n <= 6144``),
+    or narrow-N groups (``M <= 64, total_n <= 512``) when ``total_n`` is provided, and ``64``
+    otherwise.
+    """
+    fn = "choose_multi_linear_rows_per_cta"
+    if isinstance(M, bool) or not isinstance(M, int):
+        raise TypeError(f"{fn}: M must be an int >= 1, got {type(M).__name__}")
+    if M < 1:
+        raise ValueError(f"{fn}: M must be >= 1, got {M}")
+    if not isinstance(verify, bool):
+        raise TypeError(f"{fn}: verify must be a bool, got {type(verify).__name__}")
+    if total_n is not None:
+        if isinstance(total_n, bool) or not isinstance(total_n, int):
+            raise TypeError(f"{fn}: total_n must be an int >= 1, got {type(total_n).__name__}")
+        if total_n < 1:
+            raise ValueError(f"{fn}: total_n must be >= 1, got {total_n}")
+    gemv_max = 8 if verify else MULTI_LINEAR_GEMV_MAX_M
+    if M <= gemv_max:
+        return 4
+    return _choose_multi_linear_gemm_rpc(M, total_n)
 
 
 def _resolve_ptr_u64(val: Any, name: str, fn: str) -> int:
@@ -899,19 +945,26 @@ def build_multi_linear_desc(
     segments: Sequence[Mapping[str, Any]],
     *,
     rows_per_cta: int = 4,
+    sort_heaviest_first: bool = True,
 ) -> tuple[np.ndarray, int]:
     """Build static GPU descriptor table ``np.uint64[n_segs, 8]`` and ``total_ctas`` for
-    :func:`multi_linear_gemv` (``rows_per_cta=4``) or :func:`multi_linear_gemm` (``rows_per_cta=64``).
+    :func:`multi_linear_gemv` (``rows_per_cta=4``) or :func:`multi_linear_gemm` (``rows_per_cta in (32, 64)``).
+
+    When ``sort_heaviest_first=True`` (default), segments are validated in original input order
+    (preserving exact input index error reporting) and then stable-sorted by format weight
+    (``BF16 -> MXFP8 -> NVFP4``) to eliminate heterogeneous wave-tail stragglers with 0-bit
+    identical numerical output.
     """
     fn = "build_multi_linear_desc"
     if isinstance(rows_per_cta, bool) or not isinstance(rows_per_cta, int):
-        raise TypeError(f"{fn}: rows_per_cta must be an int in (4, 64), got {type(rows_per_cta).__name__}")
-    if rows_per_cta not in (4, 64):
-        raise ValueError(f"{fn}: rows_per_cta must be in (4, 64), got {rows_per_cta}")
+        raise TypeError(f"{fn}: rows_per_cta must be an int in (4, 32, 64), got {type(rows_per_cta).__name__}")
+    if rows_per_cta not in (4, 32, 64):
+        raise ValueError(f"{fn}: rows_per_cta must be in (4, 32, 64), got {rows_per_cta}")
+    if not isinstance(sort_heaviest_first, bool):
+        raise TypeError(f"{fn}: sort_heaviest_first must be a bool, got {type(sort_heaviest_first).__name__}")
     rpc = int(rows_per_cta)
     n_segs = len(segments)
-    desc = np.zeros((n_segs, 8), dtype=np.uint64)
-    cta_cur = 0
+    parsed: list[tuple[int, int, int, int, int, int, int, int]] = []
     for idx, seg in enumerate(segments):
         raw_fmt = seg["fmt"]
         fmt_key = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else int(raw_fmt)
@@ -945,19 +998,27 @@ def build_multi_linear_desc(
         if (bias_ptr & 1) != 0:
             raise ValueError(f"{fn}: segment {idx} bias_ptr must be 2-byte aligned")
 
+        parsed.append((fmt_id, N_s, out_stride, w_ptr, sc_ptr, s2_ptr, out_ptr, bias_ptr))
+
+    if sort_heaviest_first:
+        parsed.sort(key=lambda item: item[0])
+
+    desc = np.zeros((n_segs, 8), dtype=np.uint64)
+    cta_cur = 0
+    for row_i, (fmt_id, N_s, out_stride, w_ptr, sc_ptr, s2_ptr, out_ptr, bias_ptr) in enumerate(parsed):
         cta_cnt = (N_s + rpc - 1) // rpc
         cta_end = cta_cur + cta_cnt
         if cta_end >= (1 << 32):
             raise ValueError(f"{fn}: total_ctas overflowed uint32 ({cta_end})")
 
-        desc[idx, 0] = np.uint64((cta_cur & 0xFFFFFFFF) | (cta_end << 32))
-        desc[idx, 1] = np.uint64((fmt_id & 0xFFFFFFFF) | (N_s << 32))
-        desc[idx, 2] = np.uint64(out_stride & 0xFFFFFFFF)
-        desc[idx, 3] = np.uint64(w_ptr)
-        desc[idx, 4] = np.uint64(sc_ptr)
-        desc[idx, 5] = np.uint64(s2_ptr)
-        desc[idx, 6] = np.uint64(out_ptr)
-        desc[idx, 7] = np.uint64(bias_ptr)
+        desc[row_i, 0] = np.uint64((cta_cur & 0xFFFFFFFF) | (cta_end << 32))
+        desc[row_i, 1] = np.uint64((fmt_id & 0xFFFFFFFF) | (N_s << 32))
+        desc[row_i, 2] = np.uint64(out_stride & 0xFFFFFFFF)
+        desc[row_i, 3] = np.uint64(w_ptr)
+        desc[row_i, 4] = np.uint64(sc_ptr)
+        desc[row_i, 5] = np.uint64(s2_ptr)
+        desc[row_i, 6] = np.uint64(out_ptr)
+        desc[row_i, 7] = np.uint64(bias_ptr)
         cta_cur = cta_end
 
     return np.ascontiguousarray(desc, dtype=np.uint64), int(cta_cur)
@@ -971,6 +1032,7 @@ def multi_linear_gemv(
     *,
     M: int | None = None,
     use_clc: bool | None = None,
+    keep_tensors: tuple[Any, ...] | list[Any] = (),
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
@@ -999,7 +1061,11 @@ def multi_linear_gemv(
     ns = int(n_segs)
     if ns > 0 and int(desc_gpu.numel()) < ns * 8:
         raise ValueError(f"{fn}: desc_gpu numel {int(desc_gpu.numel())} < required {ns * 8} for n_segs={ns}")
-    dev_items = [("x", x), ("desc_gpu", desc_gpu)]
+    extra_keep = tuple(t for t in keep_tensors if t is not None)
+    dev_items: list[tuple[str, Any]] = [("x", x), ("desc_gpu", desc_gpu)]
+    for i, kt in enumerate(extra_keep):
+        if getattr(kt, "is_cuda", False):
+            dev_items.append((f"keep_tensors[{i}]", kt))
     dev_idx = _check_same_cuda_device(dev_items, fn)
     _check_primary_cuda_device(dev_idx, fn)
     if m_eff == 0 or t_ctas <= 0 or ns <= 0:
@@ -1014,15 +1080,21 @@ def multi_linear_gemv(
             f"(grid_x <= {_MAX_GRID_X}, grid_y <= {_MAX_GRID_Y})"
         )
     eff_target = str(resolve_target(target))
-    st_handle = resolve_stream_handle(ref=_pick_stream_ref(dev_items), stream=stream)
+    stream_ref = _pick_stream_ref(dev_items)
+    eff_stream = resolve_stream(ref=stream_ref, stream=stream)
+    st_handle = resolve_stream_handle(ref=stream_ref, stream=eff_stream)
     use_pdl = bool(pdl) and supports_pdl(eff_target)
     if use_clc is None:
         eff_clc = (bt == 1) and supports_clc(eff_target)
     else:
         eff_clc = bool(use_clc) and (bt == 1) and supports_clc(eff_target)
     runner = _get_multi_linear_gemv_runner(eff_target, bt, eff_clc, use_pdl)
+    keep_all = (*extra_keep, desc_gpu, x)
     if _capture.depth > 0:
-        _capture.keep(x, desc_gpu)
+        _capture.keep(*keep_all)
+    with _allocation_stream(stream_ref, eff_stream) as foreign_ext:
+        for t in keep_all:
+            _record_foreign_stream(t, foreign_ext)
     runner.launch(
         st_handle,
         tensor_ptr_u64(x),
@@ -1032,7 +1104,7 @@ def multi_linear_gemv(
         int(ns),
         t_ctas,
         grid_y,
-        keep_tensors=(x, desc_gpu),
+        keep_tensors=keep_all,
     )
 
 
@@ -1043,7 +1115,8 @@ def multi_linear_gemm(
     n_segs: int,
     *,
     M: int | None = None,
-    split_k: int = 1,
+    split_k: int | str = 1,
+    rows_per_cta: int = 64,
     scratch: Any = None,
     keep_tensors: tuple[Any, ...] | list[Any] = (),
     target: str | None = None,
@@ -1058,12 +1131,336 @@ def multi_linear_gemm(
         n_segs,
         M=M,
         split_k=split_k,
+        rows_per_cta=rows_per_cta,
         scratch=scratch,
         keep_tensors=keep_tensors,
         target=target,
         stream=stream,
         pdl=pdl,
     )
+
+
+class MultiLinearGroup:
+    """Unified capture-safe dispatcher over heterogeneous mixed-format linear projections.
+
+    Prebuilds static LPT-ordered GPU descriptors (``rpc=4`` for :func:`multi_linear_gemv` and
+    ``rpc=32`` / ``rpc=64`` for :func:`multi_linear_gemm`) once outside CUDA Graph capture, and
+    routes each :meth:`forward` call automatically across decode GEMV, ``BN=32``/``BN=64`` TC
+    GEMM, and Split-K with zero per-call host allocations.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_segs: int,
+        total_n: int,
+        has_nvfp4: bool,
+        descs_np: dict[int, np.ndarray],
+        descs_gpu: dict[int, Any],
+        total_ctas_by_rpc: dict[int, int],
+        keep_tensors: tuple[Any, ...],
+        target: str | None,
+        include_gemv: bool,
+        include_gemm: bool,
+    ) -> None:
+        self._n_segs = int(n_segs)
+        self._total_n = int(total_n)
+        self._has_nvfp4 = bool(has_nvfp4)
+        self._descs_np = dict(descs_np)
+        self._descs_gpu = dict(descs_gpu)
+        self._total_ctas_by_rpc = dict(total_ctas_by_rpc)
+        self._keep_tensors = tuple(keep_tensors)
+        self._target = target
+        self._include_gemv = bool(include_gemv)
+        self._include_gemm = bool(include_gemm)
+
+    @property
+    def n_segs(self) -> int:
+        return self._n_segs
+
+    @property
+    def total_n(self) -> int:
+        return self._total_n
+
+    @property
+    def has_nvfp4(self) -> bool:
+        return self._has_nvfp4
+
+    @property
+    def target(self) -> str | None:
+        return self._target
+
+    @property
+    def available_rpcs(self) -> tuple[int, ...]:
+        return tuple(sorted(self._total_ctas_by_rpc))
+
+    def total_ctas(self, rows_per_cta: int) -> int:
+        if rows_per_cta not in self._total_ctas_by_rpc:
+            raise KeyError(
+                f"MultiLinearGroup: rows_per_cta={rows_per_cta} not prebuilt "
+                f"(available: {self.available_rpcs})"
+            )
+        return self._total_ctas_by_rpc[rows_per_cta]
+
+    def desc_gpu(self, rows_per_cta: int) -> Any:
+        if rows_per_cta not in self._descs_gpu:
+            raise KeyError(
+                f"MultiLinearGroup: GPU descriptor for rows_per_cta={rows_per_cta} not built "
+                f"(available: {tuple(sorted(self._descs_gpu))})"
+            )
+        return self._descs_gpu[rows_per_cta]
+
+    def desc_np(self, rows_per_cta: int) -> np.ndarray:
+        if rows_per_cta not in self._descs_np:
+            raise KeyError(
+                f"MultiLinearGroup: descriptor for rows_per_cta={rows_per_cta} not prebuilt "
+                f"(available: {self.available_rpcs})"
+            )
+        return self._descs_np[rows_per_cta]
+
+    def _resolve_dispatch(
+        self,
+        m_eff: int,
+        sk_req: int | str,
+        verify_parity: bool,
+    ) -> tuple[bool, int]:
+        """Return ``(use_gemv, rows_per_cta)`` shared identically by ``forward`` and ``scratch_shape``."""
+        use_gemv = self._include_gemv and (
+            (not self._include_gemm)
+            or (verify_parity and m_eff <= 8)
+            or (sk_req == 1 and m_eff <= 8)
+            or (m_eff <= MULTI_LINEAR_GEMV_MAX_M and sk_req in ("auto", 1))
+        )
+        if use_gemv:
+            return True, 4
+        rpc = choose_multi_linear_rows_per_cta(m_eff, verify=verify_parity, total_n=self._total_n)
+        if rpc == 4:
+            cand = _choose_multi_linear_gemm_rpc(m_eff, self._total_n)
+            rpc = cand if cand in self._total_ctas_by_rpc else 64
+        if rpc not in self._total_ctas_by_rpc:
+            rpc = 64 if 64 in self._total_ctas_by_rpc else 32
+        return False, rpc
+
+    def scratch_shape(
+        self,
+        M: int,
+        split_k: int | str = "auto",
+        *,
+        K: int | None = None,
+        rows_per_cta: int | None = None,
+        verify_parity: bool = False,
+    ) -> tuple[int, int, int] | None:
+        """Return required FP32 Split-K scratch shape for ``M``, or ``None`` if no scratch is needed."""
+        fn = "MultiLinearGroup.scratch_shape"
+        if isinstance(M, bool) or not isinstance(M, int) or M < 1:
+            raise ValueError(f"{fn}: M must be an int >= 1, got {M!r}")
+        if not isinstance(verify_parity, bool):
+            raise TypeError(f"{fn}: verify_parity must be a bool, got {type(verify_parity).__name__}")
+        if isinstance(split_k, str):
+            if split_k.strip().lower() != "auto":
+                raise ValueError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {split_k!r}")
+            sk_req: int | str = "auto"
+        elif isinstance(split_k, bool) or not isinstance(split_k, int):
+            raise TypeError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {type(split_k).__name__}")
+        else:
+            if split_k < 1 or split_k > 65535:
+                raise ValueError(f"{fn}: split_k must be in 1..65535, got {split_k}")
+            sk_req = int(split_k)
+
+        if verify_parity and isinstance(sk_req, int) and sk_req > 1:
+            raise ValueError(f"{fn}: verify_parity=True requires split_k='auto' or split_k=1, got split_k={sk_req}")
+        if not self._include_gemm and isinstance(sk_req, int) and sk_req > 1:
+            raise ValueError(f"{fn}: explicit split_k={sk_req} > 1 requires include_gemm=True")
+
+        if rows_per_cta is None:
+            use_gemv, rpc = self._resolve_dispatch(M, sk_req, verify_parity)
+            if use_gemv or not self._include_gemm:
+                return None
+        else:
+            if isinstance(rows_per_cta, bool) or not isinstance(rows_per_cta, int):
+                raise TypeError(f"{fn}: rows_per_cta must be an int in (4, 32, 64), got {type(rows_per_cta).__name__}")
+            rpc = int(rows_per_cta)
+            if rpc not in (4, 32, 64):
+                raise ValueError(f"{fn}: rows_per_cta must be in (4, 32, 64), got {rpc}")
+            if rpc == 4 or not self._include_gemm:
+                return None
+            if rpc not in self._total_ctas_by_rpc:
+                rpc = 64 if 64 in self._total_ctas_by_rpc else 32
+
+        t_ctas = self._total_ctas_by_rpc[rpc]
+        if sk_req == "auto":
+            if K is None:
+                raise ValueError(f"{fn}: K is required when split_k='auto'")
+            eff_sk = 1 if verify_parity else choose_multi_linear_split_k(
+                t_ctas, M, K, target=self._target, rows_per_cta=rpc
+            )
+        else:
+            eff_sk = 1 if verify_parity else int(sk_req)
+        if eff_sk <= 1:
+            return None
+        return multi_linear_gemm_scratch_shape(t_ctas, M, eff_sk, rows_per_cta=rpc)
+
+    @classmethod
+    def from_segments(
+        cls,
+        segments: Sequence[Mapping[str, Any]],
+        *,
+        target: str | None = None,
+        include_gemm: bool = True,
+        include_gemv: bool = True,
+        sort_heaviest_first: bool = True,
+    ) -> MultiLinearGroup:
+        """Prebuild static LPT-ordered descriptors (``rpc=4, 32, 64`` as requested) outside capture."""
+        fn = "MultiLinearGroup.from_segments"
+        _check_not_capturing(fn, "descriptors", hint="call MultiLinearGroup.from_segments(...) outside sleek.cuda.graph(...)")
+        if not isinstance(include_gemm, bool):
+            raise TypeError(f"{fn}: include_gemm must be a bool, got {type(include_gemm).__name__}")
+        if not isinstance(include_gemv, bool):
+            raise TypeError(f"{fn}: include_gemv must be a bool, got {type(include_gemv).__name__}")
+        if not include_gemm and not include_gemv:
+            raise ValueError(f"{fn}: at least one of include_gemm or include_gemv must be True")
+        if len(segments) == 0:
+            raise ValueError(f"{fn}: segments must be non-empty")
+
+        rpcs: list[int] = []
+        if include_gemv:
+            rpcs.append(4)
+        if include_gemm:
+            rpcs.extend((32, 64))
+
+        descs_np: dict[int, np.ndarray] = {}
+        total_ctas_by_rpc: dict[int, int] = {}
+        for rpc in rpcs:
+            d_np, t_ctas = build_multi_linear_desc(
+                segments, rows_per_cta=rpc, sort_heaviest_first=sort_heaviest_first
+            )
+            descs_np[rpc] = d_np
+            total_ctas_by_rpc[rpc] = t_ctas
+
+        has_nvfp4 = False
+        total_n = 0
+        keep_list: list[Any] = []
+        seen_ids: set[int] = set()
+        cuda_dev_items: list[tuple[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            raw_fmt = seg["fmt"]
+            fmt_key = raw_fmt.strip().lower() if isinstance(raw_fmt, str) else int(raw_fmt)
+            if _MULTI_FMT_TO_ID[fmt_key] == 2:
+                has_nvfp4 = True
+            total_n += int(seg["N"] if "N" in seg else seg["out_features"])
+            for field in ("w_ptr", "weight", "sc_ptr", "weight_scale", "s2_ptr", "weight_scale_2", "out_ptr", "out", "bias_ptr", "bias"):
+                val = seg.get(field)
+                if val is not None and getattr(val, "is_cuda", False) and id(val) not in seen_ids:
+                    seen_ids.add(id(val))
+                    keep_list.append(val)
+                    cuda_dev_items.append((f"segments[{idx}].{field}", val))
+
+        descs_gpu: dict[int, Any] = {}
+        if cuda_dev_items:
+            dev_idx = _check_same_cuda_device(cuda_dev_items, fn)
+            _check_primary_cuda_device(dev_idx, fn)
+            from .. import _tensor as _sleek_tensor
+
+            ref_dev = f"cuda:{dev_idx}"
+            for rpc, d_np in descs_np.items():
+                descs_gpu[rpc] = _sleek_tensor.from_numpy(d_np).to(ref_dev)
+
+        eff_target = str(resolve_target(target)) if (target is not None or cuda_dev_items) else None
+        return cls(
+            n_segs=len(segments),
+            total_n=total_n,
+            has_nvfp4=has_nvfp4,
+            descs_np=descs_np,
+            descs_gpu=descs_gpu,
+            total_ctas_by_rpc=total_ctas_by_rpc,
+            keep_tensors=tuple(keep_list),
+            target=eff_target,
+            include_gemv=include_gemv,
+            include_gemm=include_gemm,
+        )
+
+    def forward(
+        self,
+        x: Any,
+        *,
+        M: int | None = None,
+        split_k: int | str = "auto",
+        verify_parity: bool = False,
+        workspace: Any = None,
+        pdl: bool = True,
+        stream: Any = None,
+        use_clc: bool | None = None,
+        target: str | None = None,
+    ) -> None:
+        """Execute all projections in the group (100% ``CUDAGraph`` capture-safe)."""
+        fn = "MultiLinearGroup.forward"
+        if not isinstance(verify_parity, bool):
+            raise TypeError(f"{fn}: verify_parity must be a bool, got {type(verify_parity).__name__}")
+        if len(x.shape) != 2:
+            raise ValueError(f"{fn}: expected 2-D x[M, K], got {tuple(x.shape)}")
+        Mx = int(x.shape[0])
+        if M is None:
+            m_eff = Mx
+        elif isinstance(M, bool) or not isinstance(M, int):
+            raise TypeError(f"{fn}: M must be an int in 0..{Mx}, got {type(M).__name__}")
+        else:
+            m_eff = int(M)
+        if m_eff < 0 or m_eff > Mx:
+            raise ValueError(f"{fn}: M={m_eff} out of range [0, {Mx}]")
+        if m_eff == 0:
+            return
+
+        if isinstance(split_k, str):
+            if split_k.strip().lower() != "auto":
+                raise ValueError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {split_k!r}")
+            sk_req: int | str = "auto"
+        elif isinstance(split_k, bool) or not isinstance(split_k, int):
+            raise TypeError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {type(split_k).__name__}")
+        else:
+            if split_k < 1 or split_k > 65535:
+                raise ValueError(f"{fn}: split_k must be in 1..65535, got {split_k}")
+            sk_req = int(split_k)
+
+        if verify_parity and isinstance(sk_req, int) and sk_req > 1:
+            raise ValueError(f"{fn}: verify_parity=True requires split_k='auto' or split_k=1, got split_k={sk_req}")
+        if not self._include_gemm and isinstance(sk_req, int) and sk_req > 1:
+            raise ValueError(f"{fn}: explicit split_k={sk_req} > 1 requires include_gemm=True")
+
+        eff_target = target if target is not None else self._target
+        use_gemv, rpc = self._resolve_dispatch(m_eff, sk_req, verify_parity)
+        if use_gemv:
+            desc = self.desc_gpu(4)
+            multi_linear_gemv(
+                x,
+                desc,
+                self._total_ctas_by_rpc[4],
+                self._n_segs,
+                M=m_eff,
+                use_clc=use_clc,
+                keep_tensors=self._keep_tensors,
+                target=eff_target,
+                stream=stream,
+                pdl=pdl,
+            )
+            return
+
+        if rpc not in self._descs_gpu:
+            rpc = 64 if 64 in self._descs_gpu else 32
+        eff_sk: int | str = 1 if verify_parity else sk_req
+        multi_linear_gemm(
+            x,
+            self.desc_gpu(rpc),
+            self._total_ctas_by_rpc[rpc],
+            self._n_segs,
+            M=m_eff,
+            split_k=eff_sk,
+            rows_per_cta=rpc,
+            scratch=workspace,
+            keep_tensors=self._keep_tensors,
+            target=eff_target,
+            stream=stream,
+            pdl=pdl,
+        )
 
 
 def precompile_quant_kernels(
@@ -1178,6 +1575,11 @@ __all__ = [
     "pack_mxfp8_np",
     "dequantize_mxfp8_np",
     "choose_quant_gemm_config",
+    "choose_quant_gemm_tile_n",
+    "choose_multi_linear_rows_per_cta",
+    "choose_multi_linear_split_k",
+    "MULTI_LINEAR_GEMV_MAX_M",
+    "MultiLinearGroup",
     "list_quant_gemm_aot_specs",
     "list_quant_gemv_aot_specs",
     "nvfp4_modelopt_dequant_bf16",

@@ -4610,15 +4610,29 @@ def load_aot_cobject(
     with _COBJECT_CACHE_LOCK:
         cached = _COBJECT_CACHE.get(ckey)
         if cached is not None:
+            if isinstance(artifact_or_so_path, AotArtifact) and getattr(cached, "_aot_artifact", None) is None:
+                cached._aot_artifact = artifact_or_so_path
             return cached
     htxt = header_text if header_text is not None else hdr_p.read_text(encoding="utf-8")
     obj = _CObject(so_p, htxt)
+    if isinstance(artifact_or_so_path, AotArtifact):
+        obj._aot_artifact = artifact_or_so_path
     with _COBJECT_CACHE_LOCK:
         existing = _COBJECT_CACHE.get(ckey)
         if existing is not None:
+            if isinstance(artifact_or_so_path, AotArtifact) and getattr(existing, "_aot_artifact", None) is None:
+                existing._aot_artifact = artifact_or_so_path
             return existing
         _COBJECT_CACHE[ckey] = obj
         return obj
+
+
+def _aot_pdl_audit_verdict(artifact: Any) -> tuple[bool, str]:
+    """Strict fail-closed PDL safety check for an AOT artifact (never trusts bare bool flags)."""
+    from . import _capture
+
+    lint = getattr(artifact, "lint", None) if artifact is not None else None
+    return _capture.eval_pdl_lint_dict(lint, missing_reason="no pdl_lint metadata")
 
 
 class ScalarAotLauncher:
@@ -4629,9 +4643,25 @@ class ScalarAotLauncher:
     ``int32_t ret`` slot).
     """
 
-    __slots__ = ("_arg_types", "_capture_mod", "_cobj", "_entry", "_n_args", "_name", "_tls")
+    __slots__ = (
+        "_arg_types",
+        "_capture_mod",
+        "_cobj",
+        "_entry",
+        "_n_args",
+        "_name",
+        "_pdl_reason",
+        "_pdl_safe",
+        "_tls",
+    )
 
-    def __init__(self, cobj: Any, arg_types: tuple[type, ...], *, name: str = "aot") -> None:
+    def __init__(
+        self,
+        cobj: Any,
+        arg_types: tuple[type, ...],
+        *,
+        name: str = "aot",
+    ) -> None:
         from . import _capture
 
         self._cobj = cobj
@@ -4641,6 +4671,7 @@ class ScalarAotLauncher:
         self._name = str(name)
         self._tls = threading.local()
         self._capture_mod = _capture
+        self._pdl_safe, self._pdl_reason = _aot_pdl_audit_verdict(getattr(cobj, "_aot_artifact", None))
 
     def _slots(self):
         tls = self._tls
@@ -4685,12 +4716,20 @@ class ScalarAotLauncher:
                 slot.value = int(val.data_ptr())
             else:
                 slot.value = val
-        stream_slot.value = int(stream_handle) if stream_handle else 0
+        exec_stream = int(stream_handle) if stream_handle else 0
+        stream_slot.value = exec_stream
         ret_slot.value = 0
         self._entry(arr_addr, self._n_args)
         rc = int(ret_slot.value)
         if rc:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed (cudaError {rc})")
+        if capturing:
+            cap.record_kernel_launch(
+                self._name,
+                pdl_safe=self._pdl_safe,
+                reason=self._pdl_reason,
+                stream_handle=exec_stream,
+            )
 
 
 def resolve_stream_handle(ref: Any = None, stream: Any = None) -> int:
@@ -4906,6 +4945,8 @@ class CuteAotLauncher:
         "_native",
         "_hosted_launch",
         "_cuda_stream_cls",
+        "_pdl_safe",
+        "_pdl_reason",
     )
 
     def __init__(self, artifact: Any, cobj: Any, *, pdl: bool = False) -> None:
@@ -4918,6 +4959,7 @@ class CuteAotLauncher:
         self.pdl = bool(pdl)
         self._cobj = cobj
         self._entry = cobj.entry
+        self._pdl_safe, self._pdl_reason = _aot_pdl_audit_verdict(artifact)
 
         raw_params = [str(p).strip() for p in cobj.params if str(p).strip()]
         if not raw_params or _parse_c_param_type(raw_params[-1]) not in _AOT_STREAM_TYPES:
@@ -5202,6 +5244,13 @@ class CuteAotLauncher:
         rc = int(c_ret.value)
         if rc:
             raise RuntimeError(f"{self.name}: CuTe AOT launch failed with cudaError {rc}")
+        if self._capture.depth > 0:
+            self._capture.record_kernel_launch(
+                self.name,
+                pdl_safe=self._pdl_safe,
+                reason=self._pdl_reason,
+                stream_handle=stream_handle,
+            )
 
         if sys.modules.get("torch") is not None:
             hl = self._hosted_launch

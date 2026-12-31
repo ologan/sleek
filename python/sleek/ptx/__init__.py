@@ -21,6 +21,7 @@ from ..target import (
     resolve_target,
     supports_clc,
     supports_f32x2,
+    supports_l2_256b_hint,
     supports_pdl,
     supports_v8_256b,
 )
@@ -148,6 +149,7 @@ __all__ = [
     "resolve_target",
     "supports_clc",
     "supports_f32x2",
+    "supports_l2_256b_hint",
     "supports_pdl",
     "supports_v8_256b",
     "typed_ptx",

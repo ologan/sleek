@@ -51,6 +51,8 @@ class BlockAllocator:
         self._hash_to_block: dict[bytes, int] = {}
         self._block_to_hash: dict[int, bytes] = {}
         self._evictable: OrderedDict[int, bytes] = OrderedDict()
+        self._pin_counts: dict[int, int] = {}
+        self._pinned_evictable: dict[int, bytes] = {}
         self._offloading: dict[int, Any] = {}
         self._offloading_meta: dict[int, tuple[bytes | None, int]] = {}
         self._host_hash_to_slot: dict[bytes, int] = {}
@@ -114,6 +116,138 @@ class BlockAllocator:
     def is_shared(self, block_id: int) -> bool:
         return self._refcounts[int(block_id)] > 1
 
+    def is_pinned(self, block_id: int) -> bool:
+        blk = _require_block_int(block_id, "BlockAllocator.is_pinned: block_id")
+        if blk >= self.num_blocks:
+            raise ValueError(
+                f"BlockAllocator.is_pinned: invalid block_id {blk} (num_blocks={self.num_blocks})"
+            )
+        return blk in self._pin_counts
+
+    def pin_count(self, block_id: int) -> int:
+        blk = _require_block_int(block_id, "BlockAllocator.pin_count: block_id")
+        if blk >= self.num_blocks:
+            raise ValueError(
+                f"BlockAllocator.pin_count: invalid block_id {blk} (num_blocks={self.num_blocks})"
+            )
+        return self._pin_counts.get(blk, 0)
+
+    @property
+    def pinned_blocks(self) -> int:
+        return len(self._pin_counts)
+
+    def pin_blocks(self, blocks: Sequence[int]) -> int:
+        """Increment refcounted pins on ``blocks`` atomically so they resist eviction and in-place CoW.
+
+        Every block ID must be active (``refcount > 0``), cached in the prefix pool, or hashed while
+        offloading. Zero-ref cached blocks move from ``_evictable`` into ``_pinned_evictable`` so
+        ``num_free_blocks`` excludes pinned capacity while ``allocate()`` stays O(1). Validates all
+        IDs before mutating state. Returns the number of pin increments applied (``len(blocks)``).
+        """
+        validated: list[int] = []
+        for raw_b in blocks:
+            blk = _require_block_int(raw_b, "BlockAllocator.pin_blocks: block_id")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.pin_blocks: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            if (
+                self._refcounts[blk] <= 0
+                and blk not in self._evictable
+                and blk not in self._pinned_evictable
+                and not (blk in self._offloading and blk in self._block_to_hash)
+            ):
+                raise ValueError(
+                    f"BlockAllocator.pin_blocks: block_id {blk} is free/unallocated and not prefix-cached"
+                )
+            validated.append(blk)
+        for blk in validated:
+            self._pin_counts[blk] = self._pin_counts.get(blk, 0) + 1
+            h = self._evictable.pop(blk, None)
+            if h is not None:
+                self._pinned_evictable[blk] = h
+        return len(validated)
+
+    def unpin_blocks(self, blocks: Sequence[int]) -> int:
+        """Decrement refcounted pins on ``blocks`` atomically.
+
+        Validates all IDs and total decrements (including duplicates in ``blocks``) before mutating
+        state, raising ``ValueError`` on out-of-range IDs or underflow. Zero-ref blocks whose pin
+        count reaches ``0`` move back from ``_pinned_evictable`` to the MRU end of ``_evictable``.
+        Returns the number of distinct blocks whose pin count reached ``0``.
+        """
+        decrements: dict[int, int] = {}
+        for raw_b in blocks:
+            blk = _require_block_int(raw_b, "BlockAllocator.unpin_blocks: block_id")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.unpin_blocks: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            decrements[blk] = decrements.get(blk, 0) + 1
+        for blk, dec in decrements.items():
+            cur = self._pin_counts.get(blk, 0)
+            if cur < dec:
+                raise ValueError(
+                    f"BlockAllocator.unpin_blocks: pin count underflow on block_id {blk} "
+                    f"(pinned={cur}, requested={dec})"
+                )
+        newly_unpinned = 0
+        for blk, dec in decrements.items():
+            rem = self._pin_counts[blk] - dec
+            if rem == 0:
+                del self._pin_counts[blk]
+                h = self._pinned_evictable.pop(blk, None)
+                if h is not None:
+                    self._evictable[blk] = h  # MRU end
+                newly_unpinned += 1
+            else:
+                self._pin_counts[blk] = rem
+        return newly_unpinned
+
+    def pin_prefix(self, token_ids: Sequence[int], *, namespace: bytes = b"") -> list[int]:
+        """Pin the longest GPU-cached contiguous prefix of full blocks for ``token_ids`` and return their IDs."""
+        hashes = self.prefix_hashes(token_ids, namespace=namespace)
+        if not hashes:
+            return []
+        matched: list[int] = []
+        for h in hashes:
+            blk = self._hash_to_block.get(h)
+            if blk is None:
+                break
+            matched.append(blk)
+        if matched:
+            self.pin_blocks(matched)
+        return matched
+
+    def unpin_all(self) -> int:
+        """Clear all pins, returning zero-ref pinned blocks to the MRU end of ``_evictable``.
+
+        Returns the number of distinct blocks unpinned.
+        """
+        count = len(self._pin_counts)
+        self._pin_counts.clear()
+        for blk, h in self._pinned_evictable.items():
+            self._evictable[blk] = h  # MRU end
+        self._pinned_evictable.clear()
+        return count
+
+    def reclaimable_blocks(self, block_ids: Sequence[int]) -> list[int]:
+        """Return unique ``block_ids`` in input order with refcount == 1, not offloading, and not pinned."""
+        out: list[int] = []
+        seen: set[int] = set()
+        for raw_b in block_ids:
+            blk = _require_block_int(raw_b, "BlockAllocator.reclaimable_blocks: block_id")
+            if blk >= self.num_blocks:
+                raise ValueError(
+                    f"BlockAllocator.reclaimable_blocks: invalid block_id {blk} (num_blocks={self.num_blocks})"
+                )
+            if blk in seen:
+                continue
+            seen.add(blk)
+            if self._refcounts[blk] == 1 and blk not in self._offloading and blk not in self._pin_counts:
+                out.append(blk)
+        return out
+
     def allocate(self, n: int) -> list[int]:
         """Allocate ``n`` private physical blocks (``refcount = 1``), evicting LRU cached prefixes if needed."""
         cnt = int(n)
@@ -157,6 +291,8 @@ class BlockAllocator:
                 break
             if blk in self._evictable:
                 del self._evictable[blk]
+            elif blk in self._pinned_evictable:
+                del self._pinned_evictable[blk]
             self._refcounts[blk] += 1
             matched.append(blk)
         if matched:
@@ -187,6 +323,8 @@ class BlockAllocator:
                 break
             if blk in self._evictable:
                 del self._evictable[blk]
+            elif blk in self._pinned_evictable:
+                del self._pinned_evictable[blk]
             self._refcounts[blk] += 1
             gpu_blocks.append(blk)
             idx += 1
@@ -218,10 +356,15 @@ class BlockAllocator:
         cleared_host = len(self._host_hash_to_slot)
         self._hash_to_block.clear()
         self._block_to_hash.clear()
+        self._pin_counts.clear()
         while self._evictable:
             blk, _h = self._evictable.popitem(last=False)
             if blk not in self._offloading and self._refcounts[blk] == 0:
                 self._free.append(blk)
+        for blk in self._pinned_evictable:
+            if blk not in self._offloading and self._refcounts[blk] == 0:
+                self._free.append(blk)
+        self._pinned_evictable.clear()
         self._host_hash_to_slot.clear()
         self._host_slot_to_hash.clear()
         return cleared_gpu + cleared_host
@@ -251,14 +394,19 @@ class BlockAllocator:
             if blk in seen:
                 raise ValueError(f"BlockAllocator.begin_offload: duplicate block_id {blk}")
             if blk in self._offloading:
-                raise ValueError(f"BlockAllocator.begin_offload: block_id {blk} is already offloading")
-            if self._refcounts[blk] <= 0 and blk not in self._evictable:
+                raise ValueError(
+                    f"BlockAllocator.begin_offload: block_id {blk} is already offloading "
+                    "(for multi-layer PagedKVCache pools sharing one BlockAllocator, use "
+                    "offload_layer_blocks(...) or pass allocator=None per layer and manage allocator lifecycle once)"
+                )
+            if self._refcounts[blk] <= 0 and blk not in self._evictable and blk not in self._pinned_evictable:
                 raise ValueError(f"BlockAllocator.begin_offload: block_id {blk} is free/unallocated")
             seen.add(blk)
             validated.append(blk)
         epoch = self._prefix_epoch
         for blk in validated:
             self._evictable.pop(blk, None)
+            self._pinned_evictable.pop(blk, None)
             self._offloading[blk] = handle
             self._offloading_meta[blk] = (self._block_to_hash.get(blk), epoch)
 
@@ -299,10 +447,18 @@ class BlockAllocator:
                 self._host_hash_to_slot[saved_hash] = slot
                 self._host_slot_to_hash[slot] = saved_hash
             if self._refcounts[blk] == 0:
-                old_h = self._block_to_hash.pop(blk, None)
-                if old_h is not None and self._hash_to_block.get(old_h) == blk:
-                    self._hash_to_block.pop(old_h, None)
-                self._free.append(blk)
+                if blk in self._pin_counts:
+                    h = self._block_to_hash.get(blk)
+                    if h is not None:
+                        self._pinned_evictable[blk] = h
+                    else:
+                        self._pin_counts.pop(blk, None)
+                        self._free.append(blk)
+                else:
+                    old_h = self._block_to_hash.pop(blk, None)
+                    if old_h is not None and self._hash_to_block.get(old_h) == blk:
+                        self._hash_to_block.pop(old_h, None)
+                    self._free.append(blk)
 
     def cancel_offload(self, block_ids: Sequence[int]) -> None:
         """Abort in-flight offloads and restore zero-ref blocks to ``_evictable`` (if still hashed) or ``_free``."""
@@ -327,8 +483,12 @@ class BlockAllocator:
             if self._refcounts[blk] == 0:
                 h = self._block_to_hash.get(blk)
                 if h is not None:
-                    self._evictable[blk] = h
+                    if blk in self._pin_counts:
+                        self._pinned_evictable[blk] = h
+                    else:
+                        self._evictable[blk] = h
                 else:
+                    self._pin_counts.pop(blk, None)
                     self._free.append(blk)
 
     def cache_prefix_blocks(
@@ -357,6 +517,11 @@ class BlockAllocator:
                     raise ValueError(
                         f"BlockAllocator.cache_prefix_blocks: cannot rehash offloading block {blk}"
                     )
+                if blk in self._pin_counts:
+                    raise ValueError(
+                        f"BlockAllocator.cache_prefix_blocks: cannot rehash pinned block {blk} "
+                        f"(pin_count={self._pin_counts[blk]})"
+                    )
                 self._hash_to_block.pop(old_h, None)
             self._hash_to_block[h] = blk
             self._block_to_hash[blk] = h
@@ -373,7 +538,7 @@ class BlockAllocator:
         blk = _require_block_int(block_id, "BlockAllocator.cow_block: block_id")
         if blk >= self.num_blocks or self._refcounts[blk] <= 0:
             raise ValueError(f"BlockAllocator.cow_block: block {blk} is not active")
-        if blk not in self._offloading:
+        if blk not in self._offloading and blk not in self._pin_counts:
             if self._refcounts[blk] == 1 and blk not in self._block_to_hash:
                 return blk, False
             if self._refcounts[blk] == 1 and blk in self._block_to_hash:
@@ -399,8 +564,12 @@ class BlockAllocator:
                     continue
                 h = self._block_to_hash.get(blk)
                 if h is not None:
-                    self._evictable[blk] = h
+                    if blk in self._pin_counts:
+                        self._pinned_evictable[blk] = h
+                    else:
+                        self._evictable[blk] = h
                 else:
+                    self._pin_counts.pop(blk, None)
                     self._free.append(blk)
 
     def free(self, blocks: Sequence[int]) -> None:
@@ -417,6 +586,8 @@ class BlockAllocator:
             "block_size": self.block_size,
             "free_blocks": len(self._free),
             "evictable_blocks": len(self._evictable),
+            "pinned_blocks": len(self._pin_counts),
+            "pinned_evictable_blocks": len(self._pinned_evictable),
             "offloading_blocks": len(self._offloading),
             "available_blocks": self.num_free_blocks,
             "active_blocks": active,
@@ -439,6 +610,7 @@ class BlockAllocator:
             f"BlockAllocator(blocks={st['num_blocks']}, block_size={st['block_size']}, "
             f"active={st['active_blocks']}, shared={st['shared_blocks']}, "
             f"free={st['free_blocks']}, evictable={st['evictable_blocks']}, "
+            f"pinned={st['pinned_blocks']}, "
             f"offloading={st['offloading_blocks']}, "
             f"cached_prefix={st['cached_prefix_blocks']}, "
             f"host_prefix={st['host_cached_prefix_blocks']}, "

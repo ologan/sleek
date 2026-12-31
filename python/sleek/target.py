@@ -18,6 +18,7 @@ __all__ = [
     "resolve_target",
     "supports_clc",
     "supports_f32x2",
+    "supports_l2_256b_hint",
     "supports_pdl",
     "supports_v8_256b",
 ]
@@ -137,6 +138,14 @@ def supports_pdl(target: str | None) -> bool:
 
 def supports_f32x2(target: str | None) -> bool:
     """Return True when ``target`` supports Blackwell dual-issue ``.f32x2`` arithmetic (``sm_100+``)."""
+    if not target:
+        return False
+    m = _SM_RE.fullmatch(str(target).strip().lower())
+    return bool(m is not None and int(m.group(1)) >= 10)
+
+
+def supports_l2_256b_hint(target: str | None) -> bool:
+    """Return True when ``target`` supports ``.L2::256B`` global cache prefetch hints (``sm_100+``/``sm_120+``)."""
     if not target:
         return False
     m = _SM_RE.fullmatch(str(target).strip().lower())

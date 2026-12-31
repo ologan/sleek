@@ -373,6 +373,8 @@ class _Conv1dAotLauncher:
         "_n_user_args",
         "_n_total_args",
         "_tls",
+        "_pdl_safe",
+        "_pdl_reason",
     )
 
     def __init__(
@@ -387,6 +389,7 @@ class _Conv1dAotLauncher:
         self.target = artifact.target
         self._cobj = cobj
         self._entry = cobj.entry
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj, artifact)
         specs = _parse_param_kinds(list(cobj.params))
         if not specs or specs[-1][0] != "cudaStream_t":
             raise RuntimeError(f"Expected trailing cudaStream_t param in {artifact.name}, got {cobj.params!r}")
@@ -444,6 +447,13 @@ class _Conv1dAotLauncher:
         rc = int(ret.value)
         if rc:
             raise RuntimeError(f"CuTe AOT kernel {self.name} launch failed with cudaError {rc}")
+        if _capture.depth > 0:
+            _capture.record_kernel_launch(
+                self.name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
         if sys.modules.get("torch") is not None:
             torch_tensors: list[Any] | None = None
             seen_ids: set[int] | None = None

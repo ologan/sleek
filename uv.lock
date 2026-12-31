@@ -1630,7 +1630,7 @@ wheels = [
 
 [[package]]
 name = "ologan-sleek"
-version = "0.3.2"
+version = "0.3.3"
 source = { editable = "." }
 dependencies = [
     { name = "apache-tvm-ffi" },
@@ -2101,7 +2101,7 @@ wheels = [
 
 [[package]]
 name = "sleek-ptx"
-version = "0.3.2"
+version = "0.3.3"
 source = { editable = "packages/sleek-ptx" }
 
 [[package]]

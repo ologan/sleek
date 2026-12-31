@@ -93,12 +93,13 @@ def _validate_grid(grid_x: int, grid_y: int, grid_z: int, fn_name: str) -> None:
 class _AotRunner:
     """Zero-allocation thread-local C-ABI launcher supporting scalar & CuTe Tensor struct params."""
 
-    __slots__ = ("_cobj", "_entry", "_kinds", "_n_user", "_n_total", "_name", "_tls")
+    __slots__ = ("_cobj", "_entry", "_kinds", "_n_user", "_n_total", "_name", "_tls", "_pdl_safe", "_pdl_reason")
 
     def __init__(self, cobj: Any, name: str) -> None:
         self._cobj = cobj
         self._entry = cobj.entry
         self._name = name
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
         kinds: list[tuple[str, Any]] = []
         raw_params = list(cobj.params)
         if not raw_params or raw_params[-1].strip().split()[0] != "cudaStream_t":
@@ -164,6 +165,13 @@ class _AotRunner:
         self._entry(arr_addr, self._n_total)
         if c_ret.value:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed with cudaError {c_ret.value}")
+        if _capture.depth > 0:
+            _capture.record_kernel_launch(
+                self._name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
 
 
 _RUNNER_LOCK = threading.Lock()

@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import threading
+import weakref
 from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
@@ -348,6 +349,7 @@ class HostBlockPool:
 
         self._free: list[int] = list(range(nb - 1, -1, -1))
         self._allocated: set[int] = set()
+        self._per_head_owner_ref: weakref.ReferenceType[Any] | None = None
         # Lock order invariant: ALWAYS acquire _bounce_lock before _ids_lock.
         self._bounce_lock = threading.Lock()
         self._ids_lock = threading.Lock()
@@ -428,6 +430,47 @@ class HostBlockPool:
     def num_free_slots(self) -> int:
         return len(self._free)
 
+    @property
+    def num_allocated_slots(self) -> int:
+        return len(self._allocated)
+
+    def can_allocate(self, n: int) -> bool:
+        """Return True if at least ``n`` free host-RAM slots are available."""
+        return _require_nonneg_int(n, "HostBlockPool.can_allocate: n") <= len(self._free)
+
+    def stats(self) -> dict[str, Any]:
+        """Return capacity and allocation statistics for this host-RAM pool."""
+        return {
+            "num_blocks": self.num_blocks,
+            "free_slots": len(self._free),
+            "allocated_slots": len(self._allocated),
+            "bytes_per_block": self.bytes_per_block,
+            "total_bytes": self.total_bytes,
+            "scale_mode": self.scale_mode,
+            "quantize": self.quantize,
+        }
+
+    def _check_per_head_owner(self, cache: Any, fn: str, *, bind: bool = True) -> None:
+        """Guard against silently clobbering ``per_head`` scales across distinct ``PagedKVCache`` layers."""
+        if (
+            cache.scale_mode != "per_head"
+            or self.quantize is not None
+            or (cache.k_scale is None and cache.v_scale is None)
+        ):
+            return
+        owner = self._per_head_owner_ref() if self._per_head_owner_ref is not None else None
+        if owner is not None and owner is not cache:
+            raise ValueError(
+                f"{fn}: HostBlockPool with scale_mode='per_head' cannot be shared across distinct "
+                "PagedKVCache layers (would silently overwrite per-head scales); allocate one "
+                "HostBlockPool per layer or use scale_mode='per_token_head'."
+            )
+        if bind and owner is None:
+            try:
+                self._per_head_owner_ref = weakref.ref(cache)
+            except TypeError:
+                self._per_head_owner_ref = None
+
     def allocate_slots(self, n: int) -> list[int]:
         """Allocate ``n`` free host-RAM block slots."""
         cnt = _require_nonneg_int(n, "HostBlockPool.allocate_slots: n")
@@ -461,6 +504,8 @@ class HostBlockPool:
         for s in validated:
             self._allocated.remove(s)
             self._free.append(s)
+        if validated and not self._allocated:
+            self._per_head_owner_ref = None
 
     def _clear_bounce_if_event(self, ev: Any) -> None:
         if ev is None:
@@ -656,6 +701,7 @@ class OffloadHandle:
         keep: tuple[Any, ...] = (),
         completed: bool = False,
         captured: bool = False,
+        sub_handles: tuple["OffloadHandle", ...] = (),
     ) -> None:
         self.direction = str(direction)
         self.block_ids = block_ids
@@ -667,6 +713,7 @@ class OffloadHandle:
         self._keep: tuple[Any, ...] = keep
         self._done = bool(completed)
         self._captured = bool(captured)
+        self._sub_handles: tuple[OffloadHandle, ...] = sub_handles
 
     def _finish(self) -> None:
         if self._done:
@@ -678,6 +725,9 @@ class OffloadHandle:
         if self._host_pool is not None and self._ids_flight_entry is not None:
             self._host_pool._finish_ids_entry(self._ids_flight_entry)
         self._ids_flight_entry = None
+        for sh in self._sub_handles:
+            sh._finish()
+        self._sub_handles = ()
         self._keep = ()
 
     def is_done(self) -> bool:
@@ -896,6 +946,8 @@ def _transfer_blocks(
     eff_dma = _as_sleek_stream(dma_stream)
     eff_comp = _as_sleek_stream(compute_stream) if (wait_event is None and compute_stream is not None) else None
     is_offload = direction == "offload"
+    if is_offload:
+        host_pool._check_per_head_owner(cache, fn, bind=False)
     base_keep = (
         cache,
         cache.k_cache,
@@ -1039,6 +1091,8 @@ def _transfer_blocks(
 
                 enqueued = True
                 _async_copy_batches(dsts, srcs, sizes, eff_dma, base_keep)
+                if is_offload:
+                    host_pool._check_per_head_owner(cache, fn, bind=True)
             else:
                 assert runner is not None
                 host_pool._sync_bounce_stream(eff_dma, capturing=capturing, session_id=session_id)
@@ -1267,11 +1321,371 @@ def reload_blocks(
     )
 
 
+def _transfer_layer_blocks(
+    caches: Sequence[Any],
+    host_pool: HostBlockPool | Sequence[HostBlockPool],
+    block_ids: Sequence[int],
+    host_slots_per_layer: Sequence[Sequence[int]],
+    *,
+    direction: str,
+    dma_stream: Any,
+    compute_stream: Any = None,
+    wait_event: Any = None,
+    pdl: bool = True,
+) -> OffloadHandle:
+    fn = f"{direction}_layer_blocks"
+    if isinstance(caches, (str, bytes)) or not isinstance(caches, Sequence):
+        raise TypeError(f"{fn}: caches must be a sequence of PagedKVCache objects")
+    cache_list = list(caches)
+    if not cache_list:
+        raise ValueError(f"{fn}: caches must be non-empty")
+    seen_cache_ids: set[int] = set()
+    for i, c in enumerate(cache_list):
+        cid = id(c)
+        if cid in seen_cache_ids:
+            raise ValueError(f"{fn}: caches must contain distinct PagedKVCache objects (duplicate at index {i})")
+        seen_cache_ids.add(cid)
+
+    if isinstance(host_slots_per_layer, (str, bytes)) or not isinstance(host_slots_per_layer, Sequence):
+        raise TypeError(f"{fn}: host_slots_per_layer must be a sequence of per-layer slot sequences")
+    slots_list = list(host_slots_per_layer)
+    if len(slots_list) != len(cache_list):
+        raise ValueError(
+            f"{fn}: len(host_slots_per_layer) ({len(slots_list)}) != len(caches) ({len(cache_list)})"
+        )
+
+    if isinstance(host_pool, HostBlockPool):
+        pool_list = [host_pool] * len(cache_list)
+    elif isinstance(host_pool, Sequence) and not isinstance(host_pool, (str, bytes)):
+        pool_list = list(host_pool)
+        if len(pool_list) != len(cache_list):
+            raise ValueError(f"{fn}: len(host_pool) ({len(pool_list)}) != len(caches) ({len(cache_list)})")
+        for i, p in enumerate(pool_list):
+            if not isinstance(p, HostBlockPool):
+                raise TypeError(f"{fn}: host_pool[{i}] must be a HostBlockPool, got {type(p).__name__}")
+    else:
+        raise TypeError(f"{fn}: host_pool must be a HostBlockPool or sequence of HostBlockPool")
+
+    is_offload = direction == "offload"
+    pool_groups: dict[int, list[int]] = {}
+    for i, p in enumerate(pool_list):
+        pool_groups.setdefault(id(p), []).append(i)
+    for idxs in pool_groups.values():
+        if len(idxs) > 1:
+            p0 = pool_list[idxs[0]]
+            for i in idxs:
+                c = cache_list[i]
+                if (
+                    c.scale_mode == "per_head"
+                    and p0.quantize is None
+                    and (c.k_scale is not None or c.v_scale is not None)
+                ):
+                    raise ValueError(
+                        f"{fn}: cannot share a single HostBlockPool across {len(idxs)} distinct "
+                        "PagedKVCache layers when scale_mode='per_head' (would silently overwrite "
+                        "per-head scales); pass one HostBlockPool per layer or use scale_mode='per_token_head'."
+                    )
+
+    validated_layers: list[tuple[Any, HostBlockPool, tuple[int, ...], tuple[int, ...]]] = []
+    used_slots_by_pool: dict[int, set[int]] = {}
+    for i, (c, p, raw_slots) in enumerate(zip(cache_list, pool_list, slots_list, strict=True)):
+        blks_i, slots_i = _validate_transfer_args(
+            c,
+            p,
+            block_ids,
+            raw_slots,
+            direction=direction,
+            dma_stream=dma_stream,
+            compute_stream=compute_stream,
+            wait_event=wait_event,
+        )
+        seen_pool_slots = used_slots_by_pool.setdefault(id(p), set())
+        for s in slots_i:
+            if s in seen_pool_slots:
+                raise ValueError(
+                    f"{fn}: overlapping host_slot {s} across layers sharing the same HostBlockPool (layer {i})"
+                )
+            seen_pool_slots.add(s)
+        if is_offload and blks_i:
+            p._check_per_head_owner(c, fn, bind=False)
+        validated_layers.append((c, p, blks_i, slots_i))
+
+    blks = validated_layers[0][2]
+    if not blks:
+        return OffloadHandle(
+            direction=direction,
+            block_ids=(),
+            host_slots=(),
+            done_event=None,
+            dma_stream=dma_stream,
+            completed=True,
+        )
+
+    eff_dma = _as_sleek_stream(dma_stream)
+    eff_comp = _as_sleek_stream(compute_stream) if (wait_event is None and compute_stream is not None) else None
+    all_slots_flat = tuple(s for _c, _p, _b, sl in validated_layers for s in sl)
+
+    if all(p.quantize is None for p in pool_list):
+        capturing = _is_any_stream_capturing(eff_dma) or (
+            eff_comp is not None and _is_any_stream_capturing(eff_comp)
+        )
+        _order_dma_after_producer(eff_dma, eff_comp, wait_event)
+        from .. import cuda as _cuda
+
+        raw_dma_pre = _cuda._raw_stream_handle(eff_dma)
+        if _stream_capture_id(raw_dma_pre) is not None:
+            capturing = True
+
+        dsts: list[int] = []
+        srcs: list[int] = []
+        sizes: list[int] = []
+        keep_objs: list[Any] = []
+        seen_keep: set[int] = set()
+
+        def _add_keep(obj: Any) -> None:
+            if obj is not None and id(obj) not in seen_keep:
+                seen_keep.add(id(obj))
+                keep_objs.append(obj)
+
+        def _add(g_ptr: int, h_ptr: int, nbytes: int) -> None:
+            if nbytes <= 0:
+                return
+            if is_offload:
+                dsts.append(h_ptr)
+                srcs.append(g_ptr)
+            else:
+                dsts.append(g_ptr)
+                srcs.append(h_ptr)
+            sizes.append(nbytes)
+
+        for c, p, blks_i, slots_i in validated_layers:
+            for o in (
+                c,
+                c.k_cache,
+                c.v_cache,
+                c.k_scale,
+                c.v_scale,
+                p,
+                p.host_k_cache,
+                p.host_v_cache,
+                p.host_k_scale,
+                p.host_v_scale,
+            ):
+                _add_keep(o)
+            gk_base = int(c.k_cache.data_ptr())
+            gv_base = int(c.v_cache.data_ptr())
+            hk_base = int(p.host_k_cache.data_ptr())
+            hv_base = int(p.host_v_cache.data_ptr())
+            kb = p.k_block_bytes
+            vb = p.v_block_bytes
+            for b, s in zip(blks_i, slots_i, strict=True):
+                _add(gk_base + b * kb, hk_base + s * kb, kb)
+                _add(gv_base + b * vb, hv_base + s * vb, vb)
+            if c.scale_mode == "per_token_head":
+                ksb = p.k_scale_block_bytes
+                vsb = p.v_scale_block_bytes
+                if c.k_scale is not None and ksb > 0:
+                    gks_base = int(c.k_scale.data_ptr())
+                    hks_base = int(p.host_k_scale.data_ptr())
+                    for b, s in zip(blks_i, slots_i, strict=True):
+                        _add(gks_base + b * ksb, hks_base + s * ksb, ksb)
+                if c.v_scale is not None and vsb > 0:
+                    gvs_base = int(c.v_scale.data_ptr())
+                    hvs_base = int(p.host_v_scale.data_ptr())
+                    for b, s in zip(blks_i, slots_i, strict=True):
+                        _add(gvs_base + b * vsb, hvs_base + s * vsb, vsb)
+            else:
+                if c.k_scale is not None and p.host_k_scale is not None:
+                    nbytes = int(c.k_scale.numel()) * int(c.k_scale.element_size())
+                    _add(int(c.k_scale.data_ptr()), int(p.host_k_scale.data_ptr()), nbytes)
+                if c.v_scale is not None and p.host_v_scale is not None:
+                    nbytes = int(c.v_scale.numel()) * int(c.v_scale.element_size())
+                    _add(int(c.v_scale.data_ptr()), int(p.host_v_scale.data_ptr()), nbytes)
+
+        keep_all = tuple(keep_objs)
+        _async_copy_batches(dsts, srcs, sizes, eff_dma, keep_all)
+        if is_offload:
+            for c, p, _b, _sl in validated_layers:
+                p._check_per_head_owner(c, fn, bind=True)
+        done_ev = _record_stream_event(eff_dma)
+        if capturing and _capture.depth > 0:
+            _capture.keep(done_ev)
+        if not is_offload:
+            for c, _p, _b, _sl in validated_layers:
+                _bump_version(c.k_cache)
+                _bump_version(c.v_cache)
+                if c.k_scale is not None:
+                    _bump_version(c.k_scale)
+                if c.v_scale is not None:
+                    _bump_version(c.v_scale)
+        return OffloadHandle(
+            direction=direction,
+            block_ids=blks,
+            host_slots=all_slots_flat,
+            done_event=done_ev,
+            dma_stream=eff_dma,
+            keep=keep_all,
+            completed=False,
+            captured=capturing,
+        )
+
+    # Quantized (or mixed) host_pool fallback: pre-validate ALL quantized layers upfront before
+    # enqueuing Layer 0 so a later-layer failure never partially launches DMA/kernels or mutates state.
+    from .. import cuda as _cuda
+
+    capturing_pre = _is_any_stream_capturing(eff_dma) or (
+        eff_comp is not None and _is_any_stream_capturing(eff_comp)
+    )
+    raw_dma_pre = _cuda._raw_stream_handle(eff_dma)
+    raw_comp_pre = _cuda._raw_stream_handle(eff_comp) if eff_comp is not None else None
+    pre_session_id: tuple[str, int] | None = None
+    if capturing_pre:
+        pre_session_id = _resolve_capture_session_id(raw_dma_pre)
+        if pre_session_id is None and raw_comp_pre is not None:
+            pre_session_id = _resolve_capture_session_id(raw_comp_pre)
+
+    quant_pools: dict[int, HostBlockPool] = {}
+    pool_chunks: dict[int, int] = {}
+    for c, p, blks_i, _slots_i in validated_layers:
+        if p.quantize is None:
+            continue
+        eff_target = str(resolve_target(p.target or c.target))
+        eff_pdl = bool(pdl) and supports_pdl(eff_target)
+        _get_offload_runner(
+            "pack" if is_offload else "unpack",
+            eff_target,
+            p.head_dim,
+            p.quantize,
+            pdl=eff_pdl,
+        )
+        bf16_al = 8 if p.head_dim == 128 else 4
+        q_al = 4 if p.head_dim == 128 else 2
+        _check_ptr_align("cache.k_cache", c.k_cache, bf16_al, fn)
+        _check_ptr_align("cache.v_cache", c.v_cache, bf16_al, fn)
+        _check_ptr_align("bounce_k", p.bounce_k, q_al, fn)
+        _check_ptr_align("bounce_v", p.bounce_v, q_al, fn)
+        _check_ptr_align("bounce_k_scale", p.bounce_k_scale, 4, fn)
+        _check_ptr_align("bounce_v_scale", p.bounce_v_scale, 4, fn)
+        _check_ptr_align("bounce_block_ids_dev", p.bounce_block_ids_dev, 4, fn)
+        bb = p.bounce_blocks
+        for start in range(0, len(blks_i), bb):
+            clen = len(blks_i[start : start + bb])
+            _check_grid_bounds(clen * p.block_size, p.num_kv_heads, 1, fn)
+        pid = id(p)
+        quant_pools[pid] = p
+        pool_chunks[pid] = pool_chunks.get(pid, 0) + (len(blks_i) + bb - 1) // bb
+
+    for pid in sorted(quant_pools):
+        p = quant_pools[pid]
+        with p._bounce_lock:
+            p._check_bounce_capture_safe(
+                eff_dma, capturing=capturing_pre, session_id=pre_session_id, check_session=False
+            )
+            if capturing_pre:
+                need = pool_chunks[pid]
+                with p._ids_lock:
+                    avail = len(p._ids_host_free)
+                if avail < need:
+                    raise CaptureError(
+                        f"{fn}: HostBlockPool needs {need} pre-allocated pinned block-id staging buffer(s) "
+                        f"across multi-layer CUDA Graph capture, but only {avail} free. Warm up outside "
+                        "sleek.cuda.graph() first."
+                    )
+
+    sub_handles: list[OffloadHandle] = []
+    try:
+        for i, (c, p, blks_i, slots_i) in enumerate(validated_layers):
+            sh = _transfer_blocks(
+                c,
+                p,
+                blks_i,
+                slots_i,
+                direction=direction,
+                dma_stream=eff_dma,
+                compute_stream=(eff_comp if i == 0 else eff_dma),
+                wait_event=(wait_event if i == 0 else None),
+                allocator=None,
+                pdl=pdl,
+            )
+            sub_handles.append(sh)
+    except Exception:
+        if sub_handles and not capturing_pre:
+            try:
+                eff_dma.synchronize()
+            except Exception:
+                pass
+        raise
+    last_h = sub_handles[-1]
+    return OffloadHandle(
+        direction=direction,
+        block_ids=blks,
+        host_slots=all_slots_flat,
+        done_event=last_h.done_event,
+        dma_stream=eff_dma,
+        keep=tuple(sub_handles),
+        completed=False,
+        captured=last_h._captured,
+        sub_handles=tuple(sub_handles),
+    )
+
+
+def offload_layer_blocks(
+    caches: Sequence[Any],
+    host_pool: HostBlockPool | Sequence[HostBlockPool],
+    block_ids: Sequence[int],
+    host_slots_per_layer: Sequence[Sequence[int]],
+    *,
+    dma_stream: Any,
+    compute_stream: Any = None,
+    wait_event: Any = None,
+    pdl: bool = True,
+) -> OffloadHandle:
+    """Coalesce multi-layer GPU->Host block offloads into 1 ``cuMemcpyBatchAsync`` + 1 ``Event`` when unquantized."""
+    return _transfer_layer_blocks(
+        caches,
+        host_pool,
+        block_ids,
+        host_slots_per_layer,
+        direction="offload",
+        dma_stream=dma_stream,
+        compute_stream=compute_stream,
+        wait_event=wait_event,
+        pdl=pdl,
+    )
+
+
+def reload_layer_blocks(
+    caches: Sequence[Any],
+    host_pool: HostBlockPool | Sequence[HostBlockPool],
+    block_ids: Sequence[int],
+    host_slots_per_layer: Sequence[Sequence[int]],
+    *,
+    dma_stream: Any,
+    compute_stream: Any = None,
+    wait_event: Any = None,
+    pdl: bool = True,
+) -> OffloadHandle:
+    """Coalesce multi-layer Host->GPU block reloads into 1 ``cuMemcpyBatchAsync`` + 1 ``Event`` when unquantized."""
+    return _transfer_layer_blocks(
+        caches,
+        host_pool,
+        block_ids,
+        host_slots_per_layer,
+        direction="reload",
+        dma_stream=dma_stream,
+        compute_stream=compute_stream,
+        wait_event=wait_event,
+        pdl=pdl,
+    )
+
+
 __all__ = [
     "HostBlockPool",
     "OffloadHandle",
     "list_paged_kv_offload_aot_specs",
     "offload_blocks",
+    "offload_layer_blocks",
     "precompile_paged_kv_offload_kernels",
     "reload_blocks",
+    "reload_layer_blocks",
 ]

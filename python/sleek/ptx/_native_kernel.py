@@ -27,6 +27,70 @@ class NativeKernel:
 
         self._nk = _native.NativeKernel(image, str(name))
         self.name = str(name)
+        self._ptx: str | None = image if isinstance(image, str) else None
+        self._pdl_ptx_cache: tuple[int, str, bool, str] | None = None
+
+    def _audit_pdl_safety(self) -> tuple[bool, str]:
+        """Fail-closed static PDL safety check on this kernel's PTX or lint metadata."""
+        ptx_src = getattr(self, "ptx", None)
+        if not (isinstance(ptx_src, str) and ptx_src.strip()):
+            ptx_src = getattr(self, "ptx_src", None)
+        if not (isinstance(ptx_src, str) and ptx_src.strip()):
+            ptx_src = getattr(self, "_ptx", None)
+        if isinstance(ptx_src, str) and ptx_src.strip():
+            cached = getattr(self, "_pdl_ptx_cache", None)
+            if cached is not None and cached[0] == id(ptx_src) and cached[1] == ptx_src:
+                return (cached[2], cached[3])
+            try:
+                import sleek_ptx
+            except Exception as exc:
+                return (False, f"sleek_ptx unavailable: {exc}")
+            rep = sleek_ptx.pdl_lint_text(ptx_src)
+            verdict = str(rep.get("verdict") or "inactive").strip().lower()
+            if (
+                verdict == "pass"
+                and rep.get("entry_wait_ok") is True
+                and not rep.get("violations")
+                and not rep.get("drain_violations")
+                and not rep.get("inactive_entries")
+            ):
+                res = (True, "")
+            else:
+                viols = list(rep.get("violations") or ()) + list(rep.get("drain_violations") or ())
+                if viols:
+                    first = viols[0]
+                    detail = first.get("reason") if isinstance(first, dict) else str(first)
+                    reason = f"pdl_lint={verdict} ({detail})"
+                elif rep.get("inactive_entries"):
+                    inactive = ", ".join(str(x) for x in rep["inactive_entries"])
+                    reason = f"pdl_lint={verdict} (inactive entries: {inactive})"
+                else:
+                    reason = f"pdl_lint={verdict}"
+                res = (False, reason)
+            self._pdl_ptx_cache = (id(ptx_src), ptx_src, res[0], res[1])
+            return res
+        lint = getattr(self, "lint", None)
+        if isinstance(lint, dict) and "pdl_lint" in lint:
+            from .. import _capture
+
+            ok, reason = _capture.eval_pdl_lint_dict(
+                lint,
+                missing_reason="cubin/unverified (no PTX or pdl_lint metadata)",
+            )
+            if not ok:
+                return (False, reason)
+            has_drain = (
+                isinstance(lint.get("drain_violations"), (list, tuple))
+                and len(lint["drain_violations"]) == 0
+            ) or (lint.get("pdl_drain_ok") is True)
+            if not has_drain and not (
+                isinstance(lint.get("pdl_wait_count"), int)
+                and not isinstance(lint.get("pdl_wait_count"), bool)
+                and lint["pdl_wait_count"] >= 1
+            ):
+                return (False, "lint missing SLK-PDL-003 drain proof")
+            return (True, "")
+        return (False, "cubin/unverified (no PTX or pdl_lint metadata)")
 
     @property
     def func(self) -> int:
@@ -105,6 +169,14 @@ class NativeKernel:
             bool(pdl),
             eff_cluster,
         )
+        if _capture.depth > 0:
+            pdl_ok, pdl_reason = self._audit_pdl_safety()
+            _capture.record_kernel_launch(
+                self.name,
+                pdl_safe=pdl_ok,
+                reason=pdl_reason,
+                stream_handle=None if eff_stream is None else int(eff_stream.cuda_stream),
+            )
 
     def __repr__(self) -> str:
         return repr(self._nk)

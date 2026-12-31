@@ -7,6 +7,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-31
+
+### Added
+
+- **Calibrated GQA Paged-KV Split-KV & Multi-Layer Offload (`sleek.paged_kv`, `sleek.models.serve`):**
+  - Calibrated `resolve_paged_kv_splits(..., Hkv=...)` on SM120 silicon (`target_ctas=16*eff_sms`, `eff_max_tok=512`, `min_len=2*block_size`) for dynamic Split-KV paged GQA decode while preserving legacy `Hkv=None` behavior.
+  - Added multi-layer host-RAM offload helpers `offload_layer_blocks` and `reload_layer_blocks` in `sleek.paged_kv` (avoiding duplicate `begin_offload` errors when sharing a `BlockAllocator` across layers) and serving state snapshots `SamplingSlotSnapshot` / `SlotStateProtocol` in `sleek.models.serve`.
+  - Added refcounted prefix-cache block pinning on `BlockAllocator` (`pin_blocks`, `unpin_blocks`, `pin_prefix`, `unpin_all`, `is_pinned`, `pin_count`, `pinned_blocks`, plus `stats()` keys `"pinned_blocks"` and `"pinned_evictable_blocks"`), tracking zero-ref pinned blocks in `_pinned_evictable` outside `_evictable` so `num_free_blocks` excludes pinned capacity, `allocate()` stays O(1), `reclaimable_blocks()` skips pinned blocks, `cow_block()` copies instead of mutating in place, and offload / invalidation paths preserve zero-leak invariants.
+- **Quantized Decode Heuristics, `MultiLinearGroup` & Deterministic Split-K (`sleek.quant`):**
+  - Added `MultiLinearGroup`, `MULTI_LINEAR_GEMV_MAX_M`, `choose_multi_linear_rows_per_cta`, `choose_multi_linear_split_k`, and `choose_quant_gemm_tile_n` covering `BN=32` decode tiles, large-`N` direct MXFP8 `BN=32` selection, W4A16/W8A16 decode heuristics, and deterministic Split-K dispatch, finalizing `launch_quant_gemm` `tile_n`/`tile_m` after `split_k` resolution for eager/capture parity.
+- **Native CUDA 13.5 PDL on Split-K BF16/FP16 GEMMs & Reducers (`sleek.splitk`, `sleek.models`):**
+  - Added uniform PDL (`griddepcontrol.wait` / `launch_dependents` and `use_pdl`) to non-TMA BF16/FP16 dense GEMMs and split-k reducers (explicitly refusing `pdl=True` on `tma_reduce_f32`), threaded through `list_splitk_aot_specs`, `precompile_splitk_kernels`, `splitk_{bf16,f16,fp8_blockwise}_gemm`, and `scripts/warm_aot_cache.py`.
+- **Fail-Closed Capture PDL Audit & Blackwell Target/L2 Helpers (`sleek._capture`, `sleek.target`, `sleek.ptx`, `sleek.cuda`):**
+  - Added `eval_pdl_lint_dict`, `pdl_verdict_for_cobject`, `begin_capture_audit`, `end_capture_audit`, and `record_kernel_launch` in `sleek._capture`, wired across all 16 custom CuTe AOT launchers (`paged_kv`, `ssm`, `models`, `mla`, `tma_reduce`, `_attn_fp8`, `block_mask_gpu`, `autograd`) so `CUDAGraph.pdl_audit()` enforces fail-closed PDL safety across full LLM graphs.
+  - Added `supports_l2_256b_hint` (`sleek.target`, re-exported from `sleek.ptx`) and `reset_persisting_l2_cache_size` (`sleek.cuda`).
+- **Static Linter Rules `SLK-PY-018`, `SLK-PY-019` & `SLK-PY-024` (`sleek.lint`):**
+  - Added `SLK-PY-018` (warning: persisting L2 cache carve-out set without cleanup), `SLK-PY-019` (warning: `offload_blocks(..., allocator=...)` inside a loop), and `SLK-PY-024` (advice: mutable `n_splits` omitted from CUDA graph cache key), plus updated `SLK-PY-005` and `SLK-PY-015` guidance. Unifies `sleek lint` at **71** rules (`27` `sleek-ptx` + repository/Python/DSL/AOT rules).
+
+### Fixed
+
+- **Eager/Capture Dispatch & Serving Hygiene (`sleek.quant`, `sleek.models.serve`, `sleek.graph`, `sleek.paged_kv`):**
+  - Aligned eager and graph-capture dispatch keys across `quant`, `paged_kv`, and `models.serve`, hardened `sleek.cuda` persisting-L2 cleanup, and updated bundled `.agents/skills/` adversarial review catalogs and rule counts (`71` `sleek lint` / `27` `sleek-ptx`).
+  - Documented and tested the 2B/4B-aligned slice contract for `GpuSamplingState.resample_cohort_token0`, confirming unaligned `slot_offset % 4 != 0` cohorts (e.g., `slot_offset=1, b_nonempty=2`) run safely with zero hidden 16-byte alignment requirement inside the built-in scalar `sleek_serving_gpu_sample_step_top_kp` kernel.
+
 ## [0.3.2] - 2026-12-30
 
 ### Added

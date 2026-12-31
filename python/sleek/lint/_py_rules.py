@@ -539,10 +539,12 @@ def run_python_rules(
 
     has_raw_ptx_in_file = bool(raw_ptx_hits)
     uses_aot_launcher = any(tok in src for tok in _AOT_LAUNCHER_HINTS)
-    has_l2_256b_guard = "supports_v8_256b" in src
+    has_l2_256b_guard = ("supports_v8_256b" in src) or ("supports_l2_256b_hint" in src)
     has_dtype_guard = "dtype_name" in src
     has_capture_guard = "_capture" in src and "depth" in src
     is_spec_file = any(fnmatch.fnmatch(path.name, g) for g in cfg.aot_spec_globs)
+    has_l2_reset = False
+    l2_leak_candidates: list[tuple[int, int, str, str]] = []
 
     # Check top-level future annotations + imports
     future_ann_lines: list[int] = []
@@ -683,6 +685,26 @@ def run_python_rules(
             self.generic_visit(node)
             self.in_loop -= 1
 
+        def visit_ListComp(self, node: ast.ListComp) -> None:
+            self.in_loop += 1
+            self.generic_visit(node)
+            self.in_loop -= 1
+
+        def visit_SetComp(self, node: ast.SetComp) -> None:
+            self.in_loop += 1
+            self.generic_visit(node)
+            self.in_loop -= 1
+
+        def visit_DictComp(self, node: ast.DictComp) -> None:
+            self.in_loop += 1
+            self.generic_visit(node)
+            self.in_loop -= 1
+
+        def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+            self.in_loop += 1
+            self.generic_visit(node)
+            self.in_loop -= 1
+
         def visit_With(self, node: ast.With) -> None:
             es = any(_is_stream_with_item(i) for i in node.items)
             eg = any(_is_graph_capture_with_item(i) for i in node.items)
@@ -727,7 +749,7 @@ def run_python_rules(
                     node.lineno,
                     node.col_offset + 1,
                     self.cur_fn,
-                    "`.L2::256B` cache hint used without `supports_v8_256b(target)` guard.",
+                    "`.L2::256B` cache hint used without `supports_l2_256b_hint(target)` / `supports_v8_256b(target)` guard.",
                     _snip(node.lineno),
                 )
             # SLK-PTX-004: hand-authored PTX fragment outside inline_ptx args
@@ -766,7 +788,7 @@ def run_python_rules(
                         break
 
         def visit_Call(self, node: ast.Call) -> None:
-            nonlocal has_raw_ptx_in_file
+            nonlocal has_raw_ptx_in_file, has_l2_reset
             fn = _call_name(node)
 
             # SLK-PTX-001: raw standalone PTX compile/load calls
@@ -891,18 +913,82 @@ def run_python_rules(
                         _snip(node.lineno),
                     )
 
-            # SLK-PY-015: upgrade_pdl_edges() without explicit verification marker
+            # SLK-PY-015: upgrade_pdl_edges() without verify="auto"|"strict"
             if fn == "upgrade_pdl_edges":
-                _emit(
-                    findings,
-                    "SLK-PY-015",
-                    spath,
-                    node.lineno,
-                    node.col_offset + 1,
-                    self.cur_fn,
-                    "`upgrade_pdl_edges()` requires every captured node to pass `sleek-ptx` `pdl_lint`.",
-                    _snip(node.lineno),
+                verify_kw = next((kw.value for kw in node.keywords if kw.arg == "verify"), None)
+                is_verified = (
+                    isinstance(verify_kw, ast.Constant)
+                    and isinstance(verify_kw.value, str)
+                    and verify_kw.value in {"auto", "strict"}
                 )
+                if not is_verified:
+                    _emit(
+                        findings,
+                        "SLK-PY-015",
+                        spath,
+                        node.lineno,
+                        node.col_offset + 1,
+                        self.cur_fn,
+                        "`upgrade_pdl_edges()` without `verify='auto'|'strict'` requires every captured node to pass `sleek-ptx` `pdl_lint`.",
+                        _snip(node.lineno),
+                    )
+
+            # SLK-PY-018: persisting L2 cache carve-out without cleanup
+            if fn == "reset_persisting_l2_cache_size":
+                has_l2_reset = True
+            elif fn == "set_persisting_l2_cache_size":
+                nb_arg = node.args[0] if node.args else next((kw.value for kw in node.keywords if kw.arg == "nbytes"), None)
+                nb_const = _const_number(nb_arg) if nb_arg is not None else None
+                if nb_const is not None:
+                    if nb_const == 0:
+                        has_l2_reset = True
+                    elif nb_const > 0:
+                        l2_leak_candidates.append((
+                            node.lineno,
+                            node.col_offset + 1,
+                            self.cur_fn,
+                            "`set_persisting_l2_cache_size(...)` called without matching `reset_persisting_l2_cache_size()` or `set_persisting_l2_cache_size(0)` in module.",
+                        ))
+                elif nb_arg is not None:
+                    l2_leak_candidates.append((
+                        node.lineno,
+                        node.col_offset + 1,
+                        self.cur_fn,
+                        "`set_persisting_l2_cache_size(...)` called without matching `reset_persisting_l2_cache_size()` or `set_persisting_l2_cache_size(0)` in module.",
+                    ))
+            elif fn == "l2_persist_window":
+                restore_kw = next((kw.value for kw in node.keywords if kw.arg == "restore_limit"), None)
+                auto_kw = next((kw.value for kw in node.keywords if kw.arg == "auto_limit"), None)
+                hit_kw = next((kw.value for kw in node.keywords if kw.arg == "hit_ratio"), None)
+                nb_arg = node.args[1] if len(node.args) >= 2 else next((kw.value for kw in node.keywords if kw.arg == "num_bytes"), None)
+                has_restore = isinstance(restore_kw, ast.Constant) and restore_kw.value is True
+                auto_off = isinstance(auto_kw, ast.Constant) and auto_kw.value is False
+                nb_const = _const_number(nb_arg) if nb_arg is not None else None
+                hr_const = _const_number(hit_kw) if hit_kw is not None else None
+                zero_nb = nb_const is not None and nb_const <= 0
+                zero_hr = hr_const is not None and hr_const <= 0.0
+                if not has_restore and not auto_off and not zero_nb and not zero_hr:
+                    l2_leak_candidates.append((
+                        node.lineno,
+                        node.col_offset + 1,
+                        self.cur_fn,
+                        "`l2_persist_window(...)` without `restore_limit=True` or module-level `reset_persisting_l2_cache_size()` leaks the persisting L2 carve-out.",
+                    ))
+
+            # SLK-PY-019: offload_blocks(..., allocator=<non-None>) inside a loop
+            if self.in_loop > 0 and fn == "offload_blocks":
+                alloc_kw = next((kw.value for kw in node.keywords if kw.arg == "allocator"), None)
+                if alloc_kw is not None and not (isinstance(alloc_kw, ast.Constant) and alloc_kw.value is None):
+                    _emit(
+                        findings,
+                        "SLK-PY-019",
+                        spath,
+                        node.lineno,
+                        node.col_offset + 1,
+                        self.cur_fn,
+                        "`offload_blocks(..., allocator=...)` with a non-`None` allocator inside a loop causes duplicate `begin_offload` on shared multi-layer allocators.",
+                        _snip(node.lineno),
+                    )
 
             # SLK-PY-016: active_device_arch / device_attribute without _capture.depth guard
             if fn in {"active_device_arch", "device_attribute"} and self.in_capturable_helper > 0 and not has_capture_guard:
@@ -1172,6 +1258,15 @@ def run_python_rules(
 
     _Visitor().visit(tree)
 
+    # SLK-PY-018: emit persisting L2 leak warnings if no module-level reset exists
+    if l2_leak_candidates and not has_l2_reset:
+        for ln, col, fn_nm, msg in l2_leak_candidates:
+            _emit(findings, "SLK-PY-018", spath, ln, col, fn_nm, msg, _snip(ln))
+
+    # SLK-PY-024: capture_*graph reads *.n_splits or caches into *_graph_cache[...] without n_splits in key/dispatch_key()
+    if "n_splits" in src or "_graph_cache" in src:
+        _check_slk_py_024(tree, src, spath, findings, _snip)
+
     # SLK-PY-001: PEP 563 + @cute.jit/@cute.kernel/@kernel
     if has_cute_or_kernel and future_ann_lines:
         for ln in future_ann_lines:
@@ -1238,3 +1333,163 @@ __all__ = [
     "run_python_rules",
     "source_contains_raw_ptx_entry",
 ]
+
+
+def _const_number(node: ast.AST) -> int | float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _const_number(node.operand)
+        if inner is not None:
+            return inner if isinstance(node.op, ast.UAdd) else -inner
+    return None
+
+
+def _ast_mentions_name(node: ast.AST, target_name: str) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Name) and sub.id == target_name:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == target_name:
+            return True
+    return False
+
+
+def _is_capture_graph_method_name(name: str) -> bool:
+    low = name.lower()
+    return low.startswith("capture_") and low.endswith("graph")
+
+
+def _graph_cache_target_name(expr: ast.expr) -> str:
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    if isinstance(expr, ast.Name):
+        return expr.id
+    return ""
+
+
+def _check_slk_py_024(
+    tree: ast.Module,
+    src: str,
+    spath: str,
+    findings: list[dict[str, Any]],
+    snip_fn: Any,
+) -> None:
+    """Detect ``SLK-PY-024``: mutable ``n_splits`` omitted from ``capture_*graph`` cache key."""
+    module_has_n_splits = "n_splits" in src
+    module_has_dispatch_key = False
+    module_dispatch_key_has_n_splits = False
+    class_scopes: list[tuple[dict[str, ast.FunctionDef | ast.AsyncFunctionDef], list[ast.FunctionDef | ast.AsyncFunctionDef]]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "dispatch_key":
+            module_has_dispatch_key = True
+            if _ast_mentions_name(node, "n_splits"):
+                module_dispatch_key_has_n_splits = True
+
+    top_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ClassDef):
+            methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+            cap_fns: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+            for item in stmt.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    methods[item.name] = item
+                    if _is_capture_graph_method_name(item.name):
+                        cap_fns.append(item)
+            if cap_fns:
+                class_scopes.append((methods, cap_fns))
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and _is_capture_graph_method_name(stmt.name):
+            top_fns.append(stmt)
+    if top_fns:
+        class_scopes.append(({}, top_fns))
+
+    def _expr_covers_n_splits(
+        expr: ast.AST,
+        local_assigns: dict[str, list[ast.expr]],
+        cls_methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+        seen_vars: set[str],
+        seen_methods: set[str],
+    ) -> bool:
+        if _ast_mentions_name(expr, "n_splits"):
+            return True
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Name) and sub.id in local_assigns and sub.id not in seen_vars:
+                seen_vars.add(sub.id)
+                for rhs in local_assigns[sub.id]:
+                    if _expr_covers_n_splits(rhs, local_assigns, cls_methods, seen_vars, seen_methods):
+                        return True
+            elif isinstance(sub, ast.Call):
+                cname = _call_name(sub)
+                if (
+                    isinstance(sub.func, ast.Attribute)
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id in {"self", "cls"}
+                    and cname in cls_methods
+                    and cname not in seen_methods
+                ):
+                    seen_methods.add(cname)
+                    if _expr_covers_n_splits(cls_methods[cname], {}, cls_methods, set(), seen_methods):
+                        return True
+                elif cname == "dispatch_key":
+                    if (not module_has_dispatch_key) or module_dispatch_key_has_n_splits:
+                        return True
+        return False
+
+    for cls_methods, cap_fns in class_scopes:
+        for fn_node in cap_fns:
+            reads_n_splits = False
+            local_assigns: dict[str, list[ast.expr]] = {}
+            cache_keys: list[tuple[int, int, ast.expr]] = []
+            fallback_keys: list[tuple[int, int, ast.expr]] = []
+
+            for sub in ast.walk(fn_node):
+                if isinstance(sub, ast.Attribute) and sub.attr == "n_splits":
+                    reads_n_splits = True
+                elif isinstance(sub, ast.Assign):
+                    for tgt in sub.targets:
+                        if isinstance(tgt, ast.Name):
+                            local_assigns.setdefault(tgt.id, []).append(sub.value)
+                elif isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name) and sub.value is not None:
+                    local_assigns.setdefault(sub.target.id, []).append(sub.value)
+                elif isinstance(sub, ast.Subscript):
+                    cname = _graph_cache_target_name(sub.value)
+                    if cname.endswith("_graph_cache"):
+                        cache_keys.append((sub.lineno, sub.col_offset + 1, sub.slice))
+                    elif isinstance(sub.ctx, ast.Store) and ("cache" in cname.lower() or "graph" in cname.lower()):
+                        fallback_keys.append((sub.lineno, sub.col_offset + 1, sub.slice))
+                elif (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and sub.args
+                ):
+                    cname = _graph_cache_target_name(sub.func.value)
+                    if cname.endswith("_graph_cache"):
+                        cache_keys.append((sub.lineno, sub.col_offset + 1, sub.args[0]))
+
+            low_name = fn_node.name.lower()
+            is_prefill = "prefill" in low_name
+            active_keys = cache_keys if cache_keys else (fallback_keys if reads_n_splits else [])
+            if not active_keys:
+                continue
+            if is_prefill and not reads_n_splits:
+                continue
+            if not reads_n_splits and not module_has_n_splits and "decode" not in low_name:
+                continue
+            uncovered = [
+                (ln, col)
+                for ln, col, kexpr in active_keys
+                if not _expr_covers_n_splits(kexpr, local_assigns, cls_methods, set(), set())
+            ]
+            if uncovered:
+                ln, col = uncovered[0]
+                _emit(
+                    findings,
+                    "SLK-PY-024",
+                    spath,
+                    ln,
+                    col,
+                    fn_node.name,
+                    f"`{fn_node.name}` caches a CUDA graph without `n_splits` in its cache key or `dispatch_key()`.",
+                    snip_fn(ln),
+                )

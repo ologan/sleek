@@ -49,8 +49,10 @@ from ._offload import (
     OffloadHandle,
     list_paged_kv_offload_aot_specs,
     offload_blocks,
+    offload_layer_blocks,
     precompile_paged_kv_offload_kernels,
     reload_blocks,
+    reload_layer_blocks,
 )
 
 __all__ = [
@@ -64,6 +66,7 @@ __all__ = [
     "list_paged_kv_extended_aot_specs",
     "list_paged_kv_offload_aot_specs",
     "offload_blocks",
+    "offload_layer_blocks",
     "paged_kv_decode",
     "paged_kv_decode_scratch_shapes",
     "paged_kv_prefill",
@@ -72,6 +75,7 @@ __all__ = [
     "precompile_paged_kv_kernels",
     "precompile_paged_kv_offload_kernels",
     "reload_blocks",
+    "reload_layer_blocks",
     "resolve_kv_layer",
     "resolve_paged_kv_splits",
     "rope_and_write_paged_kv",

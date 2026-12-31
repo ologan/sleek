@@ -169,6 +169,7 @@ def make_splitk_dense_gemm_kernel(
     tile_m: int = 16,
     epilogue: str = "partials_f32",
     include_fence: bool = True,
+    pdl: bool = False,
 ):
     """Build ``@cute.jit`` factory for 2-stage ``cp.async`` XOR-swizzled Split-K BF16/FP16 GEMM."""
     dt_norm = str(dtype).strip().lower()
@@ -189,6 +190,9 @@ def make_splitk_dense_gemm_kernel(
 
     fence_on = bool(include_fence)
     is_tma = epi == "tma_reduce_f32"
+    use_pdl = bool(pdl)
+    if use_pdl and is_tma:
+        raise ValueError("make_splitk_dense_gemm_kernel: pdl=True is not supported with epilogue='tma_reduce_f32'")
     is_partials = epi == "partials_f32"
     is_bf16_out = epi == "direct_bf16"
     is_f16_out = epi == "direct_f16"
@@ -226,6 +230,8 @@ def make_splitk_dense_gemm_kernel(
 
         m_start = mb << cutlass.Uint32(m_shift)
         n_start = nb << cutlass.Uint32(6)
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_wait()
         if (m_start < M) & (n_start < N):
             # Balanced ascending K-block split [kb0, kb_end)
             kb0 = cutlass.Uint32(0)
@@ -473,6 +479,8 @@ def make_splitk_dense_gemm_kernel(
                                     _store_pair(r0_ptr + b1, tCrC1[(0, 0), mi, j], tCrC1[(1, 0), mi, j])
                                 if pr1 & pc1:
                                     _store_pair(r1_ptr + b1, tCrC1[(0, 1), mi, j], tCrC1[(1, 1), mi, j])
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_launch_dependents()
 
     if is_tma:
         @cute.kernel
@@ -530,7 +538,7 @@ def make_splitk_dense_gemm_kernel(
             cutlass.Int32(1),
             cuda_driver.CUstream(0),
         )
-        return _launch_tma, fake_args, {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": fence_on}
+        return _launch_tma, fake_args, {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": fence_on, "pdl": False}
 
     @cute.kernel
     def _splitk_dense_kernel(
@@ -561,7 +569,7 @@ def make_splitk_dense_gemm_kernel(
         stream: cuda_driver.CUstream,
     ):
         _splitk_dense_kernel(a_ptr, b_ptr, out_ptr, M, N, K, k_blocks, split_k).launch(
-            grid=(grid_x, grid_y, grid_z), block=(128, 1, 1), stream=stream
+            grid=(grid_x, grid_y, grid_z), block=(128, 1, 1), stream=stream, use_pdl=use_pdl
         )
 
     fake_args = (
@@ -578,7 +586,7 @@ def make_splitk_dense_gemm_kernel(
         cutlass.Int32(1),
         cuda_driver.CUstream(0),
     )
-    return _launch, fake_args, {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": fence_on}
+    return _launch, fake_args, {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": fence_on, "pdl": use_pdl}
 
 
 # ---------------------------------------------------------------------------
@@ -1084,7 +1092,7 @@ def make_splitk_fp8_blockwise_gemm_kernel(
 # ---------------------------------------------------------------------------
 
 
-def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
+def make_splitk_reduce_kernel(out_dtype: str = "bfloat16", pdl: bool = False):
     """Build ``@cute.jit`` factory for strict ascending ``k_split = 0 .. split_k - 1`` FP32 reducer."""
     norm_out = str(out_dtype).strip().lower()
     if norm_out not in ("bfloat16", "float16", "float32"):
@@ -1095,8 +1103,10 @@ def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
     import cutlass.cute as cute
 
     op = _ops()
+    ao = op.ao
     is_bf16 = norm_out == "bfloat16"
     is_f16 = norm_out == "float16"
+    use_pdl = bool(pdl)
 
     @cute.kernel
     def _reduce_kernel(
@@ -1108,6 +1118,8 @@ def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
         bx_i, _, _ = cute.arch.block_idx()
         tx_i, _, _ = cute.arch.thread_idx()
         elem = ((cutlass.Uint64(bx_i) << cutlass.Uint64(8)) + cutlass.Uint64(tx_i)) << cutlass.Uint64(2)
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_wait()
         if elem < mn:
             stride = mn << cutlass.Uint64(2)
             src = partials_ptr + (elem << cutlass.Uint64(2))
@@ -1134,6 +1146,8 @@ def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
             else:
                 dst = out_ptr + (elem << cutlass.Uint64(2))
                 op.st_g_v4_f32(dst, fa0, fa1, fa2, fa3)
+        if cutlass.const_expr(use_pdl):
+            ao.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _launch(
@@ -1145,7 +1159,7 @@ def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
         stream: cuda_driver.CUstream,
     ):
         _reduce_kernel(partials_ptr, out_ptr, mn, split_k).launch(
-            grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream
+            grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream, use_pdl=use_pdl
         )
 
     fake_args = (
@@ -1156,7 +1170,7 @@ def make_splitk_reduce_kernel(out_dtype: str = "bfloat16"):
         cutlass.Int32(1),
         cuda_driver.CUstream(0),
     )
-    return _launch, fake_args, {"out_dtype": norm_out}
+    return _launch, fake_args, {"out_dtype": norm_out, "pdl": use_pdl}
 
 
 def make_f32_to_lowp_kernel(out_dtype: str = "bfloat16"):

@@ -13,6 +13,7 @@ from ..ptx import (
     pdl_tag,
     resolve_target,
     supports_clc,
+    supports_l2_256b_hint,
     supports_pdl,
     supports_v8_256b,
 )
@@ -65,10 +66,11 @@ def _validate_gemv_args(
     sw = _require_int_choice(subwarp, (8, 16, 32), "subwarp", fn_name)
     if wpr > 1 and sw != 32:
         raise ValueError(f"{fn_name}: warps_per_row={wpr} > 1 requires subwarp=32, got subwarp={sw}")
-    use_l2 = supports_v8_256b(tgt)
+    has_v8 = supports_v8_256b(tgt)
+    use_l2 = supports_l2_256b_hint(tgt)
     use_v8 = bool(v8_256b)
     if use_v8:
-        if not use_l2:
+        if not has_v8:
             raise ValueError(f"{fn_name}: v8_256b=True requires SM10x target, got {tgt!r}")
         if not (bt == 1 and sw == 32):
             raise ValueError(f"{fn_name}: v8_256b=True requires b_tile=1 and subwarp=32; got b_tile={bt}, subwarp={sw}")
@@ -91,7 +93,9 @@ def _nvfp4_gemv_max_regs(
     bias_dt: str = "none",
     epilogue: str = "none",
 ) -> int | None:
-    if bt == 8 and wpr == 4 and use_l2 and (bias_dt != "none" or epilogue != "none"):
+    if (x_dt == "float32" and bt == 8 and use_l2) or (
+        bt == 8 and wpr == 4 and use_l2 and (bias_dt != "none" or epilogue != "none")
+    ):
         return None
     k_step = wpr * sw * 32
     use_smem, *_ = _smem_x_config(bt, k_step, 32, x_dt, wpr=wpr)
@@ -251,7 +255,7 @@ def _get_multi_linear_gemv_runner(
     if eff_clc and bt != 1:
         raise ValueError(f"_get_multi_linear_gemv_runner: use_clc=True requires b_tile=1, got b_tile={bt}")
     use_pdl = bool(pdl) and supports_pdl(tgt)
-    use_l2 = supports_v8_256b(tgt)
+    use_l2 = supports_l2_256b_hint(tgt)
     clc_tag = "_clc" if eff_clc else ""
     kname = f"sleek_multi_linear_gemv_bt{bt}{clc_tag}{pdl_tag(use_pdl)}"
     return get_quant_runner(
@@ -275,7 +279,7 @@ def list_multi_linear_aot_specs(
     """Return CuTe AOT factory spec dicts for :func:`multi_linear_gemv` offline precompilation."""
     tgt = str(resolve_target(target))
     eff_pdl = (True if pdl is None else bool(pdl)) and supports_pdl(tgt)
-    use_l2 = supports_v8_256b(tgt)
+    use_l2 = supports_l2_256b_hint(tgt)
 
     def _spec(bt: int, clc: bool) -> dict[str, Any]:
         clc_tag = "_clc" if clc else ""
@@ -314,7 +318,8 @@ def list_quant_gemv_aot_specs(
     fn = "list_quant_gemv_aot_specs"
     tgt = str(resolve_target(target))
     eff_pdl = (True if pdl is None else bool(pdl)) and supports_pdl(tgt)
-    use_l2 = supports_v8_256b(tgt)
+    has_v8 = supports_v8_256b(tgt)
+    use_l2 = supports_l2_256b_hint(tgt)
 
     if isinstance(epilogues, (str, bytes, bytearray)):
         raise TypeError(f"{fn}: epilogues must be a sequence of strings, not {type(epilogues).__name__} ({epilogues!r})")
@@ -409,7 +414,7 @@ def list_quant_gemv_aot_specs(
                         f"sleek_mxfp8_gemv_bfloat16_b{b_dt}_bt{bt}{_quant_gemv_tags(epi, wpr, sw, eff_pdl)}",
                         _mxfp8_gemv_max_regs(bt, "bfloat16", wpr, sw, False),
                     )
-            if use_l2 and 1 in bt_list:
+            if has_v8 and 1 in bt_list:
                 for wpr in wpr_list:
                     if wpr not in (1, 2) or (wpr, 32) not in wpr_sw_pairs:
                         continue
@@ -445,9 +450,9 @@ def list_quant_gemv_aot_specs(
                         l2_256b=use_l2,
                     ),
                     f"sleek_nvfp4_modelopt_gemv_bfloat16_b{b_dt}_bt1{_quant_gemv_tags(epi, 1, 32, eff_pdl, use_clc=True)}",
-                    _nvfp4_gemv_max_regs(1, "bfloat16", 1, 32),
+                    _nvfp4_gemv_max_regs(1, "bfloat16", 1, 32, use_l2=use_l2, bias_dt=b_dt, epilogue=epi),
                 )
-                for v8_opt in ((False, True) if use_l2 else (False,)):
+                for v8_opt in ((False, True) if has_v8 else (False,)):
                     _add(
                         "make_mxfp8_gemv_kernel",
                         dict(

@@ -343,6 +343,9 @@ def _call_raw_cobject(
     *,
     stream: int | Any | None,
     is_foreign: bool = False,
+    name: str = "raw_cobject",
+    pdl_safe: bool = False,
+    pdl_reason: str = "raw_cobject/unverified",
 ) -> None:
     """Invoke a standalone exported CuTe DSL ``_CObject`` (such as an ``attn_bwd`` stage) with positional args."""
     del is_foreign  # stream precedence strictly uses _is_torch_tensor(...) to avoid misclassifying CuPy/other arrays
@@ -407,6 +410,16 @@ def _call_raw_cobject(
     obj.entry(ctypes.addressof(arr), len(ptrs))
     if c_ret.value:
         raise RuntimeError(f"sleek.compile: kernel stage launch failed with status {c_ret.value}")
+    if _capture.depth > 0:
+        _capture.record_kernel_launch(
+            name,
+            pdl_safe=pdl_safe,
+            reason=pdl_reason,
+            stream_handle=st_handle,
+        )
+
+
+_DEFAULT_CALL_RAW_COBJECT = _call_raw_cobject
 
 
 def _build_tensor_struct(fields: list[tuple[str, str, int]], t: Any):
@@ -1008,6 +1021,14 @@ class CompiledAttention:
         obj.entry(arr_addr, n_ptrs)
         if c_ret.value:
             raise RuntimeError(f"sleek.compile: {self.name}: kernel launch failed with status {c_ret.value}")
+        if _capture.depth > 0:
+            pdl_safe, pdl_reason = _capture.pdl_verdict_for_cobject(obj)
+            _capture.record_kernel_launch(
+                self.name,
+                pdl_safe=pdl_safe,
+                reason=pdl_reason,
+                stream_handle=st_handle,
+            )
         return True
 
     def __call__(
@@ -1462,13 +1483,36 @@ class CompiledAttention:
             if self.variant.score_bias:
                 main_args.extend(sb_scalars)
 
+            def _bwd_stage_pdl(stage_name: str) -> tuple[bool, str]:
+                if not use_pdl:
+                    return (False, "pdl=False")
+                st_meta = (bwd_art.stages or {}).get(stage_name) or {}
+                st_lint = st_meta.get("lint") if isinstance(st_meta, dict) else None
+                cand = st_lint if isinstance(st_lint, dict) else (st_meta if isinstance(st_meta, dict) else None)
+                return _capture.eval_pdl_lint_dict(cand, missing_reason="bwd_stage/no pdl_lint metadata")
+
+            def _invoke_bwd_stage(stage_name: str, obj: _CObject, stage_args: list[Any]) -> None:
+                if _call_raw_cobject is _DEFAULT_CALL_RAW_COBJECT:
+                    st_ok, st_reason = _bwd_stage_pdl(stage_name)
+                    _call_raw_cobject(
+                        obj,
+                        stage_args,
+                        stream=eff_stream,
+                        is_foreign=is_torch_ref,
+                        name=f"{self.name}.{stage_name}",
+                        pdl_safe=st_ok,
+                        pdl_reason=st_reason,
+                    )
+                else:
+                    _call_raw_cobject(obj, stage_args, stream=eff_stream, is_foreign=is_torch_ref)
+
             # Stage 1: preprocess (computes delta, lse_log2 = lse * log2(e), zeroes dq_accum [& dq_sem])
             # Header parameter order: (do, o, lse, delta, lse_log2, dq_accum[, dq_sem], B, T, Hq, Hkv)
             pre_args: list[Any] = [do, o, lse, delta, lse_log2, dq_accum]
             if not nondet_dq:
                 pre_args.append(dq_sem)
             pre_args.extend([B, T, Hq, Hkv])
-            _call_raw_cobject(objs["preprocess"], pre_args, stream=eff_stream, is_foreign=is_torch_ref)
+            _invoke_bwd_stage("preprocess", objs["preprocess"], pre_args)
 
             # Zero d_score_bias accumulator on the resolved stream right before Stage 2 main_bwd
             if dsb_out is not None:
@@ -1479,7 +1523,7 @@ class CompiledAttention:
                     dsb_out.zero_()
 
             # Stage 2: main 5-MMA Blackwell backward (sm_12x warp-MMA or sm_10x tcgen05)
-            _call_raw_cobject(objs["main_bwd"], main_args, stream=eff_stream, is_foreign=is_torch_ref)
+            _invoke_bwd_stage("main_bwd", objs["main_bwd"], main_args)
 
             if nk_fold is not None:
                 bhkv = B * Hkv
@@ -1500,7 +1544,7 @@ class CompiledAttention:
 
             # Stage 3: dq_postprocess (FP32 dq_accum * sm_scale -> BF16 dq)
             post_args = [dq_accum, dq, B, T, Hq, eff_scale]
-            _call_raw_cobject(objs["dq_postprocess"], post_args, stream=eff_stream, is_foreign=is_torch_ref)
+            _invoke_bwd_stage("dq_postprocess", objs["dq_postprocess"], post_args)
 
             _bump_version(dq)
             _bump_version(dk)

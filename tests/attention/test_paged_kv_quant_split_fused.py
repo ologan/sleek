@@ -298,6 +298,7 @@ def test_runner_cache_device_key_and_validation_and_capture_guards(monkeypatch: 
                 base_key, "fake", {}, "fake_dev", "sm_120a", expected_param_types=("int32_t", "cudaStream_t")
             )
     finally:
+        monkeypatch.setattr(_native, "primary_device_ordinal", lambda: 0)
         for dk in [k for k in list(pkv_kernels._RUNNER_CACHE) if len(k) > 1 and k[1] == "__test_dev_key__"]:
             pkv_kernels._RUNNER_CACHE.pop(dk, None)
     assert seen_keys == [(0, "__test_dev_key__")]

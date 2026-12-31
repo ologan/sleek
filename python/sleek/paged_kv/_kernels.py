@@ -148,12 +148,13 @@ def _check_no_overlap(
 class _ScalarAotRunner:
     """Zero-allocation thread-local C-ABI launcher for Layer-2 CuTe AOT ``_CObject``s."""
 
-    __slots__ = ("_cobj", "_entry", "_arg_types", "_n_user", "_n_total", "_name", "_tls")
+    __slots__ = ("_cobj", "_entry", "_arg_types", "_n_user", "_n_total", "_name", "_tls", "_pdl_safe", "_pdl_reason")
 
     def __init__(self, cobj: Any, name: str) -> None:
         self._cobj = cobj
         self._entry = cobj.entry
         self._name = name
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
         ctypes_list: list[type] = []
         for raw in cobj.params:
             toks = raw.strip().split()
@@ -205,6 +206,13 @@ class _ScalarAotRunner:
         self._entry(arr_addr, self._n_total)
         if c_ret.value:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed with cudaError {c_ret.value}")
+        if _capture.depth > 0:
+            _capture.record_kernel_launch(
+                self._name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
 
 
 class _WriteKernelCompat:
@@ -825,12 +833,42 @@ def paged_kv_decode_scratch_shapes(
     )
 
 
-def resolve_paged_kv_splits(B: int, Hq: int, max_kv_len: int, sms: int | None = None) -> int:
-    """Choose a balanced block-aligned Split-KV count ``1 <= n_splits <= 32`` for paged decode."""
+def resolve_paged_kv_splits(
+    B: int,
+    Hq: int,
+    max_kv_len: int,
+    sms: int | None = None,
+    *,
+    Hkv: int | None = None,
+    block_size: int = 16,
+    max_tokens_per_split: int | None = None,
+) -> int:
+    """Choose a balanced block-aligned Split-KV count ``1 <= n_splits <= 32`` for paged decode.
+
+    When ``Hkv is None``, preserves the legacy ``B * Hq`` heuristic identically.
+    When ``Hkv is not None``, computes the GQA-grouped CTA count ``B * Hkv * ceil(grp / 8)``
+    targeting ``16 * sms`` CTAs plus a silicon-calibrated per-split token ceiling (``512`` default,
+    ``2 * block_size`` minimum per split) to keep high-occupancy ``<= 64``-reg GQA splits
+    saturated across SMs without under-splitting long contexts.
+    """
     for nm, v, lo in (("B", B, 0), ("Hq", Hq, 0), ("max_kv_len", max_kv_len, 0)):
         if not _is_non_bool_int(v) or int(v) < lo:
             raise ValueError(f"resolve_paged_kv_splits: {nm} must be an int >= {lo}, got {v!r}")
-    if B == 0 or Hq == 0 or max_kv_len < 64:
+    if not _is_non_bool_int(block_size) or int(block_size) < 1:
+        raise ValueError(f"resolve_paged_kv_splits: block_size must be an int >= 1, got {block_size!r}")
+    if max_tokens_per_split is not None:
+        if not _is_non_bool_int(max_tokens_per_split) or int(max_tokens_per_split) < 1:
+            raise ValueError(
+                f"resolve_paged_kv_splits: max_tokens_per_split must be an int >= 1, got {max_tokens_per_split!r}"
+            )
+    if Hkv is not None:
+        if not _is_non_bool_int(Hkv) or int(Hkv) < 1:
+            raise ValueError(f"resolve_paged_kv_splits: Hkv must be an int >= 1, got {Hkv!r}")
+        if int(Hq) > 0 and (int(Hq) % int(Hkv)) != 0:
+            raise ValueError(f"resolve_paged_kv_splits: Hq={Hq} must be divisible by Hkv={Hkv}")
+
+    min_len = 64 if Hkv is None else (2 * int(block_size))
+    if B == 0 or Hq == 0 or max_kv_len < min_len:
         return 1
     if sms is not None:
         if not _is_non_bool_int(sms) or int(sms) < 1:
@@ -856,11 +894,27 @@ def resolve_paged_kv_splits(B: int, Hq: int, max_kv_len: int, sms: int | None = 
                 eff_sms = 48
         else:
             eff_sms = 48
-    base_ctas = int(B) * int(Hq)
-    if base_ctas >= 2 * eff_sms:
-        return 1
-    max_by_len = max(1, int(max_kv_len) // 64)
-    want = (2 * eff_sms + base_ctas - 1) // base_ctas
+    if Hkv is None:
+        base_ctas = int(B) * int(Hq)
+        if base_ctas >= 2 * eff_sms:
+            return 1
+        max_by_len = max(1, int(max_kv_len) // 64)
+        want = (2 * eff_sms + base_ctas - 1) // base_ctas
+        return max(1, min(want, max_by_len, _MAX_SPLIT_KV))
+
+    grp = int(Hq) // int(Hkv)
+    g_tiles = (grp + 7) // 8
+    base_ctas = int(B) * int(Hkv) * g_tiles
+    target_ctas = 16 * eff_sms
+    sm_splits = 1 if base_ctas >= target_ctas else (target_ctas + base_ctas - 1) // base_ctas
+    eff_max_tok = 512 if max_tokens_per_split is None else int(max_tokens_per_split)
+    straggler_splits = (
+        (int(max_kv_len) + eff_max_tok - 1) // eff_max_tok
+        if int(max_kv_len) >= eff_max_tok
+        else 1
+    )
+    want = max(sm_splits, straggler_splits)
+    max_by_len = max(1, int(max_kv_len) // (2 * int(block_size)))
     return max(1, min(want, max_by_len, _MAX_SPLIT_KV))
 
 
@@ -1612,8 +1666,16 @@ def paged_kv_decode(
             return (out, lse) if return_lse else out
 
         use_mq = 2 <= Tq <= 8
+        use_core_bf16 = eff_ns == 1 and k_dt == "bfloat16" and v_dt == "bfloat16" and Tq == 1
+        grp = Hq // Hkv
+        if use_core_bf16:
+            grid_y = Hq
+        elif use_mq:
+            grid_y = Hkv * ((grp * Tq + 7) // 8)
+        else:
+            grid_y = Hkv * ((grp + 7) // 8)
         grid_z = (eff_ns if use_mq else (Tq * eff_ns)) if eff_ns > 1 else (1 if use_mq else Tq)
-        _check_grid_bounds(B, Hq, grid_z, fn)
+        _check_grid_bounds(B, grid_y, grid_z, fn)
         if eff_ns > 1:
             _check_grid_bounds(B, Hq, Tq, fn)
 
@@ -1627,7 +1689,7 @@ def paged_kv_decode(
 
         if eff_ns == 1:
             keep = (q, k_cache, v_cache, k_scale, v_scale, page_table, kv_lens, out, lse_tensor)
-            if k_dt == "bfloat16" and v_dt == "bfloat16" and Tq == 1:
+            if use_core_bf16:
                 runner = _get_decode_kernel(eff_target, D, pdl=eff_pdl)
                 runner.launch_scalar(
                     eff_stream,
@@ -1684,7 +1746,7 @@ def paged_kv_decode(
                     float(inv_sc),
                     int(num_blocks),
                     int(B),
-                    int(Hq),
+                    int(grid_y),
                     int(grid_z),
                 )
             _bump_version(out)
@@ -1745,7 +1807,7 @@ def paged_kv_decode(
             float(inv_sc),
             int(num_blocks),
             int(B),
-            int(Hq),
+            int(grid_y),
             int(grid_z),
         )
         r_s2.launch_scalar(
@@ -1965,7 +2027,10 @@ def write_and_decode_paged_kv(
             _record_all_foreign((q, out, lse_tensor), foreign_ext)
             return (out, lse) if return_lse else out
 
-        _check_grid_bounds(B, Hq, eff_ns, fn)
+        use_mq = Tq >= 2
+        grp = Hq // Hkv
+        grid_y = Hkv * (((grp * Tq + 7) // 8) if use_mq else ((grp + 7) // 8))
+        _check_grid_bounds(B, grid_y, eff_ns, fn)
         if eff_ns > 1:
             _check_grid_bounds(B, Hq, Tq, fn)
 
@@ -1976,7 +2041,6 @@ def write_and_decode_paged_kv(
         bshift = _BLOCK_SHIFT[block_size]
         bmask = block_size - 1
         q_is_bthd = 1 if q_layout == "bthd" else 0
-        use_mq = Tq >= 2
 
         if eff_ns == 1:
             runner = _get_write_and_decode_kernel(
@@ -2026,7 +2090,7 @@ def write_and_decode_paged_kv(
                 float(inv_sc),
                 int(num_blocks),
                 int(B),
-                int(Hq),
+                int(grid_y),
                 1,
             )
             _bump_version(k_cache)
@@ -2100,7 +2164,7 @@ def write_and_decode_paged_kv(
             float(inv_sc),
             int(num_blocks),
             int(B),
-            int(Hq),
+            int(grid_y),
             int(eff_ns),
         )
         r_s2.launch_scalar(

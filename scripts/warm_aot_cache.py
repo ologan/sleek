@@ -226,7 +226,7 @@ def collect_aot_specs(
             from sleek.splitk import list_splitk_aot_specs
             from sleek.splitk._reduce_cute import list_splitk_reduce_scaled_aot_specs
 
-            raw.extend(list_splitk_aot_specs(target, cache_dir=cache_dir))
+            raw.extend(list_splitk_aot_specs(target, pdl=pdl, cache_dir=cache_dir))
             raw.extend(
                 list_splitk_reduce_scaled_aot_specs(
                     target, pdl=pdl, include_per_row=True, cache_dir=cache_dir

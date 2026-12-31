@@ -816,6 +816,24 @@ def bf16_gemv_dsl(
     return out
 
 
+def _validate_linear_bf16_splitk(
+    split_k: int | str,
+    batch_invariant: bool,
+    fn: str,
+) -> tuple[int | str, bool]:
+    if not isinstance(batch_invariant, bool):
+        raise TypeError(f"{fn}: batch_invariant must be a bool, got {type(batch_invariant).__name__}")
+    if isinstance(split_k, str):
+        if split_k.strip().lower() != "auto":
+            raise ValueError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {split_k!r}")
+        return "auto", batch_invariant
+    if isinstance(split_k, bool) or not isinstance(split_k, int):
+        raise TypeError(f"{fn}: split_k must be 'auto' or an integer >= 1, got {type(split_k).__name__}")
+    if split_k < 1 or split_k > 65535:
+        raise ValueError(f"{fn}: split_k must be in 1..65535, got {split_k}")
+    return int(split_k), batch_invariant
+
+
 def _try_splitk_bf16_gemm(
     x: Any,
     w: Any,
@@ -831,34 +849,77 @@ def _try_splitk_bf16_gemm(
     eff_target: str,
     eff_stream: Any,
     fn: str,
+    split_k: int | str = "auto",
+    batch_invariant: bool = False,
+    pdl: bool = True,
 ) -> bool:
     """Try Blackwell CuTe AOT ``splitk_bf16_gemm`` for low/medium-M TC linear; return True if launched."""
-    if M < 8 or N < 512 or K < 64 or (N % 16) != 0 or (K % 64) != 0:
+    eff_sk_req, bi = _validate_linear_bf16_splitk(split_k, batch_invariant, fn)
+    is_explicit_sk = eff_sk_req != "auto"
+    if (not bi and not is_explicit_sk and M < 8) or M < 1 or N < 512 or K < 64 or (N % 16) != 0 or (K % 64) != 0:
+        if is_explicit_sk and int(eff_sk_req) > 1:
+            raise ValueError(
+                f"{fn}: explicit split_k={eff_sk_req} requires N >= 512, K >= 64, N % 16 == 0, K % 64 == 0; "
+                f"got M={M}, N={N}, K={K}"
+            )
         return False
     if (int(x.data_ptr()) % 16) != 0 or (int(w.data_ptr()) % 16) != 0 or (int(out.data_ptr()) % 16) != 0:
+        if is_explicit_sk and int(eff_sk_req) > 1:
+            raise ValueError(f"{fn}: explicit split_k={eff_sk_req} requires 16-byte aligned x, w, and out pointers")
         return False
 
     # Hosted TC bf16_gemm uses 128x128 (sm_12x) or 2-CTA 256x256 tcgen05 (sm_10x) output tiles.
     # For low/medium M or narrow N those tiles severely under-utilize SMs (24/70 SMs on sm_120a,
     # 24/148 SMs on B200 sm_100a), where Split-K TC (tile_m in {16, 64}, BN=64, BK=64) wins 1.5x-4.4x.
-    # Defer to hosted bf16_gemm only in the large-M/wide-N compute-bound prefill regime.
+    # Defer to hosted bf16_gemm only in the large-M/wide-N compute-bound prefill regime when neither
+    # an explicit split_k nor batch_invariant=True is requested.
     hosted_m_thresh = 256 if is_sm10x_target(eff_target) else 513
-    if M >= hosted_m_thresh and N >= 2048 and (M % 16) == 0 and (N % 64) == 0:
+    if (
+        not is_explicit_sk
+        and not bi
+        and M >= hosted_m_thresh
+        and N >= 2048
+        and (M % 16) == 0
+        and (N % 64) == 0
+    ):
         if _try_hosted_tc_kernel("bf16_gemm", raw_target) is not None:
             return False
 
-    sk = splitk.choose_split_k(M, N, K, precision="bf16", target=eff_target)
+    if is_explicit_sk:
+        sk = int(eff_sk_req)
+        k_blocks = K // 64
+        if sk > k_blocks:
+            raise ValueError(
+                f"{fn}: split_k={sk} exceeds available K-blocks ({k_blocks} = K//64); "
+                f"use split_k <= {k_blocks} or split_k='auto'"
+            )
+    elif not bi and workspace is None and _capture.depth > 0:
+        # Stay strictly zero-allocation and avoid driver probes during CUDA Graph capture.
+        sk = 1
+    else:
+        sk = splitk.choose_split_k(M, N, K, precision="bf16", target=eff_target, batch_invariant=bi)
     ws_obj: splitk.SplitKWorkspace | None = None
     eff_sk = sk
+    hard_sk = is_explicit_sk or bi
 
     if workspace is not None:
         if isinstance(workspace, splitk.SplitKWorkspace):
-            eff_sk = max(1, min(sk, int(workspace.split_k)))
-            workspace.validate(M, N, eff_sk, ref=x)
-            for nm, buf in (("w", w), ("out", out), ("bias", bias), ("epilogue_vec", epilogue_vec)):
-                if buf is not None and _ranges_overlap(workspace.partials, buf):
-                    raise ValueError(f"{fn}: workspace.partials must not alias or overlap {nm}")
-            ws_obj = workspace if eff_sk > 1 else None
+            if hard_sk:
+                if eff_sk > 1 and int(workspace.split_k) < eff_sk:
+                    raise ValueError(
+                        f"{fn}: workspace.split_k={int(workspace.split_k)} < "
+                        f"{'explicit' if is_explicit_sk else 'batch-invariant'} split_k={eff_sk}"
+                    )
+            else:
+                eff_sk = max(1, min(sk, int(workspace.split_k)))
+            if eff_sk > 1:
+                workspace.validate(M, N, eff_sk, ref=x)
+                for nm, buf in (("w", w), ("out", out), ("bias", bias), ("epilogue_vec", epilogue_vec)):
+                    if buf is not None and _ranges_overlap(workspace.partials, buf):
+                        raise ValueError(f"{fn}: workspace.partials must not alias or overlap {nm}")
+                ws_obj = workspace
+            else:
+                ws_obj = None
         else:
             _check_cuda_tensor("workspace", workspace, ("float32",), fn)
             _check_writable("workspace", workspace, fn)
@@ -875,7 +936,15 @@ def _try_splitk_bf16_gemm(
                     raise ValueError(f"{fn}: workspace must not alias or overlap {nm}")
             mn = M * N
             cap_sk = int(workspace.numel()) // mn if mn > 0 else 0
-            eff_sk = min(sk, cap_sk)
+            if hard_sk:
+                if eff_sk > 1 and cap_sk < eff_sk:
+                    raise ValueError(
+                        f"{fn}: workspace has {int(workspace.numel())} float32 elements, "
+                        f"but {'explicit' if is_explicit_sk else 'batch-invariant'} split_k={eff_sk} "
+                        f"for M={M}, N={N} requires at least {eff_sk * mn}"
+                    )
+            else:
+                eff_sk = min(sk, cap_sk)
             if eff_sk >= 2:
                 ws_view = workspace.reshape((-1,))[: eff_sk * mn].reshape((eff_sk, M, N))
                 ws_obj = splitk.SplitKWorkspace(M=M, N=N, split_k=eff_sk, partials=ws_view)
@@ -883,20 +952,31 @@ def _try_splitk_bf16_gemm(
                 eff_sk = 1
                 ws_obj = None
     elif _capture.depth > 0:
+        if hard_sk and eff_sk > 1:
+            from .._errors import CaptureError
+
+            raise CaptureError(
+                f"{fn}: {'explicit' if is_explicit_sk else 'batch-invariant'} split_k={eff_sk} "
+                f"requires a pre-allocated float32 'workspace' of at least {eff_sk * M * N} elements "
+                f"during CUDA Graph capture"
+            )
         # Stay strictly zero-allocation during CUDAGraph capture when caller omitted workspace.
         eff_sk = 1
         ws_obj = None
 
-    splitk.splitk_bf16_gemm(
-        x,
-        w,
-        split_k=eff_sk,
-        mode="deterministic",
-        out=out,
-        workspace=ws_obj,
-        target=eff_target,
-        stream=eff_stream,
-    )
+    sk_kwargs: dict[str, Any] = {
+        "split_k": eff_sk,
+        "mode": "deterministic",
+        "out": out,
+        "workspace": ws_obj,
+        "target": eff_target,
+        "stream": eff_stream,
+    }
+    if bi:
+        sk_kwargs["batch_invariant"] = True
+    if not pdl:
+        sk_kwargs["pdl"] = False
+    splitk.splitk_bf16_gemm(x, w, **sk_kwargs)
     return True
 
 
@@ -910,12 +990,15 @@ def linear_bf16(
     epilogue_vec: Any = None,
     use_hosted_gemm: bool = True,
     workspace: Any = None,
+    split_k: int | str = "auto",
+    batch_invariant: bool = False,
     target: str | None = None,
     stream: Any = None,
     pdl: bool = True,
 ) -> Any:
     """BF16 linear dispatch: ``bf16_gemv_dsl`` for small-M/narrow-N, Split-K TC ``splitk_bf16_gemm`` for ``M >= 8``, hosted TC ``bf16_gemm`` for large prefill."""
     fn = "linear_bf16"
+    eff_sk_req, bi = _validate_linear_bf16_splitk(split_k, batch_invariant, fn)
     M, N, K, epi, out, eff_stream, res_aliases_out = _validate_bf16_linear_operands(
         x,
         w,
@@ -956,16 +1039,32 @@ def linear_bf16(
             eff_target=eff_target,
             eff_stream=eff_stream,
             fn=fn,
+            split_k=eff_sk_req,
+            batch_invariant=bi,
+            pdl=bool(pdl),
         ):
             _apply_post_epilogue()
             return out
 
-        if M >= 16 and (M % 16) == 0 and N >= 1024 and K >= 64 and (N % 64) == 0 and (K % 64) == 0:
+        if (
+            eff_sk_req == "auto"
+            and not bi
+            and M >= 16
+            and (M % 16) == 0
+            and N >= 1024
+            and K >= 64
+            and (N % 64) == 0
+            and (K % 64) == 0
+        ):
             hk = _try_hosted_tc_kernel("bf16_gemm", target)
             if hk is not None:
                 hk(a=x, b=w, c=out, stream=eff_stream)
                 _apply_post_epilogue()
                 return out
+    elif isinstance(eff_sk_req, int) and eff_sk_req > 1:
+        raise ValueError(
+            f"{fn}: explicit split_k={eff_sk_req} requires use_hosted_gemm=True and non-aliasing residual output"
+        )
 
     return bf16_gemv_dsl(
         x,

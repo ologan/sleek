@@ -72,6 +72,7 @@ from ..ptx import (
     resolve_sm_count,
     resolve_stream,
     resolve_target,
+    supports_pdl,
 )
 from ..quant._blockscaled._validation import validate_splitk_reduce_scaled
 from ._reduce_cute import (
@@ -269,25 +270,36 @@ def _get_runner(
     )
 
 
-def _dense_entry_name(dtype: str, tile_m: int, epilogue: str) -> str:
-    return f"sleek_splitk_{dtype}_m{int(tile_m)}_{epilogue}"
+def _dense_entry_name(dtype: str, tile_m: int, epilogue: str, *, pdl: bool = True) -> str:
+    if epilogue == "tma_reduce_f32" or pdl:
+        return f"sleek_splitk_{dtype}_m{int(tile_m)}_{epilogue}"
+    return f"sleek_splitk_{dtype}_m{int(tile_m)}_{epilogue}_nopdl"
 
 
 def _fp8_entry_name(tile_m: int, epilogue: str) -> str:
     return f"sleek_splitk_fp8_m{int(tile_m)}_{epilogue}"
 
 
-def _get_dense_runner(target: str, dtype: str, tile_m: int, epilogue: str) -> CuteAotLauncher:
+def _get_dense_runner(
+    target: str,
+    dtype: str,
+    tile_m: int,
+    epilogue: str,
+    *,
+    pdl: bool = True,
+) -> CuteAotLauncher:
     dt_norm = _validate_dense_dtype(dtype, "_get_dense_runner")
     tm = _validate_tile_m(tile_m, "_get_dense_runner")
     epi = _validate_epilogue(epilogue, "_get_dense_runner")
-    name = _dense_entry_name(dt_norm, tm, epi)
+    use_pdl = bool(pdl) and supports_pdl(target) and (epi != "tma_reduce_f32")
+    name = _dense_entry_name(dt_norm, tm, epi, pdl=use_pdl)
     return _get_runner(
-        ("dense", dt_norm, target, tm, epi),
+        ("dense", dt_norm, target, tm, epi, use_pdl),
         "make_splitk_dense_gemm_kernel",
-        {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": True},
+        {"dtype": dt_norm, "tile_m": tm, "epilogue": epi, "include_fence": True, "pdl": use_pdl},
         name,
         target,
+        pdl=use_pdl,
     )
 
 
@@ -304,15 +316,17 @@ def _get_fp8_runner(target: str, tile_m: int, epilogue: str) -> CuteAotLauncher:
     )
 
 
-def _get_reduce_runner(target: str, out_dtype: str) -> CuteAotLauncher:
+def _get_reduce_runner(target: str, out_dtype: str, *, pdl: bool = True) -> CuteAotLauncher:
     norm_out = _validate_out_dtype(out_dtype, "_get_reduce_runner")
-    name = f"sleek_splitk_reduce_{norm_out}"
+    use_pdl = bool(pdl) and supports_pdl(target)
+    name = f"sleek_splitk_reduce_{norm_out}{'' if use_pdl else '_nopdl'}"
     return _get_runner(
-        ("reduce", target, norm_out),
+        ("reduce", target, norm_out, use_pdl),
         "make_splitk_reduce_kernel",
-        {"out_dtype": norm_out},
+        {"out_dtype": norm_out, "pdl": use_pdl},
         name,
         target,
+        pdl=use_pdl,
     )
 
 
@@ -621,6 +635,7 @@ def list_splitk_aot_specs(
     tile_ms: Sequence[int] = (16, 64),
     epilogues: Sequence[str] | None = None,
     include_aux: bool = True,
+    pdl: bool = True,
     cache_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Return Layer-2 CuTe AOT factory specs for ``sleek.splitk`` kernels on ``target``."""
@@ -641,6 +656,7 @@ def list_splitk_aot_specs(
             norm_precs.append(p)
 
     specs: list[dict[str, Any]] = []
+    eff_pdl = bool(pdl) and supports_pdl(tgt)
 
     def _add(qualname: str, fk: dict[str, Any], name: str) -> None:
         sp: dict[str, Any] = {
@@ -665,10 +681,11 @@ def list_splitk_aot_specs(
             )
             for tm in norm_tms:
                 for epi in epis:
+                    epi_pdl = eff_pdl and (epi != "tma_reduce_f32")
                     _add(
                         "make_splitk_dense_gemm_kernel",
-                        {"dtype": "bf16", "tile_m": tm, "epilogue": epi, "include_fence": True},
-                        _dense_entry_name("bf16", tm, epi),
+                        {"dtype": "bf16", "tile_m": tm, "epilogue": epi, "include_fence": True, "pdl": epi_pdl},
+                        _dense_entry_name("bf16", tm, epi, pdl=epi_pdl),
                     )
         elif prec == "f16":
             epis = (
@@ -678,10 +695,11 @@ def list_splitk_aot_specs(
             )
             for tm in norm_tms:
                 for epi in epis:
+                    epi_pdl = eff_pdl and (epi != "tma_reduce_f32")
                     _add(
                         "make_splitk_dense_gemm_kernel",
-                        {"dtype": "f16", "tile_m": tm, "epilogue": epi, "include_fence": True},
-                        _dense_entry_name("f16", tm, epi),
+                        {"dtype": "f16", "tile_m": tm, "epilogue": epi, "include_fence": True, "pdl": epi_pdl},
+                        _dense_entry_name("f16", tm, epi, pdl=epi_pdl),
                     )
         else:
             epis = (
@@ -709,7 +727,11 @@ def list_splitk_aot_specs(
         if norm_precs:
             red_dts.append("float32")
         for rdt in red_dts:
-            _add("make_splitk_reduce_kernel", {"out_dtype": rdt}, f"sleek_splitk_reduce_{rdt}")
+            _add(
+                "make_splitk_reduce_kernel",
+                {"out_dtype": rdt, "pdl": eff_pdl},
+                f"sleek_splitk_reduce_{rdt}{'' if eff_pdl else '_nopdl'}",
+            )
         for cdt in cvt_dts:
             tag = "bf16" if cdt == "bfloat16" else "f16"
             _add("make_f32_to_lowp_kernel", {"out_dtype": cdt}, f"sleek_splitk_f32_to_{tag}")
@@ -724,6 +746,7 @@ def precompile_splitk_kernels(
     tile_ms: Sequence[int] = (16, 64),
     epilogues: Sequence[str] | None = None,
     include_aux: bool = True,
+    pdl: bool = True,
     cache_dir: str | Path | None = None,
     max_workers: int | None = None,
 ) -> list[AotArtifact]:
@@ -735,6 +758,7 @@ def precompile_splitk_kernels(
         tile_ms=tile_ms,
         epilogues=epilogues,
         include_aux=include_aux,
+        pdl=pdl,
         cache_dir=cache_dir,
     )
     return precompile_cute_factories(specs, max_workers=max_workers)
@@ -1095,6 +1119,7 @@ def _splitk_dense_gemm_impl(
     target: str | None = None,
     stream: Any = None,
     batch_invariant: bool = False,
+    pdl: bool = True,
 ):
     fn = fn_name
     is_f16 = in_dtype == "float16"
@@ -1164,7 +1189,7 @@ def _splitk_dense_gemm_impl(
 
     if sk == 1:
         epi = "direct_bf16" if norm_out == "bfloat16" else ("direct_f16" if norm_out == "float16" else "direct_f32")
-        runner = _get_dense_runner(eff_target, prec, tile_m, epi)
+        runner = _get_dense_runner(eff_target, prec, tile_m, epi, pdl=pdl)
         runner.call(
             int(a.data_ptr()),
             int(b.data_ptr()),
@@ -1186,8 +1211,8 @@ def _splitk_dense_gemm_impl(
 
     if eff_mode == "deterministic":
         assert workspace is not None
-        r_gemm = _get_dense_runner(eff_target, prec, tile_m, "partials_f32")
-        r_red = _get_reduce_runner(eff_target, norm_out)
+        r_gemm = _get_dense_runner(eff_target, prec, tile_m, "partials_f32", pdl=pdl)
+        r_red = _get_reduce_runner(eff_target, norm_out, pdl=pdl)
         r_gemm.call(
             int(a.data_ptr()),
             int(b.data_ptr()),
@@ -1268,6 +1293,7 @@ def splitk_bf16_gemm(
     target: str | None = None,
     stream: Any = None,
     batch_invariant: bool = False,
+    pdl: bool = True,
 ):
     """Compute Blackwell Split-K BF16 GEMM ``out = a @ b.T``.
 
@@ -1282,6 +1308,7 @@ def splitk_bf16_gemm(
       - ``out`` / ``workspace``: optional pre-allocated buffers for 0-allocation ``CUDAGraph`` capture.
       - ``batch_invariant``: when ``True``, locks ``(tile_m=64, split_k)`` strictly independent of ``M``
         and requires ``mode="deterministic"`` for exact 0-bit batch invariance across varying ``M``.
+      - ``pdl``: enable Blackwell Programmatic Dependent Launch (``griddepcontrol``) for non-TMA paths.
     """
     return _splitk_dense_gemm_impl(
         a,
@@ -1296,6 +1323,7 @@ def splitk_bf16_gemm(
         target=target,
         stream=stream,
         batch_invariant=batch_invariant,
+        pdl=pdl,
     )
 
 
@@ -1311,6 +1339,7 @@ def splitk_f16_gemm(
     target: str | None = None,
     stream: Any = None,
     batch_invariant: bool = False,
+    pdl: bool = True,
 ):
     """Compute Blackwell Split-K FP16 GEMM ``out = a @ b.T`` with FP32 accumulation (``f32.f16.f16.f32``)."""
     return _splitk_dense_gemm_impl(
@@ -1326,6 +1355,7 @@ def splitk_f16_gemm(
         target=target,
         stream=stream,
         batch_invariant=batch_invariant,
+        pdl=pdl,
     )
 
 
@@ -1343,6 +1373,7 @@ def splitk_fp8_blockwise_gemm(
     target: str | None = None,
     stream: Any = None,
     batch_invariant: bool = False,
+    pdl: bool = True,
 ):
     """Compute Blackwell Split-K DeepSeek ``1x128 x 128x128`` FP8 Blockwise GEMM ``out = A @ B^T``.
 
@@ -1459,7 +1490,7 @@ def splitk_fp8_blockwise_gemm(
     if eff_mode == "deterministic":
         assert workspace is not None
         r_gemm = _get_fp8_runner(eff_target, tile_m, "partials_f32")
-        r_red = _get_reduce_runner(eff_target, norm_out)
+        r_red = _get_reduce_runner(eff_target, norm_out, pdl=pdl)
         r_gemm.call(
             int(a_fp8.data_ptr()),
             int(scale_a.data_ptr()),

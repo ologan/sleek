@@ -193,10 +193,13 @@ _LINT_RULE_LIST: tuple[LintRule, ...] = (
     LintRule(
         rule_id="SLK-PY-005",
         title="Unguarded .L2::256B cache-hint literal",
-        summary="`.L2::256B` is unsupported on consumer Blackwell (`sm_120a`/`sm_121a`) and must be capability-gated.",
+        summary="`.L2::256B` cache-hint emission must be Blackwell capability-gated.",
         default_severity="warning",
         category="dsl",
-        fix="Gate `.L2::256B` with `sleek.target.supports_v8_256b(target)` (or `sleek.ptx.supports_v8_256b`).",
+        fix=(
+            "Gate `.L2::256B` with `sleek.target.supports_l2_256b_hint(target)` or "
+            "`sleek.target.supports_v8_256b(target)` (also re-exported from `sleek.ptx`)."
+        ),
         tags=("python", "blackwell", "ptx"),
         user_severity="warning",
         strict_severity="warning",
@@ -271,7 +274,10 @@ _LINT_RULE_LIST: tuple[LintRule, ...] = (
         summary="Upgrading graph edges to programmatic dependencies on mixed graphs without PDL entry waits causes silent races.",
         default_severity="warning",
         category="graphs",
-        fix="Use `ParameterizedGraph(..., upgrade_pdl='auto')` or verify every captured kernel passes `sleek-ptx` `pdl_lint`.",
+        fix=(
+            "Pass `verify='auto'` or `verify='strict'` to `upgrade_pdl_edges(verify='auto')`, use "
+            "`ParameterizedGraph(..., upgrade_pdl='auto')`, or verify every captured kernel passes `sleek-ptx` `pdl_lint`."
+        ),
         tags=("python", "graphs", "pdl"),
         user_severity="warning",
         strict_severity="warning",
@@ -297,6 +303,43 @@ _LINT_RULE_LIST: tuple[LintRule, ...] = (
         category="streams",
         fix="Forward `stream=eff_stream` explicitly to nested launches and helpers.",
         tags=("python", "streams"),
+        user_severity="warning",
+        strict_severity="warning",
+        internal_severity="warning",
+    ),
+    LintRule(
+        rule_id="SLK-PY-018",
+        title="Persisting L2 cache carve-out set without cleanup",
+        summary=(
+            "Calling `set_persisting_l2_cache_size(<nonzero>)` or `l2_persist_window(...)` without "
+            "`restore_limit=True` raises the process-wide `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` carve-out "
+            "without a matching `reset_persisting_l2_cache_size()` or `set_persisting_l2_cache_size(0)` in the module."
+        ),
+        default_severity="warning",
+        category="cuda",
+        fix=(
+            "Pass `restore_limit=True` to `l2_persist_window(...)` or call "
+            "`sleek.cuda.reset_persisting_l2_cache_size()` / `set_persisting_l2_cache_size(0)` on teardown."
+        ),
+        tags=("python", "cuda", "l2"),
+        user_severity="warning",
+        strict_severity="warning",
+        internal_severity="warning",
+    ),
+    LintRule(
+        rule_id="SLK-PY-019",
+        title="offload_blocks(..., allocator=...) called inside a loop",
+        summary=(
+            "Passing a non-`None` `allocator=` to `offload_blocks(...)` inside a `for`/`while` loop "
+            "triggers duplicate `begin_offload` errors across layers sharing a `BlockAllocator`."
+        ),
+        default_severity="warning",
+        category="paged_kv",
+        fix=(
+            "Use `sleek.paged_kv.offload_layer_blocks(...)` for multi-layer offload, or pass "
+            "`allocator=None` per layer and manage allocator state once outside the loop."
+        ),
+        tags=("python", "paged_kv", "offload"),
         user_severity="warning",
         strict_severity="warning",
         internal_severity="warning",
@@ -350,6 +393,24 @@ _LINT_RULE_LIST: tuple[LintRule, ...] = (
         user_severity=None,
         strict_severity="warning",
         internal_severity="warning",
+    ),
+    LintRule(
+        rule_id="SLK-PY-024",
+        title="Mutable n_splits omitted from CUDA graph cache key",
+        summary=(
+            "A `capture_*graph` method reads `*.n_splits` or caches into `*_graph_cache[...]` while "
+            "`n_splits` appears neither in the cache key nor in a `dispatch_key()` method on the same class."
+        ),
+        default_severity="advice",
+        category="graphs",
+        fix=(
+            "Include `int(ws.n_splits)` in the graph cache key (or in the workspace/model `dispatch_key()` "
+            "helper) so reconfiguring Split-KV never replays a stale CUDA graph."
+        ),
+        tags=("python", "graphs", "paged_kv"),
+        user_severity="advice",
+        strict_severity="warning",
+        internal_severity="advice",
     ),
     # --- Numerics & autograd ---
     LintRule(

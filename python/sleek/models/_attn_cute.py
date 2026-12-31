@@ -317,7 +317,7 @@ def _ops():
     @dsl_user_op
     def max_f32(a, b, *, loc=None, ip=None):
         return _arch.inline_ptx(
-            "max.f32 {$w0}, {$r0}, {$r1};",
+            "max.NaN.f32 {$w0}, {$r0}, {$r1};",
             write_only_types=[cutlass.Float32],
             read_only_args=[cutlass.Float32(a), cutlass.Float32(b)],
             has_side_effects=False,
@@ -769,7 +769,7 @@ def make_gqa_decode_fused_kernel(head_dim: int = 128, pdl: bool = True, l2_256b:
                     m_sptr = so_base + (tid << cutlass.Uint32(merge_lane_shift))
                     for sw_i in cutlass.range(16, unroll=1):
                         ll = s_l[sw_i]
-                        if ll > cutlass.Float32(0.0):
+                        if ~(ll == cutlass.Float32(0.0)):
                             lm = s_m[sw_i]
                             w = op.ex2_ftz_f32((lm - gm) * cutlass.Float32(log2e))
                             gl = op.fma_rn_f32(ll, w, gl)
@@ -778,7 +778,7 @@ def make_gqa_decode_fused_kernel(head_dim: int = 128, pdl: bool = True, l2_256b:
                             mo1 = op.fma_rn_f32(lv1, w, mo1)
                             mo2 = op.fma_rn_f32(lv2, w, mo2)
                             mo3 = op.fma_rn_f32(lv3, w, mo3)
-                    inv_l = cutlass.select_(gl > cutlass.Float32(0.0), op.rcp_rn_f32(gl), cutlass.Float32(0.0))
+                    inv_l = cutlass.select_(~(gl == cutlass.Float32(0.0)), op.rcp_rn_f32(gl), cutlass.Float32(0.0))
                     mo0 = mo0 * inv_l
                     mo1 = mo1 * inv_l
                     mo2 = mo2 * inv_l
@@ -891,14 +891,14 @@ def make_gqa_decode_fused_kernel(head_dim: int = 128, pdl: bool = True, l2_256b:
                     m_sptr = so_base + (tid << cutlass.Uint32(merge_lane_shift))
                     for sw_i in cutlass.range(16, unroll=1):
                         ll = s_l[sw_i]
-                        if ll > cutlass.Float32(0.0):
+                        if ~(ll == cutlass.Float32(0.0)):
                             lm = s_m[sw_i]
                             w = op.ex2_ftz_f32((lm - gm) * cutlass.Float32(log2e))
                             gl = op.fma_rn_f32(ll, w, gl)
                             lv0, lv1 = op.ld_s_v2_f32(m_sptr + cutlass.Uint32(sw_i) * cutlass.Uint32(HD * 4))
                             mo0 = op.fma_rn_f32(lv0, w, mo0)
                             mo1 = op.fma_rn_f32(lv1, w, mo1)
-                    inv_l = cutlass.select_(gl > cutlass.Float32(0.0), op.rcp_rn_f32(gl), cutlass.Float32(0.0))
+                    inv_l = cutlass.select_(~(gl == cutlass.Float32(0.0)), op.rcp_rn_f32(gl), cutlass.Float32(0.0))
                     mo0 = mo0 * inv_l
                     mo1 = mo1 * inv_l
                     pk0 = op.pack_bf16x2(mo0, mo1)
@@ -1251,7 +1251,7 @@ def make_gqa_decode_merge_kernel(pdl: bool = True):
             while sp < nsplits:
                 fm = op.ld_g_f32(p)
                 fl = op.ld_g_f32(p + cutlass.Uint64(4))
-                if fl > cutlass.Float32(0.0):
+                if ~(fl == cutlass.Float32(0.0)):
                     w = op.ex2_ftz_f32((fm - mmax) * cutlass.Float32(log2e))
                     ltot = op.fma_rn_f32(fl, w, ltot)
                     fo = op.ld_g_f32(po_p)
@@ -1260,7 +1260,7 @@ def make_gqa_decode_merge_kernel(pdl: bool = True):
                 po_p = po_p + po_str
                 sp = sp + cutlass.Uint32(1)
 
-            inv_l = cutlass.select_(ltot > cutlass.Float32(0.0), op.rcp_rn_f32(ltot), cutlass.Float32(0.0))
+            inv_l = cutlass.select_(~(ltot == cutlass.Float32(0.0)), op.rcp_rn_f32(ltot), cutlass.Float32(0.0))
             hv = op.pack_bf16_u16(otot * inv_l)
             o_off = (cutlass.Uint64(bq) * cutlass.Uint64(hd) + cutlass.Uint64(tid)) << cutlass.Uint64(1)
             op.st_g_u16(out_ptr + o_off, hv)
@@ -1428,7 +1428,7 @@ def make_gqa_prefill_kernel(pdl: bool = True, l2_256b: bool = False):
                 vp = vp + tstr_b
 
             if in_d:
-                inv_l = cutlass.select_(f_l > cutlass.Float32(0.0), op.rcp_rn_f32(f_l), cutlass.Float32(0.0))
+                inv_l = cutlass.select_(~(f_l == cutlass.Float32(0.0)), op.rcp_rn_f32(f_l), cutlass.Float32(0.0))
                 hv_out = op.pack_bf16_u16(f_acc * inv_l)
                 op.st_g_u16(out_ptr + qo_off, hv_out)
 
@@ -1528,12 +1528,13 @@ _C_PARAM_MAP = {
 class _ScalarAotRunner:
     """Zero-allocation thread-local C-ABI launcher for scalar/pointer CuTe AOT ``_CObject``s."""
 
-    __slots__ = ("_cobj", "_entry", "_arg_types", "_n_user", "_n_total", "_name", "_tls")
+    __slots__ = ("_cobj", "_entry", "_arg_types", "_n_user", "_n_total", "_name", "_tls", "_pdl_safe", "_pdl_reason")
 
     def __init__(self, cobj: Any, name: str) -> None:
         self._cobj = cobj
         self._entry = cobj.entry
         self._name = name
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
         ctypes_list = []
         for raw in cobj.params:
             toks = raw.strip().split()
@@ -1585,6 +1586,13 @@ class _ScalarAotRunner:
         self._entry(arr_addr, self._n_total)
         if c_ret.value:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed with cudaError {c_ret.value}")
+        if _capture.depth > 0:
+            _capture.record_kernel_launch(
+                self._name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
         if sys.modules.get("torch") is not None:
             torch_tensors: list[Any] | None = None
             seen_ids: set[int] | None = None

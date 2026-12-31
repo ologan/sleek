@@ -527,11 +527,25 @@ class Launch:
     says otherwise."""
     __slots__ = ("kernel", "_keep", "_entry", "_addr", "_n", "_stream", "_ret", "_taps", "_native_call", "launches",
                  "_weak", "_has_foreign", "_has_torch", "_torch_tensors", "_torch_weak", "_torch_device",
-                 "_base_ptrs", "_tls", "_release_state", "__weakref__")
+                 "_base_ptrs", "_tls", "_release_state", "_pdl_safe", "_pdl_reason", "__weakref__")
 
     def __init__(self, kernel, plan, extra):
         self.kernel, self.launches, self._weak = kernel, 0, ()
         self._release_state = None
+        if isinstance(kernel, Kernel):
+            self._pdl_safe = False
+            self._pdl_reason = "hosted/unverified"
+        else:
+            art = getattr(kernel, "artifact", None)
+            lint = getattr(art, "lint", None) if art is not None else None
+            if not (isinstance(lint, dict) and "pdl_lint" in lint):
+                mf = getattr(kernel, "manifest", None)
+                mlint = mf.get("lint") if isinstance(mf, dict) else None
+                lint = mlint if (isinstance(mlint, dict) and "pdl_lint" in mlint) else None
+            self._pdl_safe, self._pdl_reason = _capture.eval_pdl_lint_dict(
+                lint,
+                missing_reason="compiled/unverified",
+            )
         self._has_foreign = any(_is_foreign_cuda_tensor(t) for _, k, t, _ in plan if k != "number")
         self._torch_tensors = tuple(
             t for _, k, t, _ in plan if k != "number" and _is_torch_tensor(t) and getattr(t, "is_cuda", True)
@@ -750,11 +764,25 @@ class Launch:
                 exec_h = int(st_handle)
             if r:
                 raise RuntimeError(f"sleek.hosted: {self.kernel.name}: the launch returned {r}")
+            if capturing:
+                _capture.record_kernel_launch(
+                    self.kernel.name,
+                    pdl_safe=bool(getattr(self, "_pdl_safe", False)),
+                    reason=str(getattr(self, "_pdl_reason", "missing PDL metadata")),
+                    stream_handle=exec_h,
+                )
             if torch_tensors:
                 _record_torch_tensors_stream(torch_tensors, exec_h, getattr(self, "_torch_device", None))
             return
         if r:
             raise RuntimeError(f"sleek.hosted: {self.kernel.name}: the launch returned {r}")
+        if capturing:
+            _capture.record_kernel_launch(
+                self.kernel.name,
+                pdl_safe=bool(getattr(self, "_pdl_safe", False)),
+                reason=str(getattr(self, "_pdl_reason", "missing PDL metadata")),
+                stream_handle=None,
+            )
 
     __call__ = launch
 

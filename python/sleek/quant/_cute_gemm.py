@@ -31,16 +31,26 @@ def make_quant_gemm_kernel(
     pdl: bool = True,
     epilogue: str = "none",
     tile_m: int = 64,
+    tile_n: int = 64,
     split_k: bool = False,
     l2_256b: bool = False,
 ):
-    """Build CuTe DSL Tier-2 pipelined W4A16/W8A16 Tensor-Core GEMM factory (``BK=64, BN=64``)."""
+    """Build CuTe DSL Tier-2 pipelined W4A16/W8A16 Tensor-Core GEMM factory (``BK=64, BN in {32, 64}``)."""
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
     import cutlass.cute.arch as arch
     from cutlass.cute.nvgpu import warp
     from cutlass.cutlass_dsl import dsl_user_op
+
+    tm = int(tile_m)
+    tn = int(tile_n)
+    if isinstance(tile_m, bool) or tm not in (16, 32, 64):
+        raise ValueError(f"make_quant_gemm_kernel: tile_m must be in (16, 32, 64), got {tile_m!r}")
+    if isinstance(tile_n, bool) or tn not in (32, 64):
+        raise ValueError(f"make_quant_gemm_kernel: tile_n must be in (32, 64), got {tile_n!r}")
+    if tn == 32 and tm not in (16, 32):
+        raise ValueError(f"make_quant_gemm_kernel: tile_n=32 requires tile_m in (16, 32), got tile_m={tm}")
 
     op = _ops()
     ao = op.ao
@@ -79,22 +89,24 @@ def make_quant_gemm_kernel(
     x_dt = str(x_dtype)
     b_dt = str(bias_dtype)
     epi = str(epilogue)
-    tm = int(tile_m)
     is_sk = bool(split_k)
     use_pdl = bool(pdl)
     use_l2 = bool(l2_256b)
     use_cp_async = x_dt == "bfloat16"
 
     m_rep = 2 if tm == 64 else 1
-    n_rep = 2 if tm == 16 else 4
+    n_rep = (1 if tn == 32 else 2) if tm == 16 else (2 if tn == 32 else 4)
     m_shift = 4 if tm == 16 else (5 if tm == 32 else 6)
+    n_shift = 5 if tn == 32 else 6
     n_a_rows = 1 if tm == 16 else (2 if tm == 32 else 4)
     x_shift = 2 if x_dt == "float32" else 1
     out_shift = 2 if is_sk else x_shift
     kstep_a_bytes = 256 if x_dt == "float32" else 128
     align_mask = 7 if is_sk else ((2 << x_shift) - 1)
     atoms = (1, 4, 1) if tm == 16 else (2, 2, 1)
-    perm = (16, 64, 16) if tm == 16 else (32, 32, 16)
+    perm = (16, tn, 16) if tm == 16 else (32, 32, 16)
+    b_ldm_num = 2 if (tm == 16 and tn == 32) else 4
+    min_blocks_cfg = ((8 if tm == 16 else 6) if x_dt == "bfloat16" else 4) if tn == 32 else (4 if tm in (16, 32) else 3)
 
     @cute.jit
     def _stage_a_4(
@@ -164,7 +176,114 @@ def make_quant_gemm_kernel(
         return xp0, xp1, xp2, xp3
 
     @cute.jit
-    def _dequant_nvfp4_to_sb(
+    def _dequant_nvfp4_to_sb_half(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off: cutlass.Uint32,
+        dw0: cutlass.Uint32,
+        dw1: cutlass.Uint32,
+        dw2: cutlass.Uint32,
+        dw3: cutlass.Uint32,
+        dsc: cutlass.Uint16,
+    ):
+        sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+        for ci in cutlass.range_constexpr(4):
+            wreg = dw0 if ci == 0 else (dw1 if ci == 1 else (dw2 if ci == 2 else dw3))
+            sc_vec = sc0 if ci < 2 else sc1
+            a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(wreg, sc_vec)
+            s_off = sb_off0 if ci == 0 else (sb_off0 ^ cutlass.Uint32(ci * 16))
+            op.st_s_v4_b32(sb_base + s_off + row_off, a0, a1, a2, a3)
+
+    @cute.jit
+    def _dequant_nvfp4_to_sb_stage0(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off_bfly: cutlass.Uint32,
+        sb_off_bfly: cutlass.Uint32,
+        c4_lo: cutlass.Boolean,
+        w0: cutlass.Uint32,
+        w1: cutlass.Uint32,
+        w2: cutlass.Uint32,
+        w3: cutlass.Uint32,
+        w4: cutlass.Uint32,
+        w5: cutlass.Uint32,
+        w6: cutlass.Uint32,
+        w7: cutlass.Uint32,
+        h_sc0: cutlass.Uint16,
+        h_sc1: cutlass.Uint16,
+    ):
+        if cutlass.const_expr(tn == 64):
+            p4 = ao.shfl_bfly_mask(w4, cutlass.Int32(2))
+            p5 = ao.shfl_bfly_mask(w5, cutlass.Int32(2))
+            p6 = ao.shfl_bfly_mask(w6, cutlass.Int32(2))
+            p7 = ao.shfl_bfly_mask(w7, cutlass.Int32(2))
+            psc1_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc1), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, w0, p4)
+            dw1 = cutlass.select_(c4_lo, w1, p5)
+            dw2 = cutlass.select_(c4_lo, w2, p6)
+            dw3 = cutlass.select_(c4_lo, w3, p7)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, cutlass.Uint32(h_sc0), psc1_u32))
+            _dequant_nvfp4_to_sb_half(sb_base, sb_off0, row_off_bfly, dw0, dw1, dw2, dw3, dsc)
+        else:
+            p2 = ao.shfl_bfly_mask(w2, cutlass.Int32(2))
+            p3 = ao.shfl_bfly_mask(w3, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, w0, p2)
+            dw1 = cutlass.select_(c4_lo, w1, p3)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, cutlass.Uint32(h_sc0), psc0_u32))
+            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+            sc_vec = cutlass.select_(c4_lo, sc0, sc1)
+            a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(dw0, sc_vec)
+            op.st_s_v4_b32(sb_base + sb_off_bfly, a0, a1, a2, a3)
+            a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(dw1, sc_vec)
+            op.st_s_v4_b32(sb_base + (sb_off_bfly ^ cutlass.Uint32(16)), a0, a1, a2, a3)
+
+    @cute.jit
+    def _dequant_nvfp4_to_sb_stage1(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off_bfly: cutlass.Uint32,
+        sb_off_bfly: cutlass.Uint32,
+        c4_lo: cutlass.Boolean,
+        w0: cutlass.Uint32,
+        w1: cutlass.Uint32,
+        w2: cutlass.Uint32,
+        w3: cutlass.Uint32,
+        w4: cutlass.Uint32,
+        w5: cutlass.Uint32,
+        w6: cutlass.Uint32,
+        w7: cutlass.Uint32,
+        h_sc0: cutlass.Uint16,
+        h_sc1: cutlass.Uint16,
+    ):
+        if cutlass.const_expr(tn == 64):
+            p0 = ao.shfl_bfly_mask(w0, cutlass.Int32(2))
+            p1 = ao.shfl_bfly_mask(w1, cutlass.Int32(2))
+            p2 = ao.shfl_bfly_mask(w2, cutlass.Int32(2))
+            p3 = ao.shfl_bfly_mask(w3, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, p0, w4)
+            dw1 = cutlass.select_(c4_lo, p1, w5)
+            dw2 = cutlass.select_(c4_lo, p2, w6)
+            dw3 = cutlass.select_(c4_lo, p3, w7)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, psc0_u32, cutlass.Uint32(h_sc1)))
+            _dequant_nvfp4_to_sb_half(sb_base, sb_off0, row_off_bfly, dw0, dw1, dw2, dw3, dsc)
+        else:
+            p0 = ao.shfl_bfly_mask(w0, cutlass.Int32(2))
+            p1 = ao.shfl_bfly_mask(w1, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, p0, w2)
+            dw1 = cutlass.select_(c4_lo, p1, w3)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, psc0_u32, cutlass.Uint32(h_sc0)))
+            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+            sc_vec = cutlass.select_(c4_lo, sc0, sc1)
+            a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(dw0, sc_vec)
+            op.st_s_v4_b32(sb_base + sb_off_bfly, a0, a1, a2, a3)
+            a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(dw1, sc_vec)
+            op.st_s_v4_b32(sb_base + (sb_off_bfly ^ cutlass.Uint32(16)), a0, a1, a2, a3)
+
+    @cute.jit
+    def _dequant_nvfp4_to_sb_tail(
         sb_base: cutlass.Uint32,
         sb_off0: cutlass.Uint32,
         w0: cutlass.Uint32,
@@ -178,19 +297,9 @@ def make_quant_gemm_kernel(
         h_sc0: cutlass.Uint16,
         h_sc1: cutlass.Uint16,
     ):
-        for pass_i in cutlass.range_constexpr(2):
-            row_off = cutlass.Uint32(pass_i * 4096)
-            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(h_sc0 if pass_i == 0 else h_sc1)
-            for ci in cutlass.range_constexpr(4):
-                wreg = (
-                    (w0 if ci == 0 else (w1 if ci == 1 else (w2 if ci == 2 else w3)))
-                    if pass_i == 0
-                    else (w4 if ci == 0 else (w5 if ci == 1 else (w6 if ci == 2 else w7)))
-                )
-                sc_vec = sc0 if ci < 2 else sc1
-                a0, a1, a2, a3 = _dequant_nvfp4_u32_fast(wreg, sc_vec)
-                s_off = sb_off0 if ci == 0 else (sb_off0 ^ cutlass.Uint32(ci * 16))
-                op.st_s_v4_b32(sb_base + s_off + row_off, a0, a1, a2, a3)
+        _dequant_nvfp4_to_sb_half(sb_base, sb_off0, cutlass.Uint32(0), w0, w1, w2, w3, h_sc0)
+        if cutlass.const_expr(tn == 64):
+            _dequant_nvfp4_to_sb_half(sb_base, sb_off0, cutlass.Uint32(4096), w4, w5, w6, w7, h_sc1)
 
     @cute.jit
     def _dequant_mxfp8_to_sb(
@@ -207,7 +316,8 @@ def make_quant_gemm_kernel(
         sc0_u8: cutlass.Uint32,
         sc1_u8: cutlass.Uint32,
     ):
-        for pass_i in cutlass.range_constexpr(2):
+        n_passes = cutlass.const_expr(2 if tn == 64 else 1)
+        for pass_i in cutlass.range_constexpr(n_passes):
             row_off = cutlass.Uint32(pass_i * 4096)
             sc_vec = op.ue8m0_to_bf16x2(sc0_u8 if pass_i == 0 else sc1_u8)
             for ci in cutlass.range_constexpr(2):
@@ -236,14 +346,14 @@ def make_quant_gemm_kernel(
         tid_i, _, _ = arch.thread_idx()
         bx_i, by_i, bz_i = arch.block_idx()
         tid = cutlass.Uint32(tid_i)
-        n0 = cutlass.Uint32(bx_i) << cutlass.Uint32(6)
+        n0 = cutlass.Uint32(bx_i) << cutlass.Uint32(n_shift)
         m0 = cutlass.Uint32(by_i) << cutlass.Uint32(m_shift)
 
         # 4 separate 128B-aligned SMEM buffers so sleek-ptx fence_lint proves stage disjointness
         sA0_ptr = arch.alloc_smem(cutlass.BFloat16, tm * 64, alignment=128)
-        sB0_ptr = arch.alloc_smem(cutlass.BFloat16, 64 * 64, alignment=128)
+        sB0_ptr = arch.alloc_smem(cutlass.BFloat16, tn * 64, alignment=128)
         sA1_ptr = arch.alloc_smem(cutlass.BFloat16, tm * 64, alignment=128)
-        sB1_ptr = arch.alloc_smem(cutlass.BFloat16, 64 * 64, alignment=128)
+        sB1_ptr = arch.alloc_smem(cutlass.BFloat16, tn * 64, alignment=128)
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_wait()
@@ -256,7 +366,7 @@ def make_quant_gemm_kernel(
 
             swz = cute.make_swizzle(3, 3, 3)
             layA = cute.make_composed_layout(swz, 0, cute.make_layout((tm, 64), stride=(64, 1)))
-            layB = cute.make_composed_layout(swz, 0, cute.make_layout((64, 64), stride=(64, 1)))
+            layB = cute.make_composed_layout(swz, 0, cute.make_layout((tn, 64), stride=(64, 1)))
             sA0 = cute.make_tensor(sA0_ptr, layA)
             sB0 = cute.make_tensor(sB0_ptr, layB)
             sA1 = cute.make_tensor(sA1_ptr, layA)
@@ -267,7 +377,7 @@ def make_quant_gemm_kernel(
             thr_mma = tiled_mma.get_slice(tid_i)
 
             atom_a = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), cutlass.BFloat16)
-            atom_b = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), cutlass.BFloat16)
+            atom_b = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, b_ldm_num), cutlass.BFloat16)
             copy_a = cute.make_tiled_copy_A(atom_a, tiled_mma)
             copy_b = cute.make_tiled_copy_B(atom_b, tiled_mma)
             thr_a = copy_a.get_slice(tid_i)
@@ -282,15 +392,15 @@ def make_quant_gemm_kernel(
             )
             sB_1 = cute.make_tensor(
                 sB0_ptr,
-                cute.make_composed_layout(swz, 0, cute.make_layout((64, 16), stride=(64, 1))),
+                cute.make_composed_layout(swz, 0, cute.make_layout((tn, 16), stride=(64, 1))),
             )
             tCrA = tiled_mma.make_fragment_A(thr_mma.partition_A(sA_1))
             tCrB = tiled_mma.make_fragment_B(thr_mma.partition_B(sB_1))
             tCrA_view = thr_a.retile(tCrA)
             tCrB_view = thr_b.retile(tCrB)
-            acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((tm, 64)), cutlass.Float32)
+            acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((tm, tn)), cutlass.Float32)
             acc.fill(0.0)
-            cC = cute.make_identity_tensor((tm, 64))
+            cC = cute.make_identity_tensor((tm, tn))
             tCcC = thr_mma.partition_C(cC)
 
             # K-range partitioning (Split-K vs Direct)
@@ -347,6 +457,7 @@ def make_quant_gemm_kernel(
             c4 = tid & cutlass.Uint32(3)
             c4_lo = c4 < cutlass.Uint32(2)
             c4_0 = c4 == cutlass.Uint32(0)
+            row_off_bfly = cutlass.select_(c4_lo, cutlass.Uint32(0), cutlass.Uint32(4096))
             ng0 = n0 + nb_row
             ng1 = ng0 + cutlass.Uint32(32)
             p_nb0 = ng0 < N
@@ -356,23 +467,25 @@ def make_quant_gemm_kernel(
             if cutlass.const_expr(is_nvfp4):
                 nb_half = c4 & cutlass.Uint32(1)
                 sb_off0 = nb_row_b + (((nb_half << cutlass.Uint32(2)) ^ (nb_row & cutlass.Uint32(7))) << cutlass.Uint32(4))
+                sb_off_bfly = cutlass.select_(c4_lo, sb_off0, sb_off0 ^ cutlass.Uint32(32))
                 half_k = K >> cutlass.Uint32(1)
                 ngrp = K >> cutlass.Uint32(4)
                 w_koff = cutlass.Uint64((kb0 << cutlass.Uint32(5)) + (c4 << cutlass.Uint32(4)))
                 wp0 = w_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(half_k) + w_koff
-                wp1 = w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(half_k) + w_koff
+                wp1 = (w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(half_k) + w_koff) if cutlass.const_expr(tn == 64) else wp0
                 sc_koff = cutlass.Uint64((kb0 << cutlass.Uint32(2)) + (c4 << cutlass.Uint32(1)))
                 scp0 = sc_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(ngrp) + sc_koff
-                scp1 = sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff
+                scp1 = (sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff) if cutlass.const_expr(tn == 64) else scp0
             else:
                 sb_off0 = nb_row_b + (((c4 << cutlass.Uint32(1)) ^ (nb_row & cutlass.Uint32(7))) << cutlass.Uint32(4))
+                sb_off_bfly = sb_off0
                 ngrp = K >> cutlass.Uint32(5)
                 w_koff = cutlass.Uint64((kb0 << cutlass.Uint32(6)) + (c4 << cutlass.Uint32(4)))
                 wp0 = w_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(K) + w_koff
-                wp1 = w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(K) + w_koff
+                wp1 = (w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(K) + w_koff) if cutlass.const_expr(tn == 64) else wp0
                 sc_koff = cutlass.Uint64((kb0 << cutlass.Uint32(1)) + (c4 >> cutlass.Uint32(1)))
                 scp0 = sc_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(ngrp) + sc_koff
-                scp1 = sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff
+                scp1 = (sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff) if cutlass.const_expr(tn == 64) else scp0
 
             # Mainloop (2-stage unrolled ping-pong, 1 bar.sync / 64 K)
             if rem_kb > cutlass.Uint32(0):
@@ -383,20 +496,32 @@ def make_quant_gemm_kernel(
                     )
                     c4_ok = c4_lo | w_hi
                     ld0_u = cutlass.select_(p_nb0 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
-                    ld1_u = cutlass.select_(p_nb1 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
                     w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                     h_sc0 = op.ld_g_ca_u16_pred_z(scp0, ld0_u)
-                    h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_u)
                     wp0 = wp0 + cutlass.Uint64(64)
-                    wp1 = wp1 + cutlass.Uint64(64)
                     scp0 = scp0 + cutlass.Uint64(8)
-                    scp1 = scp1 + cutlass.Uint64(8)
+                    if cutlass.const_expr(tn == 64):
+                        ld1_u = cutlass.select_(p_nb1 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
+                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                        h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_u)
+                        wp1 = wp1 + cutlass.Uint64(64)
+                        scp1 = scp1 + cutlass.Uint64(8)
+                    else:
+                        w4 = cutlass.Uint32(0)
+                        w5 = cutlass.Uint32(0)
+                        w6 = cutlass.Uint32(0)
+                        w7 = cutlass.Uint32(0)
+                        h_sc1 = cutlass.Uint16(0)
 
-                    if c4_lo:
-                        _dequant_nvfp4_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
-                    elif w_hi:
-                        _dequant_nvfp4_to_sb(base_b1, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
+                    _dequant_nvfp4_to_sb_stage0(
+                        base_b0, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                        w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                    )
+                    if w_hi:
+                        _dequant_nvfp4_to_sb_stage1(
+                            base_b1, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                            w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                        )
                     if cutlass.const_expr(use_cp_async):
                         arch.cp_async_wait_group(0)
                     arch.sync_threads()
@@ -412,15 +537,16 @@ def make_quant_gemm_kernel(
                         if need_w:
                             c4_ok_n = c4_lo | w_hi_n
                             ld0_n = cutlass.select_(p_nb0 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
-                            ld1_n = cutlass.select_(p_nb1 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
                             h_sc0 = op.ld_g_ca_u16_pred_z(scp0, ld0_n)
-                            h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_n)
                             w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_n, l2_256b=use_l2)
-                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_n, l2_256b=use_l2)
                             wp0 = wp0 + cutlass.Uint64(64)
-                            wp1 = wp1 + cutlass.Uint64(64)
                             scp0 = scp0 + cutlass.Uint64(8)
-                            scp1 = scp1 + cutlass.Uint64(8)
+                            if cutlass.const_expr(tn == 64):
+                                ld1_n = cutlass.select_(p_nb1 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
+                                h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_n)
+                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_n, l2_256b=use_l2)
+                                wp1 = wp1 + cutlass.Uint64(64)
+                                scp1 = scp1 + cutlass.Uint64(8)
 
                         for ks in cutlass.range_constexpr(4):
                             cute.copy(copy_a, tCsA0[None, None, ks], tCrA_view[None, None, 0])
@@ -449,13 +575,18 @@ def make_quant_gemm_kernel(
                                 xp0, xp1, xp2, xp3 = _stage_a_4(
                                     base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False
                                 )
-                            if c4_lo:
-                                _dequant_nvfp4_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
+                            _dequant_nvfp4_to_sb_stage0(
+                                base_b0, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                            )
                             if cutlass.const_expr(use_cp_async):
                                 arch.cp_async_wait_group(0)
                             arch.sync_threads()
-                            if (not c4_lo) & w_hi_n:
-                                _dequant_nvfp4_to_sb(base_b1, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
+                            if w_hi_n:
+                                _dequant_nvfp4_to_sb_stage1(
+                                    base_b1, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                    w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                                )
                             rem_kb = rem_kb - cutlass.Uint32(1)
 
                     if even_kb:
@@ -476,13 +607,20 @@ def make_quant_gemm_kernel(
                         base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False
                     )
                     w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                     sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                    sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                     wp0 = wp0 + cutlass.Uint64(64)
-                    wp1 = wp1 + cutlass.Uint64(64)
                     scp0 = scp0 + cutlass.Uint64(2)
-                    scp1 = scp1 + cutlass.Uint64(2)
+                    if cutlass.const_expr(tn == 64):
+                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                        sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                        wp1 = wp1 + cutlass.Uint64(64)
+                        scp1 = scp1 + cutlass.Uint64(2)
+                    else:
+                        w4 = cutlass.Uint32(0)
+                        w5 = cutlass.Uint32(0)
+                        w6 = cutlass.Uint32(0)
+                        w7 = cutlass.Uint32(0)
+                        sc1_u8 = cutlass.Uint32(0)
                     _dequant_mxfp8_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, sc0_u8, sc1_u8)
                     if cutlass.const_expr(use_cp_async):
                         arch.cp_async_wait_group(0)
@@ -495,13 +633,14 @@ def make_quant_gemm_kernel(
                                 base_a1, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False
                             )
                         w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                         sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                        sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                         wp0 = wp0 + cutlass.Uint64(64)
-                        wp1 = wp1 + cutlass.Uint64(64)
                         scp0 = scp0 + cutlass.Uint64(2)
-                        scp1 = scp1 + cutlass.Uint64(2)
+                        if cutlass.const_expr(tn == 64):
+                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                            sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                            wp1 = wp1 + cutlass.Uint64(64)
+                            scp1 = scp1 + cutlass.Uint64(2)
 
                         for ks in cutlass.range_constexpr(4):
                             cute.copy(copy_a, tCsA0[None, None, ks], tCrA_view[None, None, 0])
@@ -524,13 +663,14 @@ def make_quant_gemm_kernel(
                                     base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False
                                 )
                             w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                             sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                            sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                             wp0 = wp0 + cutlass.Uint64(64)
-                            wp1 = wp1 + cutlass.Uint64(64)
                             scp0 = scp0 + cutlass.Uint64(2)
-                            scp1 = scp1 + cutlass.Uint64(2)
+                            if cutlass.const_expr(tn == 64):
+                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                                sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                                wp1 = wp1 + cutlass.Uint64(64)
+                                scp1 = scp1 + cutlass.Uint64(2)
 
                             for ks in cutlass.range_constexpr(4):
                                 cute.copy(copy_a, tCsA1[None, None, ks], tCrA_view[None, None, 0])
@@ -568,24 +708,38 @@ def make_quant_gemm_kernel(
                         w_adj = cutlass.select_(odd_kbn, cutlass.Uint64(32), cutlass.Uint64(0))
                         sc_adj = cutlass.select_(odd_kbn, cutlass.Uint64(4), cutlass.Uint64(0))
                         twp0 = wp0 - w_adj
-                        twp1 = wp1 - w_adj
                         tscp0 = scp0 - sc_adj
-                        tscp1 = scp1 - sc_adj
                         tld0 = cutlass.select_(p_nb0 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
-                        tld1 = cutlass.select_(p_nb1 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
                         w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(twp0, tld0, l2_256b=use_l2)
-                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(twp1, tld1, l2_256b=use_l2)
                         h_sc0 = op.ld_g_ca_u16_pred_z(tscp0, tld0)
-                        h_sc1 = op.ld_g_ca_u16_pred_z(tscp1, tld1)
+                        if cutlass.const_expr(tn == 64):
+                            twp1 = wp1 - w_adj
+                            tscp1 = scp1 - sc_adj
+                            tld1 = cutlass.select_(p_nb1 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
+                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(twp1, tld1, l2_256b=use_l2)
+                            h_sc1 = op.ld_g_ca_u16_pred_z(tscp1, tld1)
+                        else:
+                            w4 = cutlass.Uint32(0)
+                            w5 = cutlass.Uint32(0)
+                            w6 = cutlass.Uint32(0)
+                            w7 = cutlass.Uint32(0)
+                            h_sc1 = cutlass.Uint16(0)
                         if c4_0:
-                            _dequant_nvfp4_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
+                            _dequant_nvfp4_to_sb_tail(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1)
                     else:
                         tld0 = cutlass.select_(p_nb0 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
-                        tld1 = cutlass.select_(p_nb1 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
                         w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp0, tld0, l2_256b=use_l2)
-                        w4, w5, w6, w7 = op.ld_g_nc_v4_pred_z(wp1, tld1, l2_256b=use_l2)
                         sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, tld0)
-                        sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, tld1)
+                        if cutlass.const_expr(tn == 64):
+                            tld1 = cutlass.select_(p_nb1 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
+                            w4, w5, w6, w7 = op.ld_g_nc_v4_pred_z(wp1, tld1, l2_256b=use_l2)
+                            sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, tld1)
+                        else:
+                            w4 = cutlass.Uint32(0)
+                            w5 = cutlass.Uint32(0)
+                            w6 = cutlass.Uint32(0)
+                            w7 = cutlass.Uint32(0)
+                            sc1_u8 = cutlass.Uint32(0)
                         _dequant_mxfp8_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, sc0_u8, sc1_u8)
                     if cutlass.const_expr(use_cp_async):
                         arch.cp_async_wait_group(0)
@@ -765,7 +919,8 @@ def make_quant_gemm_kernel(
         _quant_gemm_kernel(x_ptr, w_ptr, sc_ptr, s2_ptr, s2_val, y_ptr, bias_ptr, epi_ptr, M, N, K, sk).launch(
             grid=(grid_x, grid_y, grid_z),
             block=(128, 1, 1),
-            min_blocks_per_mp=(4 if (tm == 32 and use_l2) else (3 if (tm == 64 and use_l2) else 0)),
+            min_blocks_per_mp=min_blocks_cfg,
+            preferred_smem_carveout=100,
             stream=stream,
             use_pdl=use_pdl,
         )
@@ -1021,11 +1176,12 @@ def make_quant_splitk_reduce_kernel(
 def make_multi_linear_gemm_kernel(
     tile_m: int,
     *,
+    tile_n: int = 64,
     split_k: bool = False,
     pdl: bool = True,
     l2_256b: bool = False,
 ):
-    """Build CuTe DSL descriptor-driven mixed-format multi-linear TC GEMM factory (``BK=64, BN=64``).
+    """Build CuTe DSL descriptor-driven mixed-format multi-linear TC GEMM factory (``BK=64, BN in {32, 64}``).
 
     Supports heterogeneous segment descriptors with ``fmt_id=0`` (BF16), ``fmt_id=1`` (MXFP8),
     and ``fmt_id=2`` (NVFP4) in a single launch. ``grid_x = total_ctas``,
@@ -1040,8 +1196,13 @@ def make_multi_linear_gemm_kernel(
     from cutlass.cutlass_dsl import dsl_user_op
 
     tm = int(tile_m)
+    tn = int(tile_n)
     if isinstance(tile_m, bool) or tm not in (16, 32, 64):
         raise ValueError(f"make_multi_linear_gemm_kernel: tile_m must be in (16, 32, 64), got {tile_m!r}")
+    if isinstance(tile_n, bool) or tn not in (32, 64):
+        raise ValueError(f"make_multi_linear_gemm_kernel: tile_n must be in (32, 64), got {tile_n!r}")
+    if tn == 32 and tm not in (16, 32):
+        raise ValueError(f"make_multi_linear_gemm_kernel: tile_n=32 requires tile_m in (16, 32), got tile_m={tm}")
 
     op = _ops()
     ao = op.ao
@@ -1081,11 +1242,15 @@ def make_multi_linear_gemm_kernel(
     use_l2 = bool(l2_256b)
 
     m_rep = 2 if tm == 64 else 1
-    n_rep = 2 if tm == 16 else 4
+    n_rep = (1 if tn == 32 else 2) if tm == 16 else (2 if tn == 32 else 4)
     m_shift = 4 if tm == 16 else (5 if tm == 32 else 6)
+    n_shift = 5 if tn == 32 else 6
     n_a_rows = 1 if tm == 16 else (2 if tm == 32 else 4)
+    n_b_rows_bf16 = 2 if tn == 32 else 4
     atoms = (1, 4, 1) if tm == 16 else (2, 2, 1)
-    perm = (16, 64, 16) if tm == 16 else (32, 32, 16)
+    perm = (16, tn, 16) if tm == 16 else (32, 32, 16)
+    b_ldm_num = 2 if (tm == 16 and tn == 32) else 4
+    min_blocks_cfg = (8 if tm == 16 else 6) if tn == 32 else (4 if tm in (16, 32) else 3)
 
     @cute.jit
     def _ml_stage_a_4(
@@ -1146,7 +1311,7 @@ def make_multi_linear_gemm_kernel(
         tail32: cutlass.Constexpr[bool],
     ):
         db = sb_base + smem_t0
-        for idx in cutlass.range_constexpr(4):
+        for idx in cutlass.range_constexpr(n_b_rows_bf16):
             r_off = cutlass.Uint32(idx * 16 * 128)
             wb_cur = wb0 if idx == 0 else (wb1 if idx == 1 else (wb2 if idx == 2 else wb3))
             pb_cur = pb0 if idx == 0 else (pb1 if idx == 1 else (pb2 if idx == 2 else pb3))
@@ -1163,12 +1328,120 @@ def make_multi_linear_gemm_kernel(
             step = cutlass.Uint64(128)
             wb0 = wb0 + step
             wb1 = wb1 + step
-            wb2 = wb2 + step
-            wb3 = wb3 + step
+            if cutlass.const_expr(n_b_rows_bf16 > 2):
+                wb2 = wb2 + step
+                wb3 = wb3 + step
         return wb0, wb1, wb2, wb3
 
     @cute.jit
-    def _ml_dequant_nvfp4_to_sb(
+    def _ml_dequant_nvfp4_to_sb_half(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off: cutlass.Uint32,
+        dw0: cutlass.Uint32,
+        dw1: cutlass.Uint32,
+        dw2: cutlass.Uint32,
+        dw3: cutlass.Uint32,
+        dsc: cutlass.Uint16,
+    ):
+        sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+        for ci in cutlass.range_constexpr(4):
+            wreg = dw0 if ci == 0 else (dw1 if ci == 1 else (dw2 if ci == 2 else dw3))
+            sc_vec = sc0 if ci < 2 else sc1
+            a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(wreg, sc_vec)
+            s_off = sb_off0 if ci == 0 else (sb_off0 ^ cutlass.Uint32(ci * 16))
+            op.st_s_v4_b32(sb_base + s_off + row_off, a0, a1, a2, a3)
+
+    @cute.jit
+    def _ml_dequant_nvfp4_to_sb_stage0(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off_bfly: cutlass.Uint32,
+        sb_off_bfly: cutlass.Uint32,
+        c4_lo: cutlass.Boolean,
+        w0: cutlass.Uint32,
+        w1: cutlass.Uint32,
+        w2: cutlass.Uint32,
+        w3: cutlass.Uint32,
+        w4: cutlass.Uint32,
+        w5: cutlass.Uint32,
+        w6: cutlass.Uint32,
+        w7: cutlass.Uint32,
+        h_sc0: cutlass.Uint16,
+        h_sc1: cutlass.Uint16,
+    ):
+        if cutlass.const_expr(tn == 64):
+            p4 = ao.shfl_bfly_mask(w4, cutlass.Int32(2))
+            p5 = ao.shfl_bfly_mask(w5, cutlass.Int32(2))
+            p6 = ao.shfl_bfly_mask(w6, cutlass.Int32(2))
+            p7 = ao.shfl_bfly_mask(w7, cutlass.Int32(2))
+            psc1_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc1), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, w0, p4)
+            dw1 = cutlass.select_(c4_lo, w1, p5)
+            dw2 = cutlass.select_(c4_lo, w2, p6)
+            dw3 = cutlass.select_(c4_lo, w3, p7)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, cutlass.Uint32(h_sc0), psc1_u32))
+            _ml_dequant_nvfp4_to_sb_half(sb_base, sb_off0, row_off_bfly, dw0, dw1, dw2, dw3, dsc)
+        else:
+            p2 = ao.shfl_bfly_mask(w2, cutlass.Int32(2))
+            p3 = ao.shfl_bfly_mask(w3, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, w0, p2)
+            dw1 = cutlass.select_(c4_lo, w1, p3)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, cutlass.Uint32(h_sc0), psc0_u32))
+            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+            sc_vec = cutlass.select_(c4_lo, sc0, sc1)
+            a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(dw0, sc_vec)
+            op.st_s_v4_b32(sb_base + sb_off_bfly, a0, a1, a2, a3)
+            a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(dw1, sc_vec)
+            op.st_s_v4_b32(sb_base + (sb_off_bfly ^ cutlass.Uint32(16)), a0, a1, a2, a3)
+
+    @cute.jit
+    def _ml_dequant_nvfp4_to_sb_stage1(
+        sb_base: cutlass.Uint32,
+        sb_off0: cutlass.Uint32,
+        row_off_bfly: cutlass.Uint32,
+        sb_off_bfly: cutlass.Uint32,
+        c4_lo: cutlass.Boolean,
+        w0: cutlass.Uint32,
+        w1: cutlass.Uint32,
+        w2: cutlass.Uint32,
+        w3: cutlass.Uint32,
+        w4: cutlass.Uint32,
+        w5: cutlass.Uint32,
+        w6: cutlass.Uint32,
+        w7: cutlass.Uint32,
+        h_sc0: cutlass.Uint16,
+        h_sc1: cutlass.Uint16,
+    ):
+        if cutlass.const_expr(tn == 64):
+            p0 = ao.shfl_bfly_mask(w0, cutlass.Int32(2))
+            p1 = ao.shfl_bfly_mask(w1, cutlass.Int32(2))
+            p2 = ao.shfl_bfly_mask(w2, cutlass.Int32(2))
+            p3 = ao.shfl_bfly_mask(w3, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, p0, w4)
+            dw1 = cutlass.select_(c4_lo, p1, w5)
+            dw2 = cutlass.select_(c4_lo, p2, w6)
+            dw3 = cutlass.select_(c4_lo, p3, w7)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, psc0_u32, cutlass.Uint32(h_sc1)))
+            _ml_dequant_nvfp4_to_sb_half(sb_base, sb_off0, row_off_bfly, dw0, dw1, dw2, dw3, dsc)
+        else:
+            p0 = ao.shfl_bfly_mask(w0, cutlass.Int32(2))
+            p1 = ao.shfl_bfly_mask(w1, cutlass.Int32(2))
+            psc0_u32 = ao.shfl_bfly_mask(cutlass.Uint32(h_sc0), cutlass.Int32(2))
+            dw0 = cutlass.select_(c4_lo, p0, w2)
+            dw1 = cutlass.select_(c4_lo, p1, w3)
+            dsc = cutlass.Uint16(cutlass.select_(c4_lo, psc0_u32, cutlass.Uint32(h_sc0)))
+            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(dsc)
+            sc_vec = cutlass.select_(c4_lo, sc0, sc1)
+            a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(dw0, sc_vec)
+            op.st_s_v4_b32(sb_base + sb_off_bfly, a0, a1, a2, a3)
+            a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(dw1, sc_vec)
+            op.st_s_v4_b32(sb_base + (sb_off_bfly ^ cutlass.Uint32(16)), a0, a1, a2, a3)
+
+    @cute.jit
+    def _ml_dequant_nvfp4_to_sb_tail(
         sb_base: cutlass.Uint32,
         sb_off0: cutlass.Uint32,
         w0: cutlass.Uint32,
@@ -1182,19 +1455,9 @@ def make_multi_linear_gemm_kernel(
         h_sc0: cutlass.Uint16,
         h_sc1: cutlass.Uint16,
     ):
-        for pass_i in cutlass.range_constexpr(2):
-            row_off = cutlass.Uint32(pass_i * 4096)
-            sc0, sc1 = op.e4m3x2_u16_to_bf16x2_pair(h_sc0 if pass_i == 0 else h_sc1)
-            for ci in cutlass.range_constexpr(4):
-                wreg = (
-                    (w0 if ci == 0 else (w1 if ci == 1 else (w2 if ci == 2 else w3)))
-                    if pass_i == 0
-                    else (w4 if ci == 0 else (w5 if ci == 1 else (w6 if ci == 2 else w7)))
-                )
-                sc_vec = sc0 if ci < 2 else sc1
-                a0, a1, a2, a3 = _ml_dequant_nvfp4_u32_fast(wreg, sc_vec)
-                s_off = sb_off0 if ci == 0 else (sb_off0 ^ cutlass.Uint32(ci * 16))
-                op.st_s_v4_b32(sb_base + s_off + row_off, a0, a1, a2, a3)
+        _ml_dequant_nvfp4_to_sb_half(sb_base, sb_off0, cutlass.Uint32(0), w0, w1, w2, w3, h_sc0)
+        if cutlass.const_expr(tn == 64):
+            _ml_dequant_nvfp4_to_sb_half(sb_base, sb_off0, cutlass.Uint32(4096), w4, w5, w6, w7, h_sc1)
 
     @cute.jit
     def _ml_dequant_mxfp8_to_sb(
@@ -1211,7 +1474,8 @@ def make_multi_linear_gemm_kernel(
         sc0_u8: cutlass.Uint32,
         sc1_u8: cutlass.Uint32,
     ):
-        for pass_i in cutlass.range_constexpr(2):
+        n_passes = cutlass.const_expr(2 if tn == 64 else 1)
+        for pass_i in cutlass.range_constexpr(n_passes):
             row_off = cutlass.Uint32(pass_i * 4096)
             sc_vec = op.ue8m0_to_bf16x2(sc0_u8 if pass_i == 0 else sc1_u8)
             for ci in cutlass.range_constexpr(2):
@@ -1241,9 +1505,9 @@ def make_multi_linear_gemm_kernel(
 
         # 4 disjoint 128B-aligned SMEM buffers so sleek-ptx fence_lint proves stage disjointness
         sA0_ptr = arch.alloc_smem(cutlass.BFloat16, tm * 64, alignment=128)
-        sB0_ptr = arch.alloc_smem(cutlass.BFloat16, 64 * 64, alignment=128)
+        sB0_ptr = arch.alloc_smem(cutlass.BFloat16, tn * 64, alignment=128)
         sA1_ptr = arch.alloc_smem(cutlass.BFloat16, tm * 64, alignment=128)
-        sB1_ptr = arch.alloc_smem(cutlass.BFloat16, 64 * 64, alignment=128)
+        sB1_ptr = arch.alloc_smem(cutlass.BFloat16, tn * 64, alignment=128)
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_wait()
@@ -1269,7 +1533,7 @@ def make_multi_linear_gemm_kernel(
                 w_fn = op.ld_g_nc_u64(dptr + cutlass.Uint64(8))
                 fmt = cutlass.Uint32(w_fn)
                 Ns = cutlass.Uint32(w_fn >> cutlass.Uint64(32))
-                n0 = (cur_bx - cstart) << cutlass.Uint32(6)
+                n0 = (cur_bx - cstart) << cutlass.Uint32(n_shift)
 
                 if n0 < Ns:
                     w_ptr = op.ld_g_nc_u64(dptr + cutlass.Uint64(24))
@@ -1280,7 +1544,7 @@ def make_multi_linear_gemm_kernel(
 
                     swz = cute.make_swizzle(3, 3, 3)
                     layA = cute.make_composed_layout(swz, 0, cute.make_layout((tm, 64), stride=(64, 1)))
-                    layB = cute.make_composed_layout(swz, 0, cute.make_layout((64, 64), stride=(64, 1)))
+                    layB = cute.make_composed_layout(swz, 0, cute.make_layout((tn, 64), stride=(64, 1)))
                     sA0 = cute.make_tensor(sA0_ptr, layA)
                     sB0 = cute.make_tensor(sB0_ptr, layB)
                     sA1 = cute.make_tensor(sA1_ptr, layA)
@@ -1291,7 +1555,7 @@ def make_multi_linear_gemm_kernel(
                     thr_mma = tiled_mma.get_slice(tid_i)
 
                     atom_a = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), cutlass.BFloat16)
-                    atom_b = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, 4), cutlass.BFloat16)
+                    atom_b = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(False, b_ldm_num), cutlass.BFloat16)
                     copy_a = cute.make_tiled_copy_A(atom_a, tiled_mma)
                     copy_b = cute.make_tiled_copy_B(atom_b, tiled_mma)
                     thr_a = copy_a.get_slice(tid_i)
@@ -1307,15 +1571,15 @@ def make_multi_linear_gemm_kernel(
                     )
                     sB_1 = cute.make_tensor(
                         sB0_ptr,
-                        cute.make_composed_layout(swz, 0, cute.make_layout((64, 16), stride=(64, 1))),
+                        cute.make_composed_layout(swz, 0, cute.make_layout((tn, 16), stride=(64, 1))),
                     )
                     tCrA = tiled_mma.make_fragment_A(thr_mma.partition_A(sA_1))
                     tCrB = tiled_mma.make_fragment_B(thr_mma.partition_B(sB_1))
                     tCrA_view = thr_a.retile(tCrA)
                     tCrB_view = thr_b.retile(tCrB)
-                    acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((tm, 64)), cutlass.Float32)
+                    acc = cute.make_rmem_tensor(thr_mma.partition_shape_C((tm, tn)), cutlass.Float32)
                     acc.fill(0.0)
-                    cC = cute.make_identity_tensor((tm, 64))
+                    cC = cute.make_identity_tensor((tm, tn))
                     tCcC = thr_mma.partition_C(cC)
 
                     # K-range partitioning (Split-K vs Direct)
@@ -1379,12 +1643,18 @@ def make_multi_linear_gemm_kernel(
                         bg1 = bg0 + cutlass.Uint32(16)
                         pb1 = bg1 < Ns
                         wb1 = w_ptr + cutlass.Uint64(cutlass.select_(pb1, bg1, n_last)) * k_stride_b + kcol_b
-                        bg2 = bg0 + cutlass.Uint32(32)
-                        pb2 = bg2 < Ns
-                        wb2 = w_ptr + cutlass.Uint64(cutlass.select_(pb2, bg2, n_last)) * k_stride_b + kcol_b
-                        bg3 = bg0 + cutlass.Uint32(48)
-                        pb3 = bg3 < Ns
-                        wb3 = w_ptr + cutlass.Uint64(cutlass.select_(pb3, bg3, n_last)) * k_stride_b + kcol_b
+                        if cutlass.const_expr(n_b_rows_bf16 > 2):
+                            bg2 = bg0 + cutlass.Uint32(32)
+                            pb2 = bg2 < Ns
+                            wb2 = w_ptr + cutlass.Uint64(cutlass.select_(pb2, bg2, n_last)) * k_stride_b + kcol_b
+                            bg3 = bg0 + cutlass.Uint32(48)
+                            pb3 = bg3 < Ns
+                            wb3 = w_ptr + cutlass.Uint64(cutlass.select_(pb3, bg3, n_last)) * k_stride_b + kcol_b
+                        else:
+                            pb2 = pb0
+                            wb2 = wb0
+                            pb3 = pb0
+                            wb3 = wb0
 
                         if rem_kb > cutlass.Uint32(0):
                             xp0, xp1, xp2, xp3 = _ml_stage_a_4(
@@ -1470,10 +1740,10 @@ def make_multi_linear_gemm_kernel(
                         ngrp = K >> cutlass.Uint32(5)
                         w_koff = cutlass.Uint64((kb0 << cutlass.Uint32(6)) + (c4 << cutlass.Uint32(4)))
                         wp0 = w_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(K) + w_koff
-                        wp1 = w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(K) + w_koff
+                        wp1 = (w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(K) + w_koff) if cutlass.const_expr(tn == 64) else wp0
                         sc_koff = cutlass.Uint64((kb0 << cutlass.Uint32(1)) + (c4 >> cutlass.Uint32(1)))
                         scp0 = sc_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(ngrp) + sc_koff
-                        scp1 = sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff
+                        scp1 = (sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff) if cutlass.const_expr(tn == 64) else scp0
 
                         if rem_kb > cutlass.Uint32(0):
                             ld0_u = cutlass.select_(p_nb0, cutlass.Uint32(1), cutlass.Uint32(0))
@@ -1482,13 +1752,20 @@ def make_multi_linear_gemm_kernel(
                                 base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False, True
                             )
                             w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                             sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                            sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                             wp0 = wp0 + cutlass.Uint64(64)
-                            wp1 = wp1 + cutlass.Uint64(64)
                             scp0 = scp0 + cutlass.Uint64(2)
-                            scp1 = scp1 + cutlass.Uint64(2)
+                            if cutlass.const_expr(tn == 64):
+                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                                sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                                wp1 = wp1 + cutlass.Uint64(64)
+                                scp1 = scp1 + cutlass.Uint64(2)
+                            else:
+                                w4 = cutlass.Uint32(0)
+                                w5 = cutlass.Uint32(0)
+                                w6 = cutlass.Uint32(0)
+                                w7 = cutlass.Uint32(0)
+                                sc1_u8 = cutlass.Uint32(0)
                             _ml_dequant_mxfp8_to_sb(base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, sc0_u8, sc1_u8)
                             arch.cp_async_wait_group(0)
                             arch.sync_threads()
@@ -1499,13 +1776,14 @@ def make_multi_linear_gemm_kernel(
                                     base_a1, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False, True
                                 )
                                 w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                                 sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                                sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                                 wp0 = wp0 + cutlass.Uint64(64)
-                                wp1 = wp1 + cutlass.Uint64(64)
                                 scp0 = scp0 + cutlass.Uint64(2)
-                                scp1 = scp1 + cutlass.Uint64(2)
+                                if cutlass.const_expr(tn == 64):
+                                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                                    sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                                    wp1 = wp1 + cutlass.Uint64(64)
+                                    scp1 = scp1 + cutlass.Uint64(2)
                                 for ks in cutlass.range_constexpr(4):
                                     cute.copy(copy_a, tCsA0[None, None, ks], tCrA_view[None, None, 0])
                                     cute.copy(copy_b, tCsB0[None, None, ks], tCrB_view[None, None, 0])
@@ -1520,13 +1798,14 @@ def make_multi_linear_gemm_kernel(
                                         base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, True, False, True
                                     )
                                     w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                                     sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, ld0_u)
-                                    sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
                                     wp0 = wp0 + cutlass.Uint64(64)
-                                    wp1 = wp1 + cutlass.Uint64(64)
                                     scp0 = scp0 + cutlass.Uint64(2)
-                                    scp1 = scp1 + cutlass.Uint64(2)
+                                    if cutlass.const_expr(tn == 64):
+                                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                                        sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, ld1_u)
+                                        wp1 = wp1 + cutlass.Uint64(64)
+                                        scp1 = scp1 + cutlass.Uint64(2)
                                     for ks in cutlass.range_constexpr(4):
                                         cute.copy(copy_a, tCsA1[None, None, ks], tCrA_view[None, None, 0])
                                         cute.copy(copy_b, tCsB1[None, None, ks], tCrB_view[None, None, 0])
@@ -1556,11 +1835,18 @@ def make_multi_linear_gemm_kernel(
                                     base_a0, smem_t0, xp0, xp1, xp2, xp3, pa0, pa1, pa2, pa3, tc_lo, False, True, True
                                 )
                                 tld0 = cutlass.select_(p_nb0 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
-                                tld1 = cutlass.select_(p_nb1 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
                                 w0, w1, w2, w3 = op.ld_g_nc_v4_pred_z(wp0, tld0, l2_256b=use_l2)
-                                w4, w5, w6, w7 = op.ld_g_nc_v4_pred_z(wp1, tld1, l2_256b=use_l2)
                                 sc0_u8 = op.ld_g_ca_u8_pred_z(scp0, tld0)
-                                sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, tld1)
+                                if cutlass.const_expr(tn == 64):
+                                    tld1 = cutlass.select_(p_nb1 & c4_lo, cutlass.Uint32(1), cutlass.Uint32(0))
+                                    w4, w5, w6, w7 = op.ld_g_nc_v4_pred_z(wp1, tld1, l2_256b=use_l2)
+                                    sc1_u8 = op.ld_g_ca_u8_pred_z(scp1, tld1)
+                                else:
+                                    w4 = cutlass.Uint32(0)
+                                    w5 = cutlass.Uint32(0)
+                                    w6 = cutlass.Uint32(0)
+                                    w7 = cutlass.Uint32(0)
+                                    sc1_u8 = cutlass.Uint32(0)
                                 _ml_dequant_mxfp8_to_sb(
                                     base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, sc0_u8, sc1_u8
                                 )
@@ -1577,6 +1863,7 @@ def make_multi_linear_gemm_kernel(
                         c4 = tid & cutlass.Uint32(3)
                         c4_lo = c4 < cutlass.Uint32(2)
                         c4_0 = c4 == cutlass.Uint32(0)
+                        row_off_bfly = cutlass.select_(c4_lo, cutlass.Uint32(0), cutlass.Uint32(4096))
                         ng0 = n0 + nb_row
                         ng1 = ng0 + cutlass.Uint32(32)
                         p_nb0 = ng0 < Ns
@@ -1586,14 +1873,15 @@ def make_multi_linear_gemm_kernel(
                         sb_off0 = nb_row_b + (
                             ((nb_half << cutlass.Uint32(2)) ^ (nb_row & cutlass.Uint32(7))) << cutlass.Uint32(4)
                         )
+                        sb_off_bfly = cutlass.select_(c4_lo, sb_off0, sb_off0 ^ cutlass.Uint32(32))
                         half_k = K >> cutlass.Uint32(1)
                         ngrp = K >> cutlass.Uint32(4)
                         w_koff = cutlass.Uint64((kb0 << cutlass.Uint32(5)) + (c4 << cutlass.Uint32(4)))
                         wp0 = w_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(half_k) + w_koff
-                        wp1 = w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(half_k) + w_koff
+                        wp1 = (w_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(half_k) + w_koff) if cutlass.const_expr(tn == 64) else wp0
                         sc_koff = cutlass.Uint64((kb0 << cutlass.Uint32(2)) + (c4 << cutlass.Uint32(1)))
                         scp0 = sc_ptr + cutlass.Uint64(ng0) * cutlass.Uint64(ngrp) + sc_koff
-                        scp1 = sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff
+                        scp1 = (sc_ptr + cutlass.Uint64(ng1) * cutlass.Uint64(ngrp) + sc_koff) if cutlass.const_expr(tn == 64) else scp0
 
                         if rem_kb > cutlass.Uint32(0):
                             w_hi = rem_kb >= cutlass.Uint32(2)
@@ -1602,23 +1890,31 @@ def make_multi_linear_gemm_kernel(
                             )
                             c4_ok = c4_lo | w_hi
                             ld0_u = cutlass.select_(p_nb0 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
-                            ld1_u = cutlass.select_(p_nb1 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
                             w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_u, l2_256b=use_l2)
-                            w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
                             h_sc0 = op.ld_g_ca_u16_pred_z(scp0, ld0_u)
-                            h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_u)
                             wp0 = wp0 + cutlass.Uint64(64)
-                            wp1 = wp1 + cutlass.Uint64(64)
                             scp0 = scp0 + cutlass.Uint64(8)
-                            scp1 = scp1 + cutlass.Uint64(8)
+                            if cutlass.const_expr(tn == 64):
+                                ld1_u = cutlass.select_(p_nb1 & c4_ok, cutlass.Uint32(1), cutlass.Uint32(0))
+                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_u, l2_256b=use_l2)
+                                h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_u)
+                                wp1 = wp1 + cutlass.Uint64(64)
+                                scp1 = scp1 + cutlass.Uint64(8)
+                            else:
+                                w4 = cutlass.Uint32(0)
+                                w5 = cutlass.Uint32(0)
+                                w6 = cutlass.Uint32(0)
+                                w7 = cutlass.Uint32(0)
+                                h_sc1 = cutlass.Uint16(0)
 
-                            if c4_lo:
-                                _ml_dequant_nvfp4_to_sb(
-                                    base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1
-                                )
-                            elif w_hi:
-                                _ml_dequant_nvfp4_to_sb(
-                                    base_b1, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1
+                            _ml_dequant_nvfp4_to_sb_stage0(
+                                base_b0, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                            )
+                            if w_hi:
+                                _ml_dequant_nvfp4_to_sb_stage1(
+                                    base_b1, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                    w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
                                 )
                             arch.cp_async_wait_group(0)
                             arch.sync_threads()
@@ -1633,15 +1929,16 @@ def make_multi_linear_gemm_kernel(
                                 if need_w:
                                     c4_ok_n = c4_lo | w_hi_n
                                     ld0_n = cutlass.select_(p_nb0 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
-                                    ld1_n = cutlass.select_(p_nb1 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
                                     h_sc0 = op.ld_g_ca_u16_pred_z(scp0, ld0_n)
-                                    h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_n)
                                     w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0, ld0_n, l2_256b=use_l2)
-                                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_n, l2_256b=use_l2)
                                     wp0 = wp0 + cutlass.Uint64(64)
-                                    wp1 = wp1 + cutlass.Uint64(64)
                                     scp0 = scp0 + cutlass.Uint64(8)
-                                    scp1 = scp1 + cutlass.Uint64(8)
+                                    if cutlass.const_expr(tn == 64):
+                                        ld1_n = cutlass.select_(p_nb1 & c4_ok_n, cutlass.Uint32(1), cutlass.Uint32(0))
+                                        h_sc1 = op.ld_g_ca_u16_pred_z(scp1, ld1_n)
+                                        w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1, ld1_n, l2_256b=use_l2)
+                                        wp1 = wp1 + cutlass.Uint64(64)
+                                        scp1 = scp1 + cutlass.Uint64(8)
                                 for ks in cutlass.range_constexpr(4):
                                     cute.copy(copy_a, tCsA0[None, None, ks], tCrA_view[None, None, 0])
                                     cute.copy(copy_b, tCsB0[None, None, ks], tCrB_view[None, None, 0])
@@ -1658,15 +1955,16 @@ def make_multi_linear_gemm_kernel(
                                         cute.copy(copy_a, tCsA1[None, None, ks], tCrA_view[None, None, 0])
                                         cute.copy(copy_b, tCsB1[None, None, ks], tCrB_view[None, None, 0])
                                         cute.gemm(tiled_mma, acc, tCrA[None, None, 0], tCrB[None, None, 0], acc)
-                                    if c4_lo:
-                                        _ml_dequant_nvfp4_to_sb(
-                                            base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1
-                                        )
+                                    _ml_dequant_nvfp4_to_sb_stage0(
+                                        base_b0, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                        w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
+                                    )
                                     arch.cp_async_wait_group(0)
                                     arch.sync_threads()
-                                    if (not c4_lo) & w_hi_n:
-                                        _ml_dequant_nvfp4_to_sb(
-                                            base_b1, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1
+                                    if w_hi_n:
+                                        _ml_dequant_nvfp4_to_sb_stage1(
+                                            base_b1, sb_off0, row_off_bfly, sb_off_bfly, c4_lo,
+                                            w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1,
                                         )
                                     rem_kb = rem_kb - cutlass.Uint32(1)
 
@@ -1691,13 +1989,20 @@ def make_multi_linear_gemm_kernel(
                                 w_adj = cutlass.select_(odd_kbn, cutlass.Uint64(32), cutlass.Uint64(0))
                                 sc_adj = cutlass.select_(odd_kbn, cutlass.Uint64(4), cutlass.Uint64(0))
                                 tld0 = cutlass.select_(p_nb0 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
-                                tld1 = cutlass.select_(p_nb1 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
                                 w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp0 - w_adj, tld0, l2_256b=use_l2)
-                                w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1 - w_adj, tld1, l2_256b=use_l2)
                                 h_sc0 = op.ld_g_ca_u16_pred_z(scp0 - sc_adj, tld0)
-                                h_sc1 = op.ld_g_ca_u16_pred_z(scp1 - sc_adj, tld1)
+                                if cutlass.const_expr(tn == 64):
+                                    tld1 = cutlass.select_(p_nb1 & c4_0, cutlass.Uint32(1), cutlass.Uint32(0))
+                                    w4, w5, w6, w7 = op.ld_g_nc_l1na_v4_pred_z(wp1 - w_adj, tld1, l2_256b=use_l2)
+                                    h_sc1 = op.ld_g_ca_u16_pred_z(scp1 - sc_adj, tld1)
+                                else:
+                                    w4 = cutlass.Uint32(0)
+                                    w5 = cutlass.Uint32(0)
+                                    w6 = cutlass.Uint32(0)
+                                    w7 = cutlass.Uint32(0)
+                                    h_sc1 = cutlass.Uint16(0)
                                 if c4_0:
-                                    _ml_dequant_nvfp4_to_sb(
+                                    _ml_dequant_nvfp4_to_sb_tail(
                                         base_b0, sb_off0, w0, w1, w2, w3, w4, w5, w6, w7, h_sc0, h_sc1
                                     )
                                 arch.cp_async_wait_group(0)
@@ -1710,8 +2015,8 @@ def make_multi_linear_gemm_kernel(
                     # Epilogue: direct BF16 (with N_s bounds & u16 alignment fallback) or FP32 Split-K scratch
                     if cutlass.const_expr(is_sk):
                         ks_u = cutlass.Uint32(bz_i)
-                        row_cols = cutlass.Uint64(total_ctas) << cutlass.Uint64(6)
-                        col_base = cutlass.Uint64(cur_bx) << cutlass.Uint64(6)
+                        row_cols = cutlass.Uint64(total_ctas) << cutlass.Uint64(n_shift)
+                        col_base = cutlass.Uint64(cur_bx) << cutlass.Uint64(n_shift)
                         split_base = (cutlass.Uint64(ks_u) * cutlass.Uint64(M)) * row_cols
                         vec_ok = ((Ns & cutlass.Uint32(1)) == cutlass.Uint32(0)) & (
                             (scratch_ptr & cutlass.Uint64(7)) == cutlass.Uint64(0)
@@ -1813,6 +2118,8 @@ def make_multi_linear_gemm_kernel(
         _multi_linear_gemm_kernel(x_ptr, desc_ptr, scratch_ptr, M, K, n_segs, total_ctas, sk).launch(
             grid=(grid_x, grid_y, grid_z),
             block=(128, 1, 1),
+            min_blocks_per_mp=min_blocks_cfg,
+            preferred_smem_carveout=100,
             stream=stream,
             use_pdl=use_pdl,
         )
@@ -1834,21 +2141,30 @@ def make_multi_linear_gemm_kernel(
     return _launch, fake_args
 
 
-def make_multi_linear_splitk_reduce_kernel(pdl: bool = True):
+def make_multi_linear_splitk_reduce_kernel(pdl: bool = True, *, rows_per_cta: int = 64):
     """Build CuTe DSL descriptor-driven deterministic ascending Split-K reducer for ``multi_linear_gemm``.
 
-    Reads ``scratch[split_k, M, total_ctas * 64]`` (FP32) indexed by ``cta_start * 64`` and writes
-    each segment's BF16 output applying ``s2_ptr`` (when ``fmt_id == 2``), ``bias_ptr``,
-    ``out_stride``, and ``out_ptr`` with ``N_s`` bounds and scalar ``u16`` alignment guards.
+    Reads ``scratch[split_k, M, total_ctas * rows_per_cta]`` (FP32, ``rows_per_cta in {32, 64}``)
+    indexed by ``cta_start * rows_per_cta`` and writes each segment's BF16 output applying
+    ``s2_ptr`` (when ``fmt_id == 2``), ``bias_ptr``, ``out_stride``, and ``out_ptr`` with
+    ``N_s`` bounds and scalar ``u16`` alignment guards.
     """
     import cuda.bindings.driver as cuda_driver
     import cutlass
     import cutlass.cute as cute
     import cutlass.cute.arch as arch
 
+    rpc = int(rows_per_cta)
+    if isinstance(rows_per_cta, bool) or rpc not in (32, 64):
+        raise ValueError(f"make_multi_linear_splitk_reduce_kernel: rows_per_cta must be in (32, 64), got {rows_per_cta!r}")
+
     op = _ops()
     ao = op.ao
     use_pdl = bool(pdl)
+    n_shift = 5 if rpc == 32 else 6
+    row_shift = 4 if rpc == 32 else 5
+    pair_mask = 15 if rpc == 32 else 31
+    by_shift = 3 if rpc == 32 else 2
 
     @cute.kernel
     def _multi_linear_splitk_reduce_kernel(
@@ -1863,9 +2179,9 @@ def make_multi_linear_splitk_reduce_kernel(pdl: bool = True):
         bx_i, by_i, _ = arch.block_idx()
         tid = cutlass.Uint32(tid_i)
         cur_bx = cutlass.Uint32(bx_i)
-        row_in_cta = tid >> cutlass.Uint32(5)
-        pair_in_cta = tid & cutlass.Uint32(31)
-        mg = (cutlass.Uint32(by_i) << cutlass.Uint32(2)) + row_in_cta
+        row_in_cta = tid >> cutlass.Uint32(row_shift)
+        pair_in_cta = tid & cutlass.Uint32(pair_mask)
+        mg = (cutlass.Uint32(by_i) << cutlass.Uint32(by_shift)) + row_in_cta
 
         if cutlass.const_expr(use_pdl):
             ao.griddepcontrol_wait()
@@ -1891,19 +2207,19 @@ def make_multi_linear_splitk_reduce_kernel(pdl: bool = True):
                 fmt = cutlass.Uint32(w_fn)
                 Ns = cutlass.Uint32(w_fn >> cutlass.Uint64(32))
                 local_col = pair_in_cta << cutlass.Uint32(1)
-                ng0 = ((cur_bx - cstart) << cutlass.Uint32(6)) + local_col
+                ng0 = ((cur_bx - cstart) << cutlass.Uint32(n_shift)) + local_col
                 ng1 = ng0 + cutlass.Uint32(1)
                 p_m = mg < M
                 p_n0 = ng0 < Ns
                 p_n1 = ng1 < Ns
 
                 if p_m & p_n0:
-                    row_cols = cutlass.Uint64(total_ctas) << cutlass.Uint64(6)
+                    row_cols = cutlass.Uint64(total_ctas) << cutlass.Uint64(n_shift)
                     stride_b = (cutlass.Uint64(M) * row_cols) << cutlass.Uint64(2)
                     sb2 = stride_b << cutlass.Uint64(1)
                     sb3 = sb2 + stride_b
                     sb4 = stride_b << cutlass.Uint64(2)
-                    col_el = (cutlass.Uint64(cur_bx) << cutlass.Uint64(6)) + cutlass.Uint64(local_col)
+                    col_el = (cutlass.Uint64(cur_bx) << cutlass.Uint64(n_shift)) + cutlass.Uint64(local_col)
                     src = scratch_ptr + ((cutlass.Uint64(mg) * row_cols + col_el) << cutlass.Uint64(2))
 
                     fa0 = cutlass.Float32(0.0)

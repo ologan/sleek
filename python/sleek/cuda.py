@@ -15,6 +15,7 @@ import threading
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from . import _capture, _native
 from ._cuda_locality import (
@@ -30,7 +31,7 @@ from ._cuda_locality import (
     split_sms,
 )
 from ._cuda_trace import ChromeTraceBuilder
-from ._errors import LocalityMismatchError
+from ._errors import CaptureError, LocalityMismatchError
 
 __all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "GraphBuilder", "BuiltGraph", "VmmArena",
            "GreenContext", "MemoryPool", "LocalityTopology", "LocalityMismatchError",
@@ -42,8 +43,8 @@ __all__ = ["Stream", "Event", "CUDAGraph", "GraphRegion", "TimingReport", "Graph
            "graph_capabilities", "memcpy_batch", "get_device_capability", "get_device_properties",
            "mem_get_info", "memory_stats", "memory_allocated", "max_memory_allocated", "memory_reserved",
            "max_memory_reserved", "reset_peak_memory_stats", "empty_cache", "l2_persist_window",
-           "set_persisting_l2_cache_size", "get_persisting_l2_cache_size", "device_graph_mem_trim",
-           "max_active_clusters"]
+           "set_persisting_l2_cache_size", "get_persisting_l2_cache_size", "reset_persisting_l2_cache_size",
+           "device_graph_mem_trim", "max_active_clusters"]
 
 _REGION_TLS = threading.local()
 _CAPTURE_GEN = itertools.count(1)
@@ -384,32 +385,56 @@ class CUDAGraph:
     The graph keeps alive everything its captured work touches: every Sleek tensor handed to a kernel during the
     capture, the tensors of Sleek's own copies and fills, and every `PreparedCall` launched in it. Dropping the
     last reference to the graph releases them (after waiting for the device if the graph was replayed)."""
-    __slots__ = ("_g", "_stream", "_regions", "_capture_gen", "__weakref__")
+    __slots__ = ("_g", "_stream", "_regions", "_capture_gen", "_pdl_launches", "__weakref__")
 
     def __init__(self):
         self._g = _native.Graph()
         self._stream = None
         self._regions = []
         self._capture_gen = 0
+        self._pdl_launches: tuple[tuple[str, bool, str], ...] | None = None
 
     def _capture_begin(self, stream, capture_error_mode="global"):
         mode = {"global": 0, "thread_local": 1, "relaxed": 2}[capture_error_mode]
         self._stream = stream
         self._regions = []
+        self._pdl_launches = None
         self._g.begin(stream._s, mode)
+        try:
+            cap_id = _native.stream_capture_id(int(stream.cuda_stream))
+        except (RuntimeError, ValueError):
+            cap_id = None
         self._capture_gen = next(_CAPTURE_GEN)
         _capture.depth += 1
+        _capture.begin_capture_audit(capture_id=cap_id)
+        gstack = getattr(_REGION_TLS, "graph_stack", None)
+        if gstack is None:
+            gstack = []
+            _REGION_TLS.graph_stack = gstack
+        gstack.append(self)
         _REGION_TLS.active_graph = self
 
     def _capture_end(self):
         was = self._g.capturing
+        ended_ok = False
         try:
-            return self._g.end()     # raises, leaving the capture as it is, on another thread than the one that began it
+            res = self._g.end()     # raises, leaving the capture as it is, on another thread than the one that began it
+            ended_ok = True
+            return res
         finally:
             if was and not self._g.capturing:
                 self._capture_gen = 0
                 _capture.depth -= 1
-                if getattr(_REGION_TLS, "active_graph", None) is self:
+                recorded = _capture.end_capture_audit()
+                self._pdl_launches = recorded if ended_ok else None
+                gstack = getattr(_REGION_TLS, "graph_stack", None)
+                if gstack:
+                    for idx in range(len(gstack) - 1, -1, -1):
+                        if gstack[idx] is self:
+                            gstack.pop(idx)
+                            break
+                    _REGION_TLS.active_graph = gstack[-1] if gstack else None
+                elif getattr(_REGION_TLS, "active_graph", None) is self:
                     _REGION_TLS.active_graph = None
 
     def reset(self) -> None:
@@ -422,6 +447,7 @@ class CUDAGraph:
         self._stream = None
         self._regions = []
         self._capture_gen = 0
+        self._pdl_launches = None
 
     def close(self) -> None:
         """Alias for :meth:`reset`."""
@@ -474,15 +500,66 @@ class CUDAGraph:
             for f, t, fp, tp, et in self._g.edges()
         ]
 
-    def upgrade_pdl_edges(self) -> int:
+    def pdl_audit(self) -> tuple[bool, list[str]]:
+        """Fail-closed PDL safety audit for this captured ``CUDAGraph``.
+
+        Returns ``(True, [])`` only when:
+          1. A capture-time launch log was recorded on this graph, AND
+          2. Every recorded kernel launch passed PDL verification (``pdl_safe=True``), AND
+          3. ``len(recorded_launches) == self.node_summary().get("kernel", 0)`` (catching any
+             untracked PyTorch/Triton/cuBLAS/custom or unhooked sub-launches).
+
+        Otherwise returns ``(False, reasons)`` describing every offending or untracked kernel.
+        """
+        if self._pdl_launches is None:
+            return (False, ["no capture audit log attached (graph not captured via sleek.cuda.graph)"])
+        try:
+            summary = self.node_summary()
+        except (RuntimeError, ValueError) as exc:
+            return (False, [f"failed to inspect captured graph nodes: {exc}"])
+        kernel_nodes = int(summary.get("kernel", 0))
+        reasons: list[str] = []
+        for name, pdl_safe, reason in self._pdl_launches:
+            if not pdl_safe:
+                detail = reason or "pdl=False"
+                reasons.append(f"{name}: {detail}")
+        n_recorded = len(self._pdl_launches)
+        if n_recorded != kernel_nodes:
+            reasons.append(
+                f"kernel node count mismatch: captured graph has {kernel_nodes} kernel node(s) "
+                f"but audit recorded {n_recorded} tracked launch(es)"
+            )
+        return (len(reasons) == 0, reasons)
+
+    def upgrade_pdl_edges(self, *, verify: Literal["none", "auto", "strict"] = "none") -> int:
         """Upgrade kernel->kernel edges to CUDA Programmatic Dependent Launch (PDL) edges; returns upgraded count.
+
+        Modes for ``verify``:
+          - ``"none"`` (default): legacy unverified upgrade (backward compatible).
+          - ``"auto"``: calls :meth:`pdl_audit`; upgrades iff audit passes, else returns ``0`` safely.
+          - ``"strict"``: calls :meth:`pdl_audit`; raises ``RuntimeError`` listing offending kernels
+            if audit fails, else upgrades.
 
         Safety contract: a PDL edge permits a dependent kernel to start launching before its producer
         finishes; global-memory visibility from the producer is ONLY guaranteed after ``griddepcontrol.wait``
-        inside the dependent kernel. Only call this when dependent kernels that read producer outputs emit
-        ``griddepcontrol.wait`` (e.g., Sleek's PDL-enabled decode/radix-sort/GEMM kernels) or touch disjoint memory.
+        inside the dependent kernel.
         """
-        return int(self._g.upgrade_pdl_edges())
+        if not isinstance(verify, str) or verify not in ("none", "auto", "strict"):
+            raise ValueError(
+                f"CUDAGraph.upgrade_pdl_edges: verify must be 'none', 'auto', or 'strict', got {verify!r}"
+            )
+        if verify == "auto":
+            ok, _reasons = self.pdl_audit()
+            if not ok:
+                return 0
+        elif verify == "strict":
+            ok, reasons = self.pdl_audit()
+            if not ok:
+                raise RuntimeError(
+                    "CUDAGraph.upgrade_pdl_edges(verify='strict') failed PDL audit: "
+                    + "; ".join(reasons)
+                )
+        return int(self._g.upgrade_pdl_edges())  # sleek: ignore[SLK-PY-015] -- gated by verify mode above
 
     def exec_update_from(self, other: "CUDAGraph") -> int:
         """Update this executable graph in-place from another ``CUDAGraph`` with identical topology (`0` = success)."""
@@ -849,6 +926,30 @@ def get_persisting_l2_cache_size() -> int:
     return int(_native.get_persisting_l2_cache_size())
 
 
+def reset_persisting_l2_cache_size(*, sync: bool = True) -> int:
+    """Reset the primary CUDA context's persisting L2 cache carve-out to ``0 B`` and return the previous limit.
+
+    Safe no-op returning ``0`` when CUDA is not initialized or the device reports
+    ``persisting_l2_cache_max_size == 0``. Raises :class:`CaptureError` if called during
+    CUDA Graph capture.
+    """
+    if _capture.depth > 0:
+        raise CaptureError(
+            "reset_persisting_l2_cache_size: cannot reset persisting L2 cache limit during CUDA Graph capture"
+        )
+    if not is_initialized():
+        return 0
+    prop = get_device_properties()
+    max_persist = int(getattr(prop, "persisting_l2_cache_max_size", 0) or 0)
+    if max_persist <= 0:
+        return 0
+    prev = get_persisting_l2_cache_size()
+    if sync:
+        synchronize()
+    set_persisting_l2_cache_size(0)
+    return prev
+
+
 def device_graph_mem_trim() -> bool:
     """Trim unused device memory reserved for CUDA graph memory nodes (``cuDeviceGraphMemTrim``).
 
@@ -887,6 +988,7 @@ def l2_persist_window(
     hit_ratio: float = 1.0,
     miss_prop: str | int = "normal",
     auto_limit: bool = True,
+    restore_limit: bool = False,
     stream=None,
 ):
     """Stream-scoped L2 persistence window (`CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW`).
@@ -899,8 +1001,11 @@ def l2_persist_window(
     When ``auto_limit=True`` (the default), automatically raises the context persisting L2 limit
     (``CU_LIMIT_PERSISTING_L2_CACHE_SIZE``) to at least ``min(num_bytes, persisting_l2_cache_max_size)``
     (fixing the silent ``0 B`` persistence trap) and clamps ``num_bytes`` to
-    ``access_policy_max_window_size`` with a warning if exceeded. Implemented directly in
-    ``sleek._native`` and graph-safe when called outside or inside capture on the same stream.
+    ``access_policy_max_window_size`` with a warning if exceeded. Pass ``restore_limit=True`` to
+    restore the previous context limit on exit when outside CUDA Graph capture; graph-capture callers
+    that keep ``restore_limit=False`` should call :func:`reset_persisting_l2_cache_size` in ``close()``.
+    Implemented directly in ``sleek._native`` and graph-safe when called outside or inside capture on
+    the same stream.
     """
     miss_code = _resolve_l2_miss_prop(miss_prop)
     ratio = float(hit_ratio)
@@ -910,9 +1015,10 @@ def l2_persist_window(
     if eff_bytes <= 0 or ratio <= 0.0:
         yield
         return
+    prev_limit: int | None = None
     if auto_limit:
         prop = get_device_properties()
-        max_window = int(getattr(prop, "access_policy_max_window_size", 0))
+        max_window = int(getattr(prop, "access_policy_max_window_size", 0) or 0)
         if max_window > 0 and eff_bytes > max_window:
             warnings.warn(
                 f"l2_persist_window: requested {eff_bytes} B exceeds hardware "
@@ -921,7 +1027,7 @@ def l2_persist_window(
                 stacklevel=2,
             )
             eff_bytes = max_window
-        max_persist = int(getattr(prop, "persisting_l2_cache_max_size", 0))
+        max_persist = int(getattr(prop, "persisting_l2_cache_max_size", 0) or 0)
         want_limit = min(eff_bytes, max_persist) if max_persist > 0 else 0
         if want_limit > 0:
             cur_limit = get_persisting_l2_cache_size()
@@ -935,13 +1041,18 @@ def l2_persist_window(
                         stacklevel=2,
                     )
                 else:
+                    prev_limit = cur_limit
                     set_persisting_l2_cache_size(want_limit)
-    raw = _raw_stream_handle(stream)
-    _native.set_l2_persist_window(int(ptr), eff_bytes, float(min(1.0, ratio)), raw, miss_code)
     try:
-        yield
+        raw = _raw_stream_handle(stream)
+        _native.set_l2_persist_window(int(ptr), eff_bytes, float(min(1.0, ratio)), raw, miss_code)
+        try:
+            yield
+        finally:
+            _native.reset_l2_persist_window(raw)
     finally:
-        _native.reset_l2_persist_window(raw)
+        if restore_limit and prev_limit is not None and _capture.depth == 0:
+            set_persisting_l2_cache_size(prev_limit)
 
 
 @dataclass(frozen=True)

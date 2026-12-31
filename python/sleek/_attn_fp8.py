@@ -146,7 +146,7 @@ _TCGEN05_SCALAR_TYPES = (
 class _Tcgen05AttnLauncher:
     """Thread-safe zero-allocation C-ABI launcher for SM10x ``tcgen05`` FP8 attention ``_CObject``."""
 
-    __slots__ = ("_cobj", "_entry", "_n_args", "_name", "_tls")
+    __slots__ = ("_cobj", "_entry", "_n_args", "_name", "_tls", "_pdl_safe", "_pdl_reason")
 
     def __init__(self, cobj: Any, *, name: str) -> None:
         self._cobj = cobj
@@ -154,6 +154,7 @@ class _Tcgen05AttnLauncher:
         self._n_args = 3 + len(_TCGEN05_SCALAR_TYPES) + 2
         self._name = str(name)
         self._tls = threading.local()
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj)
 
     def _slots(self):
         tls = self._tls
@@ -205,12 +206,20 @@ class _Tcgen05AttnLauncher:
         tv.dynamic_strides[0], tv.dynamic_strides[1] = int(v_strides[0]), int(v_strides[1])
         for slot, val in zip(sc_slots, scalars, strict=True):
             slot.value = val
-        stream_slot.value = int(stream_handle) if stream_handle else 0
+        st_h = int(stream_handle) if stream_handle else 0
+        stream_slot.value = st_h
         ret_slot.value = 0
         self._entry(arr_addr, self._n_args)
         rc = int(ret_slot.value)
         if rc:
             raise RuntimeError(f"{self._name}: CuTe AOT launch failed (cudaError {rc})")
+        if _capture.depth > 0:
+            _capture.record_kernel_launch(
+                self._name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_h,
+            )
 
 
 _LAUNCHER_LOCK = threading.Lock()

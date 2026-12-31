@@ -849,3 +849,91 @@ def test_gpu_stream_variants_overlap_and_alignment_guards() -> None:
     unaligned_cur = raw_i32[1 : 1 + B * 4].view(sleek.int32)
     with pytest.raises(ValueError, match="aligned"):
         st(lg, unaligned_cur, d_pos, d_out, B, max_out=S, stream=side)
+
+
+def test_resample_cohort_token0_unaligned_slot_offset_contract_cpu() -> None:
+    """Verify slot_offset % 4 != 0 (slot_offset=1, b_nonempty=2) matches slot_offset=0 bit-for-bit on CPU."""
+    doc = sv.GpuSamplingState.resample_cohort_token0.__doc__ or ""
+    assert "slot_offset % 4 != 0" in doc
+    assert "assumed_align=4" in doc
+
+    V, S = 32, 6
+    rng = np.random.default_rng(2026)
+    cohort_lg = rng.normal(0.0, 2.0, size=(2, V)).astype(np.float32)
+
+    # Reference at slot_offset=0
+    ref = sv.GpuSamplingState(max_batch=4, device="cpu")
+    ref.init_slot(0, temperature=1.0, top_p=0.95, top_k=0, seed=101, initial_step=0)
+    ref.init_slot(1, temperature=1.0, top_p=0.9, top_k=8, seed=202, initial_step=0)
+    ref_lg = sleek.zeros((2, V), dtype=sleek.bfloat16, device="cpu")
+    ref_lg.view(sleek.uint16).copy_(sleek.from_numpy(_f32_to_bf16_u16(cohort_lg)))
+    ref_cur = sleek.full((2,), -3, dtype=sleek.int32, device="cpu")
+    ref_pos = sleek.full((2,), 2, dtype=sleek.int32, device="cpu")
+    ref_out = sleek.full((2, S), -7, dtype=sleek.int32, device="cpu")
+    ref.resample_cohort_token0(ref_lg, ref_cur, ref_pos, ref_out, 2, max_out=S, slot_offset=0)
+
+    # Unaligned cohort at slot_offset=1 behind greedy holder slot 0
+    st = sv.GpuSamplingState(max_batch=4, device="cpu")
+    st.init_slot(0, temperature=0.0)
+    st.init_slot(1, temperature=1.0, top_p=0.95, top_k=0, seed=101, initial_step=0)
+    st.init_slot(2, temperature=1.0, top_p=0.9, top_k=8, seed=202, initial_step=0)
+    st.init_slot(3, temperature=0.0)
+    lg4 = np.zeros((4, V), dtype=np.float32)
+    lg4[1:3] = cohort_lg
+    lg4_t = sleek.zeros((4, V), dtype=sleek.bfloat16, device="cpu")
+    lg4_t.view(sleek.uint16).copy_(sleek.from_numpy(_f32_to_bf16_u16(lg4)))
+    cur4 = sleek.full((4,), -3, dtype=sleek.int32, device="cpu")
+    pos4 = sleek.full((4,), 2, dtype=sleek.int32, device="cpu")
+    out4 = sleek.full((4, S), -7, dtype=sleek.int32, device="cpu")
+    st.resample_cohort_token0(
+        lg4_t[1:3], cur4[1:3], pos4[1:3], out4[1:3], 2, max_out=S, slot_offset=1
+    )
+
+    assert np.array_equal(cur4.cpu().numpy()[1:3], ref_cur.cpu().numpy())
+    assert int(cur4.cpu().numpy()[0]) == -3 and int(cur4.cpu().numpy()[3]) == -3
+    assert np.array_equal(out4.cpu().numpy()[1:3], ref_out.cpu().numpy())
+    assert np.all(out4.cpu().numpy()[0] == -7) and np.all(out4.cpu().numpy()[3] == -7)
+    assert np.array_equal(st.step_dev.cpu().numpy()[:4], np.array([0, 1, 1, 0], dtype=np.int32))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not has_cuda(), reason="CUDA required")
+def test_gpu_resample_cohort_token0_unaligned_slot_offset() -> None:
+    """Verify live CUDA 4B-aligned (non-16B-aligned) slot_offset=1, b_nonempty=2 parity."""
+    V, S = 64, 6
+    rng = np.random.default_rng(2027)
+    cohort_lg = rng.normal(0.0, 2.0, size=(2, V)).astype(np.float32)
+
+    ref = sv.GpuSamplingState(max_batch=4, device="cuda")
+    ref.ensure_compiled(pdl=True)
+    ref.init_slot(0, temperature=1.0, top_p=0.95, top_k=0, seed=101, initial_step=0)
+    ref.init_slot(1, temperature=1.0, top_p=0.9, top_k=8, seed=202, initial_step=0)
+    ref_lg = _to_bf16_gpu(cohort_lg)
+    ref_cur = sleek.full((2,), -3, dtype=sleek.int32, device="cuda")
+    ref_pos = sleek.full((2,), 2, dtype=sleek.int32, device="cuda")
+    ref_out = sleek.full((2, S), -7, dtype=sleek.int32, device="cuda")
+    ref.resample_cohort_token0(ref_lg, ref_cur, ref_pos, ref_out, 2, max_out=S, slot_offset=0)
+
+    st = sv.GpuSamplingState(max_batch=4, device="cuda")
+    st.ensure_compiled(pdl=True)
+    st.init_slot(0, temperature=0.0)
+    st.init_slot(1, temperature=1.0, top_p=0.95, top_k=0, seed=101, initial_step=0)
+    st.init_slot(2, temperature=1.0, top_p=0.9, top_k=8, seed=202, initial_step=0)
+    lg4 = np.zeros((4, V), dtype=np.float32)
+    lg4[1:3] = cohort_lg
+    lg4_t = _to_bf16_gpu(lg4)
+    cur4 = sleek.full((4,), -3, dtype=sleek.int32, device="cuda")
+    pos4 = sleek.full((4,), 2, dtype=sleek.int32, device="cuda")
+    out4 = sleek.full((4, S), -7, dtype=sleek.int32, device="cuda")
+    assert int(cur4[1:3].data_ptr()) % 16 != 0
+    assert int(st.seed_dev[1:3].data_ptr()) % 16 != 0
+    st.resample_cohort_token0(
+        lg4_t[1:3], cur4[1:3], pos4[1:3], out4[1:3], 2, max_out=S, slot_offset=1
+    )
+    sleek.cuda.synchronize()
+
+    assert np.array_equal(cur4.cpu().numpy()[1:3], ref_cur.cpu().numpy())
+    assert int(cur4.cpu().numpy()[0]) == -3
+    assert np.array_equal(out4.cpu().numpy()[1:3], ref_out.cpu().numpy())
+    assert np.all(out4.cpu().numpy()[0] == -7)
+    assert np.array_equal(st.step_dev.cpu().numpy()[:3], np.array([0, 1, 1], dtype=np.int32))

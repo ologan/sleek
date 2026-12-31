@@ -121,6 +121,8 @@ class _CuteAotKernel:
         "_sleek_bx",
         "_sleek_mode",
         "_capture",
+        "_pdl_safe",
+        "_pdl_reason",
     )
 
     def __init__(
@@ -141,6 +143,7 @@ class _CuteAotKernel:
         self.max_regs = max_regs
         self._cobj = cobj
         self._entry = cobj.entry
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj, artifact)
         specs = _parse_param_kinds(list(cobj.params))
         if not specs or specs[-1][0] != "cudaStream_t":
             raise RuntimeError(f"Expected trailing cudaStream_t param in {artifact.name}, got {cobj.params!r}")
@@ -215,6 +218,13 @@ class _CuteAotKernel:
             self._entry(addr, self._n_total_args)
             if ret.value:
                 raise RuntimeError(f"CuTe AOT kernel {self.name} launch failed with error {ret.value}")
+            if self._capture.depth > 0:
+                self._capture.record_kernel_launch(
+                    self.name,
+                    pdl_safe=getattr(self, "_pdl_safe", False),
+                    reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                    stream_handle=st_handle,
+                )
             return
 
         eff_stream = resolve_stream(ref=foreign_ref, stream=stream)
@@ -229,6 +239,13 @@ class _CuteAotKernel:
             self._entry(addr, self._n_total_args)
             if ret.value:
                 raise RuntimeError(f"CuTe AOT kernel {self.name} launch failed with error {ret.value}")
+            if self._capture.depth > 0:
+                self._capture.record_kernel_launch(
+                    self.name,
+                    pdl_safe=getattr(self, "_pdl_safe", False),
+                    reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                    stream_handle=st_handle,
+                )
             if foreign_ext is not None:
                 seen: set[int] = set()
                 if ref is not None:

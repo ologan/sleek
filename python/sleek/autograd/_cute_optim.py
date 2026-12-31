@@ -2747,12 +2747,15 @@ class CuteScalarLaunch:
         "_has_torch",
         "_arg_ptrs",
         "_tls",
+        "_pdl_safe",
+        "_pdl_reason",
     )
 
     def __init__(self, art: AotArtifact, typed_args: list[tuple[str, Any]], *, keep_tensors: tuple[Any, ...] = ()) -> None:
         obj = load_aot_cobject(art)
         self.name = art.name
         self._obj = obj
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(obj, art)
         self._has_foreign = any(_is_foreign_cuda_tensor(t) for t in keep_tensors)
         self._has_torch = any(_is_torch_tensor(t) for t in keep_tensors)
         keep: list[Any] = list(keep_tensors)
@@ -2823,6 +2826,7 @@ class CuteScalarLaunch:
         if stream is None:
             sleek_h = int(_native.current_stream_handle())
             if nc is not None and (capturing or sleek_h != 0 or not self._has_torch):
+                st_handle = sleek_h
                 r = nc()
             else:
                 if not capturing and sleek_h == 0 and self._has_torch:
@@ -2845,6 +2849,13 @@ class CuteScalarLaunch:
             r = ret_slot.value
         if r:
             raise RuntimeError(f"sleek.autograd._cute_optim: {self.name} launch returned {r}")
+        if capturing:
+            _capture.record_kernel_launch(
+                self.name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=st_handle,
+            )
 
     __call__ = launch
 

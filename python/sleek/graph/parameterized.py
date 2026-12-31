@@ -1371,15 +1371,21 @@ class ParameterizedGraph:
                 g.upgrade_pdl_edges()
             elif self.upgrade_pdl == "auto":
                 all_safe, reasons = verify_pdl_safe_ops(chunk_ops)
-                if all_safe:
-                    g.upgrade_pdl_edges()
+                audit_ok, audit_reasons = g.pdl_audit()
+                if all_safe and audit_ok:
+                    g.upgrade_pdl_edges(verify="auto")
                     pdl_auto_upgraded = True
                 else:
                     # Fail closed: keep standard dependency edges (zero silent PDL race).
-                    pdl_skip_reasons.extend(reasons)
+                    combined = list(reasons) if not all_safe else []
+                    if not audit_ok:
+                        for r in audit_reasons:
+                            if r not in combined:
+                                combined.append(r)
+                    pdl_skip_reasons.extend(combined)
                     trace_ctx.warnings.append(
                         f"ParameterizedGraph({self.name!r}): upgrade_pdl='auto' kept standard edges "
-                        f"for chunk [{lo}..{hi}): {'; '.join(reasons)}"
+                        f"for chunk [{lo}..{hi}): {'; '.join(combined)}"
                     )
             try:
                 g_summary = g.node_summary() if int(g.nodes) > 0 else {}

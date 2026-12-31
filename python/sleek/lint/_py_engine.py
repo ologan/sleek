@@ -39,6 +39,7 @@ _USER_PY_TRIGGERS = (
     "Trainer", "cross_entropy", "view(", "custom_vjp", "value_and_grad", ".L2::256B",
     "sleek", "sleek_ptx", "<<", ">>", "item(", "cpu(", "tolist(", "numpy(", "bool(",
     "compile(", "%r", "%rd", "%f", "%p", "%q", "%h", "%b", "%u", ".reg", "enable_pdl=",
+    "set_persisting_l2_cache_size", "l2_persist_window", "offload_blocks", "n_splits", "_graph_cache",
 )
 
 

@@ -1659,7 +1659,7 @@ def make_nvfp4_modelopt_gemv_kernel(
                     and not (x_dt == "float32" and bt == 8 and use_l2)
                     and not (bt == 8 and wpr == 4 and use_l2 and (b_dt != "none" or epi != "none"))
                 )
-                else (12 if (not use_smem and bt == 1 and wpr == 2 and not use_clc and not use_l2 and x_dt != "float32") else 0)
+                else (12 if (not use_smem and bt == 1 and wpr == 2 and not use_clc and x_dt != "float32") else 0)
             ),
             stream=stream,
             use_pdl=use_pdl,
@@ -2922,7 +2922,7 @@ def make_multi_linear_gemv_kernel(
 
                     if cutlass.const_expr(use_smem):
                         if fmt == cutlass.Uint32(0):
-                            # BF16: 256 cols/iter, 32 chunks/tok, swizzle=0
+                            # BF16: 256 cols/iter, 32 chunks/tok, swizzle=0 (8*512B=4 KiB fits 1 stage in 8 KiB SMEM!)
                             kidx0 = lane << cutlass.Uint32(3)
                             wp = w_base + ((cutlass.Uint64(n) * cutlass.Uint64(K) + cutlass.Uint64(kidx0)) << cutlass.Uint64(1))
                             off0, sx_w, xb_p = compute_smem_x_setup(
@@ -2932,41 +2932,34 @@ def make_multi_linear_gemv_kernel(
                             while kbase < K:
                                 p_wb = ((kbase + kidx0) < K) & n_valid
                                 p_wu = cutlass.select_(p_wb, cutlass.Uint32(1), cutlass.Uint32(0))
-                                w0 = cutlass.Uint32(0)
-                                w1 = cutlass.Uint32(0)
-                                w2 = cutlass.Uint32(0)
-                                w3 = cutlass.Uint32(0)
-                                for stage_i in cutlass.range_constexpr(ml_n_stages):
-                                    bi_start = stage_i * 4
-                                    stage_smem_x_cp_async(
-                                        tid, kbase, K, m_rem, x_ptr, xb_p, sx_w, 32, 512, 8, 1, 4, bi_start
+                                stage_smem_x_cp_async(
+                                    tid, kbase, K, m_rem, x_ptr, xb_p, sx_w, 32, 512, 8, 1, bt, 0
+                                )
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
+                                arch.cp_async_wait_group(0)
+                                arch.sync_threads()
+                                if p_wb:
+                                    fw0, fw1 = op.unpack_bf16x2(w0)
+                                    fw2, fw3 = op.unpack_bf16x2(w1)
+                                    fw4, fw5 = op.unpack_bf16x2(w2)
+                                    fw6, fw7 = op.unpack_bf16x2(w3)
+                                    sxp = sx_base + off0
+                                    a0, a1, a2, a3 = _smem_dot_bf16_4(
+                                        sxp, 512, fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7, a0, a1, a2, a3
                                     )
-                                    if cutlass.const_expr(stage_i == 0):
-                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
-                                    arch.cp_async_wait_group(0)
-                                    arch.sync_threads()
-                                    if p_wb:
-                                        fw0, fw1 = op.unpack_bf16x2(w0)
-                                        fw2, fw3 = op.unpack_bf16x2(w1)
-                                        fw4, fw5 = op.unpack_bf16x2(w2)
-                                        fw6, fw7 = op.unpack_bf16x2(w3)
-                                        sxp = sx_base + off0
-                                        if cutlass.const_expr(stage_i == 0):
-                                            a0, a1, a2, a3 = _smem_dot_bf16_4(
-                                                sxp, 512, fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7, a0, a1, a2, a3
-                                            )
-                                        else:
-                                            a4, a5, a6, a7 = _smem_dot_bf16_4(
-                                                sxp, 512, fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7, a4, a5, a6, a7
-                                            )
-                                    if cutlass.const_expr(stage_i + 1 < ml_n_stages):
-                                        arch.sync_threads()
+                                    if cutlass.const_expr(bt == 8):
+                                        a4, a5, a6, a7 = _smem_dot_bf16_4(
+                                            sxp + cutlass.Uint32(4 * 512),
+                                            512,
+                                            fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7,
+                                            a4, a5, a6, a7,
+                                        )
                                 kbase = kbase + cutlass.Uint32(256)
                                 wp = wp + cutlass.Uint64(512)
                                 xb_p = xb_p + cutlass.Uint64(512)
                                 op.sync_threads_if_lt(kbase, K)
                         elif fmt == cutlass.Uint32(1):
-                            # MXFP8: 512 cols/iter, 64 chunks/tok, swizzle shift=1
+                            # MXFP8: 512 cols/iter, 64 chunks/tok, swizzle shift=1 (8*1024B=8 KiB fits 1 stage!)
                             kidx0 = lane << cutlass.Uint32(4)
                             sc_base = op.ld_g_nc_u64(dptr + cutlass.Uint64(32))
                             ngrp = K >> cutlass.Uint32(5)
@@ -2980,52 +2973,61 @@ def make_multi_linear_gemv_kernel(
                                 tid_k = op.read_tid_x_volatile()
                                 p_wb = ((kbase + ((tid_k & cutlass.Uint32(31)) << cutlass.Uint32(4))) < K) & n_valid
                                 p_wu = cutlass.select_(p_wb, cutlass.Uint32(1), cutlass.Uint32(0))
-                                w0 = cutlass.Uint32(0)
-                                w1 = cutlass.Uint32(0)
-                                w2 = cutlass.Uint32(0)
-                                w3 = cutlass.Uint32(0)
-                                sc_u8 = cutlass.Uint32(0)
-                                for stage_i in cutlass.range_constexpr(ml_n_stages):
-                                    bi_start = stage_i * 4
-                                    stage_smem_x_cp_async(
-                                        tid_k, kbase, K, m_rem, x_ptr, xb_p, sx_w, 64, 1024, 8, 1, 4, bi_start
+                                stage_smem_x_cp_async(
+                                    tid_k, kbase, K, m_rem, x_ptr, xb_p, sx_w, 64, 1024, 8, 1, bt, 0
+                                )
+                                w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
+                                sc_u8 = op.ld_g_nc_u8_pred_z(scp, p_wu)
+                                arch.cp_async_wait_group(0)
+                                arch.sync_threads()
+                                if p_wb:
+                                    f_sc0 = op.ue8m0_to_f32(sc_u8)
+                                    ld0 = cutlass.Float32(0.0)
+                                    ld1 = cutlass.Float32(0.0)
+                                    ld2 = cutlass.Float32(0.0)
+                                    ld3 = cutlass.Float32(0.0)
+                                    ld4 = cutlass.Float32(0.0)
+                                    ld5 = cutlass.Float32(0.0)
+                                    ld6 = cutlass.Float32(0.0)
+                                    ld7 = cutlass.Float32(0.0)
+                                    fw0, fw1, fw2, fw3 = op.e4m3x4_u32_to_f32x4(w0)
+                                    fw4, fw5, fw6, fw7 = op.e4m3x4_u32_to_f32x4(w1)
+                                    sxp0 = sx_base + off0
+                                    ld0, ld1, ld2, ld3 = _smem_dot_bf16_4(
+                                        sxp0, 1024, fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7, ld0, ld1, ld2, ld3
                                     )
-                                    if cutlass.const_expr(stage_i == 0):
-                                        w0, w1, w2, w3 = op.ld_g_nc_l1na_v4_pred_z(wp, p_wu, l2_256b=use_l2)
-                                        sc_u8 = op.ld_g_nc_u8_pred_z(scp, p_wu)
-                                    arch.cp_async_wait_group(0)
-                                    arch.sync_threads()
-                                    if p_wb:
-                                        f_sc0 = op.ue8m0_to_f32(sc_u8)
-                                        ld0 = cutlass.Float32(0.0)
-                                        ld1 = cutlass.Float32(0.0)
-                                        ld2 = cutlass.Float32(0.0)
-                                        ld3 = cutlass.Float32(0.0)
-                                        fw0, fw1, fw2, fw3 = op.e4m3x4_u32_to_f32x4(w0)
-                                        fw4, fw5, fw6, fw7 = op.e4m3x4_u32_to_f32x4(w1)
-                                        ld0, ld1, ld2, ld3 = _smem_dot_bf16_4(
-                                            sx_base + off0, 1024, fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7, ld0, ld1, ld2, ld3
-                                        )
-                                        fw0, fw1, fw2, fw3 = op.e4m3x4_u32_to_f32x4(w2)
-                                        fw4, fw5, fw6, fw7 = op.e4m3x4_u32_to_f32x4(w3)
-                                        ld0, ld1, ld2, ld3 = _smem_dot_bf16_4(
-                                            sx_base + (off0 ^ cutlass.Uint32(16)),
+                                    if cutlass.const_expr(bt == 8):
+                                        ld4, ld5, ld6, ld7 = _smem_dot_bf16_4(
+                                            sxp0 + cutlass.Uint32(4 * 1024),
                                             1024,
                                             fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7,
-                                            ld0, ld1, ld2, ld3,
+                                            ld4, ld5, ld6, ld7,
                                         )
-                                        if cutlass.const_expr(stage_i == 0):
-                                            a0 = op.fma_rn_f32(ld0, f_sc0, a0)
-                                            a1 = op.fma_rn_f32(ld1, f_sc0, a1)
-                                            a2 = op.fma_rn_f32(ld2, f_sc0, a2)
-                                            a3 = op.fma_rn_f32(ld3, f_sc0, a3)
-                                        else:
-                                            a4 = op.fma_rn_f32(ld0, f_sc0, a4)
-                                            a5 = op.fma_rn_f32(ld1, f_sc0, a5)
-                                            a6 = op.fma_rn_f32(ld2, f_sc0, a6)
-                                            a7 = op.fma_rn_f32(ld3, f_sc0, a7)
-                                    if cutlass.const_expr(stage_i + 1 < ml_n_stages):
-                                        arch.sync_threads()
+                                    fw0, fw1, fw2, fw3 = op.e4m3x4_u32_to_f32x4(w2)
+                                    fw4, fw5, fw6, fw7 = op.e4m3x4_u32_to_f32x4(w3)
+                                    sxp1 = sx_base + (off0 ^ cutlass.Uint32(16))
+                                    ld0, ld1, ld2, ld3 = _smem_dot_bf16_4(
+                                        sxp1,
+                                        1024,
+                                        fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7,
+                                        ld0, ld1, ld2, ld3,
+                                    )
+                                    if cutlass.const_expr(bt == 8):
+                                        ld4, ld5, ld6, ld7 = _smem_dot_bf16_4(
+                                            sxp1 + cutlass.Uint32(4 * 1024),
+                                            1024,
+                                            fw0, fw1, fw2, fw3, fw4, fw5, fw6, fw7,
+                                            ld4, ld5, ld6, ld7,
+                                        )
+                                    a0 = op.fma_rn_f32(ld0, f_sc0, a0)
+                                    a1 = op.fma_rn_f32(ld1, f_sc0, a1)
+                                    a2 = op.fma_rn_f32(ld2, f_sc0, a2)
+                                    a3 = op.fma_rn_f32(ld3, f_sc0, a3)
+                                    if cutlass.const_expr(bt == 8):
+                                        a4 = op.fma_rn_f32(ld4, f_sc0, a4)
+                                        a5 = op.fma_rn_f32(ld5, f_sc0, a5)
+                                        a6 = op.fma_rn_f32(ld6, f_sc0, a6)
+                                        a7 = op.fma_rn_f32(ld7, f_sc0, a7)
                                 kbase = kbase + cutlass.Uint32(512)
                                 wp = wp + cutlass.Uint64(512)
                                 scp = scp + cutlass.Uint64(16)

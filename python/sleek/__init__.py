@@ -12,7 +12,7 @@ Importing ``sleek`` loads nothing beyond the standard library: the names below a
 """
 import importlib
 
-__version__ = "0.3.2"
+__version__ = "0.3.3"
 __all__ = [
     # Tensors & constructors (10)
     "Tensor", "dtype", "device", "empty", "empty_like", "zeros", "full", "tensor", "from_numpy", "from_dlpack",

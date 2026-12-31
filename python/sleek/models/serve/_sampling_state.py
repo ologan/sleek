@@ -19,7 +19,7 @@ import contextlib
 from dataclasses import dataclass
 import hashlib
 import math
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -121,6 +121,15 @@ def compute_inv_temperature_f32(temperature: float) -> float:
     return inv_t
 
 
+def _validate_top_p_f32(top_p: float) -> tuple[float, float]:
+    tp = _require_finite_float(top_p, "top_p", min_val=0.0, max_val=1.0, strict_min=True)
+    with np.errstate(under="ignore"):
+        tp_f32 = float(np.float32(tp))
+    if tp_f32 <= 0.0 or tp_f32 < float(np.finfo(np.float32).tiny):
+        raise ValueError(f"top_p={top_p!r} underflows in float32")
+    return tp, tp_f32
+
+
 def _validate_sampling_params_with_inv_t(
     *,
     temperature: float = 0.0,
@@ -130,7 +139,7 @@ def _validate_sampling_params_with_inv_t(
 ) -> tuple[float, float, float, int, int | None]:
     temp = _require_finite_float(temperature, "temperature", min_val=0.0)
     inv_t = compute_inv_temperature_f32(temp) if temp > 0.0 else 0.0
-    tp = _require_finite_float(top_p, "top_p", min_val=0.0, max_val=1.0, strict_min=True)
+    tp, _tp_f32 = _validate_top_p_f32(top_p)
     tk = _require_int(top_k, "top_k", min_val=0, max_val=_MAX_I32)
     eff_seed = None if seed is None else _require_int(seed, "seed", min_val=0, max_val=_MAX_U32)
     return temp, inv_t, tp, tk, eff_seed
@@ -169,6 +178,80 @@ class GpuSamplingConfig:
             top_k=self.top_k,
             seed=self.seed,
         )
+
+
+def _check_not_capturing(fn_name: str, what: str) -> None:
+    from sleek import _capture
+    from sleek._errors import CaptureError
+
+    if _capture.depth > 0:
+        raise CaptureError(
+            f"{fn_name}: cannot perform {what} during CUDA Graph capture; "
+            f"call outside sleek.cuda.graph(...)"
+        )
+
+
+def _validate_slot_snapshot_fields(
+    *,
+    seed: int,
+    step: int,
+    inv_temp: float,
+    top_p: float,
+    top_k: int,
+) -> tuple[int, int, float, float, int]:
+    seed_u = _require_int(seed, "seed", min_val=0, max_val=_MAX_U32)
+    step_i = _require_int(step, "step", min_val=0, max_val=_MAX_I32)
+    inv_f = _require_finite_float(inv_temp, "inv_temp", min_val=0.0)
+    if inv_f == 0.0:
+        eff_inv_f = 0.0
+    else:
+        with np.errstate(over="ignore", under="ignore"):
+            eff_inv_f = float(np.float32(inv_f))
+        if not math.isfinite(eff_inv_f) or eff_inv_f <= 0.0 or eff_inv_f < float(np.finfo(np.float32).tiny):
+            raise ValueError(
+                f"inv_temp={inv_temp!r} overflows or underflows in float32"
+            )
+    _tp_f, eff_tp_f = _validate_top_p_f32(top_p)
+    tk_i = _require_int(top_k, "top_k", min_val=0, max_val=_MAX_I32)
+    return seed_u, step_i, eff_inv_f, eff_tp_f, tk_i
+
+
+@dataclass(frozen=True)
+class SamplingSlotSnapshot:
+    """Exact per-slot device RNG and sampling parameter snapshot storing raw FP32 ``inv_temp``."""
+
+    seed: int
+    step: int
+    inv_temp: float
+    top_p: float
+    top_k: int
+
+    def __post_init__(self) -> None:
+        seed_u, step_i, eff_inv_f, eff_tp_f, tk_i = _validate_slot_snapshot_fields(
+            seed=self.seed,
+            step=self.step,
+            inv_temp=self.inv_temp,
+            top_p=self.top_p,
+            top_k=self.top_k,
+        )
+        object.__setattr__(self, "seed", seed_u)
+        object.__setattr__(self, "step", step_i)
+        object.__setattr__(self, "inv_temp", eff_inv_f)
+        object.__setattr__(self, "top_p", eff_tp_f)
+        object.__setattr__(self, "top_k", tk_i)
+
+
+@runtime_checkable
+class SlotStateProtocol(Protocol):
+    """Structural protocol for per-slot GPU serving state supporting graph capture and preemption."""
+
+    def cache_key(self) -> tuple[Any, ...]: ...
+    def move_slot(self, src: int, dst: int, *, stream: Any = None) -> None: ...
+    def zero_range(self, start: int, end: int, *, stream: Any = None) -> None: ...
+    def snapshot_state(self, eff_b: int, *, stream: Any = None) -> Any: ...
+    def restore_state(self, saved: Any, *, stream: Any = None) -> None: ...
+    def snapshot_slot(self, slot_idx: int, *, stream: Any = None) -> Any: ...
+    def restore_slot(self, slot_idx: int, snap: Any, *, stream: Any = None) -> None: ...
 
 
 def _bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -637,6 +720,7 @@ class GpuSamplingState:
             seed=seed,
         )
         istep = _require_int(initial_step, "initial_step", min_val=0, max_val=_MAX_I32)
+        _check_not_capturing("GpuSamplingState.init_slot", "host-to-device slot initialization")
         if temp == 0.0:
             eff_inv_t = 0.0
             eff_tp = 1.0
@@ -668,24 +752,99 @@ class GpuSamplingState:
         with self._stream_cm(stream):
             self._zero_slot_buffers(a, b)
 
+    def _sync_stream_for_d2h(self, stream: Any) -> Any:
+        if not self._is_cuda or stream is None:
+            return None
+        from sleek.ptx import resolve_stream
+
+        eff_stream = resolve_stream(stream=stream)
+        if eff_stream is not None:
+            eff_stream.synchronize()
+        return eff_stream
+
+    def compact_slot(self, victim_idx: int, last_idx: int, *, stream: Any = None) -> None:
+        """Compact active slots by moving ``last_idx`` into ``victim_idx`` (if distinct) and zeroing ``last_idx``."""
+        vi = _require_int(victim_idx, "victim_idx", min_val=0, max_val=self.max_batch - 1)
+        li = _require_int(last_idx, "last_idx", min_val=0, max_val=self.max_batch - 1)
+        if vi > li:
+            raise ValueError(f"victim_idx ({vi}) must be <= last_idx ({li})")
+        if vi != li:
+            self.move_slot(li, vi, stream=stream)
+        self.zero_range(li, li + 1, stream=stream)
+
+    def snapshot_slot(self, slot_idx: int, *, stream: Any = None) -> SamplingSlotSnapshot:
+        """Snapshot exact RNG counter and raw sampling parameters for one slot (outside CUDA Graph capture).
+
+        On CUDA, passing ``stream`` synchronizes that stream before D2H readback. When running
+        under a non-default foreign CUDA stream (e.g., ``torch.cuda.stream(...)``), pass
+        ``stream`` explicitly because ``stream=None`` synchronizes only Sleek's ambient stream.
+        """
+        si = _require_int(slot_idx, "slot_idx", min_val=0, max_val=self.max_batch - 1)
+        _check_not_capturing("GpuSamplingState.snapshot_slot", "device-to-host slot snapshot")
+        eff_stream = self._sync_stream_for_d2h(stream)
+        with self._stream_cm(eff_stream):
+            seed_v = int(np.asarray(self.seed_dev[si : si + 1].cpu().numpy(), dtype=np.uint32).reshape(-1)[0])
+            step_v = int(np.asarray(self.step_dev[si : si + 1].cpu().numpy(), dtype=np.int32).reshape(-1)[0])
+            inv_t_v = float(np.asarray(self.inv_temp_dev[si : si + 1].cpu().numpy(), dtype=np.float32).reshape(-1)[0])
+            top_p_v = float(np.asarray(self.top_p_dev[si : si + 1].cpu().numpy(), dtype=np.float32).reshape(-1)[0])
+            top_k_v = int(np.asarray(self.top_k_dev[si : si + 1].cpu().numpy(), dtype=np.int32).reshape(-1)[0])
+        return SamplingSlotSnapshot(
+            seed=seed_v,
+            step=step_v,
+            inv_temp=inv_t_v,
+            top_p=top_p_v,
+            top_k=top_k_v,
+        )
+
+    def restore_slot(self, slot_idx: int, snap: SamplingSlotSnapshot, *, stream: Any = None) -> None:
+        """Restore exact RNG counter and raw sampling parameters into one slot from ``SamplingSlotSnapshot``."""
+        si = _require_int(slot_idx, "slot_idx", min_val=0, max_val=self.max_batch - 1)
+        if not isinstance(snap, SamplingSlotSnapshot):
+            raise TypeError(f"snap must be a SamplingSlotSnapshot, got {type(snap).__name__}")
+        seed_u, step_i, inv_f, tp_f, tk_i = _validate_slot_snapshot_fields(
+            seed=snap.seed,
+            step=snap.step,
+            inv_temp=snap.inv_temp,
+            top_p=snap.top_p,
+            top_k=snap.top_k,
+        )
+        _check_not_capturing("GpuSamplingState.restore_slot", "host-to-device slot restore")
+        with self._stream_cm(stream):
+            self._write_slot_buffers(si, seed_u, step_i, inv_f, tp_f, tk_i)
+
     def zero_state(self, eff_b: int, stream: Any = None) -> None:
         self.zero_range(0, eff_b, stream=stream)
 
-    def snapshot_state(self, eff_b: int) -> dict[str, np.ndarray]:
-        """Snapshot exact per-tensor dtypes for ``[:eff_b]`` before CUDA Graph capture."""
+    def snapshot_state(self, eff_b: int, *, stream: Any = None) -> dict[str, np.ndarray]:
+        """Snapshot exact per-tensor dtypes for ``[:eff_b]`` outside CUDA Graph capture.
+
+        On CUDA, passing ``stream`` synchronizes that stream before D2H readback. When running
+        under a non-default foreign CUDA stream (e.g., ``torch.cuda.stream(...)``), pass
+        ``stream`` explicitly because ``stream=None`` synchronizes only Sleek's ambient stream.
+        """
         n = _require_int(eff_b, "eff_b", min_val=1, max_val=self.max_batch)
-        return {
-            "seed_dev": np.asarray(self.seed_dev[:n].cpu().numpy(), dtype=np.uint32).copy(),
-            "step_dev": np.asarray(self.step_dev[:n].cpu().numpy(), dtype=np.int32).copy(),
-            "inv_temp_dev": np.asarray(self.inv_temp_dev[:n].cpu().numpy(), dtype=np.float32).copy(),
-            "top_p_dev": np.asarray(self.top_p_dev[:n].cpu().numpy(), dtype=np.float32).copy(),
-            "top_k_dev": np.asarray(self.top_k_dev[:n].cpu().numpy(), dtype=np.int32).copy(),
-        }
+        _check_not_capturing("GpuSamplingState.snapshot_state", "device-to-host state snapshot")
+        eff_stream = self._sync_stream_for_d2h(stream)
+        with self._stream_cm(eff_stream):
+            return {
+                "seed_dev": np.asarray(self.seed_dev[:n].cpu().numpy(), dtype=np.uint32).copy(),
+                "step_dev": np.asarray(self.step_dev[:n].cpu().numpy(), dtype=np.int32).copy(),
+                "inv_temp_dev": np.asarray(self.inv_temp_dev[:n].cpu().numpy(), dtype=np.float32).copy(),
+                "top_p_dev": np.asarray(self.top_p_dev[:n].cpu().numpy(), dtype=np.float32).copy(),
+                "top_k_dev": np.asarray(self.top_k_dev[:n].cpu().numpy(), dtype=np.int32).copy(),
+            }
 
     def restore_state(self, saved: dict[str, np.ndarray], stream: Any = None) -> None:
-        """Restore exact per-tensor dtypes after CUDA Graph capture."""
+        """Restore exact per-tensor dtypes outside CUDA Graph capture."""
+        _check_not_capturing("GpuSamplingState.restore_state", "host-to-device state restore")
         s_seed = np.ascontiguousarray(saved["seed_dev"], dtype=np.uint32)
-        n = int(s_seed.shape[0])
+        if s_seed.ndim != 1:
+            raise ValueError(f"saved['seed_dev'] must be 1-D, got shape {tuple(s_seed.shape)}")
+        n = _require_int(int(s_seed.shape[0]), "saved['seed_dev'].shape[0]", min_val=1, max_val=self.max_batch)
+        for key in ("step_dev", "inv_temp_dev", "top_p_dev", "top_k_dev"):
+            arr = np.asarray(saved[key])
+            if arr.shape != (n,):
+                raise ValueError(f"saved[{key!r}] must have shape ({n},), got {tuple(arr.shape)}")
         with self._stream_cm(stream):
             self._restore_slot_buffers(saved, s_seed, n)
 
@@ -1016,6 +1175,17 @@ class GpuSamplingState:
         ``slot_offset`` (length ``>= b_nonempty``); internal sampling/RNG state is sliced from
         ``[slot_offset : slot_offset + b_nonempty]`` so live rows ``0 .. slot_offset - 1`` are
         never overwritten. Greedy rows (``inv_temp == 0``) are skipped via ``skip_greedy=1``.
+
+        Alignment contract:
+            The built-in ``sleek_serving_gpu_sample_step_top_kp`` kernel performs scalar 2-byte
+            ``bfloat16`` loads on ``logits`` and scalar 4-byte ``int32``/``uint32``/``float32``
+            accesses on ``cur_tok``, ``pos_dev``, ``out_tokens``, and the five per-slot state
+            vectors (``assumed_align=2`` for ``logits``, ``assumed_align=4`` for all 32-bit
+            buffers). Unaligned cohort starts such as ``slot_offset % 4 != 0`` (e.g.,
+            ``slot_offset=1, b_nonempty=2``) are therefore supported directly with zero hidden
+            16-byte alignment requirement inside ``GpuSamplingState``. Custom ``@sleek.kernel``
+            or ``_hosted_launch`` samplers with default ``align=16`` must stage or guard
+            unaligned slices themselves.
         """
         so = _require_int(slot_offset, "slot_offset", min_val=0, max_val=self.max_batch - 1)
         bn = _require_int(b_nonempty, "b_nonempty", min_val=1, max_val=self.max_batch - so)
@@ -1043,6 +1213,8 @@ class GpuSamplingState:
 __all__ = [
     "GpuSamplingConfig",
     "GpuSamplingState",
+    "SamplingSlotSnapshot",
+    "SlotStateProtocol",
     "compute_inv_temperature_f32",
     "derive_request_seed",
     "lowbias32_u32",

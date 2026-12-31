@@ -141,6 +141,8 @@ class _LinearXentAotKernel:
         "_tls",
         "_rows_arg_idx",
         "_capture",
+        "_pdl_safe",
+        "_pdl_reason",
     )
 
     def __init__(
@@ -170,6 +172,7 @@ class _LinearXentAotKernel:
         self._tls = threading.local()
         self._rows_arg_idx = rows_arg_idx
         self._capture = _capture
+        self._pdl_safe, self._pdl_reason = _capture.pdl_verdict_for_cobject(cobj, artifact)
 
     def _get_tls_slot(self):
         slot = getattr(self._tls, "slot", None)
@@ -221,6 +224,13 @@ class _LinearXentAotKernel:
         self._entry(addr, self._n_total_args)
         if ret.value:
             raise RuntimeError(f"CuTe AOT kernel {self.name} launch failed with error {ret.value}")
+        if self._capture.depth > 0:
+            self._capture.record_kernel_launch(
+                self.name,
+                pdl_safe=getattr(self, "_pdl_safe", False),
+                reason=getattr(self, "_pdl_reason", "no pdl_lint metadata"),
+                stream_handle=stream_h,
+            )
 
     def launch(
         self,

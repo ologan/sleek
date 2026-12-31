@@ -37,7 +37,7 @@ from sleek._aot import (
     precompile_cute_factories,
 )
 from sleek.dsl import NVFP4_RNE
-from sleek.ptx import resolve_target, supports_clc, supports_pdl, supports_v8_256b
+from sleek.ptx import resolve_target, supports_clc, supports_l2_256b_hint, supports_pdl
 from sleek.quant._blockscaled import (
     _allocate_missing_nvfp4_workspace_and_sbuf,
     _supports_single_cta_amax,
@@ -719,7 +719,7 @@ def test_l1na_decode_gemvs_6target_compile_zero_spill_and_lint() -> None:
     specs: list[dict[str, Any]] = []
     meta: list[tuple[str, bool, bool]] = []  # (target, expect_l2, is_smem)
     for tgt in SIX_TARGETS:
-        use_l2 = supports_v8_256b(tgt)
+        use_l2 = supports_l2_256b_hint(tgt)
         for qn, extra in (
             ("make_mxfp8_gemv_kernel", {"v8_256b": False}),
             ("make_nvfp4_modelopt_gemv_kernel", {}),
